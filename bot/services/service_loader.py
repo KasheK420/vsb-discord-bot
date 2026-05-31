@@ -182,6 +182,9 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         await EconomyQueries.ensure_schema(database_service.pool)
         await ShopQueries.ensure_schema(database_service.pool)
 
+        from bot.database.queries.reaction_roles_queries import ReactionRolesQueries
+        await ReactionRolesQueries.ensure_schema(database_service.pool)
+
         # Import and add cogs
         from bot.cogs.casino_cog import CasinoCog
         from bot.cogs.economy_cog import EconomyCog
@@ -209,6 +212,29 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
             embed_logger=embed_logger
         )
         await bot.add_cog(auth_mgmt_cog)
+
+        # New feature cogs (W9 MEE6-style + W10 stats + previously-unregistered HelpCenter).
+        # Each wrapped individually so one bad cog cannot abort the rest.
+        async def _try_add(label, factory):
+            try:
+                await bot.add_cog(factory())
+                logger.info(f"Loaded cog: {label}")
+            except Exception as exc:
+                logger.error(f"Failed to load cog {label}: {exc}")
+
+        from bot.cogs.leveling_cog import LevelingCog
+        from bot.cogs.reaction_roles_cog import ReactionRolesCog
+        from bot.cogs.utility_cog import UtilityCog
+        from bot.cogs.giveaway_cog import GiveawayCog
+        from bot.cogs.stats_cog import StatsCog
+        from bot.cogs.help_center_cog import HelpCenterCog
+
+        await _try_add("LevelingCog", lambda: LevelingCog(bot))
+        await _try_add("ReactionRolesCog", lambda: ReactionRolesCog(bot))
+        await _try_add("UtilityCog", lambda: UtilityCog(bot))
+        await _try_add("GiveawayCog", lambda: GiveawayCog(bot))
+        await _try_add("StatsCog", lambda: StatsCog(bot))
+        await _try_add("HelpCenterCog", lambda: HelpCenterCog(bot))
 
         dt = (datetime.utcnow() - t0).total_seconds()
         logger.info(f"Community cogs loaded in {dt:.2f}s")

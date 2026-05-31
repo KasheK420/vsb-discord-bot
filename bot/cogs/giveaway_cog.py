@@ -1,0 +1,241 @@
+# bot/cogs/giveaway_cog.py
+#
+# MEE6-style giveaways. Admin starts a giveaway with a duration and prize; users
+# join by clicking the 🎉 button. A background tasks loop ends due giveaways and
+# draws winners using a CSPRNG (secrets) for fairness.
+#
+# Persistence: giveaways + giveaway_entries tables (see utility_queries). The
+# join button uses a static custom_id ("giveaway:join") so a single persistent
+# view re-attaches to all active giveaway messages after a restart.
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta, timezone
+
+import discord
+from discord import Interaction, app_commands
+from discord.ext import commands, tasks
+
+from bot.database.database_service import database_service
+from bot.database.queries.utility_queries import GiveawayQueries
+from bot.utils.utility_logic import DurationError, draw_winners, format_duration, parse_duration
+
+logger = logging.getLogger(__name__)
+
+JOIN_CUSTOM_ID = "giveaway:join"
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class GiveawayJoinView(discord.ui.View):
+    """Persistent view with a single 🎉 join/leave button.
+
+    The button is stateless w.r.t. a specific giveaway — it resolves the
+    giveaway from the message id at click time, so one instance handles every
+    active giveaway message.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Zúčastnit se",
+        emoji="🎉",
+        style=discord.ButtonStyle.success,
+        custom_id=JOIN_CUSTOM_ID,
+    )
+    async def join(self, itx: Interaction, button: discord.ui.Button) -> None:
+        pool = database_service.pool
+        message_id = itx.message.id if itx.message else None
+        if message_id is None:
+            return await itx.response.send_message("Nelze určit giveaway.", ephemeral=True)
+
+        gw = await GiveawayQueries.get(pool, message_id)
+        if not gw or gw.get("ended"):
+            return await itx.response.send_message(
+                "Tento giveaway už skončil.", ephemeral=True
+            )
+
+        joined = await GiveawayQueries.toggle_entry(pool, message_id, itx.user.id)
+        count = await GiveawayQueries.entry_count(pool, message_id)
+
+        # Refresh the entry count shown on the embed.
+        try:
+            if itx.message and itx.message.embeds:
+                emb = itx.message.embeds[0]
+                emb.set_field_at(
+                    0, name="Účastníků", value=str(count), inline=True
+                ) if emb.fields else emb.add_field(name="Účastníků", value=str(count))
+                await itx.message.edit(embed=emb, view=self)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[Giveaway] embed refresh failed: {e}")
+
+        msg = (
+            "✅ Jsi v giveaway! Hodně štěstí 🍀"
+            if joined
+            else "➖ Opustil(a) jsi giveaway."
+        )
+        await itx.response.send_message(msg, ephemeral=True)
+
+
+class GiveawayCog(commands.Cog):
+    """Giveaways: /giveaway start (admin), automatické losování výherců."""
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+        self.embed_logger = getattr(bot, "embed_logger", None)
+        self.admin_role_id = getattr(bot.config, "admin_role_id", 0)
+        self._view = GiveawayJoinView()
+
+    async def cog_load(self) -> None:
+        await GiveawayQueries.ensure_schema(database_service.pool)
+        # Re-register the persistent view so buttons keep working after restart.
+        self.bot.add_view(self._view)
+        if not self.check_giveaways.is_running():
+            self.check_giveaways.start()
+        try:
+            guild_obj = discord.Object(id=self.bot.config.guild_id)
+            self.bot.tree.add_command(self.group, guild=guild_obj)
+            await self.bot.tree.sync(guild=guild_obj)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Giveaway] group sync: {e}")
+
+    async def cog_unload(self) -> None:
+        if self.check_giveaways.is_running():
+            self.check_giveaways.cancel()
+
+    group = app_commands.Group(name="giveaway", description="Giveaway / soutěže")
+
+    def _is_admin(self, member: discord.Member) -> bool:
+        if member.guild_permissions.manage_guild or member.guild_permissions.administrator:
+            return True
+        return any(r.id == self.admin_role_id for r in getattr(member, "roles", []))
+
+    @group.command(name="start", description="Spustí giveaway (jen pro adminy).")
+    @app_commands.describe(
+        trvani="Doba trvání, např. 10m / 2h / 1d",
+        vyhra="Co se vyhrává",
+        pocet_vyhercu="Počet výherců (default 1)",
+    )
+    async def start(
+        self,
+        itx: Interaction,
+        trvani: str,
+        vyhra: str,
+        pocet_vyhercu: int = 1,
+    ) -> None:
+        if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):
+            return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
+        if pocet_vyhercu < 1:
+            return await itx.response.send_message("Počet výherců musí být ≥ 1.", ephemeral=True)
+        try:
+            seconds = parse_duration(trvani)
+        except DurationError as e:
+            return await itx.response.send_message(str(e), ephemeral=True)
+
+        end_at = _utcnow() + timedelta(seconds=seconds)
+        emb = discord.Embed(
+            title="🎉 GIVEAWAY 🎉",
+            description=f"**Výhra:** {vyhra}\n\nKlikni na **🎉 Zúčastnit se** níže!",
+            color=discord.Color.gold(),
+        )
+        emb.add_field(name="Účastníků", value="0", inline=True)
+        emb.add_field(name="Výherců", value=str(pocet_vyhercu), inline=True)
+        emb.add_field(
+            name="Konec",
+            value=f"<t:{int(end_at.timestamp())}:R>",
+            inline=True,
+        )
+        emb.set_footer(text=f"Pořádá: {itx.user.display_name}")
+
+        await itx.response.send_message(embed=emb, view=self._view)
+        msg = await itx.original_response()
+
+        await GiveawayQueries.create(
+            database_service.pool,
+            message_id=msg.id,
+            channel_id=msg.channel.id,
+            guild_id=itx.guild_id or 0,
+            host_id=itx.user.id,
+            prize=vyhra,
+            winners=pocet_vyhercu,
+            end_at=end_at,
+        )
+        logger.info(f"[Giveaway] started msg={msg.id} prize={vyhra!r} ends={end_at.isoformat()}")
+
+    @group.command(name="end", description="Předčasně ukončí giveaway (admin).")
+    @app_commands.describe(message_id="ID zprávy giveaway")
+    async def end_now(self, itx: Interaction, message_id: str) -> None:
+        if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):
+            return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
+        try:
+            mid = int(message_id)
+        except ValueError:
+            return await itx.response.send_message("Neplatné ID zprávy.", ephemeral=True)
+        gw = await GiveawayQueries.get(database_service.pool, mid)
+        if not gw or gw.get("ended"):
+            return await itx.response.send_message("Giveaway nenalezen nebo už skončil.", ephemeral=True)
+        await itx.response.defer(ephemeral=True)
+        await self._finalize(gw)
+        await itx.followup.send("✅ Giveaway ukončen.", ephemeral=True)
+
+    async def _finalize(self, gw: dict) -> None:
+        """End a single giveaway: draw winners, announce, mark ended."""
+        pool = database_service.pool
+        message_id = int(gw["message_id"])
+        await GiveawayQueries.mark_ended(pool, message_id)
+
+        entrants = await GiveawayQueries.entrants(pool, message_id)
+        winners = draw_winners(entrants, int(gw["winners"]))
+
+        channel = self.bot.get_channel(int(gw["channel_id"]))
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(int(gw["channel_id"]))
+            except Exception:  # noqa: BLE001
+                logger.warning(f"[Giveaway] channel {gw['channel_id']} unavailable")
+                return
+
+        if not winners:
+            text = f"🎉 Giveaway **{gw['prize']}** skončil — bohužel nikdo se nezúčastnil."
+        else:
+            mention = ", ".join(f"<@{w}>" for w in winners)
+            text = f"🎉 Giveaway **{gw['prize']}** skončil!\nVýherci: {mention} 🥳"
+
+        try:
+            await channel.send(text)
+            # Edit original message to reflect ended state if possible.
+            try:
+                orig = await channel.fetch_message(message_id)
+                if orig.embeds:
+                    emb = orig.embeds[0]
+                    emb.color = discord.Color.dark_grey()
+                    emb.title = "🎉 GIVEAWAY (skončil) 🎉"
+                    await orig.edit(embed=emb, view=None)
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Giveaway] announce failed: {e}")
+
+    @tasks.loop(seconds=30)
+    async def check_giveaways(self) -> None:
+        try:
+            due = await GiveawayQueries.due(database_service.pool)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[Giveaway] due query failed: {e}")
+            return
+        for gw in due:
+            try:
+                await self._finalize(gw)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[Giveaway] finalize failed for {gw.get('message_id')}: {e}")
+
+    @check_giveaways.before_loop
+    async def _before(self) -> None:
+        await self.bot.wait_until_ready()
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(GiveawayCog(bot))
