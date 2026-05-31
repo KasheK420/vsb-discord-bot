@@ -159,7 +159,9 @@ class OAuthWebServer:
         # Process the authentication
         try:
             # AuthService returns {"discord_user_id": ..., "user_info": {...}}
-            result = await self.auth_service.process_cas_callback(ticket, state)
+            result = await self.auth_service.process_cas_callback(
+                ticket, state, client_ip=client_ip, request_headers=dict(request.headers)
+            )
             user_info = result.get("user_info", {}) or {}
 
             # Build the structure your HTML expects (display_name, login, linked_at)

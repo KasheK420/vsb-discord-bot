@@ -209,6 +209,8 @@ class DiceView(_SafeView):
         self.max_bet = max_bet
         self.guess = 3
         self.balance = initial_balance
+        # double-click / double-spend guard for the ROLL action
+        self._processing = False
 
     async def interaction_check(self, interaction: Interaction) -> bool:
         if interaction.user.id != self.user_id:
@@ -269,55 +271,62 @@ class DiceView(_SafeView):
 
     @discord.ui.button(label="ROLL", style=discord.ButtonStyle.success)
     async def roll(self, interaction: Interaction, button: discord.ui.Button):
-        # Refresh balance
-        self.balance = await get_points(interaction.user.id)
-        if self.bet > self.balance:
-            return await self._safe_send(
-                interaction,
-                f"Nedostatek bodů. Zůstatek: {self.balance}, potřeba: {self.bet}.",
-                ephemeral=True,
-            )
-
-        # Deduct bet
+        # Guard against a double-click placing two bets from one panel.
+        if self._processing:
+            return await self._safe_send(interaction, "Moment, počítám…", ephemeral=True)
+        self._processing = True
         try:
-            await EconomyQueries.spend_points(
-                database_service.pool,
-                interaction.user.id,
-                self.bet,
-                meta=f"gamble:dice:bet:{self.guess}",
-            )
-        except Exception:
+            # Refresh balance
             self.balance = await get_points(interaction.user.id)
-            return await self._safe_send(
-                interaction, f"Nedostatek bodů. Zůstatek: {self.balance}.", ephemeral=True
-            )
+            if self.bet > self.balance:
+                return await self._safe_send(
+                    interaction,
+                    f"Nedostatek bodů. Zůstatek: {self.balance}, potřeba: {self.bet}.",
+                    ephemeral=True,
+                )
 
-        # Roll
-        roll = secrets.choice([1, 2, 3, 4, 5, 6])
-        win = self.bet * 6 if roll == self.guess else 0
-        if win > 0:
-            await EconomyQueries.award_points(
-                database_service.pool, interaction.user.id, win, meta="gamble:dice:win"
-            )
+            # Deduct bet
+            try:
+                await EconomyQueries.spend_points(
+                    database_service.pool,
+                    interaction.user.id,
+                    self.bet,
+                    meta=f"gamble:dice:bet:{self.guess}",
+                )
+            except Exception:
+                self.balance = await get_points(interaction.user.id)
+                return await self._safe_send(
+                    interaction, f"Nedostatek bodů. Zůstatek: {self.balance}.", ephemeral=True
+                )
 
-        # New balance
-        self.balance = await get_points(interaction.user.id)
-        delta = win - self.bet
-        msg = (
-            f"🎲 Kostka: **{roll}**  |  Tip: **{self.guess}**\n"
-            f"Vklad: **{self.bet}**  •  Výhra: **{win}**  •  Bilance: **{fmt_delta(delta)}**\n"
-            f"💰 Nový zůstatek: **{self.balance}** bodů\n\n"
-            f"(Můžeš hrát dál – uprav sázku/číslo a znovu **ROLL**.)"
-        )
-        await self._safe_edit(interaction, content=msg + "\n\n" + self.status_text(), view=self)
+            # Roll
+            roll = secrets.choice([1, 2, 3, 4, 5, 6])
+            win = self.bet * 6 if roll == self.guess else 0
+            if win > 0:
+                await EconomyQueries.award_points(
+                    database_service.pool, interaction.user.id, win, meta="gamble:dice:win"
+                )
 
-        if self.cog.embed_logger:
-            await self.cog.embed_logger.log_custom(
-                service="Gambling",
-                title="Dice roll",
-                description=f"user={interaction.user} guess={self.guess} bet={self.bet} roll={roll} win={win}",
-                level=LogLevel.INFO,
+            # New balance
+            self.balance = await get_points(interaction.user.id)
+            delta = win - self.bet
+            msg = (
+                f"🎲 Kostka: **{roll}**  |  Tip: **{self.guess}**\n"
+                f"Vklad: **{self.bet}**  •  Výhra: **{win}**  •  Bilance: **{fmt_delta(delta)}**\n"
+                f"💰 Nový zůstatek: **{self.balance}** bodů\n\n"
+                f"(Můžeš hrát dál – uprav sázku/číslo a znovu **ROLL**.)"
             )
+            await self._safe_edit(interaction, content=msg + "\n\n" + self.status_text(), view=self)
+
+            if self.cog.embed_logger:
+                await self.cog.embed_logger.log_custom(
+                    service="Gambling",
+                    title="Dice roll",
+                    description=f"user={interaction.user} guess={self.guess} bet={self.bet} roll={roll} win={win}",
+                    level=LogLevel.INFO,
+                )
+        finally:
+            self._processing = False
 
     @discord.ui.button(label="Zavřít", style=discord.ButtonStyle.danger)
     async def close(self, interaction: Interaction, button: discord.ui.Button):
@@ -338,6 +347,8 @@ class SlotsView(_SafeView):
         self.min_bpl = min_bpl
         self.max_bpl = max_bpl
         self.balance = initial_balance
+        # double-click / double-spend guard for the SPIN action
+        self._processing = False
 
     async def interaction_check(self, interaction: Interaction) -> bool:
         if interaction.user.id != self.user_id:
@@ -365,63 +376,70 @@ class SlotsView(_SafeView):
 
     @discord.ui.button(label="SPIN", style=discord.ButtonStyle.success)
     async def spin(self, interaction: Interaction, button: discord.ui.Button):
-        total_bet = self.bet_per_line * NUM_LINES
-
-        # Refresh balance & check
-        self.balance = await get_points(interaction.user.id)
-        if total_bet > self.balance:
-            return await self._safe_send(
-                interaction,
-                f"Nedostatek bodů. Zůstatek: {self.balance}, potřeba: {total_bet}.",
-                ephemeral=True,
-            )
-
-        # Deduct bet
+        # Guard against a double-click placing two bets from one panel.
+        if self._processing:
+            return await self._safe_send(interaction, "Moment, točím…", ephemeral=True)
+        self._processing = True
         try:
-            await EconomyQueries.spend_points(
-                database_service.pool,
-                interaction.user.id,
-                total_bet,
-                meta=f"gamble:slots:bet:{self.bet_per_line}x{NUM_LINES}",
-            )
-        except Exception:
+            total_bet = self.bet_per_line * NUM_LINES
+
+            # Refresh balance & check
             self.balance = await get_points(interaction.user.id)
-            return await self._safe_send(
-                interaction, f"Nedostatek bodů. Zůstatek: {self.balance}.", ephemeral=True
+            if total_bet > self.balance:
+                return await self._safe_send(
+                    interaction,
+                    f"Nedostatek bodů. Zůstatek: {self.balance}, potřeba: {total_bet}.",
+                    ephemeral=True,
+                )
+
+            # Deduct bet
+            try:
+                await EconomyQueries.spend_points(
+                    database_service.pool,
+                    interaction.user.id,
+                    total_bet,
+                    meta=f"gamble:slots:bet:{self.bet_per_line}x{NUM_LINES}",
+                )
+            except Exception:
+                self.balance = await get_points(interaction.user.id)
+                return await self._safe_send(
+                    interaction, f"Nedostatek bodů. Zůstatek: {self.balance}.", ephemeral=True
+                )
+
+            # Spin
+            grid = spin_slots()
+            win, line_descs = evaluate_grid(grid, self.bet_per_line)
+            if win > 0:
+                await EconomyQueries.award_points(
+                    database_service.pool, interaction.user.id, win, meta="gamble:slots:win"
+                )
+
+            # New balance
+            self.balance = await get_points(interaction.user.id)
+            delta = win - total_bet
+
+            art = grid_to_art(grid)
+            lines_text = "\n".join(line_descs) if line_descs else "Žádná výherní linie tentokrát."
+            summary = (
+                f"Vklad: **{total_bet}**  •  Výhra: **{win}**  •  Bilance: **{fmt_delta(delta)}**\n"
+                f"💰 Nový zůstatek: **{self.balance}** bodů"
             )
 
-        # Spin
-        grid = spin_slots()
-        win, line_descs = evaluate_grid(grid, self.bet_per_line)
-        if win > 0:
-            await EconomyQueries.award_points(
-                database_service.pool, interaction.user.id, win, meta="gamble:slots:win"
+            await self._safe_edit(
+                interaction,
+                content=f"🎰 **SPIN** — sázka na linii **{self.bet_per_line}** (celkem {NUM_LINES} linií)\n{art}\n{lines_text}\n\n{summary}\n\n{self.status_text()}",
+                view=self,
             )
 
-        # New balance
-        self.balance = await get_points(interaction.user.id)
-        delta = win - total_bet
-
-        art = grid_to_art(grid)
-        lines_text = "\n".join(line_descs) if line_descs else "Žádná výherní linie tentokrát."
-        summary = (
-            f"Vklad: **{total_bet}**  •  Výhra: **{win}**  •  Bilance: **{fmt_delta(delta)}**\n"
-            f"💰 Nový zůstatek: **{self.balance}** bodů"
-        )
-
-        await self._safe_edit(
-            interaction,
-            content=f"🎰 **SPIN** — sázka na linii **{self.bet_per_line}** (celkem {NUM_LINES} linií)\n{art}\n{lines_text}\n\n{summary}\n\n{self.status_text()}",
-            view=self,
-        )
-
-        if self.cog.embed_logger:
-            await self.cog.embed_logger.log_custom(
-                service="Gambling",
-                title="Slots spin",
-                description=f"user={interaction.user} bpl={self.bet_per_line} total={total_bet} win={win}",
-                level=LogLevel.INFO,
-            )
+            if self.cog.embed_logger:
+                await self.cog.embed_logger.log_custom(
+                    service="Gambling",
+                    title="Slots spin",
+                    description=f"user={interaction.user} bpl={self.bet_per_line} total={total_bet} win={win}",
+                    level=LogLevel.INFO,
+                )
+        finally:
+            self._processing = False
 
     @discord.ui.button(label="Zavřít", style=discord.ButtonStyle.danger)
     async def close(self, interaction: Interaction, button: discord.ui.Button):

@@ -11,7 +11,7 @@ from discord import Interaction, app_commands
 from discord.ext import commands, tasks
 
 from bot.database.database_service import database_service
-from bot.database.queries.economy_queries import EconomyQueries
+from bot.database.queries.economy_queries import EconomyQueries, LotteryQueries
 from bot.services.logging_service import LogLevel
 
 
@@ -122,8 +122,23 @@ class CasinoCog(commands.Cog):
         self.lottery_announce_channel_id = (
             getattr(cfg, "lottery_announce_channel_id", 0) if cfg else 0
         )
+        # In-memory mirror of the persisted lottery round. Source of truth lives
+        # in the DB (lottery_state / lottery_tickets); this is hydrated on load
+        # so a restart no longer eats already-paid tickets.
         self.lottery_pool: int = 0
         self.lottery_tickets: dict[int, int] = {}
+
+    async def cog_load(self):
+        """Hydrate the persisted lottery round (graceful if DB is down)."""
+        try:
+            await LotteryQueries.ensure_schema(database_service.pool)
+            state = await LotteryQueries.load_state(database_service.pool)
+            self.lottery_pool = state["pool"]
+            self.lottery_tickets = state["tickets"]
+        except Exception:
+            # DB unavailable: start empty, never crash the cog.
+            self.lottery_pool = 0
+            self.lottery_tickets = {}
 
     # -------------- utility --------------
     def _check_channel(self, itx: Interaction) -> bool:
@@ -182,9 +197,13 @@ class CasinoCog(commands.Cog):
                 except Exception:
                     pass
 
-        # reset round (carryover)
+        # reset round (carryover) — persist so the carry survives a restart
         self.lottery_pool = carry
         self.lottery_tickets.clear()
+        try:
+            await LotteryQueries.reset_round(database_service.pool, carry)
+        except Exception:
+            pass
 
     # -------------- BLACKJACK --------------
     @app_commands.command(name="blackjack", description="Zahraj si blackjack (21).")
@@ -488,7 +507,19 @@ class CasinoCog(commands.Cog):
                 f"Nedostatek bodů. Zůstatek: {bal}.", ephemeral=True
             )
 
-        # record tickets
+        # persist tickets first; refund if persistence fails so we never take
+        # points without recording the tickets.
+        try:
+            await LotteryQueries.add_tickets(database_service.pool, itx.user.id, buy, cost)
+        except Exception:
+            await EconomyQueries.award_points(
+                database_service.pool, itx.user.id, cost, meta="lottery:refund"
+            )
+            return await itx.response.send_message(
+                "Nákup losů se nezdařil, body byly vráceny.", ephemeral=True
+            )
+
+        # update in-memory mirror
         self.lottery_pool += cost
         self.lottery_tickets[itx.user.id] = self.lottery_tickets.get(itx.user.id, 0) + buy
         emb = self._lottery_build_status_embed(
@@ -743,6 +774,9 @@ class RPSView(_SafeView):
         self.cog = cog
         self.user_id = user_id
         self.bet = bet
+        # double-click / double-spend guard
+        self._processing = False
+        self._done = False
 
     def build_embed(self, state: str) -> discord.Embed:
         emb = discord.Embed(
@@ -752,6 +786,17 @@ class RPSView(_SafeView):
         return emb
 
     async def _resolve(self, itx: Interaction, player: str):
+        # Guard against double-clicks resolving the same round twice.
+        if self._processing or self._done:
+            return
+        self._processing = True
+        try:
+            await self._resolve_inner(itx, player)
+            self._done = True
+        finally:
+            self._processing = False
+
+    async def _resolve_inner(self, itx: Interaction, player: str):
         # animate
         await self._safe_edit(
             itx, embed=self.build_embed(f"Zvoleno: {player}. Bot přemýšlí…"), view=self
@@ -810,6 +855,9 @@ class CoinflipView(_SafeView):
         self.cog = cog
         self.user_id = user_id
         self.bet = bet
+        # double-click / double-spend guard
+        self._processing = False
+        self._done = False
 
     def build_embed(self, state: str) -> discord.Embed:
         emb = discord.Embed(title="🪙 Coinflip", description=state, color=discord.Color.gold())
@@ -817,6 +865,17 @@ class CoinflipView(_SafeView):
         return emb
 
     async def _flip(self, itx: Interaction, pick: str):
+        # Guard against double-clicks resolving the same round twice.
+        if self._processing or self._done:
+            return
+        self._processing = True
+        try:
+            await self._flip_inner(itx, pick)
+            self._done = True
+        finally:
+            self._processing = False
+
+    async def _flip_inner(self, itx: Interaction, pick: str):
         # simple animation
         await self._safe_edit(
             itx, embed=self.build_embed(f"Zvoleno: **{pick}**\nTočím mincí…"), view=self

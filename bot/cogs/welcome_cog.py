@@ -152,6 +152,7 @@ class WelcomeCog(commands.Cog):
                     temperature=0.85,
                     respect_input_language=False,
                     model=model,
+                    purpose="welcome",
                 )
                 text = (text or "").strip()
                 # Remove possible code fences or stray backticks

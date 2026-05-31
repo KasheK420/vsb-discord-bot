@@ -1,0 +1,39 @@
+# Python / venv
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# VCS / CI
+.git/
+.github/
+.gitignore
+
+# Secrets / local scratch (NEVER bake into image)
+s
+*.secret
+secrets*
+*credentials*
+.env
+.env.*
+!.env.example
+
+# Data / runtime artifacts
+backups/
+logs/
+*.log
+data/
+
+# Docs / tests (not needed at runtime)
+docs/
+tests/
+
+# Editor / OS
+.idea/
+.vscode/
+*.bak
+*.bak.*

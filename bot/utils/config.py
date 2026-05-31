@@ -113,6 +113,13 @@ class Config:
     ai_personas_enabled: bool = _env_bool("AI_PERSONAS_ENABLED", True)
     WELCOME_POEM_MODEL: str = os.getenv("WELCOME_POEM_MODEL", "llama4-scout")
 
+    # AI cost governance (Groq) — monthly hard budget in USD (default ~$12).
+    groq_monthly_budget_usd: float = float(os.getenv("GROQ_MONTHLY_BUDGET_USD", "12") or "12")
+    # Channels where AI replies stay serious (no personas) — CSV of channel IDs.
+    serious_channel_ids: list[int] = field(
+        default_factory=lambda: [int(x) for x in _split_csv("AI_SERIOUS_CHANNEL_IDS")]
+    )
+
     # NEW: Tenor GIF integration
     tenor_api_key: str = os.getenv("TENOR_API_KEY", "") or ""
     tenor_locale: str = os.getenv("TENOR_LOCALE", "cs_CZ")
@@ -132,6 +139,7 @@ class Config:
     # Economy / XP
     xp_enabled: bool = _env_bool("XP_ENABLED", True)
     xp_message_cooldown_sec: int = int(os.getenv("XP_MESSAGE_COOLDOWN_SEC", "15") or "15")
+    xp_reaction_cooldown_sec: int = int(os.getenv("XP_REACTION_COOLDOWN_SEC", "60") or "60")
     xp_per_message: int = int(os.getenv("XP_PER_MESSAGE", "5") or "5")
     points_per_message: int = int(os.getenv("POINTS_PER_MESSAGE", "1") or "1")
     xp_per_reaction_received: int = int(os.getenv("XP_PER_REACTION_RECEIVED", "2") or "2")

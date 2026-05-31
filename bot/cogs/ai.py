@@ -5,6 +5,7 @@ import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
 
+from bot.services.ai_service import BudgetExceededError
 from bot.utils.ai_helper import (
     ask_ai,
     explain_concept,
@@ -20,6 +21,51 @@ from bot.utils.ai_helper import (
 from ..services.logging_service import LogLevel
 
 logger = logging.getLogger(__name__)
+
+# Keywords that mark a message as "serious"/informational (no goofy persona).
+_SERIOUS_KEYWORDS = (
+    "```",
+    "traceback",
+    "exception",
+    "error",
+    "docker",
+    "sql",
+    "python",
+    "java",
+    "javascript",
+    "stack",
+    "git",
+    "linux",
+    "kernel",
+    "compile",
+    "segfault",
+    # VSB/academic-serious context
+    "zkouška",
+    "zkouska",
+    "zápočet",
+    "zapocet",
+    "termín",
+    "termin",
+    "studijní",
+    "studijni",
+    "přihláška",
+    "prihlaska",
+    "stipendium",
+    "děkanát",
+    "dekanat",
+    "edison",
+    "index",
+    "rozvrh",
+    "kredit",
+    "bakalář",
+    "bakalar",
+    "diplomka",
+    "diplomová",
+    "deadline",
+    "exam",
+    "thesis",
+    "enrollment",
+)
 
 
 class AICog(commands.Cog):
@@ -38,6 +84,67 @@ class AICog(commands.Cog):
     def embed_logger(self):
         """Get embed logger from bot"""
         return getattr(self.bot, "embed_logger", None)
+
+    # ---- serious / persona gating helpers ----
+
+    @staticmethod
+    def _looks_serious(raw: str) -> bool:
+        """Broadened heuristic: technical OR academic/informational content."""
+        text = (raw or "").lower()
+        if len(text) > 600:
+            return True
+        return any(kw in text for kw in _SERIOUS_KEYWORDS)
+
+    def _serious_channel_ids(self) -> set[int]:
+        """Channel ids configured as serious/informational (best-effort from config)."""
+        ids: set[int] = set()
+        cfg = getattr(self.bot, "config", None)
+        for attr in ("serious_channel_ids", "ai_serious_channel_ids", "info_channel_ids"):
+            vals = getattr(cfg, attr, None) if cfg else None
+            if vals:
+                try:
+                    ids.update(int(v) for v in vals)
+                except Exception:
+                    pass
+        return ids
+
+    def _channel_is_serious(self, channel: discord.abc.GuildChannel) -> bool:
+        cid = getattr(channel, "id", None)
+        if cid is None:
+            return False
+        return int(cid) in self._serious_channel_ids()
+
+    async def _kb_grounding(self, text: str) -> str | None:
+        """
+        Optional KB grounding: search the knowledge base for up to 2 hits and
+        format them as facts. Returns None if KB is unavailable/empty or errors.
+        """
+        if not text or not text.strip():
+            return None
+        try:
+            from bot.database.database_service import database_service
+            from bot.services.kb_service import KBService
+
+            pool = getattr(database_service, "pool", None)
+            if pool is None:
+                return None
+            kb = KBService(pool)
+            hits = await kb.search(text, limit=2)
+        except Exception:
+            return None
+        if not hits:
+            return None
+        lines = []
+        for h in hits:
+            line = f"- {h['title']}"
+            if h.get("url"):
+                line += f" → {h['url']}"
+            snip = h.get("snippet")
+            if snip:
+                lines.append(line + f"\n  {snip[:200]}")
+            else:
+                lines.append(line)
+        return "\n".join(lines)
 
     async def cog_load(self):
         """Called by discord.py when the cog is fully loaded."""
@@ -726,19 +833,12 @@ class AICog(commands.Cog):
                     )
                 return
 
-            # Detect "serious" messages (avoid goofy persona when it looks technical)
+            # Detect "serious"/informational messages (avoid goofy persona).
             raw = message.content or ""
-            is_serious = (
-                "```" in raw
-                or "traceback" in raw.lower()
-                or "exception" in raw.lower()
-                or "error" in raw.lower()
-                or "docker" in raw.lower()
-                or "sql" in raw.lower()
-                or "python" in raw.lower()
-                or "stack" in raw.lower()
-                or len(raw) > 600
-            )
+            is_serious = self._looks_serious(raw)
+
+            # Channel-level serious gating (informational/serious channels).
+            channel_is_serious = self._channel_is_serious(message.channel)
 
             # Build small recent human-only context
             history_lines: list[str] = []
@@ -756,18 +856,42 @@ class AICog(commands.Cog):
             # Strip the bot mention from the text
             clean_text = raw.replace(self.bot.user.mention, "").strip()
 
+            # Optional KB grounding: pull a couple of relevant server facts.
+            kb_facts = await self._kb_grounding(clean_text if clean_text else raw)
+
+            # Personas only when enabled AND neither message nor channel is serious.
+            use_persona = personas_enabled and not is_serious and not channel_is_serious
+
             # Generate reply (funny personas by default, but off for serious)
-            persona_used = None
             try:
                 reply_text = await ai_service.generate_chat_reply(
                     user_message=clean_text if clean_text else raw,
                     conversation_context=history_lines,
-                    temperature=0.65 if (personas_enabled and not is_serious) else 0.5,
-                    max_tokens=360,
+                    user_id=str(message.author.id),
+                    channel_id=getattr(message.channel, "id", None),
+                    temperature=0.65 if use_persona else 0.5,
                     model=None,  # use current default chat model
-                    funny=personas_enabled and not is_serious,
+                    funny=use_persona,
                     persona=None,  # let AI service pick randomly
+                    kb_facts=kb_facts,
                 )
+            except BudgetExceededError as e:
+                # NEVER silent: tell the user the budget is exhausted.
+                try:
+                    await message.reply(
+                        content=f"⚠️ {e}",
+                        mention_author=False,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except Exception:
+                    pass
+                if self.embed_logger:
+                    await self.embed_logger.log_warning(
+                        title="AI Budget Exhausted (mention)",
+                        description="Mention reply blocked by monthly budget cut-off.",
+                        fields={"Channel": f"{message.channel.id}", "User": f"{message.author.id}"},
+                    )
+                return
             except Exception as e:
                 if self.embed_logger:
                     await self.embed_logger.log_error(
@@ -788,7 +912,7 @@ class AICog(commands.Cog):
                 )
 
                 if self.embed_logger:
-                    persona_label = "fun" if (personas_enabled and not is_serious) else "serious"
+                    persona_label = "fun" if use_persona else "serious"
                     await self.embed_logger.log_custom(
                         service="AI Commands",
                         title="Mention Reply Posted",
@@ -817,6 +941,97 @@ class AICog(commands.Cog):
                     )
         except Exception as e:
             logger.exception("Unhandled error in on_message mention handler: %s", e)
+
+    # ---- AI cost / usage reporting ----
+
+    def _get_usage_service(self):
+        """Resolve the GroqUsageService attached to the AI service (if any)."""
+        ai = get_ai_service()
+        return getattr(ai, "usage_service", None) if ai else None
+
+    def _is_ai_admin(self, user: discord.abc.User, member: discord.Member | None = None) -> bool:
+        """Allow admins / Manage Server, or configured TESTER_IDS."""
+        cfg = getattr(self.bot, "config", None)
+        tester_ids = set(getattr(cfg, "tester_ids", []) or []) if cfg else set()
+        if int(user.id) in tester_ids:
+            return True
+        m = member or (user if isinstance(user, discord.Member) else None)
+        if m and m.guild_permissions:
+            return bool(m.guild_permissions.administrator or m.guild_permissions.manage_guild)
+        return False
+
+    async def _build_usage_embed(self, usage_service) -> discord.Embed:
+        data = await usage_service.month_breakdown()
+        spend = data["total_usd"]
+        budget = getattr(usage_service, "monthly_budget_usd", 0.0)
+        remaining = budget - spend
+        pct = (spend / budget * 100.0) if budget > 0 else 100.0
+
+        color = discord.Color.green()
+        if pct >= 100:
+            color = discord.Color.red()
+        elif pct >= 80:
+            color = discord.Color.orange()
+
+        em = discord.Embed(title="🤖💸 AI Usage (tento měsíc)", color=color)
+        em.add_field(name="Útrata (odhad)", value=f"${spend:.4f}", inline=True)
+        em.add_field(name="Rozpočet", value=f"${budget:.2f}", inline=True)
+        em.add_field(name="Zbývá", value=f"${remaining:.4f}", inline=True)
+        em.add_field(name="Vyčerpáno", value=f"{pct:.1f}%", inline=True)
+        em.add_field(
+            name="Tokeny",
+            value=f"in {data['total_prompt_tokens']:,} / out {data['total_completion_tokens']:,}",
+            inline=True,
+        )
+
+        if data["by_purpose"]:
+            lines = [
+                f"• **{p}**: ${v['cost']:.4f}  (in {v['prompt']:,}/out {v['completion']:,})"
+                for p, v in data["by_purpose"].items()
+            ]
+            em.add_field(name="Podle účelu", value="\n".join(lines)[:1024], inline=False)
+        if data["by_model"]:
+            lines = [
+                f"• `{m}`: ${v['cost']:.4f}"
+                for m, v in list(data["by_model"].items())[:10]
+            ]
+            em.add_field(name="Podle modelu", value="\n".join(lines)[:1024], inline=False)
+        return em
+
+    @commands.command(name="aiusage")
+    async def aiusage_prefix(self, ctx: commands.Context):
+        """Show this month's AI token usage and estimated Groq spend (admin/tester only)."""
+        if not self._is_ai_admin(ctx.author, ctx.author if isinstance(ctx.author, discord.Member) else None):
+            return await ctx.reply("❌ Nemáš oprávnění na tento příkaz.", mention_author=False)
+        usage_service = self._get_usage_service()
+        if not usage_service:
+            return await ctx.reply(
+                "⚠️ Sledování AI nákladů není dostupné (GroqUsageService není připojen).",
+                mention_author=False,
+            )
+        try:
+            em = await self._build_usage_embed(usage_service)
+            await ctx.reply(embed=em, mention_author=False)
+        except Exception as e:
+            logger.exception("aiusage failed")
+            await ctx.reply(f"❌ Nepodařilo se načíst AI usage: {e}", mention_author=False)
+
+    @app_commands.command(name="ai_usage", description="Zobraz odhad AI nákladů tento měsíc (admin).")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def ai_usage_slash(self, interaction: Interaction):
+        await interaction.response.defer(ephemeral=True)
+        usage_service = self._get_usage_service()
+        if not usage_service:
+            return await interaction.followup.send(
+                "⚠️ Sledování AI nákladů není dostupné (GroqUsageService není připojen).",
+                ephemeral=True,
+            )
+        try:
+            em = await self._build_usage_embed(usage_service)
+            await interaction.followup.send(embed=em, ephemeral=True)
+        except Exception as e:
+            logger.exception("ai_usage_slash failed")
+            await interaction.followup.send(f"❌ Nepodařilo se načíst AI usage: {e}", ephemeral=True)
 
     # Nice error handling
     @commands.Cog.listener()

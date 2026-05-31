@@ -293,6 +293,28 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
         await init_ai_service(embed_logger)
         ai_init_time = (datetime.utcnow() - ai_start).total_seconds()
         logger.info(f"AI service initialized in {ai_init_time:.2f}s")
+
+        # Wire Groq cost governance + serious-channel list onto the AI service.
+        try:
+            from bot.services.groq_usage_service import GroqUsageService
+            from bot.utils.ai_helper import get_ai_service
+            from bot.utils.config import Config as _Cfg
+
+            _cfg = _Cfg()
+            _usage = GroqUsageService()
+            await _usage.setup(embed_logger)
+            _ai = get_ai_service()
+            if _ai:
+                _ai.attach_usage_service(_usage)
+                _ai.serious_channel_ids = set(_cfg.serious_channel_ids or [])
+            setattr(bot, "groq_usage_service", _usage)
+            logger.info(
+                "Groq cost governance wired (budget $%.2f/mo, %d serious channels)",
+                _cfg.groq_monthly_budget_usd,
+                len(_cfg.serious_channel_ids or []),
+            )
+        except Exception as e:
+            logger.warning(f"Groq usage service wiring failed (non-fatal): {e}")
     except Exception as e:
         logger.error(f"Failed to initialize AI service: {e}")
         if embed_logger:

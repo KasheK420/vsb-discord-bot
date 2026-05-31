@@ -1,7 +1,48 @@
 # bot/database/queries/economy_queries.py
+#
+# Two distinct currencies live in the xp_stats table — keep them conceptually
+# separate:
+#   * xp     — PASSIVE activity metric. Earned automatically from messages and
+#              received reactions. Drives `level` and the activity leaderboard.
+#              It is never spent and is the basis of the leveling curve below.
+#   * points — the GAME CURRENCY. Spent/won in casino, gambling and the shop.
+#              Activity also grants a small, *consistent* amount of points so a
+#              fresh user has something to play with, but games operate purely on
+#              `points` and never touch `xp`.
+#
+# Leveling curve (documented once here so it is the single source of truth):
+#   level = floor(sqrt(xp / 50))  (clamped to a minimum of 1)
+# This is a classic square-root curve: each successive level needs more xp than
+# the last (level N is reached at xp = 50 * N^2), giving a gentle early ramp and
+# a slower late grind. The level is *derived* from accumulated xp, so existing
+# xp is preserved — the column is simply recomputed on every award, no reset.
 from __future__ import annotations
+
+import math
 from typing import Any
+
 import asyncpg
+
+# xp needed per level step; level = floor(sqrt(xp / XP_PER_LEVEL_UNIT))
+XP_PER_LEVEL_UNIT = 50
+
+
+def xp_to_level(xp: int) -> int:
+    """Pure leveling curve: level = max(1, floor(sqrt(xp / 50))).
+
+    Monotonic non-decreasing in xp. Levels start at 1 (never 0/negative even for
+    0 or negative xp), so the displayed level matches the table default of 1.
+    """
+    if xp <= 0:
+        return 1
+    return max(1, int(math.isqrt(int(xp) // XP_PER_LEVEL_UNIT)))
+
+
+def level_to_xp(level: int) -> int:
+    """Minimum xp required to *reach* the given level (inverse of xp_to_level)."""
+    if level <= 1:
+        return 0
+    return XP_PER_LEVEL_UNIT * level * level
 
 
 class EconomyQueries:
@@ -63,6 +104,7 @@ class EconomyQueries:
                SET xp = xp + $2,
                    points = points + $3,
                    messages = messages + 1,
+                   level = GREATEST(1, floor(sqrt((xp + $2)::float8 / $4))::int),
                    daily_xp = CASE WHEN daily_xp_date = CURRENT_DATE THEN daily_xp + $2 ELSE $2 END,
                    daily_xp_date = CURRENT_DATE,
                    last_updated = now()
@@ -71,6 +113,7 @@ class EconomyQueries:
                 user_id,
                 xp,
                 points,
+                XP_PER_LEVEL_UNIT,
             )
             await conn.execute(
                 """
@@ -95,6 +138,7 @@ class EconomyQueries:
                SET xp = xp + $2,
                    points = points + $3,
                    reactions_received = reactions_received + 1,
+                   level = GREATEST(1, floor(sqrt((xp + $2)::float8 / $4))::int),
                    daily_xp = CASE WHEN daily_xp_date = CURRENT_DATE THEN daily_xp + $2 ELSE $2 END,
                    daily_xp_date = CURRENT_DATE,
                    last_updated = now()
@@ -103,6 +147,7 @@ class EconomyQueries:
                 user_id,
                 xp,
                 points,
+                XP_PER_LEVEL_UNIT,
             )
             await conn.execute(
                 """
@@ -146,12 +191,14 @@ class EconomyQueries:
                 UPDATE xp_stats
                    SET points = points + $2,
                        xp = xp + $3,
+                       level = GREATEST(1, floor(sqrt((xp + $3)::float8 / $4))::int),
                        last_updated = now()
                  WHERE user_id = $1
                 """,
                     user_id,
                     delta_points,
                     delta_xp,
+                    XP_PER_LEVEL_UNIT,
                 )
                 await conn.execute(
                     """
@@ -204,3 +251,99 @@ class EconomyQueries:
                 limit,
             )
         return [dict(r) for r in rows]
+
+
+class LotteryQueries:
+    """Persistent lottery state so the pool and tickets survive a restart.
+
+    A single in-flight round is identified by round_id (always 1). When a round
+    is drawn, tickets are cleared and the (possibly carried-over) pool is kept.
+    All methods tolerate ``pool is None`` gracefully (no-op / empty) so the bot
+    keeps running even when the DB is unavailable.
+    """
+
+    @staticmethod
+    async def ensure_schema(pool: asyncpg.Pool | None) -> None:
+        if pool is None:
+            return
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+            CREATE TABLE IF NOT EXISTS lottery_state(
+              round_id INT PRIMARY KEY,
+              pool BIGINT NOT NULL DEFAULT 0,
+              updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+            """
+            )
+            await conn.execute(
+                """
+            CREATE TABLE IF NOT EXISTS lottery_tickets(
+              round_id INT NOT NULL,
+              user_id BIGINT NOT NULL,
+              tickets BIGINT NOT NULL DEFAULT 0,
+              PRIMARY KEY (round_id, user_id)
+            );
+            """
+            )
+            await conn.execute(
+                """
+            INSERT INTO lottery_state(round_id, pool) VALUES (1, 0)
+            ON CONFLICT (round_id) DO NOTHING
+            """
+            )
+
+    @staticmethod
+    async def load_state(pool: asyncpg.Pool | None) -> dict[str, Any]:
+        """Return {'pool': int, 'tickets': {user_id: count}}. Empty if no DB."""
+        if pool is None:
+            return {"pool": 0, "tickets": {}}
+        async with pool.acquire() as conn:
+            srow = await conn.fetchrow("SELECT pool FROM lottery_state WHERE round_id=1")
+            trows = await conn.fetch(
+                "SELECT user_id, tickets FROM lottery_tickets WHERE round_id=1 AND tickets > 0"
+            )
+        return {
+            "pool": int(srow["pool"]) if srow else 0,
+            "tickets": {int(r["user_id"]): int(r["tickets"]) for r in trows},
+        }
+
+    @staticmethod
+    async def add_tickets(
+        pool: asyncpg.Pool | None, user_id: int, tickets: int, cost: int
+    ) -> None:
+        """Atomically add tickets for a user and grow the pool by `cost`."""
+        if pool is None:
+            return
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                INSERT INTO lottery_state(round_id, pool) VALUES (1, $1)
+                ON CONFLICT (round_id)
+                DO UPDATE SET pool = lottery_state.pool + $1, updated_at = now()
+                """,
+                    cost,
+                )
+                await conn.execute(
+                    """
+                INSERT INTO lottery_tickets(round_id, user_id, tickets) VALUES (1, $1, $2)
+                ON CONFLICT (round_id, user_id)
+                DO UPDATE SET tickets = lottery_tickets.tickets + $2
+                """,
+                    user_id,
+                    tickets,
+                )
+
+    @staticmethod
+    async def reset_round(pool: asyncpg.Pool | None, carry: int) -> None:
+        """Clear all tickets and set the pool to the carried-over amount."""
+        if pool is None:
+            return
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("DELETE FROM lottery_tickets WHERE round_id=1")
+                await conn.execute(
+                    "UPDATE lottery_state SET pool=$1, updated_at=now() WHERE round_id=1",
+                    carry,
+                )

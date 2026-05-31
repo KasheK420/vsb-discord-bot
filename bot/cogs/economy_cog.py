@@ -1,4 +1,12 @@
 # bot/cogs/economy_cog.py
+#
+# XP vs POINTS (single source of truth, see also economy_queries.py):
+#   * xp     — PASSIVE activity metric. Auto-earned from messages & received
+#              reactions. Drives `level` and the activity leaderboard. Never spent.
+#   * points — the GAME CURRENCY for casino / gambling / shop. Activity grants a
+#              small, consistent amount of points too, but games never touch xp.
+# This cog only *grants* xp (+ a little points) for activity. Spending/winning of
+# points happens exclusively in the casino/gambling/shop cogs.
 from __future__ import annotations
 import logging
 import time
@@ -11,6 +19,18 @@ from bot.database.queries.economy_queries import EconomyQueries
 logger = logging.getLogger(__name__)
 
 
+def _cooldown_ok(store: dict, key, cooldown: float, now: float) -> bool:
+    """Pure cooldown check. Returns True (and records `now`) if `cooldown`
+    seconds have elapsed since the last recorded timestamp for `key`. The store
+    maps an arbitrary hashable key (e.g. a user id, or a (reactor, author) pair)
+    to the last-awarded monotonic/epoch timestamp."""
+    last = store.get(key, 0.0)
+    if now - last >= cooldown:
+        store[key] = now
+        return True
+    return False
+
+
 class EconomyCog(commands.Cog):
     """XP/points system with proper type handling."""
 
@@ -19,16 +39,22 @@ class EconomyCog(commands.Cog):
         self.embed_logger = getattr(bot, "embed_logger", None)
         self.enabled = getattr(bot.config, "xp_enabled", True)
         self.cooldown = getattr(bot.config, "xp_message_cooldown_sec", 15)
+        # cooldown for *receiving* reaction XP, keyed per (reactor, author) pair
+        # so two users cannot farm each other by spamming reactions.
+        self.reaction_cooldown = getattr(bot.config, "xp_reaction_cooldown_sec", 60)
         self.xp_msg = getattr(bot.config, "xp_per_message", 5)
         self.pt_msg = getattr(bot.config, "points_per_message", 1)
         self.xp_rx = getattr(bot.config, "xp_per_reaction_received", 2)
         self.pt_rx = getattr(bot.config, "points_per_reaction_received", 1)
         self.daily_cap = getattr(bot.config, "xp_daily_cap", 500)
         self._last_msg_ts: dict[int, float] = {}
+        # key: (reactor_id, author_id) -> last awarded timestamp
+        self._last_rx_ts: dict[tuple[int, int], float] = {}
 
     async def cog_load(self):
         """Initialize schema and sync commands."""
-        await EconomyQueries.ensure_schema(database_service.pool)
+        if database_service.pool is not None:
+            await EconomyQueries.ensure_schema(database_service.pool)
         try:
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             self.bot.tree.add_command(self.group, guild=guild_obj)
@@ -38,21 +64,26 @@ class EconomyCog(commands.Cog):
 
     def _can_award_message(self, user_id: int) -> bool:
         """Check cooldown for message XP."""
-        now = time.time()
-        last = self._last_msg_ts.get(user_id, 0.0)
-        if now - last >= self.cooldown:
-            self._last_msg_ts[user_id] = now
-            return True
-        return False
+        return _cooldown_ok(self._last_msg_ts, user_id, self.cooldown, time.time())
+
+    def _can_award_reaction(self, reactor_id: int, author_id: int) -> bool:
+        """Check cooldown for reaction XP, per (reactor, author) pair, so two
+        users cannot farm XP by repeatedly reacting to each other."""
+        return _cooldown_ok(
+            self._last_rx_ts, (reactor_id, author_id), self.reaction_cooldown, time.time()
+        )
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         """Award XP for messages."""
         if not self.enabled or message.guild is None or message.author.bot:
             return
+        # Silently skip when DB is unavailable instead of spamming error logs.
+        if database_service.pool is None:
+            return
         if not self._can_award_message(message.author.id):
             return
-            
+
         try:
             # Get stats with proper int user_id
             st = await EconomyQueries.get_stats(database_service.pool, message.author.id)
@@ -76,7 +107,13 @@ class EconomyCog(commands.Cog):
         author = reaction.message.author
         if author.bot or user.id == author.id:
             return
-            
+        # Silently skip when DB is unavailable instead of spamming error logs.
+        if database_service.pool is None:
+            return
+        # Anti-farm: rate-limit XP per (reactor, author) pair.
+        if not self._can_award_reaction(user.id, author.id):
+            return
+
         try:
             st = await EconomyQueries.get_stats(database_service.pool, author.id)
             todays = st.get("daily_xp", 0) if st else 0

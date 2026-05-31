@@ -3,7 +3,6 @@ bot/utils/ai_helper.py
 AI utility functions for easy access across services with comprehensive logging
 """
 
-import asyncio
 import logging
 from typing import Any
 
@@ -408,16 +407,27 @@ async def smart_reply(
     if conversation_context:
         context_text = "\n".join(conversation_context[-5:])  # Last 5 messages
 
-    system_prompt = f"""You are a {bot_personality} on a Discord server.
-    
-    Previous conversation context:
-    {context_text}
-    
-    Respond naturally and helpfully to the user's message. Keep responses concise (1-2 sentences) unless more detail is specifically requested."""
+    system_prompt = f"""You are a {bot_personality} on the VSB-TUO student Discord server.
+
+Reply in the same language as the user (default Czech). Be friendly and clear.
+
+Previous conversation context:
+{context_text}
+
+Respond naturally and helpfully. Keep replies reasonably short and to the point,
+but give as much detail as the question genuinely needs — do NOT cut yourself off
+after one sentence. If the user asks for code, give a minimal runnable example."""
+
+    # Unified reply length cap (~400 tokens) shared with generate_chat_reply.
+    max_tokens = getattr(service, "CHAT_MAX_TOKENS", 400)
 
     try:
         result = await service.quick_prompt(
-            prompt=user_message, system_prompt=system_prompt, max_tokens=200, temperature=0.7
+            prompt=user_message,
+            system_prompt=system_prompt,
+            max_tokens=max_tokens,
+            temperature=0.7,
+            purpose="chat",
         )
 
         # Log smart reply request
@@ -641,107 +651,6 @@ def with_ai_support(func):
     return wrapper
 
 
-# Context manager for AI conversations
-class AIConversation:
-    """Context manager for multi-turn AI conversations"""
-
-    def __init__(self, system_prompt: str = None):
-        self.messages = []
-        self.system_prompt = system_prompt
-        self.service = get_ai_service()
-        self.conversation_id = None
-
-    async def __aenter__(self):
-        if self.service and self.service.embed_logger:
-            import uuid
-
-            self.conversation_id = str(uuid.uuid4())[:8]
-            await self.service.embed_logger.log_custom(
-                service="AI Helper",
-                title="AI Conversation Started",
-                description="Multi-turn AI conversation initiated",
-                level=self.LogLevel.INFO,
-                fields={
-                    "Conversation ID": self.conversation_id,
-                    "System Prompt": "Yes" if self.system_prompt else "No",
-                },
-            )
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        if self.service and self.service.embed_logger and self.conversation_id:
-            await self.service.embed_logger.log_custom(
-                service="AI Helper",
-                title="AI Conversation Ended",
-                description="Multi-turn AI conversation completed",
-                level=self.LogLevel.INFO,
-                fields={
-                    "Conversation ID": self.conversation_id,
-                    "Messages Exchanged": str(len(self.messages)),
-                    "Status": "✅ Completed" if exc_type is None else "❌ Error",
-                },
-            )
-
-    async def say(self, message: str) -> str:
-        """Send message and get response"""
-        if not self.service:
-            return "AI service unavailable"
-
-        # Add user message
-        self.messages.append({"role": "user", "content": message})
-
-        # Get AI response
-        result = await self.service.generate_response(
-            messages=self.messages,
-            system_prompt=self.system_prompt,
-            max_tokens=500,
-            temperature=0.7,
-        )
-
-        response = result["content"]
-
-        # Add AI response to conversation
-        self.messages.append({"role": "assistant", "content": response})
-
-        # Log conversation turn
-        if self.service.embed_logger:
-            await self.service.embed_logger.log_custom(
-                service="AI Helper",
-                title="Conversation Turn",
-                description="AI conversation message exchanged",
-                level=self.LogLevel.SUCCESS,
-                fields={
-                    "Conversation ID": self.conversation_id or "unknown",
-                    "Turn": str(len(self.messages) // 2),
-                    "User Message": f"{len(message)} chars",
-                    "AI Response": f"{len(response)} chars",
-                    "Total Messages": str(len(self.messages)),
-                },
-            )
-
-        return response
-
-    def clear_history(self):
-        """Clear conversation history"""
-        old_count = len(self.messages)
-        self.messages = []
-
-        if self.service and self.service.embed_logger:
-            asyncio.create_task(
-                self.service.embed_logger.log_custom(
-                    service="AI Helper",
-                    title="Conversation History Cleared",
-                    description="AI conversation history was reset",
-                    level=self.LogLevel.INFO,
-                    fields={
-                        "Conversation ID": self.conversation_id or "unknown",
-                        "Messages Cleared": str(old_count),
-                        "Status": "✅ Cleared",
-                    },
-                )
-            )
-
-
 # Usage examples for other services:
 """
 # In any service, import and use:
@@ -760,9 +669,4 @@ reply = await smart_reply(
     user_message="I'm confused about the rules",
     bot_personality="helpful moderator bot"
 )
-
-# Multi-turn conversation
-async with AIConversation("You are a helpful Discord bot") as ai:
-    response1 = await ai.say("Hello!")
-    response2 = await ai.say("Tell me about this server")
 """
