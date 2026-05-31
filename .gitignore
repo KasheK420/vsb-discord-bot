@@ -171,4 +171,11 @@ cython_debug/
 # PyPI configuration file
 .pypirc
 .idea/
-discord.log**
+discord.log
+
+# Local secret/notes scratch files (NEVER commit) — see overhaul design 2026-05-31
+/s
+*.secret
+secrets*
+*credentials*
+.env.local**
