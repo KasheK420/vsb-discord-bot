@@ -114,7 +114,7 @@ class UtilityCog(commands.Cog):
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             for grp in (self.poll_group, self.tag_group, self.reminder_group):
                 self.bot.tree.add_command(grp, guild=guild_obj)
-            await self.bot.tree.sync(guild=guild_obj)
+            # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Utility] command sync: {e}")
 

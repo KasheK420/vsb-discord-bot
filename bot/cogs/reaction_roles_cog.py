@@ -192,7 +192,7 @@ class ReactionRolesCog(commands.Cog):
         try:
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             self.bot.tree.add_command(self.reactionrole_create, guild=guild_obj)
-            await self.bot.tree.sync(guild=guild_obj)
+            # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
         except Exception as e:
             logger.warning(f"Reaction-role command sync: {e}")
 

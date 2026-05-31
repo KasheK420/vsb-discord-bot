@@ -160,12 +160,8 @@ class AICog(commands.Cog):
             self.bot.tree.add_command(self.ctx_reply_post)
             self.bot.tree.add_command(self.ctx_summarize)
 
-        # Try to sync the guild so context menus appear immediately
-        try:
-            await self.bot.tree.sync(guild=discord.Object(id=self.bot.config.guild_id))
-        except Exception as e:
-            # not fatal; they'll appear after the next global sync
-            logging.getLogger(__name__).warning(f"AI Cog: guild sync failed: {e}")
+        # Slash/context-menu sync handled once centrally in main._sync_app_commands
+        # (avoids per-cog tree.sync rate-limiting that slowed startup to minutes).
 
     # Context menu command handlers
     async def _ctx_ai_reply_post(self, interaction: Interaction, message: discord.Message):

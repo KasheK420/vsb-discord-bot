@@ -295,11 +295,11 @@ class HelpCenterCog(commands.Cog):
         try:
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             self.bot.tree.add_command(self.group, guild=guild_obj)
-            await self.bot.tree.sync(guild=guild_obj)
+            # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
         except Exception as e:
             logger.warning(f"HelpCenterCog sync warning: {e}")
             try:
                 self.bot.tree.add_command(self.group)
-                await self.bot.tree.sync()
+                # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
             except Exception as e2:
                 logger.warning(f"HelpCenterCog global sync warning: {e2}")

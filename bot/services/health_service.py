@@ -213,7 +213,12 @@ class HealthMonitorService:
             return False, None, str(e)[:200]
 
     def _collect_bot_info(self) -> Dict[str, str]:
-        lat_ms = int(self.bot.latency * 1000) if getattr(self.bot, "latency", None) else None
+        _lat = getattr(self.bot, "latency", None)
+        lat_ms = (
+            int(_lat * 1000)
+            if isinstance(_lat, (int, float)) and _lat == _lat and _lat not in (float("inf"), float("-inf"))
+            else None
+        )
         now = datetime.now(timezone.utc)
 
         # uptime
