@@ -1,0 +1,266 @@
+"""
+Unit testy pro čisté (Discord/DB-free) stavební bloky diagnostických cogů:
+
+  * status_icon / format_component_line / build_selftest_report
+    — skládání self-test reportu z dílčích bool výsledků,
+  * summarize_moderation — sloučení rule + AI verdiktu (náhled, žádná akce),
+  * server_log helpers — redact_links, account_age_days, diff_roles, truncate.
+
+Spuštění z kořene repa:
+    .venv/Scripts/python.exe -m pytest tests/test_diagnostics.py -v
+"""
+
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from bot.cogs.diagnostics_cog import (  # noqa: E402
+    SELFTEST_COMPONENTS,
+    build_selftest_report,
+    format_component_line,
+    status_icon,
+    summarize_moderation,
+)
+from bot.cogs.server_log_cog import (  # noqa: E402
+    account_age_days,
+    diff_roles,
+    redact_links,
+    truncate,
+)
+
+
+# --------------------------------------------------------------------------- #
+# status_icon
+# --------------------------------------------------------------------------- #
+
+
+def test_status_icon():
+    assert status_icon(True) == "✅"
+    assert status_icon(False) == "❌"
+    assert status_icon(None) == "⚠️"
+
+
+# --------------------------------------------------------------------------- #
+# format_component_line
+# --------------------------------------------------------------------------- #
+
+
+def test_format_component_line_known_label():
+    line = format_component_line("database", True, "SELECT 1 → 1")
+    assert line.startswith("✅")
+    assert "Databáze" in line
+    assert "SELECT 1 → 1" in line
+
+
+def test_format_component_line_unknown_key_falls_back_to_key():
+    line = format_component_line("custom_thing", False)
+    assert line.startswith("❌")
+    assert "custom_thing" in line
+
+
+# --------------------------------------------------------------------------- #
+# build_selftest_report
+# --------------------------------------------------------------------------- #
+
+
+def test_build_report_all_ok():
+    results = {k: (True, "ok") for k in SELFTEST_COMPONENTS}
+    text, all_ok = build_selftest_report(results)
+    assert all_ok is True
+    # všechny komponenty jsou na výstupu
+    assert text.count("✅") == len(SELFTEST_COMPONENTS)
+    assert "❌" not in text
+
+
+def test_build_report_failure_flips_all_ok():
+    results = {
+        "database": (True, "ok"),
+        "ai_service": (False, "chybí klíč"),
+        "moderation": (True, "ok"),
+    }
+    text, all_ok = build_selftest_report(results)
+    assert all_ok is False
+    assert "❌" in text
+
+
+def test_build_report_none_is_not_failure():
+    results = {
+        "database": (True, "ok"),
+        "webserver": (None, "neběží"),
+    }
+    text, all_ok = build_selftest_report(results)
+    assert all_ok is True  # None se nepočítá jako selhání
+    assert "⚠️" in text
+
+
+def test_build_report_respects_fixed_order():
+    # zamíchaný vstup -> výstup v pořadí SELFTEST_COMPONENTS
+    results = {
+        "slash_commands": (True, ""),
+        "database": (True, ""),
+        "cogs": (True, ""),
+    }
+    text, _ = build_selftest_report(results)
+    lines = text.splitlines()
+    # database musí být před cogs a slash_commands
+    idx_db = next(i for i, l in enumerate(lines) if "Databáze" in l)
+    idx_cogs = next(i for i, l in enumerate(lines) if "cogy" in l.lower())
+    idx_slash = next(i for i, l in enumerate(lines) if "Slash" in l)
+    assert idx_db < idx_cogs < idx_slash
+
+
+def test_build_report_includes_extra_keys_after_known():
+    results = {
+        "database": (True, ""),
+        "extra_check": (True, "navíc"),
+    }
+    text, _ = build_selftest_report(results)
+    assert "extra_check" in text
+
+
+# --------------------------------------------------------------------------- #
+# summarize_moderation
+# --------------------------------------------------------------------------- #
+
+
+def test_summarize_clean_text_no_action():
+    s = summarize_moderation(
+        suspicion_score=0,
+        violations=[],
+        ai_result={"is_appropriate": True, "confidence": 0.1, "severity": "low"},
+        dry_run=True,
+        ai_threshold=0.85,
+    )
+    assert s["would_act"] is False
+    assert s["action"] == "žádná akce"
+    assert s["categories"] == []
+
+
+def test_summarize_rule_hit_triggers_warning():
+    s = summarize_moderation(
+        suspicion_score=10,
+        violations=["toxic_detected"],
+        ai_result=None,
+        dry_run=True,
+        ai_threshold=0.85,
+    )
+    assert s["would_act"] is True
+    assert "toxic_detected" in s["categories"]
+    assert s["rule_score"] == 10
+
+
+def test_summarize_ai_high_confidence_high_severity_is_ban():
+    s = summarize_moderation(
+        suspicion_score=0,
+        violations=[],
+        ai_result={
+            "is_appropriate": False,
+            "confidence": 0.95,
+            "severity": "critical",
+            "categories": ["hate"],
+        },
+        dry_run=False,
+        ai_threshold=0.85,
+    )
+    assert s["would_act"] is True
+    assert "ban" in s["action"]
+    assert "hate" in s["categories"]
+    assert s["dry_run"] is False
+
+
+def test_summarize_ai_below_threshold_does_not_act_on_ai_alone():
+    s = summarize_moderation(
+        suspicion_score=0,
+        violations=[],
+        ai_result={"is_appropriate": False, "confidence": 0.50, "severity": "high"},
+        dry_run=True,
+        ai_threshold=0.85,
+    )
+    # AI pod prahem a žádný rule hit -> žádná akce
+    assert s["would_act"] is False
+    assert s["action"] == "žádná akce"
+
+
+def test_summarize_merges_rule_and_ai_categories():
+    s = summarize_moderation(
+        suspicion_score=10,
+        violations=["toxic_detected"],
+        ai_result={
+            "is_appropriate": False,
+            "confidence": 0.9,
+            "severity": "medium",
+            "violations": ["spam"],
+        },
+        dry_run=True,
+        ai_threshold=0.85,
+    )
+    assert "toxic_detected" in s["categories"]
+    assert "spam" in s["categories"]
+
+
+# --------------------------------------------------------------------------- #
+# server_log helpers
+# --------------------------------------------------------------------------- #
+
+
+def test_redact_links_wraps_urls_in_code():
+    out = redact_links("koukni na https://evil.example/x a discord.gg/abc")
+    assert "`https://evil.example/x`" in out
+    assert "`discord.gg/abc`" in out
+
+
+def test_redact_links_empty():
+    assert redact_links("") == ""
+    assert redact_links(None) == ""
+
+
+def test_redact_links_plain_text_untouched():
+    assert redact_links("jen text bez odkazu") == "jen text bez odkazu"
+
+
+def test_truncate_short_passthrough():
+    assert truncate("ahoj", 1024) == "ahoj"
+
+
+def test_truncate_long_gets_ellipsis():
+    out = truncate("x" * 2000, 1024)
+    assert len(out) == 1024
+    assert out.endswith("…")
+
+
+def test_truncate_none():
+    assert truncate(None) == "—"
+
+
+def test_account_age_days():
+    now = datetime(2026, 1, 11, tzinfo=timezone.utc)
+    created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert account_age_days(created, now) == 10
+
+
+def test_account_age_days_naive_input_treated_as_utc():
+    now = datetime(2026, 1, 11, tzinfo=timezone.utc)
+    created = datetime(2026, 1, 4)  # naive
+    assert account_age_days(created, now) == 7
+
+
+def test_account_age_days_future_is_clamped_to_zero():
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    created = now + timedelta(days=5)
+    assert account_age_days(created, now) == 0
+
+
+def test_diff_roles():
+    added, removed = diff_roles([1, 2, 3], [2, 3, 4, 5])
+    assert added == [4, 5]
+    assert removed == [1]
+
+
+def test_diff_roles_no_change():
+    added, removed = diff_roles([1, 2], [2, 1])
+    assert added == []
+    assert removed == []

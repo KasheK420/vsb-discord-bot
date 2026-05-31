@@ -228,6 +228,9 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         from bot.cogs.giveaway_cog import GiveawayCog
         from bot.cogs.stats_cog import StatsCog
         from bot.cogs.help_center_cog import HelpCenterCog
+        from bot.cogs.server_log_cog import ServerLogCog
+        from bot.cogs.diagnostics_cog import DiagnosticsCog
+        from bot.cogs.onboarding_extras_cog import OnboardingExtrasCog
 
         await _try_add("LevelingCog", lambda: LevelingCog(bot))
         await _try_add("ReactionRolesCog", lambda: ReactionRolesCog(bot))
@@ -235,6 +238,9 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         await _try_add("GiveawayCog", lambda: GiveawayCog(bot))
         await _try_add("StatsCog", lambda: StatsCog(bot))
         await _try_add("HelpCenterCog", lambda: HelpCenterCog(bot))
+        await _try_add("ServerLogCog", lambda: ServerLogCog(bot))
+        await _try_add("DiagnosticsCog", lambda: DiagnosticsCog(bot))
+        await _try_add("OnboardingExtrasCog", lambda: OnboardingExtrasCog(bot))
 
         dt = (datetime.utcnow() - t0).total_seconds()
         logger.info(f"Community cogs loaded in {dt:.2f}s")
