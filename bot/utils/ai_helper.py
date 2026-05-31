@@ -193,12 +193,15 @@ async def moderate_message(content: str) -> dict[str, Any]:
     service = get_ai_service()
     if not service:
         logger.warning("AI service not available for moderation")
-        # Return safe default if service unavailable
+        # Return safe default if service unavailable (never punish on uncertainty)
         return {
             "is_appropriate": True,
+            "categories": [],
             "violations": [],
             "severity": "low",
+            "confidence": 0.0,
             "reason": "AI service unavailable",
+            "language": "unknown",
         }
 
     try:

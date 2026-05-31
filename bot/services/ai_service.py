@@ -577,34 +577,101 @@ class AIService:
         )
         return result["content"]
 
-    async def moderate_content(self, content: str) -> dict[str, Any]:
-        """Moderate content for inappropriate material — forces Llama Guard 4"""
-        system_prompt = """You are a content moderator for a Discord server. 
-Analyze the given text and determine if it contains:
-- Hate speech or harassment
-- Spam or repetitive content
-- Inappropriate sexual content
-- Violence or threats
-- Other rule violations
+    @staticmethod
+    def _safe_moderation_result(reason: str) -> dict[str, Any]:
+        """Safe fallback verdict: never punish on uncertainty."""
+        return {
+            "is_appropriate": True,
+            "categories": [],
+            "violations": [],
+            "severity": "low",
+            "confidence": 0.0,
+            "reason": reason,
+            "language": "unknown",
+        }
 
-Respond with JSON format:
-{
-  "is_appropriate": true/false,
-  "violations": ["list of violations found"],
-  "severity": "low/medium/high",
-  "reason": "explanation"
-}"""
+    @classmethod
+    def _validate_moderation_schema(cls, raw: Any) -> dict[str, Any] | None:
+        """
+        Validate and normalize an AI moderation verdict.
+        Returns a normalized dict, or None if the payload is unusable
+        (caller should then apply the safe fallback).
+        """
+        if not isinstance(raw, dict):
+            return None
+        # is_appropriate must be a real bool; default to safe (True) if missing.
+        is_appropriate = raw.get("is_appropriate", True)
+        if not isinstance(is_appropriate, bool):
+            return None
+
+        categories = raw.get("categories", raw.get("violations", []))
+        if not isinstance(categories, list):
+            categories = []
+        categories = [str(c) for c in categories]
+
+        severity = str(raw.get("severity", "low")).lower()
+        if severity not in ("low", "medium", "high"):
+            severity = "low"
+
+        # confidence must be a number in [0, 1]; on garbage -> 0.0 (no action).
+        try:
+            confidence = float(raw.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            confidence = 0.0
+        confidence = max(0.0, min(1.0, confidence))
+
+        return {
+            "is_appropriate": is_appropriate,
+            "categories": categories,
+            "violations": categories,
+            "severity": severity,
+            "confidence": confidence,
+            "reason": str(raw.get("reason", "")),
+            "language": str(raw.get("language", "unknown")),
+        }
+
+    async def moderate_content(self, content: str) -> dict[str, Any]:
+        """
+        Moderate content for inappropriate material.
+
+        Always returns a normalized dict:
+        {is_appropriate, categories, violations, severity, confidence, reason, language}.
+        On ANY failure (no JSON, bad schema, transport error) returns a SAFE
+        verdict (is_appropriate=True, confidence=0.0) so the caller never
+        punishes on uncertainty.
+        """
+        system_prompt = """You are a content moderator for a multilingual Discord server
+(Czech, Slovak, Polish, English are all common). Judge toxicity by MEANING regardless of language.
+Analyze the given text for: hate speech, harassment, threats/violence, sexual content,
+spam/scams, or other clear rule violations.
+
+Respond with ONLY a single minified JSON object, no prose, exactly this schema:
+{"is_appropriate": <bool>, "categories": [<string>...], "severity": "low|medium|high", "confidence": <float 0.0-1.0>, "reason": "<short explanation>", "language": "<detected language code>"}
+
+Rules:
+- "confidence" = how sure you are the content actually violates rules (0.0 = unsure, 1.0 = certain).
+- If the text is ordinary or you are unsure, set is_appropriate=true, severity="low", confidence low.
+- Never invent violations. Personal data (emails/phones) is NOT a toxicity violation."""
         try:
             response = await self.quick_prompt(
                 prompt=f"Moderate this content: {content}",
                 system_prompt=system_prompt,
                 max_tokens=300,
-                temperature=0.3,
+                temperature=0.0,
                 respect_input_language=True,
                 model="llama-3-1-8b-128k",
             )
             try:
-                result = json.loads(response)
+                parsed = json.loads(response)
+                result = self._validate_moderation_schema(parsed)
+                if result is None:
+                    if self.embed_logger:
+                        await self.embed_logger.log_error(
+                            service="AI Moderation",
+                            error=Exception("Moderation verdict failed schema validation"),
+                            context=f"Response: {str(response)[:200]}",
+                        )
+                    return self._safe_moderation_result("Verdict failed schema validation")
 
                 if self.embed_logger and not result.get("is_appropriate", True):
                     await self.embed_logger.log_custom(
@@ -627,24 +694,14 @@ Respond with JSON format:
                         error=Exception("Failed to parse moderation JSON response"),
                         context=f"Response: {response[:200]}",
                     )
-                return {
-                    "is_appropriate": True,
-                    "violations": [],
-                    "severity": "low",
-                    "reason": "Could not parse moderation response",
-                }
+                return self._safe_moderation_result("Could not parse moderation response")
         except Exception as e:
             logger.error(f"Content moderation failed: {e}")
             if self.embed_logger:
                 await self.embed_logger.log_error(
                     service="AI Moderation", error=e, context="Content moderation request failed"
                 )
-            return {
-                "is_appropriate": True,
-                "violations": [],
-                "severity": "low",
-                "reason": "Moderation service unavailable",
-            }
+            return self._safe_moderation_result("Moderation service unavailable")
 
     async def translate_text(self, text: str, target_language: str = "english") -> str:
         """Translate text to target language"""

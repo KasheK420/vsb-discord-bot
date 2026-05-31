@@ -197,5 +197,12 @@ Spec reviewer (subagent) označil 3 nepřekročitelné body + upřesnění. Zapr
 - **Fail-fast config/DB validace → do W0** (předpoklad spolehlivého startu).
 - **Prahové unit testy (PII, severity, leveling) → do příslušných workstreamů** (skutečné TDD), ne až do koncového W6.
 
+### 9.8 AI cost governance (požadavek majitele — doplněno do W3)
+- **Rule-first, AI-second:** rule-based vrstva (regex, délka, normalizace, multi-jazyk slovníky) řeší vše, co umí jednoznačně. AI (Groq) se volá **jen při nejistotě** (rule signál bez jasného verdiktu) — šetří tokeny.
+- **Self-throttling rozpočet:** `GroqUsageService` účtuje tokeny z `usage` v každé Groq odpovědi × cena-za-model (tabulka cen per model, konfig), persistuje do DB (`ai_usage` tabulka: ts, model, prompt_tokens, completion_tokens, est_cost_usd, purpose). Měsíční strop `GROQ_MONTHLY_BUDGET_USD` (default 12). Při dosažení ~80 % → varování do admin kanálu; při 100 % → **hard cut-off** AI volání (moderace degraduje na pure-rule-based, chat odpoví „dnes mám vyčerpaný AI rozpočet"). Reset měsíčně.
+  - Groq nemá veřejné billing API → účtování je lokální (token×cena). Pokud Groq billing endpoint existuje, doplnit jako cross-check, ne jako zdroj pravdy.
+- **Admin příkaz** `!aiusage` (+ slash): tokeny a odhad útraty tento měsíc, rozpad podle modelu a účelu (moderation vs chat vs welcome), zbývající rozpočet, % vyčerpání.
+- **Vícejazyčná moderace:** rule-based slovníky CS/SK/EN (min. slury/hard terms), délkové/format heuristiky jazykově agnostické; AI dostává jazykově neutrální instrukci „posuď toxicitu bez ohledu na jazyk".
+
 ### Revidované workstreamy
 W0 (infra + fail-fast) · **W0b (záloha/migrace/rollback)** · W1 (auth) · W2 (moderace + raid fast-path) · W3 (AI) · W4 (points) · W5 (logging) · W6 (e2e + test příkazy) · W7 (review/security/deploy/verify).

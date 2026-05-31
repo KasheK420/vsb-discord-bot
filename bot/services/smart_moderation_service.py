@@ -30,9 +30,67 @@ from pathlib import Path
 import discord
 
 from ..utils.ai_helper import ask_ai, moderate_message
+from ..utils.config import Config
 from .logging_service import EmbedLogger, LogLevel
 
 logger = logging.getLogger(__name__)
+
+
+# --------------------------------------------------------------------------- #
+# Pure, dependency-free helpers (unit-testable without Discord/DB).
+# --------------------------------------------------------------------------- #
+
+# Discord IPv4 detection (used to exclude IPs from phone matching).
+_IPV4_RE = re.compile(
+    r"\b(?:(?:2(?:5[0-5]|[0-4]\d)|1?\d?\d)\.){3}(?:2(?:5[0-5]|[0-4]\d)|1?\d?\d)\b"
+)
+# Discord mention forms: @everyone, @here, <@123>, <@!123>, <@&123>, <#123>
+_DISCORD_MENTION_RE = re.compile(r"(@everyone|@here|<@[!&]?\d+>|<#\d+>)")
+# Strict email: requires a real TLD and is not part of a mention/handle.
+_EMAIL_RE = re.compile(
+    r"(?<![\w@#<])[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?![\w>])"
+)
+# Strict phone: optional country/area code, then 9 grouped digits with separators.
+# Excludes bare run-on integers (indexes, versions) because separators/grouping
+# are required and word boundaries prevent matching inside longer tokens.
+_PHONE_RE = re.compile(
+    r"(?<![\w.])(?:\+?\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?)?\d{3}[\s.\-]\d{3}[\s.\-]?\d{3}(?![\w.])"
+)
+
+
+def normalize_violation(name: str) -> str:
+    """Strip the conventional '_detected' suffix so violation names match config keys."""
+    if not name:
+        return name
+    if name.endswith("_detected"):
+        return name[: -len("_detected")]
+    return name
+
+
+def detect_pii(content: str) -> bool:
+    """
+    Return True only for a *real* email or phone number.
+
+    Safe by construction:
+    - Discord mentions (@everyone/@here/<@id>/<#id>) are stripped first.
+    - Valid IPv4 addresses are removed before phone scanning.
+    - Phone requires grouped digits with separators (not a bare integer index).
+    """
+    if not content:
+        return False
+
+    # Remove Discord mentions entirely — they must never count as PII.
+    text = _DISCORD_MENTION_RE.sub(" ", content)
+
+    if _EMAIL_RE.search(text):
+        return True
+
+    # Strip IPv4 addresses so they are not mistaken for phone numbers.
+    phone_text = _IPV4_RE.sub(" ", text)
+    if _PHONE_RE.search(phone_text):
+        return True
+
+    return False
 
 
 def __service__():
@@ -285,6 +343,10 @@ class SmartModerationService:
         t = re.sub(r"[^a-z0-9]+", "", t)
         return t
 
+    def _detect_pii(self, content: str) -> bool:
+        """Instance wrapper around the pure detect_pii helper."""
+        return detect_pii(content)
+
     async def on_reaction_add(self, reaction: discord.Reaction, user: discord.User):
         """Monitor reaction spam"""
         if user.bot:
@@ -350,11 +412,12 @@ class SmartModerationService:
             user_id = str(message.author.id)
             self.user_warnings.setdefault(user_id, [])
             warning = {
-                "timestamp": datetime.utcnow(),
+                "timestamp": datetime.now(UTC),
                 "violations": sorted(set(violations + ["hate_detected"])),
                 "severity": "high",
                 "suspicion_score": max(suspicion_score, 50),
                 "ai_reason": "Hard filter matched: hate slur",
+                "source": "rule",
                 "message_content": (message.content or "")[:200],
                 "channel": getattr(message.channel, "name", "?"),
                 "message_id": message.id,
@@ -536,11 +599,10 @@ class SmartModerationService:
                         suspicion_score += weights.get("suspicious_link", 6)
                         violations.append("suspicious_link")
 
-        email_pattern = self.compiled_regex.get("format_email_regex")
-        phone_pattern = self.compiled_regex.get("format_phone_regex")
-        if (email_pattern and email_pattern.search(content)) or (
-            phone_pattern and phone_pattern.search(content)
-        ):
+        # PII detection is REVIEW-ONLY: it must never drive an automatic ban/timeout.
+        # It only contributes a small score and a violation that the action logic
+        # treats as non-punitive (see review_only_violations).
+        if self._detect_pii(content):
             suspicion_score += weights.get("personal_data_leak", 10)
             violations.append("personal_data_leak")
 
@@ -643,86 +705,278 @@ class SmartModerationService:
 
         return False
 
+    @staticmethod
+    def ai_action_allowed(ai_result: dict, threshold: float) -> bool:
+        """
+        Pure gate: an AI verdict may drive a punitive action only when
+        - it is flagged inappropriate, AND
+        - confidence >= threshold, AND
+        - severity is not 'low', AND
+        - at least one category/violation is present (a concrete match).
+        Otherwise -> no action (safe).
+        """
+        if ai_result.get("is_appropriate", True):
+            return False
+        try:
+            confidence = float(ai_result.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            return False
+        if confidence < threshold:
+            return False
+        if str(ai_result.get("severity", "low")).lower() == "low":
+            return False
+        categories = ai_result.get("categories") or ai_result.get("violations") or []
+        return bool(categories)
+
     async def _handle_inappropriate_content(
         self, message: discord.Message, ai_result: dict, violations: list[str], suspicion_score: int
     ):
-        """Handle content flagged by AI as inappropriate"""
-        user_id = str(message.author.id)
-        severity = self._determine_severity(violations, ai_result.get("severity", "low"))
+        """Handle content flagged by AI as inappropriate (confidence-gated)."""
+        try:
+            threshold = Config().mod_ai_confidence_threshold
+        except Exception:
+            threshold = 0.85
 
-        # Track warning
+        # Confidence / severity / category gate — refuse to act on weak verdicts.
+        if not self.ai_action_allowed(ai_result, threshold):
+            logger.info(
+                "[Moderation] ai-verdict-below-threshold: author=%s conf=%s sev=%s -> no action",
+                message.author.id,
+                ai_result.get("confidence"),
+                ai_result.get("severity"),
+            )
+            manual_thr = self.config.get("review_queues", {}).get(
+                "manual_review_required_threshold", 12
+            )
+            if suspicion_score >= manual_thr:
+                await self._queue_for_manual_review(message, violations, suspicion_score)
+            return
+
+        user_id = str(message.author.id)
+        severity = self._determine_severity(
+            violations + ai_result.get("categories", ai_result.get("violations", [])),
+            ai_result.get("severity", "low"),
+        )
+
         if user_id not in self.user_warnings:
             self.user_warnings[user_id] = []
 
         warning = {
-            "timestamp": datetime.utcnow(),
-            "violations": violations + ai_result.get("violations", []),
+            "timestamp": datetime.now(UTC),
+            "violations": violations + ai_result.get("categories", ai_result.get("violations", [])),
             "severity": severity,
             "suspicion_score": suspicion_score,
             "ai_reason": ai_result.get("reason", ""),
-            "message_content": message.content[:200],
-            "channel": message.channel.name,
+            "ai_confidence": ai_result.get("confidence"),
+            "source": "AI",
+            "message_content": (message.content or "")[:200],
+            "channel": getattr(message.channel, "name", "?"),
             "message_id": message.id,
         }
 
         self.user_warnings[user_id].append(warning)
 
-        # Determine action
-        action = self._determine_action(severity, len(self.user_warnings[user_id]), violations)
+        action = self._determine_action(severity, len(self.user_warnings[user_id]), warning["violations"])
         await self._execute_action(message, action, warning)
 
-        # Log incident
         if self.embed_logger:
             await self._log_moderation_incident(message, warning, action)
 
-    def _determine_severity(self, violations: list[str], ai_severity: str) -> str:
-        """Determine overall severity based on violations and AI assessment"""
-        severity_mapping = self.config.get("severity_mapping", {})
+    @staticmethod
+    def determine_severity(
+        violations: list[str],
+        ai_severity: str,
+        severity_mapping: dict,
+        review_only: list[str] | None = None,
+    ) -> str:
+        """
+        Pure severity resolver.
 
-        # Check for high severity violations
-        high_violations = severity_mapping.get("high", [])
-        if any(v in violations for v in high_violations):
+        Violation names are normalized (the '_detected' suffix is stripped) before
+        comparing against the config severity_mapping keys, fixing the historical
+        name mismatch where '{cat}_detected' never matched 'hate_speech' etc.
+
+        review_only violations (PII) are explicitly excluded from raising severity:
+        they can NEVER produce high/medium on their own.
+        """
+        review_only = review_only or []
+        norm = [normalize_violation(v) for v in (violations or [])]
+        # Strip review-only violations from severity consideration entirely.
+        norm_considered = [v for v in norm if v not in review_only]
+
+        high = severity_mapping.get("high", [])
+        if any(v in high for v in norm_considered):
             return "high"
 
-        # Check for medium severity violations
-        medium_violations = severity_mapping.get("medium", [])
-        if any(v in violations for v in medium_violations):
+        medium = severity_mapping.get("medium", [])
+        if any(v in medium for v in norm_considered):
             return "medium"
 
-        # Use AI assessment if available
-        if ai_severity in ["high", "medium", "low"]:
+        if ai_severity in ("high", "medium", "low"):
             return ai_severity
 
         return "low"
 
-    def _determine_action(self, severity: str, warning_count: int, violations: list[str]) -> str:
-        """Determine action based on escalation rules"""
-        escalation = self.config.get("escalation_rules", {})
+    def _determine_severity(self, violations: list[str], ai_severity: str) -> str:
+        return self.determine_severity(
+            violations,
+            ai_severity,
+            self.config.get("severity_mapping", {}),
+            self.config.get("review_only_violations", []),
+        )
 
-        # Check for extreme conditions
+    @staticmethod
+    def determine_action(
+        severity: str,
+        warning_count: int,
+        violations: list[str],
+        escalation: dict,
+        review_only: list[str] | None = None,
+    ) -> str:
+        """
+        Pure action resolver. Returns one of:
+        dm_warning | timeout_10min | timeout_1hour_or_kick | ban_and_report | review_only
+
+        Safety properties:
+        - PII / review-only violations alone -> 'review_only' (no punitive action).
+        - Extreme (ban) only on configured extreme conditions actually present.
+        - Escalation requires REAL current severity, not just an accumulated
+          warning count. A high warning_count escalates the *tier* only when the
+          current message itself carries at least medium severity. This prevents
+          a stale warning history from timing out / banning a user for a benign
+          message.
+        """
+        review_only = review_only or []
+        norm = [normalize_violation(v) for v in (violations or [])]
+        considered = [v for v in norm if v not in review_only]
+
+        # If the only thing present is review-only (PII), never punish.
+        if norm and not considered:
+            return "review_only"
+
+        # Extreme conditions (e.g. weapons_violence) — explicit, opt-in, present now.
         extreme = escalation.get("extreme_action", {})
-        extreme_conditions = extreme.get("conditions", {})
-
-        for condition, enabled in extreme_conditions.items():
-            if enabled and condition in violations:
+        for condition, enabled in extreme.get("conditions", {}).items():
+            if enabled and condition in considered:
                 return extreme.get("action", "ban_and_report")
 
-        # Regular escalation
-        if severity == "high" or warning_count >= escalation.get("severe_action", {}).get(
-            "min_warnings", 3
-        ):
+        severe_min = escalation.get("severe_action", {}).get("min_warnings", 3)
+        medium_min = escalation.get("medium_action", {}).get("max_warnings", 2)
+
+        # High severity always escalates to the severe tier.
+        if severity == "high":
             return escalation.get("severe_action", {}).get("action", "timeout_1hour_or_kick")
-        elif severity == "medium" or warning_count >= 2:
+
+        # Medium severity: medium action, OR escalate to severe only if the user
+        # is a repeat offender (warning_count) AND the current message is medium+.
+        if severity == "medium":
+            if warning_count >= severe_min:
+                return escalation.get("severe_action", {}).get(
+                    "action", "timeout_1hour_or_kick"
+                )
             return escalation.get("medium_action", {}).get("action", "timeout_10min")
-        else:
-            return escalation.get("light_action", {}).get("action", "dm_warning")
+
+        # severity == "low": warning count alone must NOT escalate to a timeout/ban.
+        # The most that may happen for low-severity content is a DM warning.
+        return escalation.get("light_action", {}).get("action", "dm_warning")
+
+    def _determine_action(self, severity: str, warning_count: int, violations: list[str]) -> str:
+        return self.determine_action(
+            severity,
+            warning_count,
+            violations,
+            self.config.get("escalation_rules", {}),
+            self.config.get("review_only_violations", []),
+        )
+
+    def _is_dry_run(self) -> bool:
+        """Dry-run is on if either the JSON config or the env flag requests it."""
+        try:
+            cfg = Config()
+            env_flag = cfg.mod_dry_run
+        except Exception:
+            env_flag = True  # fail safe
+        return bool(self.config.get("dry_run", False) or env_flag)
+
+    async def _get_mod_log_channel(self):
+        """Resolve the mod-log channel for dry-run / human-in-the-loop embeds."""
+        if not self.bot:
+            return None
+        try:
+            channel_id = Config().mod_log_channel_id
+        except Exception:
+            channel_id = 0
+        if not channel_id:
+            channel_id = self.config.get("logging", {}).get("modlog_channel_id", 0)
+        if not channel_id:
+            return None
+        try:
+            return self.bot.get_channel(int(channel_id))
+        except Exception:
+            return None
+
+    async def _log_dry_run(self, message: discord.Message, action: str, warning: dict):
+        """Emit a '[DRY-RUN] BY UDĚLAL' record instead of taking a real action."""
+        reason = ", ".join(warning.get("violations", [])[:3]) or "n/a"
+        source = warning.get("source", "rule")
+        conf = warning.get("ai_confidence")
+        conf_str = f", conf={conf:.2f}" if isinstance(conf, (int, float)) else ""
+        text = (
+            f"[DRY-RUN] BY UDĚLAL: {action} uživateli <@{message.author.id}> "
+            f"důvod: {reason} ({source}{conf_str})"
+        )
+        logger.info("[Moderation][DRY-RUN] action=%s user=%s reason=%s",
+                    action, message.author.id, reason)
+        if self.embed_logger:
+            await self.embed_logger.log_custom(
+                service="Smart Moderation",
+                title="[DRY-RUN] Akce by byla provedena",
+                description=text,
+                level=LogLevel.WARNING,
+                fields={
+                    "User": f"<@{message.author.id}>",
+                    "Action": action,
+                    "Reason": reason,
+                    "Source": source + conf_str,
+                    "Severity": warning.get("severity", "unknown"),
+                    "Channel": getattr(message.channel, "mention", "?"),
+                },
+            )
+        ch = await self._get_mod_log_channel()
+        if ch:
+            try:
+                await ch.send(text)
+            except Exception:
+                pass
 
     async def _execute_action(self, message: discord.Message, action: str, warning: dict):
-        """Execute the determined moderation action"""
+        """
+        Execute (or, in dry-run, only log) the determined moderation action.
+
+        This is the single central gate for ALL punitive actions. In dry-run mode
+        NOTHING destructive happens (no delete/timeout/kick/ban) — only a log entry.
+        Ban and kick additionally go through human-in-the-loop confirmation.
+        """
         actions_config = self.config.get("actions", {})
 
+        # Persist the warning regardless of dry-run (review/audit trail).
+        await self._persist_warning(message, action, warning)
+
+        # review_only: never punitive. Queue for manual review, do not delete on punishment path.
+        if action == "review_only":
+            await self._queue_for_manual_review(
+                message, warning.get("violations", []), warning.get("suspicion_score", 0)
+            )
+            return
+
+        dry_run = self._is_dry_run()
+
+        if dry_run:
+            await self._log_dry_run(message, action, warning)
+            return
+
+        # --- Real enforcement below this line ---
         try:
-            # Always delete the message first
             if actions_config.get("delete_message", True):
                 await message.delete()
         except discord.NotFound:
@@ -745,13 +999,85 @@ class SmartModerationService:
         elif action == "timeout_1hour_or_kick":
             warning_count = len(self.user_warnings.get(str(message.author.id), []))
             if warning_count >= actions_config.get("kick_after_warnings", 5):
-                await self._kick_user(message, warning)
+                # Kick requires human confirmation (no autonomous kick).
+                await self._request_human_action(message, "kick", warning)
             else:
                 timeout_duration = actions_config.get("timeout_durations", {}).get("high", 3600)
                 await self._timeout_user(message, timedelta(seconds=timeout_duration), warning)
 
         elif action == "ban_and_report":
-            await self._ban_user(message, warning)
+            # Ban requires human confirmation (no autonomous ban).
+            await self._request_human_action(message, "ban", warning)
+
+    async def _request_human_action(self, message: discord.Message, kind: str, warning: dict):
+        """
+        Human-in-the-loop: post a Confirm/Dismiss embed to staff instead of
+        autonomously banning/kicking. Falls back to a plain log if the view or
+        channel is unavailable.
+        """
+        reason = ", ".join(warning.get("violations", [])[:5]) or "n/a"
+        ch = await self._get_mod_log_channel()
+
+        view = _StaffActionView(self, message.author, kind, warning)
+        body = (
+            f"Doporučená akce **{kind.upper()}** pro <@{message.author.id}>\n"
+            f"Důvod: {reason}\nObsah: {warning.get('message_content', '')[:150]}"
+        )
+        sent = False
+        if ch:
+            try:
+                await ch.send(body, view=view)
+                sent = True
+            except Exception:
+                sent = False
+
+        if not sent and self.embed_logger:
+            await self.embed_logger.log_custom(
+                service="Smart Moderation",
+                title=f"Manual {kind} review required",
+                description=body,
+                level=LogLevel.CRITICAL,
+                fields={
+                    "User": f"<@{message.author.id}>",
+                    "Proposed Action": kind,
+                    "Reason": reason,
+                },
+            )
+
+    async def _persist_warning(self, message: discord.Message, action: str, warning: dict):
+        """
+        Persist the warning to the existing shame_* tables. Graceful no-op when
+        the DB pool is unavailable (never raises).
+        """
+        try:
+            from ..database.database_service import database_service
+            from ..database.queries.shame_queries import ShameQueries
+        except Exception:
+            return
+
+        pool = getattr(database_service, "pool", None)
+        if pool is None:
+            return
+
+        kind_map = {
+            "dm_warning": "warn",
+            "review_only": "warn",
+            "timeout_10min": "timeout",
+            "timeout_1hour_or_kick": "timeout",
+            "ban_and_report": "ban",
+        }
+        kind = kind_map.get(action, "warn")
+        reason = ", ".join(warning.get("violations", [])[:5]) or warning.get("ai_reason", "")
+        try:
+            await ShameQueries.add_event(
+                pool,
+                user_id=int(message.author.id),
+                kind=kind,
+                reason=reason[:500],
+                moderator_id=None,
+            )
+        except Exception as e:
+            logger.warning("[Moderation] failed to persist warning: %s", e)
 
     async def _send_warning_dm(self, message: discord.Message, warning: dict):
         """Send warning via DM"""
@@ -820,7 +1146,7 @@ class SmartModerationService:
     async def _timeout_user(self, message: discord.Message, duration: timedelta, warning: dict):
         """Timeout user with explanation"""
         try:
-            until = datetime.utcnow() + duration
+            until = datetime.now(UTC) + duration
             await message.author.timeout(
                 until, reason=f"Auto-moderation: {', '.join(warning['violations'][:3])}"
             )
@@ -1096,7 +1422,7 @@ class SmartModerationService:
         # Timeout for spam
         try:
             await message.author.timeout(
-                datetime.utcnow() + timedelta(minutes=5),
+                datetime.now(UTC) + timedelta(minutes=5),
                 reason="Message spam - rate limit exceeded",
             )
 
@@ -1163,7 +1489,7 @@ class SmartModerationService:
             member = channel.guild.get_member(user.id)
             if member:
                 await member.timeout(
-                    datetime.utcnow() + timedelta(minutes=2), reason="Reaction spam"
+                    datetime.now(UTC) + timedelta(minutes=2), reason="Reaction spam"
                 )
 
                 if self.embed_logger:
@@ -1198,7 +1524,7 @@ class SmartModerationService:
             "content": message.content[:500],
             "violations": violations,
             "suspicion_score": score,
-            "timestamp": datetime.utcnow(),
+            "timestamp": datetime.now(UTC),
             "status": "pending",
         }
 
@@ -1254,7 +1580,7 @@ class SmartModerationService:
 
             # Clean old warnings (keep for configured duration)
             retention_days = self.config.get("logging", {}).get("store_user_history_days", 90)
-            cutoff_time = datetime.utcnow() - timedelta(days=retention_days)
+            cutoff_time = datetime.now(UTC) - timedelta(days=retention_days)
 
             for user_id in list(self.user_warnings.keys()):
                 old_count = len(self.user_warnings[user_id])
@@ -1290,7 +1616,7 @@ class SmartModerationService:
             [
                 uid
                 for uid, warnings in self.user_warnings.items()
-                if warnings and warnings[-1]["timestamp"] > datetime.utcnow() - timedelta(days=7)
+                if warnings and warnings[-1]["timestamp"] > datetime.now(UTC) - timedelta(days=7)
             ]
         )
 
@@ -1393,7 +1719,7 @@ class SmartModerationService:
         if 0 <= item_id < len(self.review_queue):
             self.review_queue[item_id]["status"] = action
             self.review_queue[item_id]["reviewed_by"] = moderator_id
-            self.review_queue[item_id]["reviewed_at"] = datetime.utcnow()
+            self.review_queue[item_id]["reviewed_at"] = datetime.now(UTC)
 
             if self.embed_logger:
                 await self.embed_logger.log_custom(
@@ -1409,3 +1735,63 @@ class SmartModerationService:
                         "Item ID": str(item_id),
                     },
                 )
+
+
+class _StaffActionView(discord.ui.View):
+    """
+    Human-in-the-loop confirmation for ban/kick.
+
+    A staff member must press Confirm before any ban/kick is executed; Dismiss
+    cancels it. The bot NEVER bans/kicks autonomously (only via this view, and
+    never in dry-run mode).
+    """
+
+    def __init__(self, service, target: discord.abc.User, kind: str, warning: dict, timeout: float = 86400):
+        super().__init__(timeout=timeout)
+        self.service = service
+        self.target = target
+        self.kind = kind  # "ban" | "kick"
+        self.warning = warning
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.user.guild_permissions.ban_members:
+            await interaction.response.send_message(
+                "Nemáš oprávnění potvrdit tuto akci.", ephemeral=True
+            )
+            return
+
+        reason = f"Auto-moderation (staff-confirmed by {interaction.user.id}): " + ", ".join(
+            self.warning.get("violations", [])[:5]
+        )
+        guild = interaction.guild
+        member = guild.get_member(self.target.id) if guild else None
+        try:
+            if self.kind == "ban":
+                await guild.ban(self.target, reason=reason, delete_message_days=1)
+            elif self.kind == "kick" and member:
+                await member.kick(reason=reason)
+            await interaction.response.edit_message(
+                content=f"✅ {self.kind.upper()} provedeno na <@{self.target.id}> (potvrdil <@{interaction.user.id}>).",
+                view=None,
+            )
+        except discord.Forbidden:
+            await interaction.response.edit_message(
+                content=f"❌ Bot nemá oprávnění provést {self.kind}.", view=None
+            )
+        except Exception as e:
+            await interaction.response.edit_message(
+                content=f"❌ Akce selhala: {e}", view=None
+            )
+
+    @discord.ui.button(label="Dismiss", style=discord.ButtonStyle.secondary)
+    async def dismiss(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.user.guild_permissions.ban_members:
+            await interaction.response.send_message(
+                "Nemáš oprávnění zamítnout tuto akci.", ephemeral=True
+            )
+            return
+        await interaction.response.edit_message(
+            content=f"🚫 Akce **{self.kind}** zamítnuta moderátorem <@{interaction.user.id}>.",
+            view=None,
+        )

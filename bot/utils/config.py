@@ -91,6 +91,15 @@ class Config:
     app_student_verification_enabled: bool = _env_bool("APP_STUDENT_VERIFICATION_ENABLED", False)
     app_student_scraper_enabled: bool = _env_bool("APP_STUDENT_SCRAPER_ENABLED", False)
 
+    # Moderation safety flags (see smart_moderation_service)
+    # DRY-RUN / shadow mode: when True, no punitive action (ban/kick/timeout/delete)
+    # is executed — actions are only logged. Default True for safety.
+    mod_dry_run: bool = _env_bool("MOD_DRY_RUN", True)
+    # AI moderation confidence threshold: punitive AI action only when confidence >= this.
+    mod_ai_confidence_threshold: float = float(os.getenv("MOD_AI_CONFIDENCE_THRESHOLD", "0.85"))
+    # Channel where moderation/dry-run/human-in-the-loop embeds are posted.
+    mod_log_channel_id: int = int(os.getenv("MOD_LOG_CHANNEL_ID", "0") or "0")
+
     # AI Configuration (Groq API)
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
     # Default language for user-facing bot messages (set to Czech as requested)

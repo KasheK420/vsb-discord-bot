@@ -127,6 +127,48 @@ class AdminCog(commands.Cog):
 
         await interaction.response.send_message("✅ Daily AI limits reset", ephemeral=True)
 
+    @mod.command(
+        name="lockdown",
+        description="Panic switch: enable slowmode on all text channels (or 0 to lift)",
+    )
+    @app_commands.checks.has_permissions(administrator=True)
+    async def mod_lockdown(self, interaction: Interaction, slowmode_seconds: int = 30):
+        """Admin panic switch — apply (or lift, with 0) slowmode across the guild."""
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None:
+            return await interaction.followup.send("❌ Guild only.", ephemeral=True)
+
+        slowmode_seconds = max(0, min(21600, int(slowmode_seconds)))
+        affected = 0
+        for channel in guild.text_channels:
+            try:
+                if channel.permissions_for(guild.me).manage_channels:
+                    await channel.edit(slowmode_delay=slowmode_seconds)
+                    affected += 1
+            except discord.Forbidden:
+                pass
+            except Exception:
+                pass
+
+        action = "lifted" if slowmode_seconds == 0 else f"{slowmode_seconds}s slowmode"
+        if self.embed_logger:
+            await self.embed_logger.log_custom(
+                service="Admin Commands",
+                title="🔒 Lockdown Toggled",
+                description=f"<@{interaction.user.id}> toggled lockdown ({action})",
+                level=LogLevel.CRITICAL,
+                fields={
+                    "Command": "/mod lockdown",
+                    "Executed By": f"<@{interaction.user.id}>",
+                    "Slowmode": action,
+                    "Channels Affected": str(affected),
+                },
+            )
+        await interaction.followup.send(
+            f"🔒 Lockdown {action} applied to {affected} channels.", ephemeral=True
+        )
+
     @app_commands.checks.has_permissions(administrator=True)
     @app_commands.command(name="mod_check", description="Run moderation analyzer on sample text")
     async def mod_check(self, interaction: Interaction, text: str):
