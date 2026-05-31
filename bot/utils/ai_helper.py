@@ -31,7 +31,7 @@ async def init_ai_service(embed_logger=None) -> AIService:
                 service="AI Helper",
                 title="AI Service Initialized",
                 description="AI helper functions are now available",
-                level=embed_logger.__class__.LogLevel.SUCCESS,
+                level=LogLevel.SUCCESS,
                 fields={"Service": "AI Helper", "Provider": "Groq", "Status": "✅ Ready"},
             )
     return _ai_service_instance

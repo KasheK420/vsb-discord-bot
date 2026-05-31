@@ -9,7 +9,7 @@ from bot.services.auth_service import AuthService
 from bot.services.logging_service import EmbedLogger, LogLevel
 from bot.services.onboarding_service import OnboardingService
 from bot.services.smart_moderation_service import SmartModerationService
-from bot.utils.ai_helper import init_ai_service
+from bot.utils.ai_helper import get_ai_service, init_ai_service
 from bot.utils.webserver import OAuthWebServer
 
 logger = logging.getLogger(__name__)
