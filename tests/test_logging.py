@@ -283,7 +283,11 @@ class _FakeResp:
 class FakeThread:
     """Minimal stand-in for discord.Thread."""
 
+    _id_counter = 10_000
+
     def __init__(self, name):
+        FakeThread._id_counter += 1
+        self.id = FakeThread._id_counter
         self.name = name
         self.sent = []
         self._by_id = {}
@@ -362,6 +366,9 @@ def _make_logger(channel, use_threads=True, monkeypatch=None):
     el.rate_limit = {"messages": [], "max_per_minute": 30, "similar_message_cache": {}}
     el.use_threads = use_threads
     el._threads = {}
+    el._persisted_thread_ids = {}
+    el._thread_locks = {}
+    el._forbidden_warned = False
     el._dedup = _DedupCache(ttl=DEFAULT_DEDUP_TTL)
     el._status_messages = {}
     el._counters = _CounterStore()
@@ -371,27 +378,41 @@ def _make_logger(channel, use_threads=True, monkeypatch=None):
     return el
 
 
-def test_ensure_threads_creates_one_per_category():
+def test_ensure_threads_does_not_create_eagerly():
+    """LAZY: setup()/_ensure_threads must NOT create any thread up front.
+
+    Threads are created on the first log of each category instead, so the 9
+    create_thread calls are spread out over time (no 429 burst at startup).
+    """
     chan = FakeTextChannel()
     el = _make_logger(chan, use_threads=True)
     asyncio.run(el._ensure_threads())
-    # One thread per distinct category name.
-    expected = {EmbedLogger._thread_name(c) for c in LogCategory}
-    assert set(chan.created_thread_names) == expected
-    # No duplicate creations.
-    assert len(chan.created_thread_names) == len(expected)
+    # Nothing created during setup.
+    assert chan.created_thread_names == []
+    assert el._threads == {}
 
 
-def test_ensure_threads_reuses_existing():
+def test_lazy_create_on_first_log_only():
+    """A category thread is created exactly once, on the first log for it."""
     chan = FakeTextChannel()
-    # Pre-create the AI thread.
+    el = _make_logger(chan, use_threads=True)
+    asyncio.run(el._ensure_threads())
+
+    # First AI log creates exactly one (AI) thread.
+    asyncio.run(el.log_event(LogCategory.AI, "Req", "desc"))
     ai_name = EmbedLogger._thread_name(LogCategory.AI)
-    chan.threads.append(FakeThread(ai_name))
-    el = _make_logger(chan, use_threads=True)
-    asyncio.run(el._ensure_threads())
-    # AI must NOT be re-created.
-    assert ai_name not in chan.created_thread_names
-    assert el._threads[LogCategory.AI].name == ai_name
+    assert chan.created_thread_names == [ai_name]
+
+    # Second AI log reuses the same thread (no new create).
+    asyncio.run(el.log_event(LogCategory.AI, "Req2", "desc2"))
+    assert chan.created_thread_names == [ai_name]
+
+    # A different category lazily creates its own thread.
+    asyncio.run(el.log_event(LogCategory.ECONOMY, "Buy", "desc"))
+    assert set(chan.created_thread_names) == {
+        ai_name,
+        EmbedLogger._thread_name(LogCategory.ECONOMY),
+    }
 
 
 def test_log_event_routes_into_category_thread():
@@ -533,3 +554,162 @@ def test_startup_cascade_collapses_into_single_status_embed():
     assert thread.sent[0].edits == len(phases) - 1
     # Final phase reflected.
     assert "Bot ready" in thread.sent[0].embed.description
+
+
+# --------------------------------------------------------------------------- #
+# Lazy creation + persistence + Forbidden diagnostics + reuse-by-id
+# --------------------------------------------------------------------------- #
+
+
+class FakeForbiddenResp(_FakeResp):
+    def __init__(self):
+        super().__init__(403)
+
+
+class ForbiddenTextChannel(FakeTextChannel):
+    """A TextChannel whose create_thread always raises discord.Forbidden."""
+
+    async def create_thread(self, name, type=None, auto_archive_duration=None):
+        raise discord.Forbidden(FakeForbiddenResp(), "missing Create Public Threads")
+
+
+class FakePool:
+    """In-memory stand-in for an asyncpg pool backing log_threads_queries.
+
+    log_threads_queries acquires a connection and runs SQL; rather than parse
+    SQL we shortcut by having EmbedLogger talk to a tiny in-memory store via a
+    monkeypatched LogThreadsQueries. So this pool only needs to be non-None.
+    """
+
+
+class FakeBot:
+    """Minimal bot exposing get_channel/fetch_channel for reuse-by-id."""
+
+    def __init__(self, channels=None):
+        self._channels = dict(channels or {})
+
+    def get_channel(self, cid):
+        return self._channels.get(cid)
+
+    async def fetch_channel(self, cid):
+        ch = self._channels.get(cid)
+        if ch is None:
+            raise discord.NotFound(_FakeResp(404), "gone")
+        return ch
+
+
+class _MemLogThreadsQueries:
+    """Drop-in replacement for LogThreadsQueries backed by a dict."""
+
+    store: dict[str, dict[str, int]] = {}
+
+    @classmethod
+    async def ensure_schema(cls, pool):
+        return None
+
+    @classmethod
+    async def get_all(cls, pool):
+        if pool is None:
+            return {}
+        return {k: dict(v) for k, v in cls.store.items()}
+
+    @classmethod
+    async def upsert(cls, pool, *, category, thread_id, channel_id):
+        if pool is None:
+            return
+        cls.store[category] = {
+            "thread_id": int(thread_id),
+            "channel_id": int(channel_id),
+        }
+
+    @classmethod
+    async def delete(cls, pool, category):
+        if pool is None:
+            return
+        cls.store.pop(category, None)
+
+
+def _patch_persistence(monkeypatch, pool):
+    """Wire EmbedLogger persistence to an in-memory store + given pool."""
+    _MemLogThreadsQueries.store = {}
+    import bot.database.queries.log_threads_queries as ltq
+
+    monkeypatch.setattr(ltq, "LogThreadsQueries", _MemLogThreadsQueries)
+    monkeypatch.setattr(EmbedLogger, "_get_pool", staticmethod(lambda: pool))
+    return _MemLogThreadsQueries
+
+
+def test_forbidden_create_thread_warns_and_falls_back_to_main(caplog):
+    chan = ForbiddenTextChannel()
+    el = _make_logger(chan, use_threads=True)
+    asyncio.run(el._ensure_threads())
+    with caplog.at_level("WARNING"):
+        asyncio.run(el.log_event(LogCategory.AI, "Req", "desc"))
+    # No thread cached; the event landed on the main channel.
+    assert el._threads == {}
+    assert len(chan.sent) == 1
+    # A WARNING about the missing permission was emitted exactly once-ish.
+    assert el._forbidden_warned is True
+    assert any(
+        "Create Public Threads" in r.getMessage() and r.levelname == "WARNING"
+        for r in caplog.records
+    )
+
+
+def test_lazy_create_persists_thread_id(monkeypatch):
+    pool = FakePool()
+    mem = _patch_persistence(monkeypatch, pool)
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=True)
+    asyncio.run(el._ensure_threads())  # loads (empty) persisted ids
+
+    asyncio.run(el.log_event(LogCategory.AI, "Req", "desc"))
+    # The created thread id was persisted under the category name.
+    ai_thread = el._threads[LogCategory.AI]
+    assert mem.store["AI"]["thread_id"] == ai_thread.id
+    assert mem.store["AI"]["channel_id"] == el.admin_channel_id
+
+
+def test_reuse_persisted_thread_id_without_recreating(monkeypatch):
+    pool = FakePool()
+    mem = _patch_persistence(monkeypatch, pool)
+
+    # Pre-seed the store as if a previous run created the AI thread.
+    existing_thread = FakeThread(EmbedLogger._thread_name(LogCategory.AI))
+    mem.store["AI"] = {
+        "thread_id": existing_thread.id,
+        "channel_id": 123,
+    }
+
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=True)
+    # Bot can resolve the persisted thread id back to the live thread.
+    el.bot = FakeBot({existing_thread.id: existing_thread})
+    asyncio.run(el._ensure_threads())  # loads persisted ids from store
+    assert el._persisted_thread_ids["AI"] == existing_thread.id
+
+    asyncio.run(el.log_event(LogCategory.AI, "Req", "desc"))
+    # Reused the existing thread — NO new thread was created.
+    assert chan.created_thread_names == []
+    assert el._threads[LogCategory.AI] is existing_thread
+    assert len(existing_thread.sent) == 1
+
+
+def test_stale_persisted_thread_id_recreated_once(monkeypatch):
+    pool = FakePool()
+    mem = _patch_persistence(monkeypatch, pool)
+
+    # Persisted id points at a thread the bot can no longer resolve (deleted).
+    mem.store["AI"] = {"thread_id": 999999, "channel_id": 123}
+
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=True)
+    el.bot = FakeBot({})  # get_channel/fetch_channel return nothing
+    asyncio.run(el._ensure_threads())
+
+    asyncio.run(el.log_event(LogCategory.AI, "Req", "desc"))
+    # Stale id dropped, a fresh thread created exactly once and re-persisted.
+    ai_name = EmbedLogger._thread_name(LogCategory.AI)
+    assert chan.created_thread_names == [ai_name]
+    assert mem.store["AI"]["thread_id"] == el._threads[LogCategory.AI].id
+    assert mem.store["AI"]["thread_id"] != 999999

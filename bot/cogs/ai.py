@@ -6,6 +6,8 @@ from discord import Interaction, app_commands
 from discord.ext import commands
 
 from bot.services.ai_service import BudgetExceededError
+from bot.services.search_service import search_web
+from bot.services.tenor_service import TenorClient
 from bot.utils.ai_helper import (
     ask_ai,
     explain_concept,
@@ -66,6 +68,34 @@ _SERIOUS_KEYWORDS = (
     "thesis",
     "enrollment",
 )
+
+# Cheap heuristic gate: only run the (paid) intent classifier when the message
+# contains one of these trigger words. Anything else goes straight to normal
+# chat with no extra AI call. Matched as substrings on the lowercased text.
+_INTENT_TRIGGERS = (
+    "gif",
+    "najdi",
+    "najít",
+    "najit",
+    "vyhledej",
+    "vyhledat",
+    "hledej",
+    "search",
+    "co je",
+    "kdo je",
+    "co znamená",
+    "co znamena",
+    "pošli gif",
+    "posli gif",
+    "hoď gif",
+    "hod gif",
+)
+
+
+def _has_intent_trigger(text: str) -> bool:
+    """True if the message contains a search/gif trigger word (cheap pre-gate)."""
+    t = (text or "").lower()
+    return any(kw in t for kw in _INTENT_TRIGGERS)
 
 
 class AICog(commands.Cog):
@@ -150,6 +180,135 @@ class AICog(commands.Cog):
             else:
                 lines.append(line)
         return "\n".join(lines)
+
+    def _build_tenor(self) -> TenorClient:
+        """
+        Build a TenorClient from config (keyless-safe). If TENOR_API_KEY is not
+        set, the client's is_enabled is False and search returns nothing — the
+        caller then sends a graceful 'nothing found' message.
+        """
+        cfg = getattr(self.bot, "config", None)
+        api_key = (getattr(cfg, "tenor_api_key", "") or "") if cfg else ""
+        locale = (getattr(cfg, "tenor_locale", None) or "cs_CZ") if cfg else "cs_CZ"
+        content_filter = (
+            getattr(cfg, "tenor_content_filter", "medium") if cfg else "medium"
+        ) or "medium"
+        return TenorClient(api_key, locale=locale, content_filter=content_filter)
+
+    async def _handle_gif_intent(
+        self, message: discord.Message, query: str
+    ) -> bool:
+        """
+        Search Tenor for `query` and post the first GIF as a reply.
+        Returns True if handled (GIF sent or graceful 'nothing found' message),
+        False if it should fall through to normal chat.
+        """
+        tenor = self._build_tenor()
+        gif_url: str | None = None
+        if tenor.is_enabled:
+            try:
+                gif_url = await tenor.best_gif(query)
+            except Exception as e:
+                logger.debug("Tenor search failed for %r: %s", query, e)
+                gif_url = None
+
+        ref = message.to_reference(fail_if_not_exists=False)
+        if gif_url:
+            try:
+                await message.channel.send(
+                    content=gif_url,
+                    reference=ref,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                if self.embed_logger:
+                    await self.embed_logger.log_custom(
+                        service="AI Commands",
+                        title="GIF Reply Posted",
+                        description=f"Bot posted a Tenor GIF for <@{message.author.id}>",
+                        level=LogLevel.SUCCESS,
+                        fields={
+                            "Query": query[:100],
+                            "Channel": message.channel.mention,
+                            "User": f"<@{message.author.id}>",
+                        },
+                    )
+            except Exception as e:
+                logger.debug("Failed to send GIF reply: %s", e)
+            return True
+
+        # No GIF found (or Tenor disabled): friendly Czech message.
+        try:
+            await message.channel.send(
+                content=f"😅 Nenašel jsem žádný GIF pro **{query[:100]}**.",
+                reference=ref,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception:
+            pass
+        return True
+
+    async def _handle_web_intent(
+        self, message: discord.Message, query: str
+    ) -> bool:
+        """
+        Run a keyless web/info search for `query` and post an embed with the
+        result. Returns True (always handled — sends a result or a graceful
+        'nothing found' message).
+        """
+        result: dict | None = None
+        try:
+            result = await search_web(query)
+        except Exception as e:
+            logger.debug("search_web failed for %r: %s", query, e)
+            result = None
+
+        ref = message.to_reference(fail_if_not_exists=False)
+        if not result or not result.get("summary"):
+            try:
+                await message.channel.send(
+                    content=f"🔍 K dotazu **{query[:100]}** jsem nic nenašel.",
+                    reference=ref,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except Exception:
+                pass
+            return True
+
+        title = (result.get("title") or query)[:256]
+        summary = (result.get("summary") or "")[:500]
+        url = result.get("url") or ""
+
+        embed = discord.Embed(
+            title=title,
+            description=summary,
+            color=discord.Color.blue(),
+        )
+        if url:
+            embed.url = url
+            embed.add_field(name="Odkaz", value=url, inline=False)
+        embed.set_footer(text="Výsledek vyhledávání")
+
+        try:
+            await message.channel.send(
+                embed=embed,
+                reference=ref,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            if self.embed_logger:
+                await self.embed_logger.log_custom(
+                    service="AI Commands",
+                    title="Web Search Reply Posted",
+                    description=f"Bot posted a web search result for <@{message.author.id}>",
+                    level=LogLevel.SUCCESS,
+                    fields={
+                        "Query": query[:100],
+                        "Channel": message.channel.mention,
+                        "Result": title[:100],
+                    },
+                )
+        except Exception as e:
+            logger.debug("Failed to send web search reply: %s", e)
+        return True
 
     async def cog_load(self):
         """Called by discord.py when the cog is fully loaded."""
@@ -940,6 +1099,38 @@ class AICog(commands.Cog):
                     f"{clean_text}\n\n[Reaguje na zprávu od "
                     f"{replied_to.author.display_name}]: {replied_to.content[:600]}"
                 )
+
+            # --- INTENT ROUTING (gif / web search) -----------------------
+            # Cheap heuristic first: only spend an AI intent call when the
+            # message actually contains a gif/search trigger word. Anything
+            # else skips straight to the normal chat reply (no extra AI call).
+            if _has_intent_trigger(clean_text or effective_query):
+                try:
+                    intent = await ai_service.classify_chat_intent(
+                        clean_text or effective_query
+                    )
+                except Exception as e:
+                    logger.debug("intent classification failed: %s", e)
+                    intent = {"action": "chat", "query": ""}
+
+                action = intent.get("action", "chat")
+                iquery = (intent.get("query") or "").strip()
+
+                if action == "gif" and iquery:
+                    try:
+                        async with message.channel.typing():
+                            await self._handle_gif_intent(message, iquery)
+                    except Exception:
+                        await self._handle_gif_intent(message, iquery)
+                    return
+                if action == "web" and iquery:
+                    try:
+                        async with message.channel.typing():
+                            await self._handle_web_intent(message, iquery)
+                    except Exception:
+                        await self._handle_web_intent(message, iquery)
+                    return
+                # action == "chat" (or empty query): fall through to chat reply.
 
             # Detect "serious"/informational messages (avoid goofy persona).
             is_serious = self._looks_serious(effective_query)

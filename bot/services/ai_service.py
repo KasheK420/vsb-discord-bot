@@ -1257,6 +1257,99 @@ Provide 3-5 actionable suggestions."""
         )
         return result["content"]
 
+    # ---------------------------------------------------------------- #
+    # Chat intent classification (GIF / web search / normal chat)
+    # ---------------------------------------------------------------- #
+    @staticmethod
+    def _parse_intent_json(raw: str) -> dict[str, str]:
+        """
+        Parse the model's intent reply into a strict {"action", "query"} dict.
+
+        Robust to extra prose / code fences: extracts the first {...} block.
+        On ANY failure returns {"action": "chat", "query": ""} so the caller
+        falls back to a normal conversational reply (never crashes routing).
+        """
+        text = (raw or "").strip()
+        if not text:
+            return {"action": "chat", "query": ""}
+        # Strip code fences if the model wrapped the JSON.
+        if text.startswith("```"):
+            text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text).strip()
+        # Try to isolate the first JSON object.
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        candidate = match.group(0) if match else text
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, TypeError):
+            return {"action": "chat", "query": ""}
+        if not isinstance(data, dict):
+            return {"action": "chat", "query": ""}
+        action = str(data.get("action", "chat")).strip().lower()
+        if action not in ("gif", "web", "chat"):
+            action = "chat"
+        query = str(data.get("query", "") or "").strip()
+        # Defensive: GIF/web with no usable query degrades to chat.
+        if action in ("gif", "web") and not query:
+            return {"action": "chat", "query": ""}
+        return {"action": action, "query": query}
+
+    async def classify_chat_intent(self, text: str) -> dict[str, str]:
+        """
+        ONE cheap AI call that classifies a mention message into an action and
+        extracts a clean search keyword.
+
+        Returns a strict dict: {"action": "gif"|"web"|"chat", "query": "<keywords>"}.
+
+        - "gif"  -> user wants an animated GIF (najdi/pošli gif, send a gif…).
+        - "web"  -> user wants a factual/web lookup (vyhledej, co je, kdo je…).
+        - "chat" -> normal conversation (also the fallback on any failure).
+
+        The query is the clean keyword(s) only — e.g. for
+        "najdi mi gif pro slovo HALL" -> {"action": "gif", "query": "HALL"}.
+
+        Budget-aware: if the monthly budget is exhausted (or the call fails for
+        any reason) it degrades gracefully to {"action": "chat", "query": ""}
+        so the mention still gets a normal reply.
+        """
+        clean = (text or "").strip()
+        if not clean:
+            return {"action": "chat", "query": ""}
+
+        system_prompt = (
+            "Jsi router záměru pro Discord bota. Rozhodni, co uživatel chce, a vrať "
+            "POUZE jeden minifikovaný JSON objekt, nic jiného, přesně v tomto schématu:\n"
+            '{"action":"gif|web|chat","query":"<čistá klíčová slova>"}\n'
+            "Pravidla:\n"
+            '- "gif": uživatel chce animovaný GIF (např. "najdi/pošli gif", "hoď gif", '
+            '"send a gif", "gif na ...").\n'
+            '- "web": uživatel chce faktické/webové vyhledání informace (např. "vyhledej", '
+            '"najdi info", "co je", "kdo je", "search", "co znamená").\n'
+            '- "chat": běžná konverzace nebo otázka, kterou zvládneš odpovědět sám.\n'
+            'Do "query" dej JEN čisté klíčové slovo/fráze k vyhledání, bez instrukcí jako '
+            '"najdi mi gif pro slovo" nebo "vyhledej". Pokud action je "chat", "query" může '
+            "být prázdný řetězec. Neodhaduj, když nevíš, zvol \"chat\"."
+        )
+
+        try:
+            raw = await self.quick_prompt(
+                prompt=clean,
+                system_prompt=system_prompt,
+                max_tokens=60,
+                temperature=0.0,
+                respect_input_language=False,
+                model="llama-3-1-8b-128k",
+                purpose="intent",
+                use_cache=True,
+            )
+        except BudgetExceededError:
+            # Over budget: do not block the mention — fall back to normal chat.
+            return {"action": "chat", "query": ""}
+        except Exception as e:
+            logger.debug("classify_chat_intent failed (non-fatal): %s", e)
+            return {"action": "chat", "query": ""}
+
+        return self._parse_intent_json(raw)
+
     async def set_default_model(self, model_key: str, actor_id: str | None = None) -> bool:
         """Set default model and log the change"""
         old_key = self.default_model

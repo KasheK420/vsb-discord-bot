@@ -256,8 +256,16 @@ class EmbedLogger:
         # ----------------------- EmbedLogger v2 state ----------------------- #
         # Whether to use per-category threads (graceful fallback to main chan).
         self.use_threads: bool = _env_flag("LOG_USE_THREADS", default=True)
-        # Cache of category -> Thread object (resolved/created in setup()).
+        # Cache of category -> Thread object (resolved lazily / on first use).
         self._threads: dict[LogCategory, discord.Thread] = {}
+        # Persisted thread ids loaded from DB on setup ({category_name: thread_id}).
+        self._persisted_thread_ids: dict[str, int] = {}
+        # Per-category locks to serialize lazy thread creation (avoid double-create
+        # / 429 bursts when several logs for the same category race).
+        self._thread_locks: dict[LogCategory, asyncio.Lock] = {}
+        # One-time guard so the "missing Create Public Threads permission" hint is
+        # only logged once instead of on every failed category.
+        self._forbidden_warned: bool = False
         # TTL dedup cache.
         self._dedup = _DedupCache(
             ttl=float(os.getenv("LOG_DEDUP_TTL", DEFAULT_DEDUP_TTL))
@@ -418,15 +426,38 @@ class EmbedLogger:
     # EmbedLogger v2 — threads, dedup, self-updating status, aggregation
     # --------------------------------------------------------------------- #
 
+    @staticmethod
+    def _get_pool():
+        """
+        Best-effort access to the shared asyncpg pool for thread-id persistence.
+
+        Imported lazily so the logging service has no hard import-time dependency
+        on the database layer (keeps unit tests and DB-less boots working). Returns
+        ``None`` if the database service / pool is unavailable.
+        """
+        try:
+            from bot.database.database_service import database_service
+
+            return getattr(database_service, "pool", None)
+        except Exception:
+            return None
+
     async def _ensure_threads(self) -> None:
         """
-        Ensure one thread exists per :class:`LogCategory` inside the admin
-        channel. Reuses existing threads (matched by name), creates missing
-        ones, and caches the resolved thread objects.
+        Prepare per-category threading WITHOUT creating any threads up front.
 
-        Fully graceful: if threads are disabled, the channel is not a text
-        channel, or permissions/API fail, the category simply falls back to
-        the main channel (no exception propagates).
+        Threads are created *lazily* on the first log of each category (see
+        :meth:`_get_thread_for`). This spreads ``create_thread`` calls over time
+        instead of firing all 9 at once during startup, which previously caused
+        Discord 429 rate-limit bursts and silent fallback to the root channel.
+
+        Here we only:
+          * ensure the persistence table exists, and
+          * load any previously persisted thread ids so existing threads are
+            reused after a restart (no recreation, no duplicates, no 429).
+
+        Fully graceful: if threads are disabled, the channel cannot host threads,
+        or the DB is unavailable, categories simply fall back to the main channel.
         """
         if not self.use_threads:
             return
@@ -442,54 +473,207 @@ class EmbedLogger:
             )
             return
 
-        # Build a name -> thread lookup from existing (active + archived) threads.
-        existing: dict[str, discord.Thread] = {}
-        try:
-            for th in channel.threads:
-                existing[th.name] = th
-        except Exception as e:
-            logger.debug(f"EmbedLogger: could not enumerate active threads: {e}")
+        # Load persisted thread ids (reuse-by-id is far more reliable than
+        # matching by name across cache misses). Best-effort / graceful.
+        pool = self._get_pool()
+        if pool is not None:
+            try:
+                from bot.database.queries.log_threads_queries import LogThreadsQueries
 
-        # Best-effort: also scan archived public threads to avoid duplicates.
-        try:
-            async for th in channel.archived_threads(limit=100):
-                existing.setdefault(th.name, th)
-        except Exception as e:
-            logger.debug(f"EmbedLogger: could not enumerate archived threads: {e}")
-
-        for category in LogCategory:
-            thread_name = self._thread_name(category)
-            th = existing.get(thread_name)
-            if th is None:
-                th = await self._create_thread(channel, thread_name)
-            if th is not None:
-                self._threads[category] = th
+                await LogThreadsQueries.ensure_schema(pool)
+                stored = await LogThreadsQueries.get_all(pool)
+                self._persisted_thread_ids = {
+                    cat: int(info["thread_id"]) for cat, info in stored.items()
+                }
+                logger.info(
+                    "EmbedLogger: loaded %d persisted log thread id(s) for reuse.",
+                    len(self._persisted_thread_ids),
+                )
+            except Exception as e:
+                logger.warning(f"EmbedLogger: could not load persisted log threads: {e}")
 
     @staticmethod
     def _thread_name(category: LogCategory) -> str:
         """Stable, human-readable thread name for a category."""
         return f"📁 {category.value}"
 
+    async def _persist_thread(self, category: LogCategory, thread_id: int) -> None:
+        """Persist a category's thread id (graceful; no-op without a pool)."""
+        pool = self._get_pool()
+        if pool is None:
+            return
+        try:
+            from bot.database.queries.log_threads_queries import LogThreadsQueries
+
+            await LogThreadsQueries.upsert(
+                pool,
+                category=category.name,
+                thread_id=int(thread_id),
+                channel_id=int(self.admin_channel_id),
+            )
+        except Exception as e:
+            logger.warning(
+                f"EmbedLogger: failed to persist thread id for {category.name}: {e}"
+            )
+
+    async def _forget_persisted_thread(self, category: LogCategory) -> None:
+        """Drop a stale persisted thread id (e.g. the thread was deleted)."""
+        self._persisted_thread_ids.pop(category.name, None)
+        pool = self._get_pool()
+        if pool is None:
+            return
+        try:
+            from bot.database.queries.log_threads_queries import LogThreadsQueries
+
+            await LogThreadsQueries.delete(pool, category.name)
+        except Exception as e:
+            logger.debug(f"EmbedLogger: failed to delete persisted thread: {e}")
+
+    async def _resolve_persisted_thread(
+        self, category: LogCategory
+    ) -> discord.Thread | None:
+        """
+        Try to resolve a previously persisted thread id into a live Thread.
+        Returns the thread on success, ``None`` if there is no persisted id or
+        the thread no longer exists (in which case the stale id is forgotten).
+        """
+        thread_id = self._persisted_thread_ids.get(category.name)
+        if not thread_id:
+            return None
+
+        th = self.bot.get_channel(thread_id) if hasattr(self.bot, "get_channel") else None
+        if th is None and hasattr(self.bot, "fetch_channel"):
+            try:
+                th = await self.bot.fetch_channel(thread_id)
+            except Exception:
+                th = None
+
+        # Accept real discord.Thread objects, or anything send-capable that is
+        # not the admin channel (duck-typed for tests / forward-compat).
+        if isinstance(th, discord.Thread) or (
+            th is not None and th is not self.admin_channel and hasattr(th, "send")
+        ):
+            return th
+
+        # Persisted id no longer resolves to a thread -> forget it so we create
+        # a fresh one exactly once.
+        await self._forget_persisted_thread(category)
+        return None
+
     async def _create_thread(
         self, channel: discord.TextChannel, name: str
     ) -> discord.Thread | None:
-        """Create a public thread; return None on any failure (graceful)."""
+        """
+        Create a public thread. Returns ``None`` on failure (graceful), and
+        logs the failure at WARNING with the error type so it is visible in the
+        logs whether the cause was a missing permission (``Forbidden``) or a
+        rate-limit (HTTP 429).
+        """
         try:
             return await channel.create_thread(
                 name=name,
                 type=discord.ChannelType.public_thread,
                 auto_archive_duration=10080,  # 7 days
             )
-        except Exception as e:
-            logger.debug(f"EmbedLogger: failed to create thread '{name}': {e}")
+        except discord.Forbidden as e:
+            if not self._forbidden_warned:
+                self._forbidden_warned = True
+                logger.warning(
+                    "EmbedLogger: bot lacks 'Create Public Threads' in the #logs "
+                    "channel — logs stay in the main channel. Grant the bot "
+                    "'Create Public Threads' + 'Send Messages in Threads'. (%s)",
+                    e,
+                )
+            else:
+                logger.warning(
+                    f"EmbedLogger: Forbidden creating thread '{name}': {e}"
+                )
             return None
+        except discord.HTTPException as e:
+            status = getattr(e, "status", None)
+            if status == 429:
+                logger.warning(
+                    f"EmbedLogger: rate limited (429) creating thread '{name}'; "
+                    f"will retry lazily on next log. ({e})"
+                )
+            else:
+                logger.warning(
+                    f"EmbedLogger: HTTP error creating thread '{name}': {e}"
+                )
+            return None
+        except Exception as e:
+            logger.warning(
+                f"EmbedLogger: failed to create thread '{name}' "
+                f"({type(e).__name__}): {e}"
+            )
+            return None
+
+    async def _get_thread_for(self, category: LogCategory) -> discord.Thread | None:
+        """
+        Lazily resolve the thread for ``category``: return the cached thread if
+        present, otherwise reuse a persisted thread (by id), otherwise create a
+        new one (once) and persist its id.
+
+        Returns ``None`` (so the caller falls back to the main channel) when
+        threads are disabled, the admin channel cannot host threads, or creation
+        fails (permissions/rate-limit). Never raises into the caller.
+        """
+        if not self.use_threads:
+            return None
+
+        cached = self._threads.get(category)
+        if cached is not None:
+            return cached
+
+        channel = self.admin_channel
+        if (
+            channel is None
+            or isinstance(channel, discord.Thread)
+            or not hasattr(channel, "create_thread")
+        ):
+            return None
+
+        # Serialize per-category creation so concurrent logs don't double-create.
+        lock = self._thread_locks.setdefault(category, asyncio.Lock())
+        async with lock:
+            # Re-check after acquiring the lock (another coroutine may have won).
+            cached = self._threads.get(category)
+            if cached is not None:
+                return cached
+
+            # 1) Reuse a persisted thread by id (survives restarts, no 429).
+            th = await self._resolve_persisted_thread(category)
+
+            # 2) Otherwise create a fresh one (lazily, one category at a time).
+            if th is None:
+                th = await self._create_thread(channel, self._thread_name(category))
+                if th is not None:
+                    await self._persist_thread(category, th.id)
+
+            if th is not None:
+                self._threads[category] = th
+            return th
 
     def _target_for(self, category: LogCategory):
         """
-        Return the send target for a category: the cached thread if present,
-        otherwise the main admin channel (graceful fallback).
+        Synchronous send-target lookup: the cached thread if one has already been
+        resolved/created, otherwise the main admin channel (graceful fallback).
+
+        NOTE: lazy creation happens in the async send path via
+        :meth:`_target_for_async` before this is used. This sync variant is kept
+        for backwards compatibility and never triggers thread creation.
         """
         th = self._threads.get(category)
+        if th is not None:
+            return th
+        return self.admin_channel
+
+    async def _target_for_async(self, category: LogCategory):
+        """
+        Async send-target lookup that triggers lazy thread creation on first use.
+        Falls back to the main admin channel if no thread is/are available.
+        """
+        th = await self._get_thread_for(category)
         if th is not None:
             return th
         return self.admin_channel
@@ -514,10 +698,13 @@ class EmbedLogger:
         except discord.HTTPException as e:
             # Thread might be archived/deleted (10003/10008) -> retry on main.
             if target is not self.admin_channel and self.admin_channel is not None:
-                # Drop the dead thread from cache so we don't keep retrying it.
+                # Drop the dead thread from cache (and forget its persisted id)
+                # so we don't keep retrying it; a fresh one is created lazily
+                # on the next log of that category.
                 for cat, th in list(self._threads.items()):
                     if th is target:
                         self._threads.pop(cat, None)
+                        await self._forget_persisted_thread(cat)
                 try:
                     message = await self.admin_channel.send(embed=embed)
                     self.stats["logs_sent"] += 1
@@ -565,7 +752,7 @@ class EmbedLogger:
         self._add_fields_to_embed(embed, fields)
         embed.set_footer(text=f"{category.value} • Category Log")
 
-        return await self._safe_send_to(self._target_for(category), embed)
+        return await self._safe_send_to(await self._target_for_async(category), embed)
 
     async def update_status(
         self,
@@ -591,7 +778,7 @@ class EmbedLogger:
         self._add_fields_to_embed(embed, fields)
         embed.set_footer(text=f"{category.value} • Live Status")
 
-        target = self._target_for(category)
+        target = await self._target_for_async(category)
         tracked = self._status_messages.get(key)
 
         if tracked is not None:
@@ -1018,7 +1205,7 @@ class EmbedLogger:
             if self.admin_channel:
                 self._setup_done = True
 
-        await self._safe_send_to(self._target_for(LogCategory.ERROR), embed)
+        await self._safe_send_to(await self._target_for_async(LogCategory.ERROR), embed)
 
     # --------------- Moderation & Security Logging ---------------
 
@@ -1175,7 +1362,7 @@ class EmbedLogger:
             if self.admin_channel:
                 self._setup_done = True
 
-        await self._safe_send_to(self._target_for(category), embed)
+        await self._safe_send_to(await self._target_for_async(category), embed)
 
     # --------------- Convenience Methods ---------------
 

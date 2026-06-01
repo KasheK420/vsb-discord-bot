@@ -21,6 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from bot.cogs.hall_of_fame_cog import build_hof_caption, should_use_image  # noqa: E402
 from bot.database.queries.hof_queries import qualifies_for_fame  # noqa: E402
 from bot.database.queries.shame_queries import (  # noqa: E402
     clamp_limit,
@@ -111,3 +112,47 @@ def test_non_positive_threshold_is_treated_as_one():
     assert qualifies_for_fame(1, 0) is True
     assert qualifies_for_fame(0, -3) is False
     assert qualifies_for_fame(1, -3) is True
+
+
+# --------------------------------------------------------------------------- #
+# Hall of Fame: build_hof_caption (companion text around the screenshot)
+# --------------------------------------------------------------------------- #
+
+def test_build_hof_caption_contains_author_stars_and_link():
+    cap = build_hof_caption("KasheK", 7, "https://discord.com/x/y/z")
+    assert "KasheK" in cap
+    assert "7" in cap
+    assert "https://discord.com/x/y/z" in cap
+    assert "Přejít na zprávu" in cap
+    assert "⭐" in cap
+
+
+def test_build_hof_caption_handles_blank_author_and_negative_total():
+    cap = build_hof_caption("   ", -4, "https://example.com/m")
+    assert "Někdo" in cap          # blank name falls back
+    assert "⭐ 0" in cap            # negative total clamped to 0
+    assert "https://example.com/m" in cap
+
+
+def test_build_hof_caption_does_not_inject_raw_mentions():
+    # Companion text must not turn into a real ping. It only echoes the
+    # display name (already plain text), never an <@id> mention token.
+    cap = build_hof_caption("someone", 5, "https://example.com/m")
+    assert "<@" not in cap
+
+
+# --------------------------------------------------------------------------- #
+# Hall of Fame: should_use_image (render success vs. fallback decision)
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize(
+    "rendered,expected",
+    [
+        (b"\x89PNG\r\n\x1a\n....", True),   # real-ish PNG bytes
+        (bytearray(b"abc"), True),          # bytearray also accepted
+        (None, False),                      # render failed -> fallback
+        (b"", False),                       # empty payload -> fallback
+    ],
+)
+def test_should_use_image(rendered, expected):
+    assert should_use_image(rendered) is expected

@@ -1,6 +1,7 @@
 # bot/cogs/hall_of_fame_cog.py
 from __future__ import annotations
 
+import io
 import logging
 
 import discord
@@ -11,9 +12,35 @@ from bot.database.database_service import database_service
 from bot.database.queries.hof_queries import HOFQueries, qualifies_for_fame
 from bot.services.logging_service import LogLevel
 from bot.services.message_render_service import render_message_card
-from bot.utils.ai_helper import get_ai_service
 
 logger = logging.getLogger(__name__)
+
+
+# --------------------------------------------------------------------------- #
+# Pure (Discord-free) helpers — easy to unit test.
+# --------------------------------------------------------------------------- #
+
+
+def build_hof_caption(author_name: str, total: int, jump_url: str) -> str:
+    """Short companion text for a Hall of Fame post.
+
+    The rendered screenshot is the main visual, so this is intentionally
+    terse: who got famed, how many stars, and a link to the original. It is
+    used as the embed description so the image stays the focus.
+    """
+    name = (author_name or "Někdo").strip() or "Někdo"
+    n = max(0, int(total))
+    return f"🏆 **{name}** se dostal/a do Síně slávy!\n⭐ {n} reakcí · [Přejít na zprávu]({jump_url})"
+
+
+def should_use_image(rendered: bytes | None) -> bool:
+    """Decide whether to post the rendered screenshot as the main visual.
+
+    Returns ``True`` only when the render produced non-empty PNG-ish bytes.
+    Anything else (None on failure, empty payload) means fall back to the
+    plain textual embed so HOF always posts *something*.
+    """
+    return bool(rendered) and isinstance(rendered, (bytes, bytearray)) and len(rendered) > 0
 
 
 class HallOfFameCog(commands.Cog):
@@ -64,53 +91,47 @@ class HallOfFameCog(commands.Cog):
         if not isinstance(ch, discord.TextChannel):
             return
 
-        # Render the message card (best effort)
-        file = None
+        author_name = message.author.display_name
+
+        # Render the awarded message as a screenshot-style PNG (best effort).
+        # The image is the *main* visual; if it fails we fall back below.
+        rendered: bytes | None = None
         try:
-            image_bytes = await render_message_card(message)
-            file = discord.File(fp=image_bytes, filename="fame.png")
+            rendered = await render_message_card(message)
         except Exception as e:
             logger.warning("HOF render_message_card failed: %s", e)
-
-        # AI quip (CZ)
-        ai = get_ai_service()
-        quip = ""
-        try:
-            if ai:
-                system = "Jsi vtipný a milý moderátor českého Discordu VŠB. Odpovídej jednou větou, česky."
-                user = (
-                    f"Napiš krátkou vtipnou poznámku (max 1 věta) k příspěvku, který získal {total} reakcí. "
-                    f"Autor: {message.author.display_name}. Buď přátelský a nezesměšňuj nikoho."
-                )
-                r = await ai.generate_response(
-                    messages=[{"role": "user", "content": user}],
-                    system_prompt=system,
-                    max_tokens=60,
-                    temperature=0.7,
-                    model=None,  # default chat model
-                )
-                quip = (r["content"] or "").strip()
-        except Exception as e:
+            rendered = None
             if self.embed_logger:
-                await self.embed_logger.log_error("HallOfFame", e, context="AI quip failed")
-            quip = ""
+                await self.embed_logger.log_error(
+                    "HallOfFame", e, context="render_message_card failed; falling back to text embed"
+                )
 
+        # Build a small accompaniment embed around the image. The screenshot is
+        # the focus, so the embed text stays terse (author + stars + link) and
+        # never pings (it's an image, but the companion text must not mention).
         emb = discord.Embed(
             title="🏆 Hall of Fame",
-            description=quip or f"{message.author.display_name} nasbíral/a **{total}** reakcí!",
+            description=build_hof_caption(author_name, total, message.jump_url),
             color=discord.Color.gold(),
         )
-        emb.add_field(name="Odkaz", value=f"[Přejít na zprávu]({message.jump_url})", inline=False)
         emb.add_field(name="Reakcí", value=f"⭐ {total}", inline=True)
-        emb.set_author(name=message.author.display_name, icon_url=message.author.display_avatar.url)
+        emb.set_author(name=author_name, icon_url=message.author.display_avatar.url)
 
         try:
-            if file is not None:
+            if should_use_image(rendered):
+                # Wrap raw PNG bytes in a BytesIO so discord.File can read it.
+                file = discord.File(fp=io.BytesIO(rendered), filename="fame.png")
                 emb.set_image(url="attachment://fame.png")
                 sent = await ch.send(
                     embed=emb, file=file, allowed_mentions=discord.AllowedMentions.none()
                 )
             else:
+                # Graceful fallback: text-only embed so HOF always posts.
+                emb.add_field(
+                    name="Odkaz",
+                    value=f"[Přejít na zprávu]({message.jump_url})",
+                    inline=False,
+                )
                 sent = await ch.send(embed=emb, allowed_mentions=discord.AllowedMentions.none())
         except discord.Forbidden as e:
             if self.embed_logger:
