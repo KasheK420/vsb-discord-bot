@@ -306,7 +306,7 @@
     "fuzzy_min_length": 12
   },
 
-  "escalation_timeouts": [600, 3600, 21600, 86400, 259200, 604800],
+  "escalation_timeouts": [300, 600, 1800, 3600, 10800, 21600, 86400, 259200, 604800],
 
   "kick_threshold": 6,
   "ban_threshold": 10,
@@ -314,7 +314,7 @@
   "escalation_rules": {
     "mute_first": true,
     "medium_start_step": 0,
-    "high_start_step": 2,
+    "high_start_step": 1,
     "spam_start_step": 1,
     "light_action": {
       "max_warnings": 1,

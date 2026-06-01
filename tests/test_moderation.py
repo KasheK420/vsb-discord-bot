@@ -158,8 +158,8 @@ def test_hate_slur_high_severity_triggers_action(svc):
     )
     assert action.startswith("timeout:")
     assert action not in ("kick", "ban")
-    # High severity starts at step 2 of the ladder (default 6h).
-    assert int(action.split(":", 1)[1]) == 21600
+    # MUTE-FIRST: high severity 1st offence starts at step 1 (10 min), then escalates.
+    assert int(action.split(":", 1)[1]) == 600
 
 
 # --------------------------------------------------------------------------- #
@@ -185,16 +185,16 @@ def test_medium_severity_repeat_offender_escalates(svc):
     )
     assert action.startswith("timeout:")
     assert action not in ("kick", "ban")
-    # medium starts at step 0, +4 prior warnings -> step 4 (default 3 days).
-    assert int(action.split(":", 1)[1]) == 259200
+    # medium starts at step 0, +4 prior warnings -> step 4 (3h on the new ladder).
+    assert int(action.split(":", 1)[1]) == 10800
 
 
 def test_medium_severity_first_offence_is_short_timeout(svc):
-    # First medium offence -> shortest mute (10 min by default).
+    # First medium offence -> shortest mute (5 min by default).
     action = svc._determine_action(
         severity="medium", warning_count=1, violations=["invite_link"]
     )
-    assert action == "timeout:600"
+    assert action == "timeout:300"
 
 
 # --------------------------------------------------------------------------- #
@@ -327,16 +327,19 @@ def test_dry_run_blocks_real_action(monkeypatch, svc):
 # --------------------------------------------------------------------------- #
 
 def test_high_severity_single_offence_is_long_mute_not_ban_kick(svc):
-    """A one-off high-severity offence (e.g. a slur) -> LONG mute, NOT ban/kick."""
+    """A one-off high-severity offence (e.g. a slur) -> short escalating mute, NOT ban/kick.
+
+    Per owner policy the FIRST mute is only a few minutes and then escalates on
+    repeat offences; it must never be a ban/kick on the first hit.
+    """
     action = svc._determine_action(
         severity="high", warning_count=1, violations=["hate_detected"]
     )
     assert action.startswith("timeout:")
     assert action not in ("kick", "ban")
     seconds = int(action.split(":", 1)[1])
-    # Should be a substantial mute (>= 1 hour), and well within Discord's 28d cap.
-    assert seconds >= 3600
-    assert seconds <= 28 * 24 * 3600
+    # Short first mute (a few minutes), well within Discord's 28d cap.
+    assert 60 <= seconds <= 28 * 24 * 3600
 
 
 def test_timeout_length_escalates_with_warning_count(svc):
