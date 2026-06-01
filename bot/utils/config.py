@@ -123,6 +123,8 @@ class Config:
     ai_cache_enabled: bool = _env_bool("AI_CACHE_ENABLED", True)
     ai_cache_ttl_seconds: int = int(os.getenv("AI_CACHE_TTL_SECONDS", "600") or "600")
     ai_max_input_chars: int = int(os.getenv("AI_MAX_INPUT_CHARS", "4000") or "4000")
+    # Chance (0..1) the bot replies to a casual mention with a random pool GIF instead of AI.
+    ai_random_gif_chance: float = float(os.getenv("AI_RANDOM_GIF_CHANCE", "0.05") or "0.05")
 
     # NEW: Tenor GIF integration
     tenor_api_key: str = os.getenv("TENOR_API_KEY", "") or ""

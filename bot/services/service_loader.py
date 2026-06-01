@@ -187,6 +187,9 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         from bot.database.queries.reaction_roles_queries import ReactionRolesQueries
         await ReactionRolesQueries.ensure_schema(database_service.pool)
 
+        from bot.database.queries.gifpool_queries import GifPoolQueries
+        await GifPoolQueries.ensure_schema(database_service.pool)
+
         # Import and add cogs
         from bot.cogs.casino_cog import CasinoCog
         from bot.cogs.economy_cog import EconomyCog
@@ -251,6 +254,8 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         await _try_add("SelfRolesCog", lambda: SelfRolesCog(bot))
         await _try_add("TempVoiceCog", lambda: TempVoiceCog(bot))
         await _try_add("EventsCog", lambda: EventsCog(bot))
+        from bot.cogs.gifpool_cog import GifPoolCog
+        await _try_add("GifPoolCog", lambda: GifPoolCog(bot))
 
         dt = (datetime.utcnow() - t0).total_seconds()
         logger.info(f"Community cogs loaded in {dt:.2f}s")

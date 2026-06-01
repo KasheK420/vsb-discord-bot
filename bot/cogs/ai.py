@@ -1,5 +1,6 @@
 # bot/cogs/ai.py
 import logging
+import random
 
 import discord
 from discord import Interaction, app_commands
@@ -308,6 +309,64 @@ class AICog(commands.Cog):
                 )
         except Exception as e:
             logger.debug("Failed to send web search reply: %s", e)
+        return True
+
+    async def _maybe_random_gif(self, message: discord.Message) -> bool:
+        """
+        Easter egg: with probability ``config.ai_random_gif_chance`` (default 5%),
+        reply with a random GIF from the admin-curated pool instead of calling the
+        AI model (saves tokens). Returns True iff a GIF was actually sent.
+
+        Fully graceful: any error, an empty pool, an unavailable DB pool, or a
+        failed probability roll all return False so the caller falls back to a
+        normal AI reply. Probability uses plain ``random.random()`` — no crypto
+        needed for a funny GIF.
+        """
+        try:
+            chance = float(getattr(self.bot.config, "ai_random_gif_chance", 0.05))
+        except Exception:
+            chance = 0.05
+        if chance <= 0.0:
+            return False
+        if random.random() >= chance:
+            return False
+
+        guild_id = getattr(message.guild, "id", None)
+        if guild_id is None:
+            return False
+
+        try:
+            from bot.database.database_service import database_service
+            from bot.database.queries.gifpool_queries import GifPoolQueries
+
+            gif_url = await GifPoolQueries.random(database_service.pool, guild_id)
+        except Exception as e:
+            logger.debug("random gif lookup failed: %s", e)
+            return False
+
+        if not gif_url:
+            return False
+
+        try:
+            await message.channel.send(
+                content=gif_url,
+                reference=message.to_reference(fail_if_not_exists=False),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            if self.embed_logger:
+                await self.embed_logger.log_custom(
+                    service="AI Commands",
+                    title="Random GIF Reply Posted",
+                    description=f"Bot posted a random pool GIF for <@{message.author.id}> (saved an AI call)",
+                    level=LogLevel.INFO,
+                    fields={
+                        "Channel": message.channel.mention,
+                        "User": f"<@{message.author.id}>",
+                    },
+                )
+        except Exception as e:
+            logger.debug("Failed to send random gif reply: %s", e)
+            return False
         return True
 
     async def cog_load(self):
@@ -1137,6 +1196,16 @@ class AICog(commands.Cog):
 
             # Channel-level serious gating (informational/serious channels).
             channel_is_serious = self._channel_is_serious(message.channel)
+
+            # --- RANDOM GIF EASTER EGG -----------------------------------
+            # On normal (non-serious) chat, occasionally reply with a random
+            # GIF from the admin pool instead of calling the model. This is the
+            # cheapest possible "reply" (no AI tokens). Serious messages/channels
+            # always get a real answer. Fully graceful: empty pool / DB down /
+            # failed roll → fall through to the normal AI reply below.
+            if not is_serious and not channel_is_serious:
+                if await self._maybe_random_gif(message):
+                    return
 
             # Build small recent human-only context
             history_lines: list[str] = []
