@@ -28,6 +28,68 @@ MIN_POLL_OPTIONS = 2
 MIN_DURATION_SECONDS = 1
 MAX_DURATION_SECONDS = 365 * 86400
 
+# Limits used by the reminder + tag commands.
+MAX_REMINDERS_PER_USER = 25
+MAX_TAG_NAME_LEN = 64
+MAX_TAG_CONTENT_LEN = 2000
+
+
+class TagNameError(ValueError):
+    """Raised for an invalid tag name."""
+
+
+def normalize_tag_name(name: str) -> str:
+    """Normalise a tag name for storage / lookup.
+
+    * Strips surrounding whitespace, lower-cases.
+    * Collapses internal whitespace to single dashes so ``"hello  world"`` and
+      ``"hello world"`` resolve to the same tag (``hello-world``).
+    * Allows letters (incl. diacritics), digits, ``-`` and ``_``.
+    * Length 1..MAX_TAG_NAME_LEN.
+
+    Raises ``TagNameError`` on invalid input.
+    """
+    if name is None:
+        raise TagNameError("Prázdný název tagu.")
+    n = name.strip().lower()
+    n = re.sub(r"\s+", "-", n)
+    if not n:
+        raise TagNameError("Prázdný název tagu.")
+    if len(n) > MAX_TAG_NAME_LEN:
+        raise TagNameError(f"Název tagu je příliš dlouhý (max {MAX_TAG_NAME_LEN} znaků).")
+    # Disallow control chars / leading-dot etc.; keep it word-like.
+    if not re.fullmatch(r"[\w\-]+", n, re.UNICODE):
+        raise TagNameError("Název tagu smí obsahovat jen písmena, číslice, '-' a '_'.")
+    return n
+
+
+def sanitize_mentions(text: str) -> str:
+    """Defang mass/role/user mentions in user-supplied content so tags and polls
+    cannot be used to ping ``@everyone``/``@here``/roles.
+
+    We insert a zero-width space after the ``@`` so it renders normally but does
+    not trigger a mention. Used as defence-in-depth alongside Discord's
+    ``allowed_mentions``.
+    """
+    if not text:
+        return text
+    return text.replace("@everyone", "@​everyone").replace("@here", "@​here")
+
+
+def poll_results(question: str, options: Sequence[str], counts: dict[int, int]) -> str:
+    """Build a plain-text results summary (used when a poll is closed)."""
+    total = sum(counts.values())
+    lines = [f"📊 Výsledky ankety: {question}", ""]
+    # rank options by votes desc, then original order
+    ranked = sorted(range(len(options)), key=lambda i: (-counts.get(i, 0), i))
+    for rank, idx in enumerate(ranked, start=1):
+        c = counts.get(idx, 0)
+        pct = (c / total * 100) if total else 0
+        lines.append(f"{rank}. {options[idx]} — {c} hlasů ({pct:.0f}%)")
+    lines.append("")
+    lines.append(f"Celkem hlasů: {total}")
+    return "\n".join(lines)
+
 
 class DurationError(ValueError):
     """Raised for an unparseable or out-of-range duration string."""

@@ -27,7 +27,9 @@ from bot.database.queries.reaction_roles_queries import ReactionRolesQueries
 logger = logging.getLogger(__name__)
 
 CUSTOM_ID_PREFIX = "rr"
-MAX_ROLES_PER_PANEL = 5
+# Discord lets a message carry at most 5 action rows × 5 buttons = 25 buttons.
+# We keep every panel to a single message, so 25 is the hard ceiling.
+MAX_ROLES_PER_PANEL = 25
 
 
 def build_custom_id(message_id: int, role_id: int) -> str:
@@ -45,6 +47,21 @@ def parse_custom_id(custom_id: str) -> tuple[int, int] | None:
         return int(parts[1]), int(parts[2])
     except ValueError:
         return None
+
+
+def is_role_assignable(
+    *, role_managed: bool, role_is_default: bool, role_position: int, bot_top_position: int
+) -> bool:
+    """Pure: decide whether the bot may hand out this role.
+
+    A role is assignable only if it is not Discord-managed (integration/booster),
+    not the ``@everyone`` default role, and strictly below the bot's highest
+    role in the hierarchy. Mirrors Discord's own permission check so the builder
+    can warn admins *before* a member ever hits a Forbidden at click time.
+    """
+    if role_managed or role_is_default:
+        return False
+    return role_position < bot_top_position
 
 
 # --------------------------------------------------------------------------- #
@@ -69,10 +86,25 @@ class _RoleToggleButton(discord.ui.Button):
             )
         role = guild.get_role(self.role_id)
         if role is None:
+            # Role was deleted after the panel was created — skip gracefully.
             return await interaction.response.send_message(
                 "Tato role už neexistuje. Kontaktuj prosím administrátora.", ephemeral=True
             )
         member = interaction.user
+        me = guild.me
+        # Pre-check the hierarchy so the user gets a clear message instead of a
+        # raw Forbidden (and so we never even attempt an impossible edit).
+        if me is None or not is_role_assignable(
+            role_managed=role.managed,
+            role_is_default=role.is_default(),
+            role_position=role.position,
+            bot_top_position=me.top_role.position if me else 0,
+        ):
+            return await interaction.response.send_message(
+                f"Roli **{role.name}** ti nemůžu přidělit – je výš než moje role "
+                "nebo ji spravuje integrace. Napiš prosím administrátorovi.",
+                ephemeral=True,
+            )
         try:
             if role in member.roles:
                 await member.remove_roles(role, reason="Reaction role toggle")
@@ -127,7 +159,7 @@ class _PanelBuilderView(discord.ui.View):
         self.selected: dict[str, str] = {}  # role_id(str) -> label
 
         self.role_select = discord.ui.RoleSelect(
-            placeholder="Vyber role pro panel (max 5)",
+            placeholder=f"Vyber role pro panel (max {MAX_ROLES_PER_PANEL})",
             min_values=1,
             max_values=MAX_ROLES_PER_PANEL,
         )
@@ -143,12 +175,35 @@ class _PanelBuilderView(discord.ui.View):
         return True
 
     async def _on_select(self, interaction: Interaction):
-        self.selected = {str(r.id): r.name for r in self.role_select.values}
-        names = ", ".join(self.selected.values())
-        await interaction.response.send_message(
-            f"Vybrané role: **{names}**. Pokračuj tlačítkem **Publikovat**.",
-            ephemeral=True,
-        )
+        guild = interaction.guild
+        me = guild.me if guild else None
+        usable: dict[str, str] = {}
+        skipped: list[str] = []
+        for r in self.role_select.values:
+            if me is not None and is_role_assignable(
+                role_managed=r.managed,
+                role_is_default=r.is_default(),
+                role_position=r.position,
+                bot_top_position=me.top_role.position,
+            ):
+                usable[str(r.id)] = r.name
+            else:
+                skipped.append(r.name)
+        self.selected = usable
+
+        if not usable:
+            return await interaction.response.send_message(
+                "Žádná z vybraných rolí není přidělitelná (jsou výš než bot nebo je "
+                "spravuje integrace). Přesuň roli bota výš nebo vyber jiné role.",
+                ephemeral=True,
+            )
+        msg = f"Vybrané role: **{', '.join(usable.values())}**. Pokračuj tlačítkem **Publikovat**."
+        if skipped:
+            msg += (
+                f"\n⚠️ Přeskočeno (nepřidělitelné): {', '.join(skipped)} — "
+                "jsou výš než bot nebo je spravuje integrace."
+            )
+        await interaction.response.send_message(msg, ephemeral=True)
 
     @discord.ui.button(label="Publikovat", style=discord.ButtonStyle.success)
     async def publish(self, interaction: Interaction, button: discord.ui.Button):
@@ -180,18 +235,26 @@ class ReactionRolesCog(commands.Cog):
             try:
                 await ReactionRolesQueries.ensure_schema(database_service.pool)
                 panels = await ReactionRolesQueries.all_panels(database_service.pool)
+                restored = 0
                 for p in panels:
+                    roles = p.get("roles") or {}
+                    if not roles:
+                        # An empty panel would build a view with no buttons; skip.
+                        continue
                     self.bot.add_view(
-                        ReactionRoleView(int(p["message_id"]), p["roles"]),
+                        ReactionRoleView(int(p["message_id"]), roles),
                         message_id=int(p["message_id"]),
                     )
-                logger.info(f"Re-registered {len(panels)} reaction-role panel(s)")
+                    restored += 1
+                logger.info(f"Re-registered {restored} reaction-role panel(s)")
             except Exception as e:
                 logger.warning(f"Reaction-role panel restore failed: {e}")
 
         try:
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             self.bot.tree.add_command(self.reactionrole_create, guild=guild_obj)
+            self.bot.tree.add_command(self.reactionrole_list, guild=guild_obj)
+            self.bot.tree.add_command(self.reactionrole_delete, guild=guild_obj)
             # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
         except Exception as e:
             logger.warning(f"Reaction-role command sync: {e}")
@@ -264,6 +327,78 @@ class ReactionRolesCog(commands.Cog):
             view=view,
             ephemeral=True,
         )
+
+    @app_commands.command(
+        name="reactionrole_list",
+        description="Vypíše reaction-role panely na serveru (admin)",
+    )
+    async def reactionrole_list(self, interaction: Interaction):
+        if not isinstance(interaction.user, discord.Member) or not self._is_admin(
+            interaction.user
+        ):
+            return await interaction.response.send_message(
+                "Na tohle potřebuješ oprávnění Spravovat role.", ephemeral=True
+            )
+        if interaction.guild is None:
+            return await interaction.response.send_message("Jen na serveru.", ephemeral=True)
+        panels = await ReactionRolesQueries.list_panels(
+            database_service.pool, interaction.guild.id
+        )
+        if not panels:
+            return await interaction.response.send_message(
+                "Žádné reaction-role panely zatím nejsou.", ephemeral=True
+            )
+        lines = []
+        for p in panels:
+            roles = p.get("roles") or {}
+            lines.append(
+                f"• `{p['message_id']}` — **{p.get('title') or '—'}** ({len(roles)} rolí)"
+            )
+        await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
+
+    @app_commands.command(
+        name="reactionrole_delete",
+        description="Smaže reaction-role panel podle message_id (admin)",
+    )
+    @app_commands.describe(message_id="ID zprávy s panelem")
+    async def reactionrole_delete(self, interaction: Interaction, message_id: str):
+        if not isinstance(interaction.user, discord.Member) or not self._is_admin(
+            interaction.user
+        ):
+            return await interaction.response.send_message(
+                "Na tohle potřebuješ oprávnění Spravovat role.", ephemeral=True
+            )
+        try:
+            mid = int(message_id)
+        except ValueError:
+            return await interaction.response.send_message(
+                "Neplatné message_id.", ephemeral=True
+            )
+        await interaction.response.defer(ephemeral=True)
+        # Look up the panel first so we can delete the original message precisely
+        # (by stored channel_id) instead of scanning every channel.
+        panel = await ReactionRolesQueries.get_panel(database_service.pool, mid)
+        deleted = await ReactionRolesQueries.delete_panel(database_service.pool, mid)
+        if panel is not None and interaction.guild is not None:
+            ch = interaction.guild.get_channel(int(panel.get("channel_id", 0)))
+            if isinstance(ch, discord.TextChannel):
+                try:
+                    msg = await ch.fetch_message(mid)
+                    await msg.delete()
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    pass
+        await interaction.followup.send(
+            "Panel smazán. ✅" if deleted else "Žádný takový panel v DB nenalezen.",
+            ephemeral=True,
+        )
+
+    async def cog_unload(self):
+        try:
+            guild_obj = discord.Object(id=self.bot.config.guild_id)
+            for name in ("reactionrole_create", "reactionrole_list", "reactionrole_delete"):
+                self.bot.tree.remove_command(name, guild=guild_obj)
+        except Exception:
+            pass
 
 
 async def setup(bot: commands.Bot):

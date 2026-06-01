@@ -116,10 +116,30 @@ class ReactionRolesQueries:
         return out
 
     @staticmethod
-    async def delete_panel(pool: asyncpg.Pool | None, message_id: int) -> None:
+    async def list_panels(pool: asyncpg.Pool | None, guild_id: int) -> list[dict[str, Any]]:
+        """All panels on one guild, oldest first (used by /reactionrole_list)."""
         if pool is None:
-            return
+            return []
         async with pool.acquire() as conn:
-            await conn.execute(
+            rows = await conn.fetch(
+                "SELECT * FROM reaction_role_panels WHERE guild_id=$1 ORDER BY created_at",
+                guild_id,
+            )
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["roles"] = parse_roles(d.get("roles"))
+            out.append(d)
+        return out
+
+    @staticmethod
+    async def delete_panel(pool: asyncpg.Pool | None, message_id: int) -> bool:
+        """Delete a panel. Returns True iff a row was actually removed."""
+        if pool is None:
+            return False
+        async with pool.acquire() as conn:
+            res = await conn.execute(
                 "DELETE FROM reaction_role_panels WHERE message_id=$1", message_id
             )
+        # asyncpg returns e.g. "DELETE 1"
+        return res.rsplit(" ", 1)[-1] != "0"

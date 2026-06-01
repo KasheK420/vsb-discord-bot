@@ -36,6 +36,7 @@ from bot.utils.events_logic import (
     is_event_past,
     is_reminder_due,
     parse_event_datetime,
+    parse_reminder_offsets,
     prague_tz,
     reminder_times,
 )
@@ -47,12 +48,31 @@ RSVP_CUSTOM_ID_PREFIX = "event_rsvp"
 # Které RSVP stavy se pingují u připomínky.
 _PING_STATES = (RSVP_GOING, RSVP_MAYBE)
 
+# Připomínka pinguje účastníky — nikdy ne @everyone/@here/role.
+_PING_MENTIONS = discord.AllowedMentions(everyone=False, roles=False, users=True)
+
 _EMOJI = {RSVP_GOING: "✅", RSVP_NOT_GOING: "❌", RSVP_MAYBE: "❔"}
 
 
 def _now() -> datetime:
     """Aktuální tz-aware čas v Europe/Prague."""
     return datetime.now(prague_tz())
+
+
+def _humanize_lead(offset_hours: int) -> str:
+    """České 'za …' znění pro libovolný offset připomínky (hodiny → dny)."""
+    if offset_hours == 1:
+        return "už za hodinu"
+    if offset_hours % 24 == 0:
+        days = offset_hours // 24
+        if days == 1:
+            return "za 1 den"
+        if 2 <= days <= 4:
+            return f"za {days} dny"
+        return f"za {days} dní"
+    if 2 <= offset_hours <= 4:
+        return f"za {offset_hours} hodiny"
+    return f"za {offset_hours} hodin"
 
 
 def _build_event_embed(event: dict, counts: dict[str, int]) -> discord.Embed:
@@ -203,6 +223,7 @@ class EventsCog(commands.Cog):
         kdy="Datum a čas ve formátu RRRR-MM-DD HH:MM (čas Europe/Prague)",
         popis="Volitelný popis",
         kanal="Volitelný kanál, kam event poslat (default aktuální)",
+        pripominky="Připomínky v hodinách před akcí, např. '24, 1' (default 24 a 1)",
     )
     async def create(
         self,
@@ -211,9 +232,15 @@ class EventsCog(commands.Cog):
         kdy: str,
         popis: str | None = None,
         kanal: discord.TextChannel | None = None,
+        pripominky: str | None = None,
     ) -> None:
         try:
             start_at = parse_event_datetime(kdy)
+        except EventTimeError as e:
+            return await itx.response.send_message(str(e), ephemeral=True)
+
+        try:
+            reminder_offsets = parse_reminder_offsets(pripominky)
         except EventTimeError as e:
             return await itx.response.send_message(str(e), ephemeral=True)
 
@@ -237,7 +264,7 @@ class EventsCog(commands.Cog):
             title=nazev,
             description=popis,
             start_at=start_at,
-            reminder_offsets=list(DEFAULT_REMINDER_OFFSETS_HOURS),
+            reminder_offsets=reminder_offsets,
         )
 
         event_row = {
@@ -321,11 +348,12 @@ class EventsCog(commands.Cog):
                 "⛔ Zrušit event může jen jeho autor nebo admin.", ephemeral=True
             )
 
+        # Odpověz hned (network refresh embedu může trvat > 3 s a zabil by interakci).
+        await itx.response.send_message("✅ Event zrušen.", ephemeral=True)
         # Aktualizuj embed na "zrušeno".
         event = await EventQueries.get(pool, id)
         if event:
             await self._refresh_message(event)
-        await itx.response.send_message("✅ Event zrušen.", ephemeral=True)
 
     # ---- helpers -------------------------------------------------------- #
 
@@ -365,9 +393,7 @@ class EventsCog(commands.Cog):
         user_ids = await EventQueries.rsvp_user_ids(pool, int(event["id"]), _PING_STATES)
         mentions = " ".join(f"<@{uid}>" for uid in user_ids)
         ts = int(event["start_at"].timestamp())
-        when = "za 24 hodin" if offset_hours >= 24 else f"za {offset_hours} h"
-        if offset_hours == 1:
-            when = "už za hodinu"
+        when = _humanize_lead(offset_hours)
         text = (
             f"⏰ **Připomínka:** event **{event['title']}** začíná {when} "
             f"(<t:{ts}:F>, <t:{ts}:R>)."
@@ -375,7 +401,7 @@ class EventsCog(commands.Cog):
         if mentions:
             text += f"\n{mentions}"
         try:
-            await channel.send(text)
+            await channel.send(text, allowed_mentions=_PING_MENTIONS)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Events] reminder send failed: {e}")
 

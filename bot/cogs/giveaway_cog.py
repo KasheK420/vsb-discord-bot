@@ -18,11 +18,18 @@ from discord.ext import commands, tasks
 
 from bot.database.database_service import database_service
 from bot.database.queries.utility_queries import GiveawayQueries
-from bot.utils.utility_logic import DurationError, draw_winners, format_duration, parse_duration
+from bot.utils.utility_logic import DurationError, draw_winners, parse_duration
 
 logger = logging.getLogger(__name__)
 
 JOIN_CUSTOM_ID = "giveaway:join"
+
+# Upper bound on winners so a typo (e.g. 1000000) can't ask to draw absurd counts.
+MAX_WINNERS = 50
+
+# Only ping the actual winners — never @everyone/@here/roles even if a prize
+# string somehow contained them (the prize is admin-supplied but be defensive).
+_WINNER_MENTIONS = discord.AllowedMentions(everyone=False, roles=False, users=True)
 
 
 def _utcnow() -> datetime:
@@ -61,13 +68,19 @@ class GiveawayJoinView(discord.ui.View):
         joined = await GiveawayQueries.toggle_entry(pool, message_id, itx.user.id)
         count = await GiveawayQueries.entry_count(pool, message_id)
 
-        # Refresh the entry count shown on the embed.
+        # Refresh the entry count shown on the embed. The "Účastníků" field is
+        # always field index 0 (see start()), but resolve it by name to be safe.
         try:
             if itx.message and itx.message.embeds:
                 emb = itx.message.embeds[0]
-                emb.set_field_at(
-                    0, name="Účastníků", value=str(count), inline=True
-                ) if emb.fields else emb.add_field(name="Účastníků", value=str(count))
+                idx = next(
+                    (i for i, f in enumerate(emb.fields) if f.name == "Účastníků"),
+                    None,
+                )
+                if idx is not None:
+                    emb.set_field_at(idx, name="Účastníků", value=str(count), inline=True)
+                else:
+                    emb.add_field(name="Účastníků", value=str(count), inline=True)
                 await itx.message.edit(embed=emb, view=self)
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[Giveaway] embed refresh failed: {e}")
@@ -130,6 +143,10 @@ class GiveawayCog(commands.Cog):
             return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
         if pocet_vyhercu < 1:
             return await itx.response.send_message("Počet výherců musí být ≥ 1.", ephemeral=True)
+        if pocet_vyhercu > MAX_WINNERS:
+            return await itx.response.send_message(
+                f"Počet výherců může být nejvýše {MAX_WINNERS}.", ephemeral=True
+            )
         try:
             seconds = parse_duration(trvani)
         except DurationError as e:
@@ -181,6 +198,62 @@ class GiveawayCog(commands.Cog):
         await self._finalize(gw)
         await itx.followup.send("✅ Giveaway ukončen.", ephemeral=True)
 
+    @group.command(name="reroll", description="Vylosuje nové výherce skončeného giveaway (admin).")
+    @app_commands.describe(
+        message_id="ID zprávy giveaway",
+        pocet_vyhercu="Kolik nových výherců vylosovat (default 1)",
+    )
+    async def reroll(self, itx: Interaction, message_id: str, pocet_vyhercu: int = 1) -> None:
+        if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):
+            return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
+        if pocet_vyhercu < 1:
+            return await itx.response.send_message("Počet výherců musí být ≥ 1.", ephemeral=True)
+        if pocet_vyhercu > MAX_WINNERS:
+            return await itx.response.send_message(
+                f"Počet výherců může být nejvýše {MAX_WINNERS}.", ephemeral=True
+            )
+        try:
+            mid = int(message_id)
+        except ValueError:
+            return await itx.response.send_message("Neplatné ID zprávy.", ephemeral=True)
+
+        pool = database_service.pool
+        gw = await GiveawayQueries.get(pool, mid)
+        if not gw:
+            return await itx.response.send_message("Giveaway nenalezen.", ephemeral=True)
+        if not gw.get("ended"):
+            return await itx.response.send_message(
+                "Reroll lze až po skončení giveaway (použij nejdřív /giveaway end).",
+                ephemeral=True,
+            )
+
+        entrants = await GiveawayQueries.entrants(pool, mid)
+        winners = draw_winners(entrants, pocet_vyhercu)
+        if not winners:
+            return await itx.response.send_message(
+                "Nelze rerollovat — giveaway nemá žádné účastníky.", ephemeral=True
+            )
+
+        channel = self.bot.get_channel(int(gw["channel_id"]))
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(int(gw["channel_id"]))
+            except Exception:  # noqa: BLE001
+                return await itx.response.send_message(
+                    "Kanál giveaway je nedostupný.", ephemeral=True
+                )
+
+        mention = ", ".join(f"<@{w}>" for w in winners)
+        label = "Nový výherce" if len(winners) == 1 else "Noví výherci"
+        await itx.response.send_message("✅ Reroll proveden.", ephemeral=True)
+        try:
+            await channel.send(
+                f"🔁 **Reroll** giveaway **{gw['prize']}**!\n{label}: {mention} 🥳",
+                allowed_mentions=_WINNER_MENTIONS,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Giveaway] reroll announce failed: {e}")
+
     async def _finalize(self, gw: dict) -> None:
         """End a single giveaway: draw winners, announce, mark ended."""
         pool = database_service.pool
@@ -202,10 +275,11 @@ class GiveawayCog(commands.Cog):
             text = f"🎉 Giveaway **{gw['prize']}** skončil — bohužel nikdo se nezúčastnil."
         else:
             mention = ", ".join(f"<@{w}>" for w in winners)
-            text = f"🎉 Giveaway **{gw['prize']}** skončil!\nVýherci: {mention} 🥳"
+            label = "Výherce" if len(winners) == 1 else "Výherci"
+            text = f"🎉 Giveaway **{gw['prize']}** skončil!\n{label}: {mention} 🥳"
 
         try:
-            await channel.send(text)
+            await channel.send(text, allowed_mentions=_WINNER_MENTIONS)
             # Edit original message to reflect ended state if possible.
             try:
                 orig = await channel.fetch_message(message_id)

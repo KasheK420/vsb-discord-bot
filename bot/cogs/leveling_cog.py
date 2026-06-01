@@ -138,18 +138,64 @@ def render_rank_card(
             (bar_x0, bar_y0, bar_x0 + max(fill_w, 28), bar_y1), radius=14, fill=_ACCENT
         )
 
-    into = xp - xp_floor
+    into = max(0, xp - xp_floor)
     need = max(0, xp_next - xp_floor)
-    draw.text(
-        (bar_x0, bar_y1 + 12),
-        f"{into} / {need} XP  ({pct}%)   •   celkem {xp} XP",
-        font=f_small,
-        fill=_MUTED,
+    remaining = max(0, xp_next - xp)
+    caption = (
+        f"{into} / {need} XP  ({pct}%)   •   do dalšího levelu zbývá {remaining} XP"
     )
+    draw.text((bar_x0, bar_y1 + 12), caption, font=f_small, fill=_MUTED)
 
     buf = io.BytesIO()
     img.convert("RGB").save(buf, format="PNG")
     return buf.getvalue()
+
+
+class LeaderboardView(discord.ui.View):
+    """Paging buttons for the leaderboard embed.
+
+    Only the invoker may flip pages (keeps a shared channel button from being
+    hijacked). Buttons auto-disable at the first/last page and the whole view
+    times out after a few minutes.
+    """
+
+    def __init__(self, cog: "LevelingCog", *, by: str, page: int, page_count: int, owner_id: int):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.by = by
+        self.page = page
+        self.page_count = page_count
+        self.owner_id = owner_id
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.prev_page.disabled = self.page <= 0
+        self.next_page.disabled = self.page >= self.page_count - 1
+
+    async def interaction_check(self, itx: Interaction) -> bool:
+        if itx.user.id != self.owner_id:
+            await itx.response.send_message(
+                "Tlačítka může používat jen ten, kdo žebříček vyvolal. 🙂", ephemeral=True
+            )
+            return False
+        return True
+
+    async def _render(self, itx: Interaction) -> None:
+        embed, self.page, self.page_count = await self.cog._build_leaderboard_embed(
+            self.by, page=self.page, highlight_user_id=self.owner_id
+        )
+        self._sync_buttons()
+        await itx.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary)
+    async def prev_page(self, itx: Interaction, _btn: discord.ui.Button):
+        self.page -= 1
+        await self._render(itx)
+
+    @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary)
+    async def next_page(self, itx: Interaction, _btn: discord.ui.Button):
+        self.page += 1
+        await self._render(itx)
 
 
 class LevelingCog(commands.Cog):
@@ -196,11 +242,14 @@ class LevelingCog(commands.Cog):
         # text fallback used when PIL fails
         pct = progress_pct(xp, xp_floor, xp_next)
         bar = render_bar(pct)
+        into = max(0, xp - xp_floor)
+        need = max(0, xp_next - xp_floor)
+        remaining = max(0, xp_next - xp)
         fallback = (
             f"**{user.display_name}** — Level **{level}** "
-            f"(rank #{rank or '—'}/{total})\n"
+            f"(pořadí #{rank or '—'}/{total})\n"
             f"`{bar}` {pct}%\n"
-            f"{xp - xp_floor} / {max(0, xp_next - xp_floor)} XP do dalšího levelu "
+            f"{into} / {need} XP • do dalšího levelu zbývá **{remaining}** XP "
             f"(celkem {xp} XP)"
         )
 
@@ -231,30 +280,67 @@ class LevelingCog(commands.Cog):
             logger.warning(f"Rank card render failed, falling back to text: {e}")
             return None, fallback
 
-    async def _build_leaderboard_embed(self, by: str) -> discord.Embed:
+    async def _build_leaderboard_embed(
+        self, by: str, *, page: int = 0, highlight_user_id: int | None = None
+    ) -> tuple[discord.Embed, int, int]:
+        """Build one page of the leaderboard.
+
+        Returns ``(embed, page, page_count)`` so a paging view can clamp itself.
+        ``page`` is 0-based. ``highlight_user_id`` (the invoker) is bolded and, if
+        they are off-page, their position is appended in the footer.
+        """
         by = "points" if by == "points" else "xp"
-        rows = await LevelingQueries.leaderboard(database_service.pool, by=by, limit=10)
         title = "🏆 Žebříček — body" if by == "points" else "🏆 Žebříček — XP"
         embed = discord.Embed(title=title, color=discord.Color.blurple())
+
         if database_service.pool is None:
             embed.description = "Databáze není dostupná, zkus to prosím později."
-            return embed
-        if not rows:
+            return embed, 0, 1
+
+        total = await LevelingQueries.total_users(database_service.pool)
+        if total <= 0:
             embed.description = "Zatím tu nikdo není. Buď první! 🙂"
-            return embed
+            return embed, 0, 1
+
+        page_size = 10
+        page_count = max(1, (total + page_size - 1) // page_size)
+        page = max(0, min(int(page), page_count - 1))
+        offset = page * page_size
+
+        rows = await LevelingQueries.leaderboard(
+            database_service.pool, by=by, limit=page_size, offset=offset
+        )
+        if not rows:
+            embed.description = "Na této stránce nikdo není. 🙂"
+            return embed, page, page_count
 
         medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+        label = "bodů" if by == "points" else "XP"
         lines = []
-        for i, r in enumerate(rows, 1):
+        for i, r in enumerate(rows, start=offset + 1):
             prefix = medals.get(i, f"**{i}.**")
             value = r["points"] if by == "points" else r["xp"]
-            label = "bodů" if by == "points" else "XP"
-            lines.append(
+            line = (
                 f"{prefix} <@{r['user_id']}> — **{value}** {label} "
                 f"(Lvl {r['level']})"
             )
+            if highlight_user_id is not None and int(r["user_id"]) == highlight_user_id:
+                line = f"➤ {line}"
+            lines.append(line)
         embed.description = "\n".join(lines)
-        return embed
+
+        footer = f"Stránka {page + 1}/{page_count} • {total} uživatelů"
+        # If the invoker isn't shown on this page, tell them where they stand.
+        if highlight_user_id is not None:
+            on_page = any(int(r["user_id"]) == highlight_user_id for r in rows)
+            if not on_page:
+                my_rank = await LevelingQueries.get_rank(
+                    database_service.pool, highlight_user_id, by=by
+                )
+                if my_rank is not None:
+                    footer += f" • Tvoje pozice: #{my_rank}"
+        embed.set_footer(text=footer)
+        return embed, page, page_count
 
     # ------------------------------ slash ---------------------------------- #
 
@@ -281,8 +367,16 @@ class LevelingCog(commands.Cog):
     )
     async def leaderboard(self, itx: Interaction, by: str = "xp"):
         await itx.response.defer()
-        embed = await self._build_leaderboard_embed(by)
-        await itx.followup.send(embed=embed)
+        embed, page, page_count = await self._build_leaderboard_embed(
+            by, page=0, highlight_user_id=itx.user.id
+        )
+        view = None
+        if page_count > 1:
+            view = LeaderboardView(
+                self, by=("points" if by == "points" else "xp"),
+                page=page, page_count=page_count, owner_id=itx.user.id,
+            )
+        await itx.followup.send(embed=embed, view=view)
 
     @group.command(name="me", description="Alias pro /level rank — tvoje karta")
     async def level_me(self, itx: Interaction):
@@ -302,9 +396,17 @@ class LevelingCog(commands.Cog):
 
     @commands.command(name="leaderboard", aliases=["lb", "top"])
     async def leaderboard_prefix(self, ctx: commands.Context, by: str = "xp"):
-        """!leaderboard [xp|points] — top 10."""
-        embed = await self._build_leaderboard_embed(by)
-        await ctx.send(embed=embed)
+        """!leaderboard [xp|points] — top 10 (s listováním)."""
+        by = "points" if str(by).lower() in ("points", "body", "p") else "xp"
+        embed, page, page_count = await self._build_leaderboard_embed(
+            by, page=0, highlight_user_id=ctx.author.id
+        )
+        view = None
+        if page_count > 1:
+            view = LeaderboardView(
+                self, by=by, page=page, page_count=page_count, owner_id=ctx.author.id
+            )
+        await ctx.send(embed=embed, view=view)
 
 
 async def setup(bot: commands.Bot):

@@ -26,6 +26,7 @@ from bot.cogs.self_roles_cog import (  # noqa: E402
     build_custom_id,
     clamp_bounds,
     compute_toggle_diff,
+    is_role_assignable,
     parse_custom_id,
     validate_selection,
 )
@@ -201,3 +202,56 @@ def test_parse_role_ids(raw, expected):
 )
 def test_parse_labels(raw, expected):
     assert parse_labels(raw) == expected
+
+
+# --------------------------------------------------------------------------- #
+# is_role_assignable — bot hierarchy / managed-role guard
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "managed,is_default,pos,bot_top,ok",
+    [
+        (False, False, 1, 5, True),    # normal role below bot
+        (False, False, 5, 5, False),   # same height as bot -> not assignable
+        (False, False, 6, 5, False),   # above bot
+        (True, False, 1, 5, False),    # integration/booster managed role
+        (False, True, 0, 5, False),    # @everyone default role
+        (True, True, 0, 5, False),     # both flags
+    ],
+)
+def test_is_role_assignable(managed, is_default, pos, bot_top, ok):
+    assert (
+        is_role_assignable(
+            role_managed=managed,
+            role_is_default=is_default,
+            role_position=pos,
+            bot_top_position=bot_top,
+        )
+        is ok
+    )
+
+
+# --------------------------------------------------------------------------- #
+# builder mode -> bounds (the documented min/max gap, now configurable)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "mode,count,expected",
+    [
+        ("single", 5, (0, 1)),
+        ("multi", 5, (0, 5)),
+        ("exactly_one", 5, (1, 1)),
+        ("single", 0, (0, 1)),
+        ("multi", 0, (0, 0)),
+        ("exactly_one", 0, (0, 0)),   # no roles -> no forced pick
+    ],
+)
+def test_builder_mode_bounds(mode, count, expected):
+    from bot.cogs.self_roles_cog import _MenuBuilderView
+
+    v = _MenuBuilderView.__new__(_MenuBuilderView)  # skip Discord UI __init__
+    v.mode = mode
+    v.order = list(range(count))
+    assert v._bounds() == expected

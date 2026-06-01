@@ -100,21 +100,27 @@ class LevelingQueries:
 
     @staticmethod
     async def leaderboard(
-        pool: asyncpg.Pool | None, *, by: str = "xp", limit: int = 10
+        pool: asyncpg.Pool | None, *, by: str = "xp", limit: int = 10, offset: int = 0
     ) -> list[dict[str, Any]]:
-        """Top ``limit`` users ordered by ``by`` DESC. Empty list if no DB."""
+        """Top ``limit`` users ordered by ``by`` DESC, skipping ``offset`` rows.
+
+        ``offset`` supports paging (page N uses offset = N * limit). Empty list if
+        no DB. ``limit`` is clamped to [1, 25] and ``offset`` to >= 0.
+        """
         if pool is None:
             return []
         col = sort_key(by)
         limit = max(1, min(int(limit), 25))
+        offset = max(0, int(offset))
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""
                 SELECT user_id, xp, points, level, messages, reactions_received
                 FROM xp_stats
                 ORDER BY {col} DESC, user_id ASC
-                LIMIT $1
+                LIMIT $1 OFFSET $2
                 """,
                 limit,
+                offset,
             )
         return [dict(r) for r in rows]

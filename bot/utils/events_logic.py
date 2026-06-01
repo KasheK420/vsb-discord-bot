@@ -73,6 +73,54 @@ def parse_event_datetime(text: str, *, tz: ZoneInfo | timezone | None = None) ->
 # Default lead times for reminders, in hours before the event start.
 DEFAULT_REMINDER_OFFSETS_HOURS: tuple[int, ...] = (24, 1)
 
+# Bounds for a single reminder offset (1 hour .. 30 days before start) and how
+# many distinct reminders one event may have.
+MIN_REMINDER_OFFSET_HOURS = 1
+MAX_REMINDER_OFFSET_HOURS = 24 * 30
+MAX_REMINDERS = 5
+
+
+def parse_reminder_offsets(text: str | None) -> list[int]:
+    """Parse a user-supplied reminder spec into a sorted list of hour-offsets.
+
+    Accepts a comma/space/semicolon separated list of whole-hour offsets, e.g.
+    ``"24, 1"`` or ``"48 12 1"``. Returns offsets de-duplicated and sorted
+    descending (soonest-to-start last), so the event gets reminders furthest-out
+    first.
+
+    Rules:
+      * ``None`` / empty / whitespace -> the default offsets.
+      * Each offset must be a positive whole number of hours within
+        [MIN_REMINDER_OFFSET_HOURS, MAX_REMINDER_OFFSET_HOURS].
+      * At most ``MAX_REMINDERS`` distinct offsets.
+      * Any non-integer / out-of-range / too-many token raises ``EventTimeError``.
+    """
+    if text is None or not text.strip():
+        return list(DEFAULT_REMINDER_OFFSETS_HOURS)
+
+    tokens = [t for t in re.split(r"[\s,;]+", text.strip()) if t]
+    offsets: list[int] = []
+    seen: set[int] = set()
+    for tok in tokens:
+        if not re.fullmatch(r"\d+", tok):
+            raise EventTimeError(
+                f"Neplatná připomínka: {tok!r} (zadej celé hodiny, např. '24, 1')."
+            )
+        val = int(tok)
+        if val < MIN_REMINDER_OFFSET_HOURS or val > MAX_REMINDER_OFFSET_HOURS:
+            raise EventTimeError(
+                f"Připomínka {val}h je mimo rozsah "
+                f"({MIN_REMINDER_OFFSET_HOURS}–{MAX_REMINDER_OFFSET_HOURS} h)."
+            )
+        if val not in seen:
+            seen.add(val)
+            offsets.append(val)
+    if not offsets:
+        return list(DEFAULT_REMINDER_OFFSETS_HOURS)
+    if len(offsets) > MAX_REMINDERS:
+        raise EventTimeError(f"Maximálně {MAX_REMINDERS} připomínek na event.")
+    return sorted(offsets, reverse=True)
+
 
 def reminder_times(
     start_at: datetime,

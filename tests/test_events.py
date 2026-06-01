@@ -22,6 +22,7 @@ if ROOT not in sys.path:
 
 from bot.utils.events_logic import (  # noqa: E402
     DEFAULT_REMINDER_OFFSETS_HOURS,
+    MAX_REMINDERS,
     RSVP_GOING,
     RSVP_MAYBE,
     RSVP_NOT_GOING,
@@ -31,6 +32,7 @@ from bot.utils.events_logic import (  # noqa: E402
     is_event_past,
     is_reminder_due,
     parse_event_datetime,
+    parse_reminder_offsets,
     reminder_times,
 )
 
@@ -216,3 +218,62 @@ def test_count_rsvps_ignores_unknown_status():
 def test_count_rsvps_all_states_present():
     counts = count_rsvps([{"status": RSVP_GOING}])
     assert set(counts.keys()) == set(RSVP_STATES)
+
+
+# --------------------------------------------------------------------------- #
+# parse_reminder_offsets
+# --------------------------------------------------------------------------- #
+
+def test_reminder_offsets_default_when_empty():
+    assert parse_reminder_offsets(None) == list(DEFAULT_REMINDER_OFFSETS_HOURS)
+    assert parse_reminder_offsets("") == list(DEFAULT_REMINDER_OFFSETS_HOURS)
+    assert parse_reminder_offsets("   ") == list(DEFAULT_REMINDER_OFFSETS_HOURS)
+
+
+def test_reminder_offsets_parses_and_sorts_desc():
+    assert parse_reminder_offsets("1, 24") == [24, 1]
+    assert parse_reminder_offsets("12 48 1") == [48, 12, 1]
+    # mixed separators
+    assert parse_reminder_offsets("48; 24, 1") == [48, 24, 1]
+
+
+def test_reminder_offsets_dedupes():
+    assert parse_reminder_offsets("24, 24, 1, 1") == [24, 1]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "0",              # below min
+        "abc",            # not a number
+        "1.5",            # not whole
+        "-3",             # negative -> token "-3" not all-digits
+        "721",            # > 30 days (720h)
+    ],
+)
+def test_reminder_offsets_invalid_raises(bad):
+    with pytest.raises(EventTimeError):
+        parse_reminder_offsets(bad)
+
+
+def test_reminder_offsets_too_many_raises():
+    too_many = ", ".join(str(h) for h in range(1, MAX_REMINDERS + 2))
+    with pytest.raises(EventTimeError):
+        parse_reminder_offsets(too_many)
+
+
+# --------------------------------------------------------------------------- #
+# events_cog._humanize_lead (Czech grammar for arbitrary reminder offsets)
+# --------------------------------------------------------------------------- #
+
+def test_humanize_lead_czech_grammar():
+    from bot.cogs.events_cog import _humanize_lead
+
+    assert _humanize_lead(1) == "už za hodinu"
+    assert _humanize_lead(2) == "za 2 hodiny"
+    assert _humanize_lead(4) == "za 4 hodiny"
+    assert _humanize_lead(5) == "za 5 hodin"
+    assert _humanize_lead(24) == "za 1 den"
+    assert _humanize_lead(48) == "za 2 dny"
+    assert _humanize_lead(96) == "za 4 dny"
+    assert _humanize_lead(120) == "za 5 dní"

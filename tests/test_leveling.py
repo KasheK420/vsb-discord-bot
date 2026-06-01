@@ -201,11 +201,12 @@ class _FakeConn:
 
     async def fetch(self, sql: str, *args):
         s = " ".join(sql.split())
-        # leaderboard: ORDER BY <col> DESC, user_id ASC LIMIT $1
+        # leaderboard: ORDER BY <col> DESC, user_id ASC LIMIT $1 OFFSET $2
         col = s.split("ORDER BY")[1].split("DESC")[0].strip()
         limit = args[0]
+        offset = args[1] if len(args) > 1 else 0
         ordered = sorted(self.rows, key=lambda r: (-r[col], r["user_id"]))
-        return [dict(r) for r in ordered[:limit]]
+        return [dict(r) for r in ordered[offset : offset + limit]]
 
 
 class _FakePool:
@@ -296,3 +297,115 @@ def test_total_users_none_pool_is_zero():
 def test_total_users_counts_rows():
     pool = _FakePool(_sample_rows())
     assert asyncio.run(LevelingQueries.total_users(pool)) == 4
+
+
+# --------------------------------------------------------------------------- #
+# leaderboard paging (offset)
+# --------------------------------------------------------------------------- #
+
+
+def test_leaderboard_offset_pages_through_results():
+    pool = _FakePool(_sample_rows())
+    # by xp the full order is [1, 3, 2, 4]
+    page0 = asyncio.run(LevelingQueries.leaderboard(pool, by="xp", limit=2, offset=0))
+    page1 = asyncio.run(LevelingQueries.leaderboard(pool, by="xp", limit=2, offset=2))
+    assert [r["user_id"] for r in page0] == [1, 3]
+    assert [r["user_id"] for r in page1] == [2, 4]
+
+
+def test_leaderboard_offset_past_end_is_empty():
+    pool = _FakePool(_sample_rows())
+    rows = asyncio.run(LevelingQueries.leaderboard(pool, by="xp", limit=10, offset=100))
+    assert rows == []
+
+
+def test_leaderboard_negative_offset_clamped_to_zero():
+    pool = _FakePool(_sample_rows())
+    rows = asyncio.run(LevelingQueries.leaderboard(pool, by="xp", limit=2, offset=-5))
+    assert [r["user_id"] for r in rows] == [1, 3]
+
+
+def test_leaderboard_offset_none_pool_is_empty():
+    assert asyncio.run(LevelingQueries.leaderboard(None, by="xp", limit=10, offset=5)) == []
+
+
+# --------------------------------------------------------------------------- #
+# _build_leaderboard_embed (cog-level: paging, highlight, empty / no-DB states)
+# --------------------------------------------------------------------------- #
+
+
+def _make_cog_with_pool(pool):
+    """Build a LevelingCog without invoking discord.py machinery, and point the
+    shared database_service.pool at the given fake pool for the duration."""
+    import bot.cogs.leveling_cog as lc
+    from bot.database.database_service import database_service
+
+    cog = lc.LevelingCog.__new__(lc.LevelingCog)  # skip __init__ (needs a Bot)
+    cog.bot = None
+    cog.embed_logger = None
+    database_service.pool = pool
+    return cog
+
+
+def _restore_pool():
+    from bot.database.database_service import database_service
+
+    database_service.pool = None
+
+
+def test_build_leaderboard_embed_no_db():
+    cog = _make_cog_with_pool(None)
+    try:
+        embed, page, count = asyncio.run(cog._build_leaderboard_embed("xp"))
+        assert "Databáze není dostupná" in embed.description
+        assert (page, count) == (0, 1)
+    finally:
+        _restore_pool()
+
+
+def test_build_leaderboard_embed_empty():
+    cog = _make_cog_with_pool(_FakePool([]))
+    try:
+        embed, page, count = asyncio.run(cog._build_leaderboard_embed("xp"))
+        assert "Buď první" in embed.description
+        assert count == 1
+    finally:
+        _restore_pool()
+
+
+def test_build_leaderboard_embed_highlights_invoker():
+    cog = _make_cog_with_pool(_FakePool(_sample_rows()))
+    try:
+        embed, _page, _count = asyncio.run(
+            cog._build_leaderboard_embed("xp", page=0, highlight_user_id=3)
+        )
+        # the invoker's line is prefixed with the marker
+        assert "➤ " in embed.description
+        assert "<@3>" in embed.description
+    finally:
+        _restore_pool()
+
+
+def test_build_leaderboard_embed_paging_and_offpage_footer():
+    # 15 users -> two pages of 10; invoker is last (lowest xp), off page 0
+    rows = [
+        {"user_id": i, "xp": (100 - i) * 10, "points": 0, "level": 1,
+         "messages": 0, "reactions_received": 0}
+        for i in range(1, 16)
+    ]
+    cog = _make_cog_with_pool(_FakePool(rows))
+    try:
+        embed, page, count = asyncio.run(
+            cog._build_leaderboard_embed("xp", page=0, highlight_user_id=15)
+        )
+        assert count == 2 and page == 0
+        # invoker (#15) is not on page 0 -> footer reveals their position
+        assert "Tvoje pozice: #15" in embed.footer.text
+        # clamps an over-large page back to the last valid page
+        embed2, page2, _ = asyncio.run(
+            cog._build_leaderboard_embed("xp", page=99, highlight_user_id=15)
+        )
+        assert page2 == 1
+        assert "<@15>" in embed2.description
+    finally:
+        _restore_pool()

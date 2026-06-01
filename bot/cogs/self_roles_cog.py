@@ -80,6 +80,18 @@ def validate_selection(selected_count: int, min_values: int, max_values: int) ->
     return min_values <= selected_count <= max_values
 
 
+def is_role_assignable(
+    *, role_managed: bool, role_is_default: bool, role_position: int, bot_top_position: int
+) -> bool:
+    """Pure: True iff the bot may add/remove this role — i.e. it is not
+    Discord-managed (integration/booster), not ``@everyone``, and sits strictly
+    below the bot's highest role. Lets us skip impossible roles gracefully
+    instead of failing the whole multi-role edit with a Forbidden."""
+    if role_managed or role_is_default:
+        return False
+    return role_position < bot_top_position
+
+
 def compute_toggle_diff(
     candidate_ids: list[int],
     member_role_ids: set[int],
@@ -158,6 +170,10 @@ class _SelfRoleSelect(discord.ui.Select):
             candidate_ids = self.candidate_ids
             min_values, max_values = self.min_values, self.max_values
 
+        # Re-clamp against the current candidate count so stale DB bounds can
+        # never demand more roles than the menu actually offers.
+        min_values, max_values = clamp_bounds(min_values, max_values, len(candidate_ids))
+
         selected_ids: set[int] = set()
         for v in self.values:
             try:
@@ -176,8 +192,27 @@ class _SelfRoleSelect(discord.ui.Select):
         member_role_ids = {r.id for r in member.roles}
         to_add, to_remove = compute_toggle_diff(candidate_ids, member_role_ids, selected_ids)
 
-        add_roles = [r for rid in to_add if (r := guild.get_role(rid)) is not None]
-        remove_roles = [r for rid in to_remove if (r := guild.get_role(rid)) is not None]
+        me = guild.me
+        bot_top = me.top_role.position if me else 0
+
+        def _assignable(rid: int) -> discord.Role | None:
+            role = guild.get_role(rid)
+            if role is None:
+                return None
+            if not is_role_assignable(
+                role_managed=role.managed,
+                role_is_default=role.is_default(),
+                role_position=role.position,
+                bot_top_position=bot_top,
+            ):
+                return None
+            return role
+
+        add_roles = [r for rid in to_add if (r := _assignable(rid)) is not None]
+        remove_roles = [r for rid in to_remove if (r := _assignable(rid)) is not None]
+        # Roles the diff wanted to touch but the bot can't (above it / managed /
+        # deleted) — surfaced as a gentle warning rather than a hard failure.
+        skipped = (len(to_add) + len(to_remove)) - (len(add_roles) + len(remove_roles))
 
         try:
             if add_roles:
@@ -201,6 +236,11 @@ class _SelfRoleSelect(discord.ui.Select):
         if remove_roles:
             parts.append("odebráno: " + ", ".join(f"**{r.name}**" for r in remove_roles))
         msg = "Role aktualizovány — " + "; ".join(parts) + "." if parts else "Beze změny."
+        if skipped:
+            msg += (
+                f"\n⚠️ {skipped} roli/í jsem nemohl upravit "
+                "(je výš než bot nebo ji spravuje integrace)."
+            )
         await interaction.response.send_message(msg, ephemeral=True)
 
 
@@ -236,6 +276,12 @@ class SelfRoleMenuView(discord.ui.View):
 class _MenuBuilderView(discord.ui.View):
     """Ephemeral builder: admin picks roles + min/max, then hits Publish."""
 
+    # mode -> (min_values, max_values_is_count). "single" caps at one role,
+    # "multi" lets a member hold any subset, "exactly_one" forces a choice.
+    MODE_SINGLE = "single"
+    MODE_MULTI = "multi"
+    MODE_EXACTLY_ONE = "exactly_one"
+
     def __init__(self, cog: "SelfRolesCog", author_id: int, title: str):
         super().__init__(timeout=300)
         self.cog = cog
@@ -243,6 +289,7 @@ class _MenuBuilderView(discord.ui.View):
         self.title = title
         self.selected: dict[str, str] = {}  # role_id(str) -> label
         self.order: list[int] = []
+        self.mode = self.MODE_SINGLE  # default: pick at most one
 
         self.role_select = discord.ui.RoleSelect(
             placeholder="Vyber role do menu (max 25)",
@@ -252,6 +299,28 @@ class _MenuBuilderView(discord.ui.View):
         self.role_select.callback = self._on_select  # type: ignore[assignment]
         self.add_item(self.role_select)
 
+        self.mode_select = discord.ui.Select(
+            placeholder="Režim výběru (výchozí: max jedna role)",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label="Max jedna role (0–1)", value=self.MODE_SINGLE, default=True,
+                    description="Člen může mít z menu nejvýš jednu roli.",
+                ),
+                discord.SelectOption(
+                    label="Více rolí (0–N)", value=self.MODE_MULTI,
+                    description="Člen si může vybrat libovolnou podmnožinu.",
+                ),
+                discord.SelectOption(
+                    label="Právě jedna role (1–1)", value=self.MODE_EXACTLY_ONE,
+                    description="Člen musí mít vždy přesně jednu roli.",
+                ),
+            ],
+        )
+        self.mode_select.callback = self._on_mode  # type: ignore[assignment]
+        self.add_item(self.mode_select)
+
     async def interaction_check(self, interaction: Interaction) -> bool:
         if interaction.user.id != self.author_id:
             await interaction.response.send_message(
@@ -260,14 +329,31 @@ class _MenuBuilderView(discord.ui.View):
             return False
         return True
 
+    def _bounds(self) -> tuple[int, int]:
+        """Translate the chosen mode + selected count into (min, max)."""
+        n = len(self.order)
+        if self.mode == self.MODE_MULTI:
+            return 0, n
+        if self.mode == self.MODE_EXACTLY_ONE:
+            return (1, 1) if n else (0, 0)
+        return 0, 1  # MODE_SINGLE
+
     async def _on_select(self, interaction: Interaction):
         self.order = [r.id for r in self.role_select.values]
         self.selected = {str(r.id): r.name for r in self.role_select.values}
         names = ", ".join(self.selected.values())
+        lo, hi = self._bounds()
         await interaction.response.send_message(
-            f"Vybrané role: **{names}**. Pokračuj tlačítkem **Publikovat** "
-            "(výchozí výběr 0–1; pro víc rolí použij multi-select po publikaci).",
+            f"Vybrané role: **{names}**. Režim výběru {lo}–{hi}. "
+            "Uprav režim nebo stiskni **Publikovat**.",
             ephemeral=True,
+        )
+
+    async def _on_mode(self, interaction: Interaction):
+        self.mode = self.mode_select.values[0]
+        lo, hi = self._bounds()
+        await interaction.response.send_message(
+            f"Režim nastaven: výběr **{lo}–{hi}** rolí.", ephemeral=True
         )
 
     @discord.ui.button(label="Publikovat", style=discord.ButtonStyle.success)
@@ -276,14 +362,14 @@ class _MenuBuilderView(discord.ui.View):
             return await interaction.response.send_message(
                 "Nejdřív vyber alespoň jednu roli.", ephemeral=True
             )
-        # Default bounds: 0..len (members may pick any subset, incl. none).
+        lo, hi = self._bounds()
         await self.cog.publish_menu(
             interaction,
             title=self.title,
             role_ids=list(self.order),
             labels=dict(self.selected),
-            min_values=0,
-            max_values=len(self.order),
+            min_values=lo,
+            max_values=hi,
         )
         self.stop()
 
@@ -310,7 +396,10 @@ class SelfRolesCog(commands.Cog):
             try:
                 await SelfRolesQueries.ensure_schema(database_service.pool)
                 menus = await SelfRolesQueries.all_menus(database_service.pool)
+                restored = 0
                 for m in menus:
+                    # A menu with no candidate roles still re-registers fine (the
+                    # select shows a "(žádné role)" placeholder), so we keep it.
                     self.bot.add_view(
                         SelfRoleMenuView(
                             message_id=int(m["message_id"]),
@@ -321,13 +410,17 @@ class SelfRolesCog(commands.Cog):
                         ),
                         message_id=int(m["message_id"]),
                     )
-                logger.info(f"Re-registered {len(menus)} self-role menu(s)")
+                    restored += 1
+                logger.info(f"Re-registered {restored} self-role menu(s)")
             except Exception as e:
                 logger.warning(f"Self-role menu restore failed: {e}")
 
         try:
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             self.bot.tree.add_command(self.group, guild=guild_obj)
+            # selfrole_classes is a standalone (non-group) command and must be
+            # registered explicitly — otherwise it never appears in the tree.
+            self.bot.tree.add_command(self.selfrole_classes, guild=guild_obj)
             # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
         except Exception as e:
             logger.warning(f"Self-role group sync: {e}")
@@ -454,16 +547,18 @@ class SelfRolesCog(commands.Cog):
                 "Neplatné message_id.", ephemeral=True
             )
         await interaction.response.defer(ephemeral=True)
+        # Fetch the row first so we know the exact channel and avoid scanning
+        # every text channel (and the risk of deleting the wrong message).
+        menu = await SelfRolesQueries.get_menu(database_service.pool, mid)
         deleted = await SelfRolesQueries.delete_menu(database_service.pool, mid)
-        # Best-effort: also try to remove the original message.
-        if interaction.guild is not None:
-            for ch in interaction.guild.text_channels:
+        if menu is not None and interaction.guild is not None:
+            ch = interaction.guild.get_channel(int(menu.get("channel_id", 0)))
+            if isinstance(ch, discord.TextChannel):
                 try:
                     msg = await ch.fetch_message(mid)
                     await msg.delete()
-                    break
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                    continue
+                    pass
         await interaction.followup.send(
             "Menu smazáno. ✅" if deleted else "Žádné takové menu v DB nenalezeno.",
             ephemeral=True,
@@ -510,7 +605,9 @@ class SelfRolesCog(commands.Cog):
 
     async def cog_unload(self):
         try:
-            self.bot.tree.remove_command(self.group.name, guild=discord.Object(id=self.bot.config.guild_id))
+            guild_obj = discord.Object(id=self.bot.config.guild_id)
+            self.bot.tree.remove_command(self.group.name, guild=guild_obj)
+            self.bot.tree.remove_command("selfrole_classes", guild=guild_obj)
         except Exception:
             pass
 

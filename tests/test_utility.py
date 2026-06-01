@@ -20,10 +20,15 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from bot.utils.utility_logic import (  # noqa: E402
+    MAX_TAG_NAME_LEN,
     DurationError,
+    TagNameError,
     draw_winners,
     format_duration,
+    normalize_tag_name,
     parse_duration,
+    poll_results,
+    sanitize_mentions,
     validate_poll_options,
 )
 
@@ -158,3 +163,92 @@ def test_validate_poll_options_too_many():
 def test_validate_poll_options_rejects_duplicates_case_insensitive():
     with pytest.raises(ValueError):
         validate_poll_options(["Ano", "ano"])
+
+
+# --------------------------------------------------------------------------- #
+# normalize_tag_name
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("Hello", "hello"),
+        ("  Mixed Case  ", "mixed-case"),
+        ("hello   world", "hello-world"),   # collapse internal whitespace
+        ("FAQ_1", "faq_1"),
+        ("příkaz", "příkaz"),               # diacritics preserved
+        ("a-b_c", "a-b_c"),
+    ],
+)
+def test_normalize_tag_name_valid(raw, expected):
+    assert normalize_tag_name(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        "bad!name",
+        "with@symbol",
+        "emoji😀",
+        "x" * (MAX_TAG_NAME_LEN + 1),
+    ],
+)
+def test_normalize_tag_name_invalid(raw):
+    with pytest.raises(TagNameError):
+        normalize_tag_name(raw)
+
+
+def test_normalize_tag_name_none_raises():
+    with pytest.raises(TagNameError):
+        normalize_tag_name(None)  # type: ignore[arg-type]
+
+
+def test_normalize_tag_name_idempotent():
+    once = normalize_tag_name("Hello World")
+    assert normalize_tag_name(once) == once
+
+
+# --------------------------------------------------------------------------- #
+# sanitize_mentions
+# --------------------------------------------------------------------------- #
+
+def test_sanitize_mentions_defangs_everyone_and_here():
+    out = sanitize_mentions("hey @everyone and @here!")
+    assert "@everyone" not in out
+    assert "@here" not in out
+    # zero-width space is inserted right after the @
+    assert "everyone" in out and "here" in out
+
+
+def test_sanitize_mentions_passthrough_plain_text():
+    assert sanitize_mentions("normal text") == "normal text"
+    assert sanitize_mentions("") == ""
+
+
+def test_sanitize_mentions_leaves_user_mentions():
+    # role/user numeric mentions are governed by allowed_mentions, not this helper
+    assert sanitize_mentions("<@123>") == "<@123>"
+
+
+# --------------------------------------------------------------------------- #
+# poll_results
+# --------------------------------------------------------------------------- #
+
+def test_poll_results_ranks_and_percentages():
+    options = ["Ano", "Ne", "Možná"]
+    counts = {0: 3, 1: 1, 2: 0}
+    out = poll_results("Otázka?", options, counts)
+    assert "Otázka?" in out
+    assert "Celkem hlasů: 4" in out
+    # winner first
+    lines = [ln for ln in out.splitlines() if ln and ln[0].isdigit()]
+    assert lines[0].startswith("1. Ano")
+    assert "75%" in lines[0]
+
+
+def test_poll_results_zero_votes_no_div_by_zero():
+    out = poll_results("Q", ["A", "B"], {})
+    assert "Celkem hlasů: 0" in out
+    assert "0%" in out

@@ -242,6 +242,19 @@ class ReminderQueries:
             await conn.execute("UPDATE reminders SET delivered=TRUE WHERE id=$1", reminder_id)
 
     @staticmethod
+    async def count_for_user(pool: asyncpg.Pool | None, user_id: int) -> int:
+        """Number of pending (undelivered) reminders for a user."""
+        if pool is None:
+            return 0
+        async with pool.acquire() as conn:
+            return int(
+                await conn.fetchval(
+                    "SELECT COUNT(*) FROM reminders WHERE user_id=$1 AND delivered = FALSE",
+                    user_id,
+                )
+            )
+
+    @staticmethod
     async def list_for_user(pool: asyncpg.Pool | None, user_id: int) -> list[dict[str, Any]]:
         if pool is None:
             return []
