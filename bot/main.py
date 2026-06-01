@@ -335,31 +335,44 @@ class VSBBot(commands.Bot):
         logger.info(f"Config validation: {results}")
 
     async def _sync_app_commands(self):
-        """Sync application commands"""
+        """Sync application commands.
+
+        Single-guild bot: everything is synced to the one guild for INSTANT,
+        scoped updates. Any command auto-registered on the global scope (legacy
+        cog-method commands) is copied into the guild scope, then the global
+        scope is cleared so commands never appear twice or leak into DMs / other
+        servers with the usual ~1h propagation delay.
+        """
         try:
-            # Guild sync first (fast)
             gobj = discord.Object(id=self.config.guild_id)
+            # Pull globally-registered commands into the guild scope so nothing is lost.
+            self.tree.copy_global_to(guild=gobj)
             synced_guild = await self.tree.sync(guild=gobj)
             logger.info(
                 f"Synced {len(synced_guild)} guild slash command(s) to {self.config.guild_id}"
             )
 
-            # Global sync (slower, up to 1 hour propagation)
-            synced_global = await self.tree.sync()
-            logger.info(f"Synced {len(synced_global)} global slash command(s)")
+            # Clear the global scope (legacy double-registered commands) — guild-only mode.
+            cleared_global = True
+            try:
+                self.tree.clear_commands(guild=None)
+                await self.tree.sync()
+                logger.info("Cleared global slash command scope (guild-only mode)")
+            except Exception as e:
+                cleared_global = False
+                logger.warning(f"Global scope cleanup failed (non-fatal): {e}")
 
             if self.embed_logger:
                 await self.embed_logger.log_custom(
                     service="Bot Startup",
                     title="Commands Synced",
-                    description="Guild and global slash commands registered",
+                    description="Slash commands registered (guild-only, instant)",
                     level=LogLevel.SUCCESS,
                     fields={
                         "Guild ID": str(self.config.guild_id),
                         "Guild Commands": str(len(synced_guild)),
-                        "Global Commands": str(len(synced_global)),
-                        "Guild Sync": "✅ Immediate",
-                        "Global Sync": "⏳ Up to 1 hour propagation",
+                        "Global Scope": "🧹 Cleared" if cleared_global else "⚠️ Not cleared",
+                        "Sync": "✅ Immediate (guild-scoped)",
                     },
                 )
         except Exception as e:

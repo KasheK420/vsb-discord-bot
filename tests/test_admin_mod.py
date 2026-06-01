@@ -251,3 +251,75 @@ def test_wrong_role_fails_gate():
 
     m = _Member(_Perms(), roles=[_Role(123)])
     assert _is_admin_or_mod(m, moderator_role_id=456) is False
+
+
+# --------------------------------------------------------------------------- #
+# /mod command group registration + staff gating
+# --------------------------------------------------------------------------- #
+
+# All moderator commands now live as subcommands of the class-level /mod group.
+EXPECTED_MOD_SUBCOMMANDS = {
+    "warn",
+    "warnings",
+    "clearwarnings",
+    "timeout",
+    "untimeout",
+    "ban",
+    "unban",
+    "kick",
+    "purge",
+    "slowmode",
+    "modconfig",
+    "mod_check",
+    "log_test",
+    "dryrun",
+    "sync",
+    "reload",
+    "stats",
+    "reset_daily",
+    "lockdown",
+    "config",
+}
+
+
+def test_mod_group_contains_all_subcommands():
+    from bot.cogs.admin import AdminCog
+
+    names = {c.name for c in AdminCog.mod.commands}
+    assert EXPECTED_MOD_SUBCOMMANDS <= names, EXPECTED_MOD_SUBCOMMANDS - names
+
+
+def test_no_flat_moderator_commands_remain():
+    # Nothing should be registered as a top-level app command on the cog:
+    # every moderator command must be a /mod subcommand.
+    from bot.cogs.admin import AdminCog
+
+    flat = {c.name for c in AdminCog.__cog_app_commands__}
+    assert flat == {"mod"}, flat
+
+
+def test_mod_group_is_staff_gated():
+    import discord
+
+    from bot.cogs.admin import AdminCog
+
+    g = AdminCog.mod
+    assert g.guild_only is True
+    # default_permissions hides /mod from non-staff at the Discord level.
+    assert g.default_permissions is not None
+    assert g.default_permissions.manage_messages is True
+
+
+def test_mod_group_does_not_double_register_in_cog_load():
+    # cog_load (if present) must NOT call tree.add_command(self.mod, ...);
+    # a class-level Group registers itself, and a manual add would crash on load.
+    import inspect
+
+    from bot.cogs.admin import AdminCog
+
+    cog_load = getattr(AdminCog, "cog_load", None)
+    if cog_load is None:
+        return  # no cog_load => nothing to double-register
+    src = inspect.getsource(cog_load)
+    assert "add_command" not in src
+    assert "tree.sync" not in src

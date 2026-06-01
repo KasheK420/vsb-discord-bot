@@ -1,12 +1,27 @@
 """
 bot/utils/webserver.py
-CAS callback web server for VSB Discord Bot with comprehensive logging
-Handles CAS callbacks with beautiful success page
+CAS callback web server for VSB Discord Bot.
+
+Hardened for public exposure (Cloudflare). Routine traffic — root hits,
+malformed requests, scanner probes, missing-param 4xx — is NEVER posted to
+Discord; it only goes to the file logger at debug/info level. Discord embeds
+(via auth_service.embed_logger) are reserved for:
+
+  * successful CAS verification (handled inside auth_service — not here), and
+  * NOTABLE security events: a single rate-limit/abuse alert per IP (with
+    cooldown) and one daily traffic summary.
+
+Pure, side-effect-free helpers (build_security_headers, register_hit /
+WebserverStats math, format_daily_summary, valid_callback_params) are unit
+tested in tests/test_webserver.py.
 """
 
 import asyncio
 import logging
-from datetime import datetime
+import os
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
 
 from aiohttp import web
 
@@ -16,13 +31,182 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+# --------------------------------------------------------------------------- #
+# Config / tunables
+#
+# TODO(config): promote these to bot/utils/config.py Config as env-backed
+# fields once config.py is in scope for editing, e.g.:
+#   webserver_abuse_threshold: int = int(os.getenv("WEBSERVER_ABUSE_THRESHOLD", "60"))
+#   webserver_abuse_window_s:  int = int(os.getenv("WEBSERVER_ABUSE_WINDOW_S", "60"))
+#   webserver_alert_cooldown_s:int = int(os.getenv("WEBSERVER_ALERT_COOLDOWN_S", "600"))
+#   webserver_max_body_bytes:  int = int(os.getenv("WEBSERVER_MAX_BODY_BYTES", "16384"))
+#   webserver_daily_summary:   bool = _env_bool("WEBSERVER_DAILY_SUMMARY", True)
+# For now they are read directly from the environment with safe defaults so we
+# do not touch config.py.
+# --------------------------------------------------------------------------- #
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+# Requests from a single IP within ABUSE_WINDOW_S that meet/exceed this count
+# trigger ONE Discord abuse alert (then cooldown).
+WEBSERVER_ABUSE_THRESHOLD = _env_int("WEBSERVER_ABUSE_THRESHOLD", 60)
+WEBSERVER_ABUSE_WINDOW_S = _env_int("WEBSERVER_ABUSE_WINDOW_S", 60)
+# Minimum seconds between abuse alerts for the same IP (anti-spam cooldown).
+WEBSERVER_ALERT_COOLDOWN_S = _env_int("WEBSERVER_ALERT_COOLDOWN_S", 600)
+# Reject request bodies larger than this many bytes (defensive; GET has none).
+WEBSERVER_MAX_BODY_BYTES = _env_int("WEBSERVER_MAX_BODY_BYTES", 16 * 1024)
+# Daily summary loop interval (seconds). 24h by default.
+WEBSERVER_SUMMARY_INTERVAL_S = _env_int("WEBSERVER_SUMMARY_INTERVAL_S", 24 * 60 * 60)
+
+
+# --------------------------------------------------------------------------- #
+# Pure helpers (no Discord / no I/O) — unit tested
+# --------------------------------------------------------------------------- #
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "X-Robots-Tag": "noindex, nofollow",
+}
+
+
+def build_security_headers(extra: dict | None = None) -> dict:
+    """Return a fresh dict of baseline security headers, merged with *extra*.
+
+    Pure: returns a new dict every call; *extra* wins on key collisions.
+    """
+    headers = dict(SECURITY_HEADERS)
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def valid_callback_params(ticket, state) -> bool:
+    """True only when both CAS callback params are present, string, non-blank.
+
+    Anything else is a malformed / scanner / spoofed callback and must result
+    in a quiet 400 (debug log only, no Discord embed).
+    """
+    if not isinstance(ticket, str) or not ticket.strip():
+        return False
+    if not isinstance(state, str) or not state.strip():
+        return False
+    return True
+
+
+class WebserverStats:
+    """In-memory, per-process traffic counters.
+
+    Tracks daily totals plus a sliding per-IP request log used for abuse
+    detection. All math here is pure/deterministic given an injected clock,
+    so it is unit-testable without a running event loop.
+    """
+
+    def __init__(self, abuse_threshold=WEBSERVER_ABUSE_THRESHOLD,
+                 abuse_window_s=WEBSERVER_ABUSE_WINDOW_S,
+                 alert_cooldown_s=WEBSERVER_ALERT_COOLDOWN_S):
+        self.abuse_threshold = abuse_threshold
+        self.abuse_window_s = abuse_window_s
+        self.alert_cooldown_s = alert_cooldown_s
+        self.reset_daily()
+        # IP -> list[float] recent request timestamps (trimmed to window)
+        self._recent: dict[str, list[float]] = defaultdict(list)
+        # IP -> float last alert epoch (cooldown bookkeeping)
+        self._last_alert: dict[str, float] = {}
+
+    def reset_daily(self):
+        self.total_hits = 0
+        self.unique_ips: set[str] = set()
+        self.count_4xx = 0
+        self.callback_success = 0
+        self.callback_fail = 0
+        self.window_started = time.time()
+
+    def record(self, ip: str | None, *, status: int, now: float | None = None) -> bool:
+        """Record one request. Returns True iff this hit crosses the abuse
+        threshold for *ip* and is NOT within an active alert cooldown (i.e. the
+        caller should emit exactly one Discord alert)."""
+        now = time.time() if now is None else now
+        self.total_hits += 1
+        if 400 <= status < 500:
+            self.count_4xx += 1
+        if not ip:
+            return False
+        self.unique_ips.add(ip)
+
+        bucket = self._recent[ip]
+        bucket.append(now)
+        cutoff = now - self.abuse_window_s
+        # trim old timestamps
+        while bucket and bucket[0] < cutoff:
+            bucket.pop(0)
+
+        if len(bucket) < self.abuse_threshold:
+            return False
+        # threshold reached — respect cooldown. Default -inf so the very first
+        # alert for an IP is never suppressed (0.0 would falsely look recent).
+        last = self._last_alert.get(ip, float("-inf"))
+        if now - last < self.alert_cooldown_s:
+            return False
+        self._last_alert[ip] = now
+        return True
+
+    def record_callback(self, success: bool):
+        if success:
+            self.callback_success += 1
+        else:
+            self.callback_fail += 1
+
+    def snapshot(self) -> dict:
+        return {
+            "total_hits": self.total_hits,
+            "unique_ips": len(self.unique_ips),
+            "count_4xx": self.count_4xx,
+            "callback_success": self.callback_success,
+            "callback_fail": self.callback_fail,
+        }
+
+
+def format_daily_summary(stats: dict) -> dict:
+    """Build the field map for the 24h summary embed. Pure."""
+    return {
+        "Total hits": str(stats.get("total_hits", 0)),
+        "Unique IPs": str(stats.get("unique_ips", 0)),
+        "4xx responses": str(stats.get("count_4xx", 0)),
+        "CAS success": str(stats.get("callback_success", 0)),
+        "CAS failed": str(stats.get("callback_fail", 0)),
+    }
+
+
+def format_abuse_alert(ip: str, hits: int, window_s: int) -> dict:
+    """Build the field map for the abuse alert embed. Pure."""
+    return {
+        "Client IP": ip or "unknown",
+        "Requests": f"{hits} in {window_s}s",
+        "Action": "Rate-limit triggered",
+        "Timestamp": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Web server
+# --------------------------------------------------------------------------- #
 class OAuthWebServer:
     def __init__(self, auth_service, host="0.0.0.0", port=80):
         self.auth_service = auth_service
         self.host = host
         self.port = port
-        self.app = web.Application()
+        # client_max_size caps request bodies; oversized -> aiohttp 413.
+        self.app = web.Application(client_max_size=WEBSERVER_MAX_BODY_BYTES)
+        self.app.middlewares.append(self._security_middleware)
         self.request_count = 0
+        self.stats = WebserverStats()
+        self._runner: web.AppRunner | None = None
+        self._summary_task: asyncio.Task | None = None
         self.setup_routes()
 
     def setup_routes(self):
@@ -31,248 +215,251 @@ class OAuthWebServer:
         self.app.router.add_get("/callback", self.handle_callback)
         self.app.router.add_get("/health", self.handle_health)
 
-    async def handle_root(self, request: web.Request) -> web.Response:
-        """Root endpoint - redirects to CAS if Discord ID provided"""
-        self.request_count += 1
-        discord_id = request.query.get("_")
-        client_ip = request.remote
-
-        # Log root access
-        if self.auth_service.embed_logger:
-            await self.auth_service.embed_logger.log_custom(
-                service="Web Server",
-                title="Root Endpoint Accessed",
-                description="User accessed web server root endpoint",
-                level=LogLevel.INFO,
-                fields={
-                    "Endpoint": "/",
-                    "Client IP": client_ip,
-                    "Discord ID": discord_id if discord_id else "Missing",
-                    "Request Count": str(self.request_count),
-                    "User Agent": request.headers.get("User-Agent", "Unknown")[:100],
-                },
+    # ----------------------------------------------------------------- #
+    # Middleware: security headers on every response + uniform error swallow
+    # ----------------------------------------------------------------- #
+    @web.middleware
+    async def _security_middleware(self, request: web.Request, handler):
+        try:
+            resp = await handler(request)
+        except web.HTTPException as exc:
+            # aiohttp's own 4xx/413/malformed handling. Neutralize the body so
+            # we never leak internals, count it, and never post to Discord.
+            self._note_request(request, exc.status)
+            neutral = web.Response(
+                status=exc.status,
+                text="" if exc.status == 404 else "Bad Request",
+                headers=build_security_headers({"Content-Type": "text/plain"}),
             )
+            return neutral
+        except Exception as exc:  # unexpected — file log only, neutral 500
+            logger.debug("Unhandled webserver error: %s", exc)
+            self._note_request(request, 500)
+            return web.Response(
+                status=500,
+                text="Internal Server Error",
+                headers=build_security_headers({"Content-Type": "text/plain"}),
+            )
+        for k, v in build_security_headers().items():
+            resp.headers.setdefault(k, v)
+        return resp
+
+    def _client_ip(self, request: web.Request) -> str | None:
+        # Behind Cloudflare/NPM: trust forwarded header for abuse accounting,
+        # fall back to socket peer. (Informational only — never trusted for auth.)
+        fwd = request.headers.get("CF-Connecting-IP") or request.headers.get(
+            "X-Forwarded-For"
+        )
+        if fwd:
+            return fwd.split(",")[0].strip()
+        return request.remote
+
+    def _note_request(self, request: web.Request, status: int) -> None:
+        """Record a hit and fire a one-shot abuse alert if threshold crossed."""
+        self.request_count += 1
+        ip = self._client_ip(request)
+        should_alert = self.stats.record(ip, status=status)
+        if should_alert:
+            # schedule (don't await inside sync helper) — best effort.
+            asyncio.create_task(self._emit_abuse_alert(ip))
+
+    async def _emit_abuse_alert(self, ip: str | None) -> None:
+        logger.warning("Webserver abuse threshold crossed for IP=%s", ip)
+        embed_logger = getattr(self.auth_service, "embed_logger", None)
+        if not embed_logger:
+            return
+        try:
+            await embed_logger.log_security_event(
+                event_type="Webserver Abuse",
+                description="A single client IP exceeded the request rate "
+                "threshold on the public web server.",
+                severity="high",
+                details=format_abuse_alert(
+                    ip, self.stats.abuse_threshold, self.stats.abuse_window_s
+                ),
+            )
+        except Exception as exc:  # never let logging break the server
+            logger.debug("Failed to emit abuse alert: %s", exc)
+
+    # ----------------------------------------------------------------- #
+    # Handlers
+    # ----------------------------------------------------------------- #
+    async def handle_root(self, request: web.Request) -> web.Response:
+        """Root endpoint.
+
+        Neutral by default: scanners and Uptime-Kuma probes get a bare 200 "OK"
+        with NO Discord logging and NO auth-callback processing. Only when a
+        real verification flow passes the Discord id (?_=<id>) do we initiate a
+        CAS redirect — the legitimate entry point — still without spamming
+        Discord (that's auth_service's job on success).
+        """
+        discord_id = request.query.get("_")
+        client_ip = self._client_ip(request)
 
         if not discord_id:
-            if self.auth_service.embed_logger:
-                await self.auth_service.embed_logger.log_custom(
-                    service="Web Server",
-                    title="Bad Request - Missing Discord ID",
-                    description="Root endpoint accessed without Discord ID parameter",
-                    level=LogLevel.WARNING,
-                    fields={
-                        "Client IP": client_ip,
-                        "Request Count": str(self.request_count),
-                        "Error": "Missing Discord ID parameter (_)",
-                    },
-                )
-
+            # Routine probe / scanner — file log only, neutral 200.
+            self._note_request(request, 200)
+            logger.debug("Root probe from %s ua=%s", client_ip,
+                         request.headers.get("User-Agent", "")[:80])
             return web.Response(
-                text="Missing Discord ID parameter",
-                status=400,
-                headers={"Content-Type": "text/plain"},
+                text="OK",
+                status=200,
+                headers=build_security_headers({"Content-Type": "text/plain"}),
             )
 
-        # ✅ Generate CAS login URL via AuthService (it creates & stores the correct state)
-        cas_login_url = self.auth_service.generate_cas_login_url(str(discord_id))
-
-        # Log redirect
-        if self.auth_service.embed_logger:
-            await self.auth_service.embed_logger.log_custom(
-                service="Web Server",
-                title="CAS Redirect Initiated",
-                description="Redirecting user to CAS authentication",
-                level=LogLevel.INFO,
-                fields={
-                    "Discord ID": str(discord_id),
-                    "CAS URL": self.auth_service.cas_login_url,
-                    "Service URL": self.auth_service.service_url,
-                },
+        # Legitimate CAS login initiation.
+        self._note_request(request, 302)
+        try:
+            cas_login_url = self.auth_service.generate_cas_login_url(str(discord_id))
+        except Exception as exc:
+            logger.debug("CAS login URL generation failed: %s", exc)
+            return web.Response(
+                text="OK",
+                status=200,
+                headers=build_security_headers({"Content-Type": "text/plain"}),
             )
-
-        # Redirect to CAS
-        return web.Response(status=302, headers={"Location": cas_login_url})
+        logger.info("CAS redirect initiated for discord_id=%s", discord_id)
+        headers = build_security_headers({"Location": cas_login_url})
+        return web.Response(status=302, headers=headers)
 
     async def handle_callback(self, request: web.Request) -> web.Response:
-        """Handle CAS callback"""
-        self.request_count += 1
+        """Handle CAS callback. Auth flow preserved; routine 4xx stay silent."""
         ticket = request.query.get("ticket")
-        # State is returned to us inside the service URL; do NOT enforce any prefix
+        # State is returned to us inside the service URL; do NOT enforce a prefix.
         state = request.query.get("state", request.query.get("_"))
-        client_ip = request.remote
+        client_ip = self._client_ip(request)
 
-        # Log callback attempt
-        if self.auth_service.embed_logger:
-            await self.auth_service.embed_logger.log_custom(
-                service="Web Server",
-                title="CAS Callback Received",
-                description="Processing CAS authentication callback",
-                level=LogLevel.INFO,
-                fields={
-                    "Endpoint": "/callback",
-                    "Client IP": client_ip,
-                    "Has Ticket": "Yes" if ticket else "No",
-                    "State": state if state else "Missing",
-                    "Request Count": str(self.request_count),
-                },
+        if not valid_callback_params(ticket, state):
+            # Malformed / scanner / spoofed callback — quiet 400, NO Discord.
+            self._note_request(request, 400)
+            logger.debug(
+                "Invalid callback from %s (has_ticket=%s has_state=%s)",
+                client_ip, bool(ticket), bool(state),
             )
-
-        if not ticket:
-            if self.auth_service.embed_logger:
-                await self.auth_service.embed_logger.log_custom(
-                    service="Web Server",
-                    title="Callback Error - Missing Ticket",
-                    description="CAS callback received without required ticket parameter",
-                    level=LogLevel.ERROR,
-                    fields={
-                        "Client IP": client_ip,
-                        "State": state if state else "None",
-                        "Error": "Missing CAS ticket parameter",
-                    },
-                )
-
             return web.Response(
-                text="Authentication failed: Missing ticket",
+                text="Bad Request",
                 status=400,
-                headers={"Content-Type": "text/plain"},
+                headers=build_security_headers({"Content-Type": "text/plain"}),
             )
 
-        if not state:
-            if self.auth_service.embed_logger:
-                await self.auth_service.embed_logger.log_custom(
-                    service="Web Server",
-                    title="Callback Error - Missing State",
-                    description="CAS callback received without state parameter",
-                    level=LogLevel.ERROR,
-                    fields={
-                        "Client IP": client_ip,
-                        "Ticket": "Present" if ticket else "Missing",
-                        "Error": "Missing state parameter",
-                    },
-                )
-            return web.Response(
-                text="Authentication failed: Invalid state",
-                status=400,
-                headers={"Content-Type": "text/plain"},
-            )
-
-        # Process the authentication
+        # Process the authentication (auth_service handles success embeds itself).
         try:
-            # AuthService returns {"discord_user_id": ..., "user_info": {...}}
             result = await self.auth_service.process_cas_callback(
-                ticket, state, client_ip=client_ip, request_headers=dict(request.headers)
+                ticket, state, client_ip=client_ip,
+                request_headers=dict(request.headers),
             )
-            user_info = result.get("user_info", {}) or {}
-
-            # Build the structure your HTML expects (display_name, login, linked_at)
+            user_info = (result or {}).get("user_info", {}) or {}
             rendered_user = {
                 "display_name": user_info.get("cn") or user_info.get("uid") or "User",
                 "login": user_info.get("uid", "unknown"),
                 "linked_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
             }
-
-            # Success page
+            self._note_request(request, 200)
+            self.stats.record_callback(True)
             html_content = self.generate_success_page(rendered_user)
             return web.Response(
                 text=html_content,
                 status=200,
-                headers={"Content-Type": "text/html; charset=utf-8"},
+                headers=build_security_headers(
+                    {"Content-Type": "text/html; charset=utf-8"}
+                ),
             )
-
         except Exception as e:
-            logger.error(f"Error processing CAS callback: {e}")
-
-            if self.auth_service.embed_logger:
-                await self.auth_service.embed_logger.log_error(
-                    service="Web Server",
-                    error=e,
-                    context=f"Error processing CAS callback for state: {state}",
-                )
-
-            html_content = self.generate_error_page("Internal server error during authentication")
+            # Genuine processing failure. File log + count. We do NOT spam the
+            # admin channel for every failed/expired ticket (scanners replay
+            # these); auth_service already logs real security-relevant failures.
+            logger.info("CAS callback processing failed: %s", e)
+            self._note_request(request, 500)
+            self.stats.record_callback(False)
+            html_content = self.generate_error_page(
+                "Authentication could not be completed. Please try again from Discord."
+            )
             return web.Response(
-                text=html_content, status=500, headers={"Content-Type": "text/html; charset=utf-8"}
+                text=html_content,
+                status=500,
+                headers=build_security_headers(
+                    {"Content-Type": "text/html; charset=utf-8"}
+                ),
             )
 
     async def handle_health(self, request: web.Request) -> web.Response:
-        """Health check endpoint"""
+        """Lightweight health check — always 200, never logged to Discord."""
+        # Count but keep it cheap; health probes are the noisiest routine hit.
         self.request_count += 1
+        return web.json_response(
+            {"status": "ok"},
+            headers=build_security_headers(),
+        )
 
-        uptime_info = {
-            "status": "healthy",
-            "service": "VSB Discord OAuth Server",
-            "requests_served": self.request_count,
-            "auth_service": "connected" if self.auth_service else "disconnected",
-        }
-
-        # Log health check (but only occasionally to avoid spam)
-        if self.request_count % 100 == 0 and self.auth_service.embed_logger:
-            await self.auth_service.embed_logger.log_custom(
-                service="Web Server",
-                title="Health Check",
-                description="Health endpoint accessed - system status",
-                level=LogLevel.INFO,
-                fields={
-                    "Status": "✅ Healthy",
-                    "Total Requests": str(self.request_count),
-                    "Server": f"{self.host}:{self.port}",
-                    "Auth Service": "Connected" if self.auth_service else "Disconnected",
-                },
-            )
-
-        return web.json_response(uptime_info)
-
+    # ----------------------------------------------------------------- #
+    # Lifecycle
+    # ----------------------------------------------------------------- #
     async def start(self):
-        """Start the web server"""
+        """Start the web server + daily summary loop."""
         try:
-            runner = web.AppRunner(self.app)
-            await runner.setup()
-            site = web.TCPSite(runner, self.host, self.port)
+            self._runner = web.AppRunner(self.app)
+            await self._runner.setup()
+            site = web.TCPSite(self._runner, self.host, self.port)
             await site.start()
-
             logger.info(f"OAuth web server started on {self.host}:{self.port}")
 
-            if self.auth_service.embed_logger:
-                await self.auth_service.embed_logger.log_custom(
-                    service="Web Server",
-                    title="Web Server Started",
-                    description="OAuth callback web server is now running",
-                    level=LogLevel.SUCCESS,
-                    fields={
-                        "Host": self.host,
-                        "Port": str(self.port),
-                        "Endpoints": "/, /callback, /health",
-                        "Status": "🟢 Running",
-                        "Auth Service": "Connected" if self.auth_service else "Disconnected",
-                    },
-                )
+            # Start daily summary loop (graceful; failures never crash startup).
+            if WEBSERVER_SUMMARY_INTERVAL_S > 0:
+                self._summary_task = asyncio.create_task(self._summary_loop())
         except Exception as e:
             logger.error(f"Failed to start web server: {e}")
-            if self.auth_service.embed_logger:
-                await self.auth_service.embed_logger.log_error(
-                    service="Web Server",
-                    error=e,
-                    context=f"Failed to start web server on {self.host}:{self.port}",
-                )
             raise
 
-    async def stop(self):
-        """Stop the web server"""
-        if self.auth_service.embed_logger:
-            await self.auth_service.embed_logger.log_custom(
+    async def _summary_loop(self):
+        """Emit one Discord summary embed every WEBSERVER_SUMMARY_INTERVAL_S
+        and reset the daily counters. Cancelled cleanly on stop()."""
+        try:
+            while True:
+                await asyncio.sleep(WEBSERVER_SUMMARY_INTERVAL_S)
+                await self._emit_daily_summary()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # never let the loop die noisily
+            logger.debug("Summary loop error: %s", exc)
+
+    async def _emit_daily_summary(self):
+        snap = self.stats.snapshot()
+        self.stats.reset_daily()
+        logger.info("Webserver 24h summary: %s", snap)
+        embed_logger = getattr(self.auth_service, "embed_logger", None)
+        if not embed_logger:
+            return
+        try:
+            await embed_logger.log_custom(
                 service="Web Server",
-                title="Web Server Stopping",
-                description="OAuth callback web server is shutting down",
-                level=LogLevel.WARNING,
-                fields={
-                    "Total Requests Served": str(self.request_count),
-                    "Host": self.host,
-                    "Port": self.port,
-                    "Status": "🔴 Shutting down",
-                },
+                title="Daily Traffic Summary",
+                description="Public web server activity over the last 24h.",
+                level=LogLevel.INFO,
+                fields=format_daily_summary(snap),
+                footer="Webserver • 24h summary",
             )
+        except Exception as exc:
+            logger.debug("Failed to emit daily summary: %s", exc)
+
+    async def stop(self):
+        """Stop the web server (no Discord embed — routine lifecycle)."""
+        if self._summary_task:
+            self._summary_task.cancel()
+            try:
+                await self._summary_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._summary_task = None
+        if self._runner:
+            try:
+                await self._runner.cleanup()
+            except Exception as exc:
+                logger.debug("Runner cleanup error: %s", exc)
         logger.info(f"OAuth web server on {self.host}:{self.port} shutting down")
 
+    # ----------------------------------------------------------------- #
+    # HTML pages
+    # ----------------------------------------------------------------- #
     def generate_success_page(self, user_info: dict) -> str:
         """Generate beautiful success page"""
         return f"""
@@ -288,7 +475,7 @@ class OAuthWebServer:
             padding: 0;
             box-sizing: border-box;
         }}
-        
+
         body {{
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
             background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
@@ -298,7 +485,7 @@ class OAuthWebServer:
             justify-content: center;
             color: #333;
         }}
-        
+
         .success-container {{
             background: white;
             padding: 3rem;
@@ -308,7 +495,7 @@ class OAuthWebServer:
             max-width: 500px;
             width: 90%;
         }}
-        
+
         .success-icon {{
             width: 80px;
             height: 80px;
@@ -320,43 +507,43 @@ class OAuthWebServer:
             margin: 0 auto 2rem;
             font-size: 2.5rem;
         }}
-        
+
         .success-title {{
             font-size: 2rem;
             color: #2c3e50;
             margin-bottom: 1rem;
             font-weight: 600;
         }}
-        
+
         .success-message {{
             font-size: 1.1rem;
             color: #666;
             margin-bottom: 2rem;
             line-height: 1.6;
         }}
-        
+
         .user-info {{
             background: #f8f9fa;
             padding: 1.5rem;
             border-radius: 12px;
             margin-bottom: 2rem;
         }}
-        
+
         .user-detail {{
             margin-bottom: 0.5rem;
             font-size: 1rem;
         }}
-        
+
         .user-detail strong {{
             color: #2c3e50;
         }}
-        
+
         .close-instruction {{
             color: #666;
             font-style: italic;
             font-size: 0.9rem;
         }}
-        
+
         .vsb-logo {{
             width: 100px;
             opacity: 0.7;
@@ -369,24 +556,24 @@ class OAuthWebServer:
         <div class="success-icon">
             ✅
         </div>
-        
+
         <h1 class="success-title">Authentication Successful!</h1>
-        
+
         <div class="success-message">
             Your VSB account has been successfully linked to Discord. You now have access to all verified features in the VSB Discord server.
         </div>
-        
+
         <div class="user-info">
             <div class="user-detail"><strong>Name:</strong> {user_info.get('display_name', 'Not provided')}</div>
             <div class="user-detail"><strong>Login:</strong> {user_info.get('login', 'Not provided')}</div>
             <div class="user-detail"><strong>Status:</strong> Verified ✅</div>
             <div class="user-detail"><strong>Linked:</strong> {user_info.get('linked_at', 'Just now')}</div>
         </div>
-        
+
         <p class="close-instruction">
             You can safely close this window and return to Discord.
         </p>
-        
+
         <div class="vsb-logo">
             🎓 VSB-TUO
         </div>
@@ -410,7 +597,7 @@ class OAuthWebServer:
             padding: 0;
             box-sizing: border-box;
         }}
-        
+
         body {{
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
             background: linear-gradient(135deg, #ff7b7b 0%, #f06292 100%);
@@ -420,7 +607,7 @@ class OAuthWebServer:
             justify-content: center;
             color: #333;
         }}
-        
+
         .error-container {{
             background: white;
             padding: 3rem;
@@ -430,7 +617,7 @@ class OAuthWebServer:
             max-width: 500px;
             width: 90%;
         }}
-        
+
         .error-icon {{
             width: 80px;
             height: 80px;
@@ -442,14 +629,14 @@ class OAuthWebServer:
             margin: 0 auto 2rem;
             font-size: 2.5rem;
         }}
-        
+
         .error-title {{
             font-size: 2rem;
             color: #2c3e50;
             margin-bottom: 1rem;
             font-weight: 600;
         }}
-        
+
         .error-message {{
             font-size: 1.1rem;
             color: #666;
@@ -460,14 +647,14 @@ class OAuthWebServer:
             border-radius: 8px;
             border-left: 4px solid #ffc107;
         }}
-        
+
         .help-text {{
             color: #666;
             font-size: 0.95rem;
             line-height: 1.5;
             margin-bottom: 2rem;
         }}
-        
+
         .contact-info {{
             background: #f8f9fa;
             padding: 1.5rem;
@@ -475,7 +662,7 @@ class OAuthWebServer:
             margin-bottom: 1rem;
             font-size: 0.9rem;
         }}
-        
+
         .retry-instruction {{
             color: #666;
             font-style: italic;
@@ -488,25 +675,25 @@ class OAuthWebServer:
         <div class="error-icon">
             ❌
         </div>
-        
+
         <h1 class="error-title">Authentication Failed</h1>
-        
+
         <div class="error-message">
             {error_message}
         </div>
-        
+
         <div class="help-text">
             This error typically occurs when:<br>
             • The authentication link has expired<br>
             • Your VSB account credentials are invalid<br>
             • There was a temporary server issue
         </div>
-        
+
         <div class="contact-info">
             <strong>Need help?</strong><br>
             Contact the Discord server administrators or try the authentication process again.
         </div>
-        
+
         <p class="retry-instruction">
             You can close this window and try linking your account again from Discord.
         </p>

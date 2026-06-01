@@ -66,7 +66,17 @@ def estimate_purge_minutes(queue_len: int, batch_size: int = 100, interval_minut
 
 class AuthManagementCog(commands.Cog):
     """Manages yearly re-verification and authentication enforcement"""
-    
+
+    # Staff command group. Class-level so discord.py auto-registers it when the
+    # cog is added; central guild-only sync lives in main._sync_app_commands.
+    # No per-cog tree.add_command / tree.sync here.
+    auth = app_commands.Group(
+        name="auth",
+        description="Správa ověření (staff)",
+        guild_only=True,
+        default_permissions=discord.Permissions(manage_guild=True),
+    )
+
     def __init__(self, bot, db_pool, config, embed_logger):
         self.bot = bot
         self.db_pool = db_pool
@@ -452,7 +462,7 @@ class AuthManagementCog(commands.Cog):
         
     # === SLASH COMMANDS ===
     
-    @app_commands.command(name="force_reverify", description="Force user(s) to re-verify")
+    @auth.command(name="force_reverify", description="Force user(s) to re-verify")
     @app_commands.describe(
         user="Specific user to force re-verify",
         all_users="Force ALL users to re-verify (dangerous!)"
@@ -498,7 +508,7 @@ class AuthManagementCog(commands.Cog):
         else:
             await interaction.followup.send("Please specify a user or use all_users=True", ephemeral=True)
             
-    @app_commands.command(name="user_cas_info", description="View user's CAS attributes")
+    @auth.command(name="user_cas_info", description="View user's CAS attributes")
     @app_commands.describe(user="User to check")
     async def user_cas_info(self, interaction: discord.Interaction, user: discord.Member):
         """View user's CAS authentication data"""
@@ -583,7 +593,7 @@ class AuthManagementCog(commands.Cog):
 
         await interaction.followup.send(embed=embed, ephemeral=True)
         
-    @app_commands.command(name="restore_roles", description="Restore backed up roles for a user")
+    @auth.command(name="restore_roles", description="Restore backed up roles for a user")
     @app_commands.describe(user="User to restore roles for")
     async def restore_roles(self, interaction: discord.Interaction, user: discord.Member):
         """Manually restore backed up roles"""
@@ -614,7 +624,7 @@ class AuthManagementCog(commands.Cog):
                 ephemeral=True,
             )
         
-    @app_commands.command(name="purge_status", description="Check yearly purge status")
+    @auth.command(name="purge_status", description="Check yearly purge status")
     async def purge_status(self, interaction: discord.Interaction):
         """Check status of yearly purge"""
         embed = discord.Embed(
@@ -632,132 +642,61 @@ class AuthManagementCog(commands.Cog):
             
         await interaction.response.send_message(embed=embed, ephemeral=True)
         
-    @app_commands.command(name="claim_role", description="Claim Host or Absolvent role")
-    @app_commands.describe(role_type="Role to claim")
-    @app_commands.choices(role_type=[
-        app_commands.Choice(name="Host", value="host"),
-        app_commands.Choice(name="Absolvent", value="absolvent")
-    ])
-    async def claim_role(self, interaction: discord.Interaction, role_type: str):
-        """Allow verified users to claim Host or Absolvent roles."""
-        user_id = str(interaction.user.id)
+    @auth.command(
+        name="setup",
+        description="Post the verification message with VSB SSO button in the configured welcome channel",
+    )
+    async def setup_verification(self, interaction: discord.Interaction):
+        """Post the SSO verification message (staff).
 
-        if self.db_pool is None:
-            await interaction.response.send_message(
-                "⚠️ Databáze je nedostupná, zkus to prosím později. / Database is unavailable.",
-                ephemeral=True,
-            )
-            return
+        Onboarding service is resolved lazily from ``service_loader`` because the
+        button handlers (auth_sso/host/absolvent) live there and must stay
+        untouched.
+        """
+        from bot.services.service_loader import get_onboarding
 
-        # Check if user is verified (users.id is BIGINT — query with int)
-        try:
-            async with self.db_pool.acquire() as conn:
-                row = await conn.fetchrow(
-                    "SELECT activity FROM users WHERE id = $1",
-                    interaction.user.id
+        onboarding = get_onboarding()
+        if not onboarding:
+            if self.embed_logger:
+                await self.embed_logger.log_error(
+                    service="Verification Commands",
+                    error=Exception("Onboarding service not available"),
+                    context=f"setup_verification command by {interaction.user.id}",
                 )
-        except Exception as e:
-            logger.error(f"claim_role: verification check failed for {user_id}: {e}")
-            await interaction.response.send_message(
-                "❌ Nepodařilo se ověřit tvůj stav. Zkus to prosím později.",
-                ephemeral=True,
+            return await interaction.response.send_message(
+                "❌ Onboarding service not available.", ephemeral=True
             )
-            return
-
-        if not user_is_active(row):
-            await interaction.response.send_message(
-                "Nejprve se musíš ověřit, než si můžeš nárokovat speciální role.\n"
-                "You must be verified first before claiming special roles.",
-                ephemeral=True
-            )
-            return
-
-        # Resolve the requested role
-        if role_type == "host":
-            role_id = getattr(self.config, 'host_role_id', None)
-            role_name = "Host"
-        else:
-            role_id = getattr(self.config, 'absolvent_role_id', None)
-            role_name = "Absolvent"
-
-        if not role_id:
-            await interaction.response.send_message(
-                f"Role {role_name} není nakonfigurována. / {role_name} role not configured.",
-                ephemeral=True,
-            )
-            return
-
-        guild = interaction.guild
-        if guild is None:
-            await interaction.response.send_message(
-                "⚠️ Tento příkaz lze použít jen na serveru.", ephemeral=True
-            )
-            return
-
-        role = guild.get_role(int(role_id))
-        if not role:
-            await interaction.response.send_message(
-                f"Role {role_name} nebyla nalezena. / {role_name} role not found.",
-                ephemeral=True,
-            )
-            return
-
-        if role in interaction.user.roles:
-            await interaction.response.send_message(
-                f"Roli {role_name} už máš. / You already have the {role_name} role.",
-                ephemeral=True,
-            )
-            return
 
         await interaction.response.defer(ephemeral=True)
 
         try:
-            await interaction.user.add_roles(role, reason=f"Claimed {role_name} role")
-        except discord.Forbidden:
-            logger.error(f"claim_role: missing permission to add {role_name} to {user_id}")
-            await interaction.followup.send(
-                "⛔ Nemám oprávnění přiřadit tuto roli. Kontaktuj moderátory.",
-                ephemeral=True,
-            )
-            return
+            await onboarding.ensure_verification_message(self.bot)
+
+            if self.embed_logger:
+                await self.embed_logger.log_custom(
+                    service="Verification Commands",
+                    title="Verification Message Posted",
+                    description=f"<@{interaction.user.id}> posted verification message in welcome channel",
+                    level=LogLevel.SUCCESS,
+                    fields={
+                        "Command": "/auth setup",
+                        "Executed By": f"<@{interaction.user.id}>",
+                        "Channel": f"<#{self.bot.config.verification_channel_id}>",
+                        "Status": "✅ Posted successfully",
+                    },
+                )
+
+            await interaction.followup.send("✅ Verification message posted", ephemeral=True)
+
         except Exception as e:
-            logger.error(f"claim_role: failed to add {role_name} to {user_id}: {e}")
+            if self.embed_logger:
+                await self.embed_logger.log_error(
+                    service="Verification Commands",
+                    error=e,
+                    context=f"setup_verification command failed - executed by {interaction.user.id}",
+                )
             await interaction.followup.send(
-                "❌ Roli se nepodařilo přiřadit. Zkus to prosím znovu.",
-                ephemeral=True,
-            )
-            return
-
-        # Restore other roles if user had them backed up. Capture the result
-        # BEFORE it clears the backup so the log/message reflect reality.
-        had_backup = user_id in self.role_backups
-        restored: List[str] = []
-        if had_backup:
-            restored = await self.restore_user_roles(interaction.user)
-
-        if restored:
-            msg = (
-                f"✅ Byla ti přiřazena role **{role_name}** a obnoveno {len(restored)} dalších rolí.\n"
-                f"Assigned **{role_name}** and restored {len(restored)} other role(s)."
-            )
-        else:
-            msg = (
-                f"✅ Byla ti přiřazena role **{role_name}**.\n"
-                f"You have been assigned the **{role_name}** role."
-            )
-        await interaction.followup.send(msg, ephemeral=True)
-
-        if self.embed_logger:
-            await self.embed_logger.log_custom(
-                service="Role Management",
-                title=f"{role_name} Role Claimed",
-                description=f"User claimed {role_name} role",
-                level=LogLevel.INFO,
-                fields={
-                    "User": f"<@{user_id}>",
-                    "Role": role_name,
-                    "Roles Restored": ", ".join(restored) if restored else "None",
-                }
+                f"❌ Failed to post verification message: {e}", ephemeral=True
             )
 
 

@@ -42,6 +42,8 @@ class HealthCog(commands.Cog):
         return bool(perms.manage_guild or perms.administrator)
 
     @app_commands.command(name="health", description="Zobrazí/aktualizuje health embed.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
     @app_commands.describe(action="snapshot = jen tobě / refresh = obnoví kanál / post = znovu publikuje")
     @app_commands.choices(action=[
         app_commands.Choice(name="snapshot", value="snapshot"),

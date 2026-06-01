@@ -125,6 +125,14 @@ def _baccarat_total(cards: list[str]) -> int:
 class CasinoCog(commands.Cog):
     """Další casino hry (Blackjack, RPS, Coinflip, Mines) řízené přes embed & tlačítka (ephemeral)."""
 
+    # User-facing casino games grouped under /casino. Declared at class level so
+    # discord.py auto-registers it; the central guild-only sync in
+    # main._sync_app_commands (copy_global_to) scopes it to the guild. No
+    # per-cog tree.add_command / tree.sync here.
+    casino = app_commands.Group(
+        name="casino", description="Kasino hry", guild_only=True
+    )
+
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.embed_logger = getattr(bot, "embed_logger", None)
@@ -245,7 +253,7 @@ class CasinoCog(commands.Cog):
         await self.bot.wait_until_ready()
 
     # -------------- BLACKJACK --------------
-    @app_commands.command(name="blackjack", description="Zahraj si blackjack (21).")
+    @casino.command(name="blackjack", description="Zahraj si blackjack (21).")
     @app_commands.describe(bet="Sázka v bodech")
     async def blackjack(self, itx: Interaction, bet: int):
         if not self._check_channel(itx):
@@ -290,7 +298,7 @@ class CasinoCog(commands.Cog):
             )
 
     # -------------- RPS (rock-paper-scissors) --------------
-    @app_commands.command(name="rps", description="Kámen–Nůžky–Papír o body.")
+    @casino.command(name="rps", description="Kámen–Nůžky–Papír o body.")
     @app_commands.describe(bet="Sázka v bodech")
     async def rps(self, itx: Interaction, bet: int):
         if not self._check_channel(itx):
@@ -323,7 +331,7 @@ class CasinoCog(commands.Cog):
         await itx.response.send_message(embed=emb, view=view, ephemeral=True)
 
     # -------------- Coinflip --------------
-    @app_commands.command(name="coinflip", description="Panna nebo orel (1:1).")
+    @casino.command(name="coinflip", description="Panna nebo orel (1:1).")
     @app_commands.describe(bet="Sázka v bodech")
     async def coinflip(self, itx: Interaction, bet: int):
         if not self._check_channel(itx):
@@ -357,7 +365,7 @@ class CasinoCog(commands.Cog):
         )
 
     # -------------- Mines 5x5 --------------
-    @app_commands.command(name="mines", description="Mines 5×5 – vyhýbej se minám, cashout včas.")
+    @casino.command(name="mines", description="Mines 5×5 – vyhýbej se minám, cashout včas.")
     @app_commands.describe(mines="Počet min (1–8)", bet="Sázka v bodech")
     async def mines(self, itx: Interaction, mines: int, bet: int):
         if not self._check_channel(itx):
@@ -391,7 +399,7 @@ class CasinoCog(commands.Cog):
         await itx.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
     # -------------- Roulette --------------
-    @app_commands.command(
+    @casino.command(
         name="roulette", description="Roulette (evropská, 0–36) s tlačítkovým sázením."
     )
     async def roulette(self, itx: Interaction):
@@ -404,7 +412,7 @@ class CasinoCog(commands.Cog):
         await itx.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
     # -------------- Baccarat --------------
-    @app_commands.command(name="baccarat", description="Baccarat — vsadíš na Player/Banker/Tie.")
+    @casino.command(name="baccarat", description="Baccarat — vsadíš na Player/Banker/Tie.")
     @app_commands.describe(bet="Sázka v bodech", side="Strana")
     @app_commands.choices(
         side=[
@@ -444,7 +452,7 @@ class CasinoCog(commands.Cog):
         )
 
     # -------------- Crash --------------
-    @app_commands.command(name="crash", description="Crash — cashout dřív, než graf spadne!")
+    @casino.command(name="crash", description="Crash — cashout dřív, než graf spadne!")
     @app_commands.describe(bet="Sázka v bodech")
     async def crash(self, itx: Interaction, bet: int):
         if not self._check_channel(itx):
@@ -476,7 +484,7 @@ class CasinoCog(commands.Cog):
         view.start(itx)
 
     # -------------- Higher / Lower --------------
-    @app_commands.command(
+    @casino.command(
         name="hol", description="Higher or Lower — odhadni další kartu, cashout včas."
     )
     @app_commands.describe(bet="Sázka v bodech")
@@ -512,7 +520,7 @@ class CasinoCog(commands.Cog):
         )
 
     # -------------- Lottery / Jackpot --------------
-    @app_commands.command(
+    @casino.command(
         name="lottery", description="Lottery/Jackpot — koupit losy nebo zobrazit pool."
     )
     @app_commands.describe(buy="Počet losů k nákupu (nech prázdné pro zobrazení stavu)")

@@ -69,6 +69,11 @@ _SERIOUS_KEYWORDS = (
 
 
 class AICog(commands.Cog):
+    # Class-level slash command group. Registered automatically; central
+    # guild-only sync in main._sync_app_commands (copy_global_to) scopes it
+    # to the guild. AI is user-facing → no default_permissions here.
+    ai = app_commands.Group(name="ai", description="AI asistent VŠB", guild_only=True)
+
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         # just define them here; don't add to tree yet
@@ -295,7 +300,7 @@ class AICog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ Failed to post: {e}", ephemeral=True)
 
-    @app_commands.command(name="ai_reset_user_limit", description="Reset AI usage limits for a user (admin only).")
+    @ai.command(name="reset_limit", description="Reset AI usage limits for a user (admin only).")
     @app_commands.checks.has_permissions(administrator=True)
     @app_commands.describe(
         user="The user to reset limits for",
@@ -349,7 +354,7 @@ class AICog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ Failed to reset limit: {e}", ephemeral=True)
 
-    @app_commands.command(name="ai_ask", description="Ask the AI anything (short helpful answer).")
+    @ai.command(name="ask", description="Ask the AI anything (short helpful answer).")
     @app_commands.describe(
         prompt="What do you want to ask?",
         public="Post the answer publicly in the channel (default: off/ephemeral).",
@@ -411,7 +416,7 @@ class AICog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ AI failed: {e}", ephemeral=True)
 
-    @app_commands.command(name="ai_translate", description="Translate text to a given language.")
+    @ai.command(name="translate", description="Translate text to a given language.")
     @app_commands.describe(
         text="Text to translate",
         to_language="Target language (e.g. 'english', 'czech', 'polish')",
@@ -475,7 +480,7 @@ class AICog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ Translation failed: {e}", ephemeral=True)
 
-    @app_commands.command(name="ai_explain", description="Explain a concept briefly and clearly.")
+    @ai.command(name="explain", description="Explain a concept briefly and clearly.")
     @app_commands.describe(
         concept="What should be explained?",
         context="Optional extra context (e.g. 'for first-year CS student')",
@@ -543,7 +548,7 @@ class AICog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ Explain failed: {e}", ephemeral=True)
 
-    @app_commands.command(name="ai_improve", description="Improve or rewrite text.")
+    @ai.command(name="improve", description="Improve or rewrite text.")
     @app_commands.describe(
         text="Original text to improve",
         instruction="e.g. 'make it clearer and more professional'",
@@ -613,8 +618,8 @@ class AICog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ Improve failed: {e}", ephemeral=True)
 
-    @app_commands.command(
-        name="ai_reset", description="Vymaž svou konverzační paměť s AI (začni znovu)."
+    @ai.command(
+        name="reset", description="Vymaž svou konverzační paměť s AI (začni znovu)."
     )
     async def ai_reset(self, interaction: Interaction):
         """Let a user wipe their own per-user AI conversation memory."""
@@ -640,8 +645,8 @@ class AICog(commands.Cog):
             ephemeral=True,
         )
 
-    @app_commands.command(
-        name="ai_lang", description="Nastav, jakým jazykem ti má AI odpovídat."
+    @ai.command(
+        name="lang", description="Nastav, jakým jazykem ti má AI odpovídat."
     )
     @app_commands.describe(language="Jazyk odpovědí (nebo 'auto' pro detekci)")
     @app_commands.choices(
@@ -1151,7 +1156,7 @@ class AICog(commands.Cog):
             logger.exception("aiusage failed")
             await ctx.reply(f"❌ Nepodařilo se načíst AI usage: {e}", mention_author=False)
 
-    @app_commands.command(name="ai_usage", description="Zobraz odhad AI nákladů tento měsíc (admin).")
+    @ai.command(name="usage", description="Zobraz odhad AI nákladů tento měsíc (admin).")
     @app_commands.checks.has_permissions(administrator=True)
     async def ai_usage_slash(self, interaction: Interaction):
         await interaction.response.defer(ephemeral=True)
@@ -1205,7 +1210,7 @@ class AICog(commands.Cog):
             pass
 
     # Admin: config viewer
-    @app_commands.command(name="ai_config", description="Show AI service configuration and models")
+    @ai.command(name="config", description="Show AI service configuration and models")
     @app_commands.checks.has_permissions(administrator=True)
     async def ai_config(self, interaction: Interaction):
         await interaction.response.defer(ephemeral=True)
@@ -1311,8 +1316,8 @@ class AICog(commands.Cog):
                 break
         return choices
 
-    @app_commands.command(name="ai_set_model", description="Set the AI default model")
-    @app_commands.describe(model_key="Model key (use autocomplete or /ai_config)")
+    @ai.command(name="set_model", description="Set the AI default model")
+    @app_commands.describe(model_key="Model key (use autocomplete or /ai config)")
     @app_commands.autocomplete(model_key=_model_autocomplete)
     @app_commands.checks.has_permissions(administrator=True)
     async def ai_set_model(self, interaction: Interaction, model_key: str):

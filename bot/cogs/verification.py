@@ -1,4 +1,6 @@
 # bot/cogs/verification.py
+import logging
+
 import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
@@ -6,6 +8,8 @@ from discord.ext import commands
 from bot.services.onboarding_service import OnboardingService
 
 from ..services.logging_service import LogLevel
+
+logger = logging.getLogger(__name__)
 
 
 def format_verify_status(row: dict | None) -> dict:
@@ -44,6 +48,16 @@ def format_verify_status(row: dict | None) -> dict:
 class VerificationCog(commands.Cog):
     """Verification and onboarding commands (slash-only)"""
 
+    # User-facing command group. Class-level so discord.py auto-registers it when
+    # the cog is added; central guild-only sync lives in main._sync_app_commands.
+    # No default_permissions — any verified member may use these. No per-cog
+    # tree.add_command / tree.sync here.
+    verify = app_commands.Group(
+        name="verify",
+        description="Ověření VŠB",
+        guild_only=True,
+    )
+
     def __init__(self, bot, onboarding: OnboardingService | None):
         self.bot = bot
         self.onboarding = onboarding
@@ -70,57 +84,8 @@ class VerificationCog(commands.Cog):
         except Exception:
             return None
 
-    @app_commands.checks.has_permissions(administrator=True)
-    @app_commands.command(
-        name="setup_verification",
-        description="Post the verification message with VSB SSO button in the configured welcome channel",
-    )
-    async def setup_verification(self, interaction: Interaction):
-        if not self.onboarding:
-            if self.embed_logger:
-                await self.embed_logger.log_error(
-                    service="Verification Commands",
-                    error=Exception("Onboarding service not available"),
-                    context=f"setup_verification command by {interaction.user.id}",
-                )
-            return await interaction.response.send_message(
-                "❌ Onboarding service not available.", ephemeral=True
-            )
-
-        await interaction.response.defer(ephemeral=True)
-
-        try:
-            await self.onboarding.ensure_verification_message(self.bot)
-
-            if self.embed_logger:
-                await self.embed_logger.log_custom(
-                    service="Verification Commands",
-                    title="Verification Message Posted",
-                    description=f"<@{interaction.user.id}> posted verification message in welcome channel",
-                    level=LogLevel.SUCCESS,
-                    fields={
-                        "Command": "/setup_verification",
-                        "Executed By": f"<@{interaction.user.id}>",
-                        "Channel": f"<#{self.bot.config.verification_channel_id}>",
-                        "Status": "✅ Posted successfully",
-                    },
-                )
-
-            await interaction.followup.send("✅ Verification message posted", ephemeral=True)
-
-        except Exception as e:
-            if self.embed_logger:
-                await self.embed_logger.log_error(
-                    service="Verification Commands",
-                    error=e,
-                    context=f"setup_verification command failed - executed by {interaction.user.id}",
-                )
-            await interaction.followup.send(
-                f"❌ Failed to post verification message: {e}", ephemeral=True
-            )
-
-    @app_commands.command(
-        name="verify_status",
+    @verify.command(
+        name="status",
         description="Zjisti stav ověření / Check verification status",
     )
     @app_commands.describe(user="Koho zkontrolovat (jen pro správce) / User to check (admins only)")
@@ -186,6 +151,137 @@ class VerificationCog(commands.Cog):
             )
 
         await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @verify.command(name="claim", description="Claim Host or Absolvent role")
+    @app_commands.describe(role_type="Role to claim")
+    @app_commands.choices(role_type=[
+        app_commands.Choice(name="Host", value="host"),
+        app_commands.Choice(name="Absolvent", value="absolvent")
+    ])
+    async def claim_role(self, interaction: Interaction, role_type: str):
+        """Allow verified users to claim Host or Absolvent roles."""
+        from bot.cogs.auth_management_cog import AuthManagementCog, user_is_active
+
+        user_id = str(interaction.user.id)
+        config = getattr(self.bot, "config", None)
+
+        if self.db_pool is None:
+            await interaction.response.send_message(
+                "⚠️ Databáze je nedostupná, zkus to prosím později. / Database is unavailable.",
+                ephemeral=True,
+            )
+            return
+
+        # Check if user is verified (users.id is BIGINT — query with int)
+        try:
+            async with self.db_pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT activity FROM users WHERE id = $1",
+                    interaction.user.id
+                )
+        except Exception as e:
+            logger.error(f"claim_role: verification check failed for {user_id}: {e}")
+            await interaction.response.send_message(
+                "❌ Nepodařilo se ověřit tvůj stav. Zkus to prosím později.",
+                ephemeral=True,
+            )
+            return
+
+        if not user_is_active(row):
+            await interaction.response.send_message(
+                "Nejprve se musíš ověřit, než si můžeš nárokovat speciální role.\n"
+                "You must be verified first before claiming special roles.",
+                ephemeral=True
+            )
+            return
+
+        # Resolve the requested role
+        if role_type == "host":
+            role_id = getattr(config, 'host_role_id', None)
+            role_name = "Host"
+        else:
+            role_id = getattr(config, 'absolvent_role_id', None)
+            role_name = "Absolvent"
+
+        if not role_id:
+            await interaction.response.send_message(
+                f"Role {role_name} není nakonfigurována. / {role_name} role not configured.",
+                ephemeral=True,
+            )
+            return
+
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message(
+                "⚠️ Tento příkaz lze použít jen na serveru.", ephemeral=True
+            )
+            return
+
+        role = guild.get_role(int(role_id))
+        if not role:
+            await interaction.response.send_message(
+                f"Role {role_name} nebyla nalezena. / {role_name} role not found.",
+                ephemeral=True,
+            )
+            return
+
+        if role in interaction.user.roles:
+            await interaction.response.send_message(
+                f"Roli {role_name} už máš. / You already have the {role_name} role.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            await interaction.user.add_roles(role, reason=f"Claimed {role_name} role")
+        except discord.Forbidden:
+            logger.error(f"claim_role: missing permission to add {role_name} to {user_id}")
+            await interaction.followup.send(
+                "⛔ Nemám oprávnění přiřadit tuto roli. Kontaktuj moderátory.",
+                ephemeral=True,
+            )
+            return
+        except Exception as e:
+            logger.error(f"claim_role: failed to add {role_name} to {user_id}: {e}")
+            await interaction.followup.send(
+                "❌ Roli se nepodařilo přiřadit. Zkus to prosím znovu.",
+                ephemeral=True,
+            )
+            return
+
+        # Restore other roles if user had them backed up. Role backups/restore
+        # are owned by AuthManagementCog; resolve it lazily (may be absent).
+        auth_cog = self.bot.get_cog(AuthManagementCog.__name__)
+        restored: list[str] = []
+        if auth_cog is not None and user_id in auth_cog.role_backups:
+            restored = await auth_cog.restore_user_roles(interaction.user)
+
+        if restored:
+            msg = (
+                f"✅ Byla ti přiřazena role **{role_name}** a obnoveno {len(restored)} dalších rolí.\n"
+                f"Assigned **{role_name}** and restored {len(restored)} other role(s)."
+            )
+        else:
+            msg = (
+                f"✅ Byla ti přiřazena role **{role_name}**.\n"
+                f"You have been assigned the **{role_name}** role."
+            )
+        await interaction.followup.send(msg, ephemeral=True)
+
+        if self.embed_logger:
+            await self.embed_logger.log_custom(
+                service="Role Management",
+                title=f"{role_name} Role Claimed",
+                description=f"User claimed {role_name} role",
+                level=LogLevel.INFO,
+                fields={
+                    "User": f"<@{user_id}>",
+                    "Role": role_name,
+                    "Roles Restored": ", ".join(restored) if restored else "None",
+                }
+            )
 
     @commands.Cog.listener()
     async def on_app_command_error(

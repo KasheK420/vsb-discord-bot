@@ -6,16 +6,18 @@
 # Výstupy jsou české embedy. Vše je graceful — když komponenta chybí, vrátí ❌
 # s důvodem a NEshodí bota.
 #
-#   * !selftest  (+ /selftest)  — smoke test: DB ping, AI service, moderace,
+#   * !selftest  (+ /diag selftest) — smoke test: DB ping, AI service, moderace,
 #                                  webserver health, počet cogů a slash příkazů.
-#   * !modtest <text> (+ slash)  — protáhne text moderační klasifikací (rule + AI)
-#                                  a UKÁŽE výsledek BEZ provedení akce (dry-run).
-#   * !authtest                  — vygeneruje testovací CAS login URL a ověří
+#   * !modtest <text> (+ /diag modtest) — protáhne text moderační klasifikací
+#                                  (rule + AI) a UKÁŽE výsledek BEZ akce (dry-run).
+#   * !authtest (+ /diag authtest) — vygeneruje testovací CAS login URL a ověří
 #                                  dosažitelnost webserver /health.
-#   * !aitest <dotaz>            — pošle dotaz AI chatu a vrátí odpověď + tokeny.
+#   * !aitest <dotaz> (+ /diag aitest) — pošle dotaz AI chatu a vrátí odpověď + tokeny.
 #
-# Registrace slash příkazů probíhá v cog_load přes tree.add_command(..., guild=...)
-# BEZ tree.sync — centrální sync je v main._sync_app_commands.
+# Slash příkazy jsou seskupené pod /diag (CLASS-LEVEL app_commands.Group,
+# guild_only + default_permissions(manage_guild)). Registraci/sync NEřeší cog —
+# skupina se přidá automaticky přes cog a centrální guild-only sync je v main.
+# Prefix `!` varianty zůstávají pro pohodlí.
 from __future__ import annotations
 
 import logging
@@ -188,6 +190,16 @@ def summarize_moderation(
 class DiagnosticsCog(commands.Cog):
     """Testovací a self-check příkazy (jen pro testery / adminy)."""
 
+    # CLASS-LEVEL skupina slash příkazů /diag (staff/tester).
+    # guild_only + Manage Server jako primární gate; interní _is_authorized
+    # (tester_ids / admin / moderator) je druhá pojistka.
+    diag = app_commands.Group(
+        name="diag",
+        description="Diagnostika (staff/tester)",
+        guild_only=True,
+        default_permissions=discord.Permissions(manage_guild=True),
+    )
+
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         cfg = getattr(bot, "config", None)
@@ -197,18 +209,9 @@ class DiagnosticsCog(commands.Cog):
         self.mod_dry_run = bool(getattr(cfg, "mod_dry_run", True))
         self.ai_threshold = float(getattr(cfg, "mod_ai_confidence_threshold", 0.85) or 0.85)
 
-    async def cog_load(self) -> None:
-        # Registrace slash příkazů na guildu. BEZ tree.sync — sync řeší main.
-        try:
-            guild_obj = discord.Object(id=self.bot.config.guild_id)
-            for cmd in (
-                self.selftest_slash,
-                self.modtest_slash,
-                self.aitest_slash,
-            ):
-                self.bot.tree.add_command(cmd, guild=guild_obj)
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[Diagnostics] command register failed: {e}")
+    # Pozn.: slash příkazy jsou v class-level skupině `diag` a registrují se
+    # automaticky s cogem; centrální guild-only sync je v main. Žádný
+    # tree.add_command/sync zde není potřeba.
 
     # ----------------------------------------------------------- authorization #
     def _is_authorized(self, user: discord.abc.User | discord.Member) -> bool:
@@ -353,7 +356,7 @@ class DiagnosticsCog(commands.Cog):
         report, all_ok = await self._run_selftest()
         await ctx.send(embed=self._selftest_embed(report, all_ok))
 
-    @app_commands.command(name="selftest", description="Smoke test komponent bota.")
+    @diag.command(name="selftest", description="Smoke test komponent bota.")
     async def selftest_slash(self, itx: Interaction) -> None:
         if not self._is_authorized(itx.user):
             return await self._deny_itx(itx)
@@ -430,7 +433,7 @@ class DiagnosticsCog(commands.Cog):
             return await ctx.send("Použití: `!modtest <text>`")
         await ctx.send(embed=await self._run_modtest(text))
 
-    @app_commands.command(
+    @diag.command(
         name="modtest", description="Náhled moderační klasifikace bez provedení akce."
     )
     @app_commands.describe(text="Text k otestování")
@@ -441,11 +444,8 @@ class DiagnosticsCog(commands.Cog):
         await itx.followup.send(embed=await self._run_modtest(text), ephemeral=True)
 
     # =============================================================== AUTHTEST #
-    @commands.command(name="authtest")
-    async def authtest_prefix(self, ctx: commands.Context) -> None:
-        if not self._is_authorized(ctx.author):
-            return await self._deny_ctx(ctx)
-
+    async def _run_authtest(self, user_id: int) -> discord.Embed:
+        """Vygeneruje testovací CAS login URL a ověří webserver /health."""
         auth = getattr(self.bot, "auth_service", None)
         embed = discord.Embed(title="🔒 Auth test", color=LogLevel.AUTH.value[0])
 
@@ -454,7 +454,7 @@ class DiagnosticsCog(commands.Cog):
             embed.add_field(name="CAS URL", value="❌ auth_service nedostupný", inline=False)
         else:
             try:
-                url = auth.generate_cas_login_url(str(ctx.author.id))
+                url = auth.generate_cas_login_url(str(user_id))
                 embed.add_field(
                     name="CAS login URL",
                     value=f"✅ vygenerováno\n`{url[:1000]}`",
@@ -471,7 +471,20 @@ class DiagnosticsCog(commands.Cog):
             inline=False,
         )
         embed.set_footer(text="Diagnostics • authtest")
-        await ctx.send(embed=embed)
+        return embed
+
+    @commands.command(name="authtest")
+    async def authtest_prefix(self, ctx: commands.Context) -> None:
+        if not self._is_authorized(ctx.author):
+            return await self._deny_ctx(ctx)
+        await ctx.send(embed=await self._run_authtest(ctx.author.id))
+
+    @diag.command(name="authtest", description="Vygeneruje testovací CAS login URL a ověří /health.")
+    async def authtest_slash(self, itx: Interaction) -> None:
+        if not self._is_authorized(itx.user):
+            return await self._deny_itx(itx)
+        await itx.response.defer(ephemeral=True, thinking=True)
+        await itx.followup.send(embed=await self._run_authtest(itx.user.id), ephemeral=True)
 
     # ================================================================ AITEST #
     async def _run_aitest(self, dotaz: str) -> discord.Embed:
@@ -536,7 +549,7 @@ class DiagnosticsCog(commands.Cog):
             return await ctx.send("Použití: `!aitest <dotaz>`")
         await ctx.send(embed=await self._run_aitest(dotaz))
 
-    @app_commands.command(name="aitest", description="Pošle dotaz AI chatu a vrátí odpověď + tokeny.")
+    @diag.command(name="aitest", description="Pošle dotaz AI chatu a vrátí odpověď + tokeny.")
     @app_commands.describe(dotaz="Dotaz pro AI")
     async def aitest_slash(self, itx: Interaction, dotaz: str) -> None:
         if not self._is_authorized(itx.user):

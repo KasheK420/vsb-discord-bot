@@ -24,17 +24,19 @@ import sys
 from datetime import datetime, timezone
 
 import pytest
+from discord import Permissions, app_commands
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from bot.cogs.auth_management_cog import (  # noqa: E402
+    AuthManagementCog,
     _clean_role_id_set,
     estimate_purge_minutes,
     user_is_active,
 )
-from bot.cogs.verification import format_verify_status  # noqa: E402
+from bot.cogs.verification import VerificationCog, format_verify_status  # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
@@ -183,3 +185,88 @@ def test_format_status_partial_row_no_login():
 def test_format_status_verified_at_non_datetime():
     info = format_verify_status({"activity": 1, "type": 0, "login": "x", "verified_at": "garbage"})
     assert info["verified_at"] == "—"
+
+
+# --------------------------------------------------------------------------- #
+# Command-group structure: STAFF /auth  vs  USER /verify
+# --------------------------------------------------------------------------- #
+#
+# Mapping (flat -> grouped):
+#   force_reverify   -> /auth force_reverify   (staff)
+#   restore_roles    -> /auth restore_roles    (staff)
+#   user_cas_info    -> /auth user_cas_info    (staff)
+#   purge_status     -> /auth purge_status     (staff)
+#   setup_verification -> /auth setup          (staff, moved from verification)
+#   verify_status    -> /verify status         (user)
+#   claim_role       -> /verify claim          (user, moved from auth_management)
+
+
+def test_auth_is_class_level_group():
+    # Class-level (sdílená přes třídu), ne instanční.
+    assert isinstance(AuthManagementCog.auth, app_commands.Group)
+    assert AuthManagementCog.auth.name == "auth"
+
+
+def test_auth_group_is_guild_only_and_staff_gated():
+    grp = AuthManagementCog.auth
+    assert grp.guild_only is True
+    # default_permissions = Manage Server (staff gate na úrovni Discordu)
+    assert grp.default_permissions == Permissions(manage_guild=True)
+    assert grp.default_permissions.manage_guild is True
+
+
+def test_auth_group_has_all_staff_subcommands():
+    names = {c.name for c in AuthManagementCog.auth.commands}
+    assert names == {
+        "force_reverify",
+        "restore_roles",
+        "user_cas_info",
+        "purge_status",
+        "setup",
+    }
+
+
+def test_verify_is_class_level_group():
+    assert isinstance(VerificationCog.verify, app_commands.Group)
+    assert VerificationCog.verify.name == "verify"
+
+
+def test_verify_group_is_guild_only_no_default_permissions():
+    grp = VerificationCog.verify
+    assert grp.guild_only is True
+    # USER group — kdokoli ověřený; ŽÁDNÉ default_permissions.
+    assert grp.default_permissions is None
+
+
+def test_verify_group_has_all_user_subcommands():
+    names = {c.name for c in VerificationCog.verify.commands}
+    assert names == {"status", "claim"}
+
+
+def test_auth_cog_has_no_flat_app_commands():
+    # Po refactoru nesmí na auth cogu zůstat ploché (top-level) @app_commands.command.
+    flat = [
+        m
+        for m in vars(AuthManagementCog).values()
+        if isinstance(m, app_commands.Command) and m.parent is None
+    ]
+    assert flat == []
+    in_group = [
+        m for m in vars(AuthManagementCog).values() if isinstance(m, app_commands.Command)
+    ]
+    assert in_group, "očekávané slash subkomandy v namespace"
+    assert all(m.parent is AuthManagementCog.auth for m in in_group)
+
+
+def test_verification_cog_has_no_flat_app_commands():
+    flat = [
+        m
+        for m in vars(VerificationCog).values()
+        if isinstance(m, app_commands.Command) and m.parent is None
+    ]
+    assert flat == []
+    in_group = [
+        m for m in vars(VerificationCog).values() if isinstance(m, app_commands.Command)
+    ]
+    assert in_group, "očekávané slash subkomandy v namespace"
+    assert all(m.parent is VerificationCog.verify for m in in_group)

@@ -18,9 +18,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+import discord  # noqa: E402
+from discord import app_commands  # noqa: E402
+
 from bot.cogs.diagnostics_cog import (  # noqa: E402
     REQUIRED_COGS,
     SELFTEST_COMPONENTS,
+    DiagnosticsCog,
     build_selftest_report,
     evaluate_required_cogs,
     format_component_line,
@@ -265,6 +269,54 @@ def test_evaluate_required_cogs_accepts_set():
 
 def test_key_cogs_in_selftest_components():
     assert "key_cogs" in SELFTEST_COMPONENTS
+
+
+# --------------------------------------------------------------------------- #
+# /diag skupina — registrační politika (class-level group, staff-only)
+# --------------------------------------------------------------------------- #
+
+
+def test_diag_is_class_level_group():
+    # Skupina musí být class-level (sdílená přes třídu), ne instanční.
+    assert isinstance(DiagnosticsCog.diag, app_commands.Group)
+    assert DiagnosticsCog.diag.name == "diag"
+
+
+def test_diag_group_is_guild_only_and_staff_gated():
+    grp = DiagnosticsCog.diag
+    assert grp.guild_only is True
+    # default_permissions = Manage Server (staff/tester gate na úrovni Discordu)
+    assert grp.default_permissions is not None
+    assert grp.default_permissions.manage_guild is True
+
+
+def test_diag_group_has_all_slash_subcommands():
+    names = {c.name for c in DiagnosticsCog.diag.commands}
+    assert names == {"selftest", "modtest", "authtest", "aitest"}
+
+
+def test_diagnostics_cog_no_flat_app_commands():
+    # Po refactoru nesmí na cogu zůstat ploché (top-level) @app_commands.command —
+    # všechny slash příkazy patří pod skupinu /diag (mají parent == diag).
+    flat = [
+        m
+        for m in vars(DiagnosticsCog).values()
+        if isinstance(m, app_commands.Command) and m.parent is None
+    ]
+    assert flat == []
+    # a všechny Command objekty v namespace mají jako parent skupinu diag
+    in_group = [
+        m for m in vars(DiagnosticsCog).values() if isinstance(m, app_commands.Command)
+    ]
+    assert in_group, "očekávané slash subkomandy v namespace"
+    assert all(m.parent is DiagnosticsCog.diag for m in in_group)
+
+
+def test_diagnostics_cog_keeps_prefix_commands():
+    # Prefix `!` varianty zůstávají pro pohodlí.
+    cmd_names = {c.name for c in DiagnosticsCog.__cog_commands__}
+    for expected in ("selftest", "modtest", "authtest", "aitest"):
+        assert expected in cmd_names
 
 
 # --------------------------------------------------------------------------- #

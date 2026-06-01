@@ -19,6 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from bot.cogs.health_cog import HealthCog  # noqa: E402
 from bot.services.health_service import (  # noqa: E402
     _bytes_h,
     _fmt_bool,
@@ -129,3 +130,22 @@ def test_latency_guard_none_is_none():
 def test_latency_guard_matches_math_isnan():
     # sanity: NaN != NaN je základ guardu
     assert math.isnan(float("nan"))
+
+
+# --------------------------------------------------------------------------- #
+# /health — registrační politika (staff-only, guild-only)
+# --------------------------------------------------------------------------- #
+
+
+def test_health_cmd_is_guild_only():
+    assert HealthCog.health_cmd.guild_only is True
+
+
+def test_health_cmd_requires_manage_guild():
+    perms = HealthCog.health_cmd.default_permissions
+    assert perms is not None
+    assert perms.manage_guild is True
+
+
+def test_health_cmd_name():
+    assert HealthCog.health_cmd.name == "health"
