@@ -209,6 +209,56 @@ def detect_pii(content: str) -> bool:
     return False
 
 
+def normalize_spam_content(content: str) -> str:
+    """
+    Normalize message content for cross-channel duplicate detection.
+
+    Collapses whitespace, casefolds, and strips surrounding punctuation so that
+    cosmetically tweaked copies of the same blast ("Free nitro!!!" vs
+    "free nitro") still collapse to the same key. Pure / unit-testable.
+    """
+    t = (content or "").casefold()
+    t = re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"[^\w ]+", "", t)
+    return t.strip()
+
+
+def detect_cross_channel_spam(
+    events: list[tuple[int, str, float]],
+    *,
+    content: str,
+    now: float,
+    window_seconds: float,
+    channels_threshold: int,
+    min_length: int = 0,
+) -> bool:
+    """
+    Pure cross-channel spam detector.
+
+    Given a history of recent ``(channel_id, normalized_content, ts)`` events for
+    a single user (the current message is expected to already be appended), and
+    the current message's raw ``content``, return True when the SAME normalized
+    content appears in at least ``channels_threshold`` DISTINCT channels within
+    ``window_seconds``.
+
+    Very short messages (below ``min_length`` after normalization) are ignored to
+    avoid flagging things like "ok"/"+1" spammed naturally across channels.
+    """
+    norm = normalize_spam_content(content)
+    if len(norm) < min_length:
+        return False
+    if not norm:
+        return False
+
+    channels: set[int] = set()
+    for channel_id, ev_content, ts in events:
+        if now - ts > window_seconds:
+            continue
+        if ev_content == norm:
+            channels.add(channel_id)
+    return len(channels) >= channels_threshold
+
+
 def __service__():
     return SmartModerationService()
 
@@ -233,6 +283,10 @@ class SmartModerationService:
         # Rate limiting tracking
         self.user_rate_limits = defaultdict(deque)
         self.user_reaction_limits = defaultdict(deque)
+        # Cross-channel spam tracking: per-user deque of
+        # (channel_id, normalized_content, timestamp). Used to detect the same
+        # (or near-identical) message blasted across several channels at once.
+        self.user_cross_channel = defaultdict(lambda: deque(maxlen=50))
 
         # Load configuration
         self._load_configuration()
@@ -672,6 +726,40 @@ class SmartModerationService:
             await self._handle_duplicate_spam(message)
             return True
 
+        # Cross-channel identical-message spam (same content blasted to several
+        # channels at once) -> immediate mute + raid fast-path.
+        cc_cfg = self.config.get("cross_channel_spam", {})
+        if cc_cfg.get("enabled", True):
+            norm_content = normalize_spam_content(message.content or "")
+            self.user_cross_channel[user_id].append(
+                (message.channel.id, norm_content, current_time)
+            )
+            window = cc_cfg.get(
+                "window_seconds", limits.get("cross_channel_spam_window_sec", 20)
+            )
+            threshold = cc_cfg.get(
+                "channels_threshold", limits.get("cross_channel_spam_channels", 3)
+            )
+            min_len = cc_cfg.get("fuzzy_min_length", 12)
+
+            # Prune stale events to keep the deque small.
+            while (
+                self.user_cross_channel[user_id]
+                and current_time - self.user_cross_channel[user_id][0][2] > window
+            ):
+                self.user_cross_channel[user_id].popleft()
+
+            if detect_cross_channel_spam(
+                list(self.user_cross_channel[user_id]),
+                content=message.content or "",
+                now=current_time,
+                window_seconds=window,
+                channels_threshold=threshold,
+                min_length=min_len,
+            ):
+                await self._handle_cross_channel_spam(message)
+                return True
+
         return False
 
     async def _analyze_message_content(self, message: discord.Message) -> tuple[int, list[str]]:
@@ -944,6 +1032,24 @@ class SmartModerationService:
             self.config.get("review_only_violations", []),
         )
 
+    # Default escalating timeout ladder (seconds): 10m -> 1h -> 6h -> 24h -> 3d -> 7d.
+    DEFAULT_ESCALATION_TIMEOUTS = [600, 3600, 21600, 86400, 259200, 604800]
+
+    @staticmethod
+    def escalation_timeout_seconds(step: int, timeouts: list[int] | None = None) -> int:
+        """
+        Resolve the timeout length (seconds) for a 0-based ladder ``step``.
+
+        The ladder is clamped at both ends: a negative step yields the first
+        rung, a step past the end yields the last rung. The result is always
+        clamped to Discord's 28-day maximum timeout.
+        """
+        ladder = list(timeouts or SmartModerationService.DEFAULT_ESCALATION_TIMEOUTS)
+        if not ladder:
+            ladder = list(SmartModerationService.DEFAULT_ESCALATION_TIMEOUTS)
+        idx = max(0, min(step, len(ladder) - 1))
+        return min(int(ladder[idx]), MAX_TIMEOUT_SECONDS)
+
     @staticmethod
     def determine_action(
         severity: str,
@@ -951,19 +1057,38 @@ class SmartModerationService:
         violations: list[str],
         escalation: dict,
         review_only: list[str] | None = None,
+        *,
+        is_spam: bool = False,
+        timeouts: list[int] | None = None,
+        kick_threshold: int | None = None,
+        ban_threshold: int | None = None,
     ) -> str:
         """
-        Pure action resolver. Returns one of:
-        dm_warning | timeout_10min | timeout_1hour_or_kick | ban_and_report | review_only
+        Pure, MUTE-FIRST action resolver. Returns one of:
+          - "review_only"        -> no punishment (PII etc.)
+          - "dm_warning"         -> low severity only (+ delete)
+          - "timeout:<seconds>"  -> escalating mute (primary action)
+          - "kick"               -> human-in-loop, only at kick_threshold
+          - "ban"                -> human-in-loop, only on extreme conditions
+                                    or at ban_threshold
 
-        Safety properties:
-        - PII / review-only violations alone -> 'review_only' (no punitive action).
-        - Extreme (ban) only on configured extreme conditions actually present.
-        - Escalation requires REAL current severity, not just an accumulated
-          warning count. A high warning_count escalates the *tier* only when the
-          current message itself carries at least medium severity. This prevents
-          a stale warning history from timing out / banning a user for a benign
-          message.
+        Policy (owner-mandated):
+        - The PRIMARY punitive action for medium/high severity is an escalating
+          TIMEOUT (mute). A single high-severity offence (e.g. a hate slur) is a
+          LONG mute, never an automatic ban/kick.
+        - The mute length escalates with ``warning_count`` along the
+          ``escalation_timeouts`` ladder. High severity / spam start higher on
+          the ladder than medium severity.
+        - KICK only when ``warning_count >= kick_threshold``.
+        - BAN only when an extreme condition is actually present (weapons /
+          raid) OR ``warning_count >= ban_threshold``. A single slur is NOT an
+          extreme condition.
+
+        Safety invariants preserved:
+        - PII / review-only violations alone -> "review_only".
+        - low severity escalates at most to a DM warning (never a mute) unless
+          flagged as spam.
+        - ban/kick are recommendations only; enforcement is human-in-loop.
         """
         review_only = review_only or []
         norm = [normalize_violation(v) for v in (violations or [])]
@@ -973,39 +1098,73 @@ class SmartModerationService:
         if norm and not considered:
             return "review_only"
 
-        # Extreme conditions (e.g. weapons_violence) — explicit, opt-in, present now.
+        # Resolve thresholds (explicit args override config).
+        if kick_threshold is None:
+            kick_threshold = escalation.get("kick_threshold", 6)
+        if ban_threshold is None:
+            ban_threshold = escalation.get("ban_threshold", 10)
+
+        # Extreme conditions (e.g. weapons_violence / raid) — explicit, opt-in,
+        # present now. These are the ONLY content triggers for an automatic ban
+        # recommendation. A single slur is deliberately NOT here.
         extreme = escalation.get("extreme_action", {})
         for condition, enabled in extreme.get("conditions", {}).items():
             if enabled and condition in considered:
-                return extreme.get("action", "ban_and_report")
+                return extreme.get("action", "ban")
 
-        severe_min = escalation.get("severe_action", {}).get("min_warnings", 3)
-        medium_min = escalation.get("medium_action", {}).get("max_warnings", 2)
+        high_start = escalation.get("high_start_step", 2)
+        medium_start = escalation.get("medium_start_step", 0)
+        spam_start = escalation.get("spam_start_step", 1)
 
-        # High severity always escalates to the severe tier.
-        if severity == "high":
-            return escalation.get("severe_action", {}).get("action", "timeout_1hour_or_kick")
+        # severity == "low": no mute (and no kick/ban) unless this is a spam
+        # signal. A benign low-severity message must NEVER be escalated by a
+        # stale warning history — the most that may happen is a DM warning.
+        is_punishable = severity in ("high", "medium") or is_spam
+        if not is_punishable:
+            return escalation.get("light_action", {}).get("action", "dm_warning")
 
-        # Medium severity: medium action, OR escalate to severe only if the user
-        # is a repeat offender (warning_count) AND the current message is medium+.
-        if severity == "medium":
-            if warning_count >= severe_min:
-                return escalation.get("severe_action", {}).get(
-                    "action", "timeout_1hour_or_kick"
-                )
-            return escalation.get("medium_action", {}).get("action", "timeout_10min")
+        # Human-in-loop hard ceilings driven by accumulated warnings. These only
+        # apply once the current message is itself punishable (above).
+        if warning_count >= ban_threshold:
+            return "ban"
+        if warning_count >= kick_threshold:
+            return "kick"
 
-        # severity == "low": warning count alone must NOT escalate to a timeout/ban.
-        # The most that may happen for low-severity content is a DM warning.
-        return escalation.get("light_action", {}).get("action", "dm_warning")
+        # --- MUTE-FIRST escalating timeout below this line ---------------------
+        # Low severity that reached here only via the spam flag.
+        if severity not in ("high", "medium"):
+            step = max(spam_start, warning_count - 1)
+            return f"timeout:{SmartModerationService.escalation_timeout_seconds(step, timeouts)}"
 
-    def _determine_action(self, severity: str, warning_count: int, violations: list[str]) -> str:
+        # Pick a base rung from the severity; spam may bump it up.
+        base = high_start if severity == "high" else medium_start
+        if is_spam:
+            base = max(base, spam_start)
+
+        # Each prior warning advances one rung up the ladder.
+        step = base + max(0, warning_count - 1)
+        seconds = SmartModerationService.escalation_timeout_seconds(step, timeouts)
+        return f"timeout:{seconds}"
+
+    def _determine_action(
+        self,
+        severity: str,
+        warning_count: int,
+        violations: list[str],
+        *,
+        is_spam: bool = False,
+    ) -> str:
+        escalation = self.config.get("escalation_rules", {})
         return self.determine_action(
             severity,
             warning_count,
             violations,
-            self.config.get("escalation_rules", {}),
+            escalation,
             self.config.get("review_only_violations", []),
+            is_spam=is_spam,
+            timeouts=self.config.get("escalation_timeouts"),
+            kick_threshold=self.config.get("kick_threshold", escalation.get("kick_threshold", 6)),
+            ban_threshold=self.config.get("ban_threshold", escalation.get("ban_threshold", 10)),
         )
 
     def _is_dry_run(self) -> bool:
@@ -1159,20 +1318,21 @@ class SmartModerationService:
         if action == "dm_warning":
             await self._send_warning_dm(message, warning)
 
-        elif action == "timeout_10min":
-            timeout_duration = actions_config.get("timeout_durations", {}).get("medium", 600)
-            await self._timeout_user(message, timedelta(seconds=timeout_duration), warning)
+        elif action.startswith("timeout:"):
+            # MUTE-FIRST: escalating timeout. Duration is baked into the action
+            # string (seconds) by determine_action. Clamp to Discord's limit.
+            try:
+                seconds = int(action.split(":", 1)[1])
+            except (ValueError, IndexError):
+                seconds = self.escalation_timeout_seconds(0)
+            seconds = max(1, min(seconds, MAX_TIMEOUT_SECONDS))
+            await self._timeout_user(message, timedelta(seconds=seconds), warning)
 
-        elif action == "timeout_1hour_or_kick":
-            warning_count = len(self.user_warnings.get(str(message.author.id), []))
-            if warning_count >= actions_config.get("kick_after_warnings", 5):
-                # Kick requires human confirmation (no autonomous kick).
-                await self._request_human_action(message, "kick", warning)
-            else:
-                timeout_duration = actions_config.get("timeout_durations", {}).get("high", 3600)
-                await self._timeout_user(message, timedelta(seconds=timeout_duration), warning)
+        elif action == "kick":
+            # Kick requires human confirmation (no autonomous kick).
+            await self._request_human_action(message, "kick", warning)
 
-        elif action == "ban_and_report":
+        elif action == "ban":
             # Ban requires human confirmation (no autonomous ban).
             await self._request_human_action(message, "ban", warning)
 
@@ -1229,11 +1389,13 @@ class SmartModerationService:
         kind_map = {
             "dm_warning": "warn",
             "review_only": "warn",
-            "timeout_10min": "timeout",
-            "timeout_1hour_or_kick": "timeout",
-            "ban_and_report": "ban",
+            "kick": "kick",
+            "ban": "ban",
         }
-        kind = kind_map.get(action, "warn")
+        if action.startswith("timeout:"):
+            kind = "timeout"
+        else:
+            kind = kind_map.get(action, "warn")
         reason = ", ".join(warning.get("violations", [])[:5]) or warning.get("ai_reason", "")
         try:
             await ShameQueries.add_event(
@@ -1649,6 +1811,45 @@ class SmartModerationService:
             )
         except Exception:
             pass
+
+    async def _handle_cross_channel_spam(self, message: discord.Message):
+        """
+        Handle the same message blasted across multiple channels at once.
+
+        Treated as a strong spam signal: records a warning and applies the
+        MUTE-FIRST escalating timeout via the central _execute_action gate
+        (so dry-run and human-in-loop invariants are respected). The spam flag
+        makes the escalation start higher on the ladder than a normal medium
+        offence.
+        """
+        user_id = str(message.author.id)
+        self.user_warnings.setdefault(user_id, [])
+        warning = {
+            "timestamp": datetime.now(UTC),
+            "violations": ["cross_channel_spam", "repetitive_content"],
+            "severity": "medium",
+            "suspicion_score": 30,
+            "ai_reason": "Cross-channel spam: identical message in multiple channels",
+            "source": "rule",
+            "message_content": (message.content or "")[:200],
+            "channel": getattr(message.channel, "name", "?"),
+            "message_id": message.id,
+        }
+        self.user_warnings[user_id].append(warning)
+        action = self._determine_action(
+            "medium",
+            len(self.user_warnings[user_id]),
+            warning["violations"],
+            is_spam=True,
+        )
+        logger.info(
+            "[Moderation] cross-channel-spam: author=%s action=%s",
+            message.author.id,
+            action,
+        )
+        await self._execute_action(message, action, warning)
+        if self.embed_logger:
+            await self._log_moderation_incident(message, warning, action)
 
     async def _handle_reaction_spam(self, user: discord.User, channel: discord.TextChannel):
         """Handle reaction spam"""

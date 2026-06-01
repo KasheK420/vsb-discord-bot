@@ -20,6 +20,8 @@
     "capslock_ratio_warn": 0.7,
     "duplicate_message_window_sec": 45,
     "duplicate_message_threshold": 3,
+    "cross_channel_spam_channels": 3,
+    "cross_channel_spam_window_sec": 20,
     "zalgo_threshold": 6,
     "unicode_confusables_threshold": 4,
     "spoiler_max_ratio": 0.5,
@@ -285,18 +287,35 @@
     "zalgo_text": 3,
     "unicode_confusables": 4,
     "scam_phrase": 8,
-    "academic_misconduct": 6
+    "academic_misconduct": 6,
+    "cross_channel_spam": 10
   },
 
   "severity_mapping": {
     "low": ["excessive_caps", "emoji_spam", "mass_spoiler", "zalgo_text"],
-    "medium": ["repetitive_content", "mention_spam", "suspicious_link", "invite_link", "shortener_link", "academic_misconduct"],
+    "medium": ["repetitive_content", "mention_spam", "suspicious_link", "invite_link", "shortener_link", "academic_misconduct", "cross_channel_spam"],
     "high": ["bad_word", "hate", "hate_speech", "toxic", "forbidden_attachment", "scam_phrase", "scams_fraud", "weapons_violence"]
   },
 
   "review_only_violations": ["personal_data_leak", "personal_data_disclosure"],
 
+  "cross_channel_spam": {
+    "enabled": true,
+    "channels_threshold": 3,
+    "window_seconds": 20,
+    "fuzzy_min_length": 12
+  },
+
+  "escalation_timeouts": [600, 3600, 21600, 86400, 259200, 604800],
+
+  "kick_threshold": 6,
+  "ban_threshold": 10,
+
   "escalation_rules": {
+    "mute_first": true,
+    "medium_start_step": 0,
+    "high_start_step": 2,
+    "spam_start_step": 1,
     "light_action": {
       "max_warnings": 1,
       "max_severity": "low",
@@ -305,19 +324,21 @@
     "medium_action": {
       "max_warnings": 2,
       "max_severity": "medium",
-      "action": "timeout_10min"
+      "action": "timeout"
     },
     "severe_action": {
       "min_warnings": 3,
       "min_severity": "high",
-      "action": "timeout_1hour_or_kick"
+      "action": "timeout"
     },
+    "kick_threshold": 6,
+    "ban_threshold": 10,
     "extreme_action": {
       "conditions": {
         "weapons_violence": true,
         "mass_raid_detected": true
       },
-      "action": "ban_and_report"
+      "action": "ban"
     }
   },
 

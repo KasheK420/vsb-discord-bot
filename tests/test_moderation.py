@@ -24,7 +24,9 @@ os.chdir(ROOT)
 
 from bot.services.smart_moderation_service import (  # noqa: E402
     SmartModerationService,
+    detect_cross_channel_spam,
     detect_pii,
+    normalize_spam_content,
     normalize_violation,
 )
 
@@ -150,10 +152,14 @@ def test_hate_slur_maps_to_high_severity(svc):
 
 
 def test_hate_slur_high_severity_triggers_action(svc):
+    # MUTE-FIRST: a single high-severity slur is a LONG mute, never ban/kick.
     action = svc._determine_action(
         severity="high", warning_count=1, violations=["hate_detected"]
     )
-    assert action in ("timeout_1hour_or_kick", "ban_and_report")
+    assert action.startswith("timeout:")
+    assert action not in ("kick", "ban")
+    # High severity starts at step 2 of the ladder (default 6h).
+    assert int(action.split(":", 1)[1]) == 21600
 
 
 # --------------------------------------------------------------------------- #
@@ -162,25 +168,33 @@ def test_hate_slur_high_severity_triggers_action(svc):
 
 def test_low_severity_high_warning_count_does_not_timeout(svc):
     # Historical bug: warning_count >= 2 escalated regardless of severity.
+    # Low severity (non-spam) must NEVER escalate to a mute, only a DM warning.
     action = svc._determine_action(
         severity="low", warning_count=9, violations=["excessive_caps"]
     )
     assert action == "dm_warning"
-    assert action not in ("timeout_10min", "timeout_1hour_or_kick", "ban_and_report")
+    assert not action.startswith("timeout:")
+    assert action not in ("kick", "ban")
 
 
 def test_medium_severity_repeat_offender_escalates(svc):
+    # warning_count=5 on a medium offence climbs the mute ladder but stays
+    # below kick_threshold (6) -> still a (longer) mute, not a kick.
     action = svc._determine_action(
         severity="medium", warning_count=5, violations=["invite_link"]
     )
-    assert action == "timeout_1hour_or_kick"
+    assert action.startswith("timeout:")
+    assert action not in ("kick", "ban")
+    # medium starts at step 0, +4 prior warnings -> step 4 (default 3 days).
+    assert int(action.split(":", 1)[1]) == 259200
 
 
-def test_medium_severity_first_offence_is_timeout_10min(svc):
+def test_medium_severity_first_offence_is_short_timeout(svc):
+    # First medium offence -> shortest mute (10 min by default).
     action = svc._determine_action(
         severity="medium", warning_count=1, violations=["invite_link"]
     )
-    assert action == "timeout_10min"
+    assert action == "timeout:600"
 
 
 # --------------------------------------------------------------------------- #
@@ -303,4 +317,172 @@ def test_dry_run_blocks_real_action(monkeypatch, svc):
         "message_content": "test",
     }
     # Should complete without raising (i.e. no punitive method invoked).
-    asyncio.run(svc._execute_action(FakeMessage(), "ban_and_report", warning))
+    asyncio.run(svc._execute_action(FakeMessage(), "ban", warning))
+    # Also verify a long escalating mute is blocked in dry-run.
+    asyncio.run(svc._execute_action(FakeMessage(), "timeout:604800", warning))
+
+
+# --------------------------------------------------------------------------- #
+# MUTE-FIRST escalating timeout ladder
+# --------------------------------------------------------------------------- #
+
+def test_high_severity_single_offence_is_long_mute_not_ban_kick(svc):
+    """A one-off high-severity offence (e.g. a slur) -> LONG mute, NOT ban/kick."""
+    action = svc._determine_action(
+        severity="high", warning_count=1, violations=["hate_detected"]
+    )
+    assert action.startswith("timeout:")
+    assert action not in ("kick", "ban")
+    seconds = int(action.split(":", 1)[1])
+    # Should be a substantial mute (>= 1 hour), and well within Discord's 28d cap.
+    assert seconds >= 3600
+    assert seconds <= 28 * 24 * 3600
+
+
+def test_timeout_length_escalates_with_warning_count(svc):
+    """The mute length must grow monotonically with warning_count."""
+    durations = []
+    for wc in (1, 2, 3, 4):
+        action = svc._determine_action(
+            severity="medium", warning_count=wc, violations=["invite_link"]
+        )
+        assert action.startswith("timeout:")
+        durations.append(int(action.split(":", 1)[1]))
+    # Strictly non-decreasing, and at least one real increase.
+    assert durations == sorted(durations)
+    assert durations[-1] > durations[0]
+
+
+def test_high_severity_starts_higher_than_medium(svc):
+    """High severity must begin further up the ladder than medium severity."""
+    high = int(
+        svc._determine_action("high", 1, ["hate_detected"]).split(":", 1)[1]
+    )
+    medium = int(
+        svc._determine_action("medium", 1, ["invite_link"]).split(":", 1)[1]
+    )
+    assert high > medium
+
+
+def test_escalation_timeout_ladder_clamps(svc):
+    # Past-the-end step yields the last rung; negative step the first.
+    ladder = [600, 3600, 21600]
+    assert svc.escalation_timeout_seconds(0, ladder) == 600
+    assert svc.escalation_timeout_seconds(99, ladder) == 21600
+    assert svc.escalation_timeout_seconds(-5, ladder) == 600
+    # Always clamped to Discord's 28-day max.
+    assert svc.escalation_timeout_seconds(0, [10 ** 9]) == 28 * 24 * 3600
+
+
+# --------------------------------------------------------------------------- #
+# Kick / Ban thresholds (human-in-loop only)
+# --------------------------------------------------------------------------- #
+
+def test_kick_only_at_kick_threshold(svc):
+    # Below threshold (6) -> mute; at/above -> kick recommendation.
+    below = svc._determine_action("high", 5, ["hate_detected"])
+    assert below.startswith("timeout:")
+    at = svc._determine_action("high", 6, ["hate_detected"])
+    assert at == "kick"
+
+
+def test_ban_only_on_extreme_or_ban_threshold(svc):
+    # Extreme condition present -> ban recommendation regardless of count.
+    assert (
+        svc._determine_action("high", 1, ["weapons_violence"]) == "ban"
+    )
+    # No extreme condition, count at ban_threshold (10) -> ban.
+    assert svc._determine_action("high", 10, ["hate_detected"]) == "ban"
+    # A single slur is NOT an extreme condition -> must be a mute, never ban.
+    assert svc._determine_action("high", 1, ["hate_detected"]).startswith("timeout:")
+
+
+def test_ban_threshold_takes_precedence_over_kick(svc):
+    # At/above ban_threshold the recommendation is ban, not kick.
+    assert svc._determine_action("high", 12, ["hate_detected"]) == "ban"
+
+
+# --------------------------------------------------------------------------- #
+# Cross-channel spam detection
+# --------------------------------------------------------------------------- #
+
+def test_normalize_spam_content_collapses_cosmetic_variants():
+    assert normalize_spam_content("Free  NITRO!!!") == normalize_spam_content("free nitro")
+
+
+def test_cross_channel_identical_message_is_spam():
+    events = [
+        (111, normalize_spam_content("join my server free nitro"), 100.0),
+        (222, normalize_spam_content("join my server free nitro"), 101.0),
+        (333, normalize_spam_content("join my server free nitro"), 102.0),
+    ]
+    assert detect_cross_channel_spam(
+        events,
+        content="join my server free nitro",
+        now=103.0,
+        window_seconds=20,
+        channels_threshold=3,
+        min_length=0,
+    ) is True
+
+
+def test_cross_channel_same_channel_repeat_is_not_cross_channel_spam():
+    # Same content but all in ONE channel -> not cross-channel spam.
+    events = [
+        (111, normalize_spam_content("hello there"), 100.0),
+        (111, normalize_spam_content("hello there"), 101.0),
+        (111, normalize_spam_content("hello there"), 102.0),
+    ]
+    assert detect_cross_channel_spam(
+        events,
+        content="hello there",
+        now=103.0,
+        window_seconds=20,
+        channels_threshold=3,
+        min_length=0,
+    ) is False
+
+
+def test_cross_channel_outside_window_is_not_spam():
+    events = [
+        (111, normalize_spam_content("buy now"), 0.0),
+        (222, normalize_spam_content("buy now"), 1.0),
+        (333, normalize_spam_content("buy now"), 2.0),
+    ]
+    # Current time far past the window -> stale events ignored.
+    assert detect_cross_channel_spam(
+        events,
+        content="buy now",
+        now=1000.0,
+        window_seconds=20,
+        channels_threshold=3,
+        min_length=0,
+    ) is False
+
+
+def test_cross_channel_spam_action_is_mute_not_ban(svc):
+    # The spam fast-path must produce a mute (timeout), escalating but not ban.
+    action = svc._determine_action(
+        "medium", 1, ["cross_channel_spam", "repetitive_content"], is_spam=True
+    )
+    assert action.startswith("timeout:")
+    assert action not in ("kick", "ban")
+
+
+def test_cross_channel_spam_escalates_faster_than_normal_medium(svc):
+    # Spam starts higher on the ladder than a plain first medium offence.
+    spam = int(
+        svc._determine_action("medium", 1, ["cross_channel_spam"], is_spam=True).split(":", 1)[1]
+    )
+    normal = int(
+        svc._determine_action("medium", 1, ["invite_link"]).split(":", 1)[1]
+    )
+    assert spam > normal
+
+
+def test_pii_never_escalates_even_with_spam_flag(svc):
+    # Safety invariant: PII alone is review_only regardless of the spam flag.
+    action = svc._determine_action(
+        "low", 50, ["personal_data_leak"], is_spam=True
+    )
+    assert action == "review_only"
