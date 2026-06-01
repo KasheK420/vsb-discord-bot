@@ -43,6 +43,7 @@ SELFTEST_COMPONENTS: list[str] = [
     "webserver",
     "cogs",
     "slash_commands",
+    "key_cogs",
 ]
 
 # České popisky komponent pro embed.
@@ -53,7 +54,33 @@ COMPONENT_LABELS: dict[str, str] = {
     "webserver": "Webserver /health",
     "cogs": "Načtené cogy",
     "slash_commands": "Slash příkazy",
+    "key_cogs": "Klíčové cogy",
 }
+
+# Cogy, které u zdravého bota musí být načtené (jména tříd).
+REQUIRED_COGS: list[str] = [
+    "HealthCog",
+    "DiagnosticsCog",
+    "AdminCog",
+    "AICog",
+]
+
+
+def evaluate_required_cogs(
+    loaded: list[str] | set[str], required: list[str] | None = None
+) -> tuple[bool, str]:
+    """
+    Porovná načtené cogy proti seznamu povinných.
+
+    Vrací (vse_ok, detail). `vse_ok` je True, jen když nechybí žádný povinný cog.
+    Detail je česká hláška vhodná do reportu.
+    """
+    req = list(required) if required is not None else REQUIRED_COGS
+    loaded_set = set(loaded)
+    missing = [c for c in req if c not in loaded_set]
+    if not missing:
+        return True, f"vše přítomno ({len(req)}/{len(req)})"
+    return False, f"chybí: {', '.join(missing)}"
 
 
 def status_icon(ok: bool | None) -> str:
@@ -116,7 +143,10 @@ def summarize_moderation(
 
     if ai_result:
         ai_appropriate = bool(ai_result.get("is_appropriate", True))
-        confidence = float(ai_result.get("confidence", 0.0) or 0.0)
+        try:
+            confidence = float(ai_result.get("confidence", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0  # nečíselná confidence z AI -> bezpečná nula
         severity = str(ai_result.get("severity", "low") or "low")
         for c in ai_result.get("categories", []) or ai_result.get("violations", []) or []:
             if c not in categories:
@@ -274,6 +304,13 @@ class DiagnosticsCog(commands.Cog):
             results["slash_commands"] = (True, f"{n} registrováno (guild)")
         except Exception as e:  # noqa: BLE001
             results["slash_commands"] = (None, f"nelze zjistit: {e}")
+
+        # 7) Klíčové cogy (Health, Diagnostics, Admin, AI) jsou načtené?
+        try:
+            loaded = list(self.bot.cogs.keys())
+            results["key_cogs"] = evaluate_required_cogs(loaded)
+        except Exception as e:  # noqa: BLE001
+            results["key_cogs"] = (None, f"nelze zjistit: {e}")
 
         return build_selftest_report(results)
 

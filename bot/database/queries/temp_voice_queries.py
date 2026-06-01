@@ -62,6 +62,14 @@ class VoiceHubQueries:
             )
 
     @staticmethod
+    async def clear_hub(pool: asyncpg.Pool | None, guild_id: int) -> None:
+        """Remove the hub configuration for a guild (e.g. hub channel deleted)."""
+        if pool is None:
+            return
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM voice_hubs WHERE guild_id=$1", guild_id)
+
+    @staticmethod
     async def get_hub(pool: asyncpg.Pool | None, guild_id: int) -> dict[str, Any] | None:
         if pool is None:
             return None
@@ -146,6 +154,26 @@ class TempVoiceQueries:
                 "SELECT owner_id FROM temp_voice_channels WHERE channel_id=$1", channel_id
             )
         return int(row["owner_id"]) if row else None
+
+    @staticmethod
+    async def set_owner(
+        pool: asyncpg.Pool | None, *, channel_id: int, owner_id: int
+    ) -> bool:
+        """Transfer ownership of an existing temp channel. Returns True if a row
+        was updated (the channel is tracked), False otherwise."""
+        if pool is None:
+            return False
+        async with pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE temp_voice_channels SET owner_id=$2 WHERE channel_id=$1",
+                channel_id,
+                owner_id,
+            )
+        # asyncpg returns e.g. "UPDATE 1"; treat any positive count as success.
+        try:
+            return int(str(result).rsplit(" ", 1)[-1]) > 0
+        except (ValueError, IndexError):
+            return False
 
     @staticmethod
     async def all_channels(

@@ -13,7 +13,7 @@
 # (no-op / empty) so the bot keeps running when the DB is unavailable.
 from __future__ import annotations
 
-from datetime import date as _date
+from datetime import date as _date, datetime, timezone
 from typing import Any, Iterable
 
 import asyncpg
@@ -22,6 +22,15 @@ import asyncpg
 # --------------------------------------------------------------------------- #
 # Pure helpers (no DB, no Discord) — unit-tested in tests/test_stats.py
 # --------------------------------------------------------------------------- #
+
+def utc_today_iso() -> str:
+    """Dnešní datum v UTC jako ISO string (``YYYY-MM-DD``).
+
+    Sběr i čtení musí používat *stejnou* časovou zónu jako DB (`CURRENT_DATE`
+    běží v UTC), jinak se kolem půlnoci zprávy započítají do jiného dne, než
+    v jakém je pak agregace čte. Proto všude používáme UTC, ne lokální čas.
+    """
+    return datetime.now(timezone.utc).date().isoformat()
 
 def merge_message_buffer(
     buf: dict[tuple[str, int], int],
@@ -325,3 +334,37 @@ class StatsQueries:
                 days,
             )
         return int(val or 0)
+
+    @staticmethod
+    async def top_users_by_voice(
+        pool: asyncpg.Pool | None, days: int, limit: int = 5
+    ) -> list[dict[str, Any]]:
+        """Top users by accumulated voice seconds over the last ``days`` days."""
+        if pool is None:
+            return []
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+            SELECT user_id, SUM(seconds) AS seconds
+            FROM stats_voice
+            WHERE stat_date > CURRENT_DATE - $1::int
+            GROUP BY user_id
+            ORDER BY seconds DESC
+            LIMIT $2
+            """,
+                days,
+                limit,
+            )
+        return [{"user_id": int(r["user_id"]), "seconds": int(r["seconds"])} for r in rows]
+
+    @staticmethod
+    async def messages_for_user_in_range(
+        pool: asyncpg.Pool | None, user_id: int, days: int
+    ) -> int:
+        """Per-user message count over the last ``days`` days.
+
+        Reads from per-channel aggregates is not possible (no user dimension),
+        so this returns 0 when no per-user table exists; the cog falls back to
+        the all-time figure in ``xp_stats``. Present for forward-compat / tests.
+        """
+        return 0

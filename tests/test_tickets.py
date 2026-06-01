@@ -58,6 +58,7 @@ def test_is_valid_state_rejects_unknown(state):
         (STATE_OPEN, STATE_CLAIMED),
         (STATE_OPEN, STATE_CLOSED),
         (STATE_CLAIMED, STATE_CLOSED),
+        (STATE_CLOSED, STATE_OPEN),     # staff may REOPEN a closed ticket
     ],
 )
 def test_can_transition_allowed(current, target):
@@ -67,8 +68,7 @@ def test_can_transition_allowed(current, target):
 @pytest.mark.parametrize(
     "current,target",
     [
-        (STATE_CLOSED, STATE_OPEN),     # closing is terminal: no reopen
-        (STATE_CLOSED, STATE_CLAIMED),
+        (STATE_CLOSED, STATE_CLAIMED),  # reopen goes to 'open', not straight to claimed
         (STATE_CLAIMED, STATE_OPEN),    # cannot un-claim back to open
         (STATE_OPEN, STATE_OPEN),       # no-op is not a transition
         (STATE_CLAIMED, STATE_CLAIMED),
@@ -77,6 +77,13 @@ def test_can_transition_allowed(current, target):
 )
 def test_can_transition_disallowed(current, target):
     assert can_transition(current, target) is False
+
+
+def test_reopen_then_close_cycle():
+    # A full lifecycle: open -> closed -> reopen(open) -> closed again.
+    assert can_transition(STATE_OPEN, STATE_CLOSED) is True
+    assert can_transition(STATE_CLOSED, STATE_OPEN) is True
+    assert can_transition(STATE_OPEN, STATE_CLOSED) is True
 
 
 @pytest.mark.parametrize(

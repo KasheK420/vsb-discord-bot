@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 OPEN_BUTTON_ID = "ticket:open"
 CLAIM_BUTTON_ID = "ticket:claim"
 CLOSE_BUTTON_ID = "ticket:close"
+REOPEN_BUTTON_ID = "ticket:reopen"
 
 
 # --------------------------------------------------------------------------- #
@@ -119,6 +120,23 @@ class TicketControlView(discord.ui.View):
         await self.cog.handle_close(interaction)
 
 
+class TicketReopenView(discord.ui.View):
+    """Persistent control shown after a ticket is closed: lets staff reopen it."""
+
+    def __init__(self, cog: "TicketCog"):
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(
+        label="Znovu otevřít",
+        style=discord.ButtonStyle.secondary,
+        emoji="🔓",
+        custom_id=REOPEN_BUTTON_ID,
+    )
+    async def reopen(self, interaction: Interaction, button: discord.ui.Button):
+        await self.cog.handle_reopen(interaction)
+
+
 # --------------------------------------------------------------------------- #
 # Cog
 # --------------------------------------------------------------------------- #
@@ -145,6 +163,7 @@ class TicketCog(commands.Cog):
         try:
             self.bot.add_view(OpenTicketView(self))
             self.bot.add_view(TicketControlView(self))
+            self.bot.add_view(TicketReopenView(self))
         except Exception as e:
             logger.warning(f"Ticket view re-registration failed: {e}")
 
@@ -154,6 +173,35 @@ class TicketCog(commands.Cog):
             # central sync handled once in main._sync_app_commands
         except Exception as e:
             logger.warning(f"Ticket group registration: {e}")
+
+    # ----------------------------------------------------------------- #
+    # Listeners
+    # ----------------------------------------------------------------- #
+
+    @commands.Cog.listener()
+    async def on_thread_delete(self, thread: discord.Thread):
+        """If a ticket thread is deleted manually (or by Discord), close its DB
+        row so the opener is no longer blocked by the one-open-ticket limit."""
+        pool = database_service.pool
+        if pool is None:
+            return
+        try:
+            ticket = await TicketQueries.get_by_thread(pool, thread.id)
+            if ticket is None or ticket["state"] == "closed":
+                return
+            row = await TicketQueries.close_by_thread_silent(
+                pool, thread_id=thread.id, closed_by=int(ticket["opener_id"])
+            )
+            if row is not None:
+                await TicketQueries.add_message(
+                    pool,
+                    ticket_id=int(row["id"]),
+                    author_id=int(ticket["opener_id"]),
+                    content="thread deleted -> auto-closed",
+                    kind="close",
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"on_thread_delete ticket cleanup failed: {e}")
 
     # ----------------------------------------------------------------- #
     # Button handlers
@@ -277,7 +325,11 @@ class TicketCog(commands.Cog):
             )
         pool = database_service.pool
         thread = interaction.channel
-        if pool is None or thread is None:
+        if not isinstance(thread, discord.Thread):
+            return await interaction.response.send_message(
+                "Tohle jde použít jen uvnitř ticketu.", ephemeral=True
+            )
+        if pool is None:
             return await interaction.response.send_message(
                 "Databáze je nedostupná.", ephemeral=True
             )
@@ -344,15 +396,70 @@ class TicketCog(commands.Cog):
             kind="close",
         )
         await interaction.response.send_message(
-            "Ticket byl zavřen a vlákno se archivuje. Děkujeme! 🔒"
+            "Ticket byl zavřen. Tým ho může v případě potřeby znovu otevřít. 🔒",
+            view=TicketReopenView(self),
         )
         await self._write_transcript(guild, row, closed_by=member)
 
-        # Archive + lock the thread.
+        # Archive + lock the thread. We post the reopen control BEFORE locking so
+        # the message lands; staff can unlock by reopening.
         try:
             await thread.edit(archived=True, locked=True, reason="Ticket uzavřen")
         except discord.HTTPException as e:
             logger.warning(f"Ticket archive failed: {e}")
+
+    async def handle_reopen(self, interaction: Interaction):
+        """Reopen a closed ticket (staff only). Unarchives + unlocks the thread."""
+        guild = interaction.guild
+        thread = interaction.channel
+        if guild is None or not isinstance(thread, discord.Thread):
+            return await interaction.response.send_message(
+                "Tento příkaz funguje jen uvnitř ticketu.", ephemeral=True
+            )
+        member = interaction.user
+        if not (isinstance(member, discord.Member) and _member_is_staff(member, self.bot.config)):
+            return await interaction.response.send_message(
+                "Znovu otevřít ticket může jen člen týmu.", ephemeral=True
+            )
+        pool = database_service.pool
+        if pool is None:
+            return await interaction.response.send_message(
+                "Databáze je nedostupná.", ephemeral=True
+            )
+        ticket = await TicketQueries.get_by_thread(pool, thread.id)
+        if ticket is None:
+            return await interaction.response.send_message(
+                "Tohle vlákno není ticket.", ephemeral=True
+            )
+        if ticket["state"] != "closed":
+            return await interaction.response.send_message(
+                "Tento ticket není zavřený.", ephemeral=True
+            )
+
+        row = await TicketQueries.reopen(pool, thread_id=thread.id)
+        if row is None:
+            return await interaction.response.send_message(
+                "Ticket se nepodařilo znovu otevřít – zakladatel už má jiný otevřený ticket.",
+                ephemeral=True,
+            )
+
+        # Unarchive + unlock so people can write again.
+        try:
+            await thread.edit(archived=False, locked=False, reason="Ticket znovu otevřen")
+        except discord.HTTPException as e:
+            logger.warning(f"Ticket unarchive failed: {e}")
+
+        await TicketQueries.add_message(
+            pool,
+            ticket_id=int(row["id"]),
+            author_id=member.id,
+            content="ticket reopened",
+            kind="reopen",
+        )
+        await interaction.response.send_message(
+            f"{member.mention} znovu otevřel/a tento ticket. 🔓",
+            view=TicketControlView(self),
+        )
 
     # ----------------------------------------------------------------- #
     # Slash commands
@@ -388,6 +495,10 @@ class TicketCog(commands.Cog):
     @group.command(name="close", description="Zavře aktuální ticket")
     async def close_cmd(self, interaction: Interaction):
         await self.handle_close(interaction)
+
+    @group.command(name="reopen", description="Znovu otevře zavřený ticket (tým)")
+    async def reopen_cmd(self, interaction: Interaction):
+        await self.handle_reopen(interaction)
 
     @group.command(name="list", description="Vypíše otevřené tickety (tým)")
     async def list_cmd(self, interaction: Interaction):

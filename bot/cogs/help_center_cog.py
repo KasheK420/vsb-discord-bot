@@ -7,6 +7,7 @@ from discord import Interaction, app_commands
 from discord.ext import commands
 
 from bot.database.database_service import get_database_service  # adjust if your path differs
+from bot.database.queries.kb_queries import KBQueries
 from bot.services.kb_service import KBService
 from bot.services.logging_service import LogLevel
 from bot.utils.ai_helper import get_ai_service
@@ -16,6 +17,17 @@ logger = logging.getLogger(__name__)
 
 def _ellipsis(s: str, n: int = 350) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# Friendly Czech fallback used when the KB has no relevant article. We still
+# acknowledge the student instead of staying silent, and nudge them toward
+# human help.
+EMPTY_KB_REPLY = (
+    "Ahoj! 👋 Na tohle zatím nemám v databázi konkrétní odpověď, "
+    "ale neboj – někdo z moderátorů nebo komunity se ti tu určitě ozve. "
+    "Než se tak stane, zkus prosím popsat problém co nejkonkrétněji "
+    "(předmět, krok, chybová hláška), ať ti můžeme pomoct rychleji. 🙂"
+)
 
 
 class HelpCenterCog(commands.Cog):
@@ -37,7 +49,17 @@ class HelpCenterCog(commands.Cog):
     async def _ensure_services(self):
         if self.kb is None:
             db = get_database_service()
+            if db.pool is None:
+                # DB not ready yet — stay graceful, retry on next call.
+                return
             self.kb = KBService(db.pool)
+            # Bootstrap the KB schema once. KBService itself does not create
+            # tables; without this the very first /kb call or forum thread would
+            # crash on a missing relation. ensure_schema is idempotent.
+            try:
+                await KBQueries.ensure_schema(db.pool)
+            except Exception as e:
+                logger.warning("KB ensure_schema failed (will retry later): %s", e)
 
     # ----- utilities -----
 
@@ -51,11 +73,10 @@ class HelpCenterCog(commands.Cog):
     async def _post_ai_reply(self, thread: discord.Thread, opener_message: discord.Message):
         """Search KB + compose public counselor reply and post it to the thread."""
         await self._ensure_services()
-        ai = get_ai_service()
-        if not ai or not self.kb:
+        if not self.kb:
             return
 
-        # optional: prevent double replies on restarts
+        # prevent double replies on restarts / duplicate events
         if await self.kb.was_replied(thread.id):
             return
 
@@ -66,7 +87,40 @@ class HelpCenterCog(commands.Cog):
         # Search KB
         results = await self.kb.search(query_text, limit=3)
         if not results:
-            # nothing relevant found → skip quietly
+            # Nothing relevant found. Instead of staying silent, post a friendly
+            # acknowledgement once so the student knows the thread was seen, then
+            # mark the thread replied so we don't spam it again.
+            try:
+                await thread.send(
+                    EMPTY_KB_REPLY, allowed_mentions=discord.AllowedMentions.none()
+                )
+                await self.kb.mark_replied(thread.id, 0, [])
+            except discord.Forbidden:
+                pass
+            except Exception as e:
+                logger.warning("HelpCenter empty-KB fallback failed: %s", e)
+            return
+
+        ai = get_ai_service()
+        if not ai:
+            # We have KB hits but no AI — post the matched articles directly so
+            # the student still gets useful links/snippets.
+            lines = ["Tady je pár věcí z databáze, které by mohly pomoct:\n"]
+            for r in results:
+                line = f"• **{r['title']}**"
+                if r.get("url"):
+                    line += f" → {r['url']}"
+                if r.get("snippet"):
+                    line += f"\n  {_ellipsis(r['snippet'], 200)}"
+                lines.append(line)
+            try:
+                msg = await thread.send(
+                    "\n".join(lines)[:1900],
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                await self.kb.mark_replied(thread.id, msg.id, [r["id"] for r in results])
+            except Exception as e:
+                logger.warning("HelpCenter no-AI KB reply failed: %s", e)
             return
 
         # Build facts bloc for model
@@ -83,19 +137,20 @@ class HelpCenterCog(commands.Cog):
 
         facts = "\n".join(bullet_lines)
 
-        # Compose counselor-style answer
+        # Compose counselor-style answer (Czech – VŠB community)
         system_prompt = (
-            "You are a friendly university help-desk assistant for students (VSB-TUO). "
-            "Use the provided knowledge base facts to answer concisely in 4–8 sentences. "
-            "If there are links, include them as markdown. Keep tone supportive and practical. "
-            "If the KB may not fully answer the question, suggest next steps or a contact. "
-            "Never invent links. If unsure, say what is known and propose how to get the rest."
+            "Jsi přátelský asistent studentské poradny pro studenty VŠB-TUO. "
+            "Odpovídej ČESKY, stručně (4–8 vět), prakticky a vlídně. "
+            "Vycházej VÝHRADNĚ z poskytnutých faktů z databáze znalostí (KB) níže. "
+            "Nikdy si nevymýšlej odkazy ani fakta – pokud něco v KB není, řekni to "
+            "a navrhni další krok (např. kontaktovat moderátory nebo studijní oddělení). "
+            "Pokud KB obsahuje odkazy, uveď je jako markdown."
         )
 
         user_prompt = (
-            f"User question:\n```{_ellipsis(query_text, 1200)}```\n\n"
-            f"Relevant KB facts:\n{facts}\n\n"
-            "Write the best helpful reply for the student. Start directly with the answer."
+            f"Dotaz studenta:\n```{_ellipsis(query_text, 1200)}```\n\n"
+            f"Relevantní fakta z databáze (KB):\n{facts}\n\n"
+            "Napiš nejlepší možnou odpověď pro studenta. Začni rovnou odpovědí."
         )
 
         try:
@@ -148,7 +203,9 @@ class HelpCenterCog(commands.Cog):
         view.add_item(HelpfulBtn(self, False))
 
         try:
-            msg = await thread.send(text[:1900], view=view)
+            msg = await thread.send(
+                text[:1900], view=view, allowed_mentions=discord.AllowedMentions.none()
+            )
             await self.kb.mark_replied(thread.id, msg.id, kb_ids)
 
             if self.embed_logger:
@@ -238,6 +295,10 @@ class HelpCenterCog(commands.Cog):
     ):
         await interaction.response.defer(ephemeral=True)
         await self._ensure_services()
+        if not self.kb:
+            return await interaction.followup.send(
+                "⚠️ Databáze je teď nedostupná, zkus to prosím za chvíli.", ephemeral=True
+            )
         tag_list = [t.strip() for t in (tags or "").split(",") if t.strip()]
         art_id = await self.kb.upsert_article(
             title=title, body=body, url=url, category=category, tags=tag_list, article_id=article_id
@@ -263,9 +324,13 @@ class HelpCenterCog(commands.Cog):
     async def kb_search(self, interaction: Interaction, query: str, limit: int | None = 5):
         await interaction.response.defer(ephemeral=True)
         await self._ensure_services()
+        if not self.kb:
+            return await interaction.followup.send(
+                "⚠️ Databáze je teď nedostupná, zkus to prosím za chvíli.", ephemeral=True
+            )
         hits = await self.kb.search(query, limit=limit or 5)
         if not hits:
-            return await interaction.followup.send("No KB hits.", ephemeral=True)
+            return await interaction.followup.send("Žádné výsledky v KB.", ephemeral=True)
 
         lines = []
         for h in hits:
@@ -275,6 +340,36 @@ class HelpCenterCog(commands.Cog):
             line += f"\n  {_ellipsis(h['snippet'], 180)}"
             lines.append(line)
         await interaction.followup.send("\n".join(lines)[:1950], ephemeral=True)
+
+    @group.command(name="faq", description="Rychlé vyhledání odpovědi ve znalostní bázi")
+    @app_commands.describe(query="Na co se chceš zeptat?")
+    async def kb_faq(self, interaction: Interaction, query: str):
+        """Public-friendly FAQ lookup usable by anyone (ephemeral)."""
+        await interaction.response.defer(ephemeral=True)
+        await self._ensure_services()
+        if not self.kb:
+            return await interaction.followup.send(
+                "⚠️ Databáze je teď nedostupná, zkus to prosím za chvíli.", ephemeral=True
+            )
+        hits = await self.kb.search(query, limit=3)
+        if not hits:
+            return await interaction.followup.send(
+                "K tomuhle zatím nic v databázi nemám. Zkus to popsat jinak, "
+                "nebo se zeptej v help-center fóru. 🙂",
+                ephemeral=True,
+            )
+        emb = discord.Embed(
+            title="📚 Co jsem našel v databázi",
+            color=discord.Color.blurple(),
+        )
+        for h in hits:
+            value = _ellipsis(h.get("snippet") or "", 220)
+            if h.get("url"):
+                value += f"\n🔗 {h['url']}"
+            emb.add_field(name=h["title"], value=value or "—", inline=False)
+        await interaction.followup.send(
+            embed=emb, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
 
     @group.command(name="status", description="Show Help Center config status")
     @app_commands.checks.has_permissions(administrator=True)

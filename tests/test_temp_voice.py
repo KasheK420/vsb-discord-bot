@@ -22,8 +22,10 @@ if ROOT not in sys.path:
 
 from bot.utils.temp_voice_logic import (  # noqa: E402
     MAX_CHANNEL_NAME,
+    can_claim_ownership,
     clamp_user_limit,
     is_owner,
+    pick_new_owner,
     sanitize_rename,
     should_delete_channel,
     temp_channel_name,
@@ -136,3 +138,54 @@ def test_should_not_delete_with_members():
 def test_should_delete_ignores_none_entries():
     assert should_delete_channel([None, None]) is True  # type: ignore[list-item]
     assert should_delete_channel([None, 5]) is False  # type: ignore[list-item]
+
+
+# --------------------------------------------------------------------------- #
+# can_claim_ownership
+# --------------------------------------------------------------------------- #
+
+def test_can_claim_when_owner_absent_and_claimer_present():
+    # owner 1 left; claimer 2 is in the channel -> may claim.
+    assert can_claim_ownership(1, [2, 3], 2) is True
+
+
+def test_cannot_claim_when_owner_still_present():
+    assert can_claim_ownership(1, [1, 2], 2) is False
+
+
+def test_cannot_claim_when_claimer_not_present():
+    assert can_claim_ownership(1, [3, 4], 2) is False
+
+
+def test_cannot_claim_own_channel():
+    assert can_claim_ownership(2, [2, 3], 2) is False
+
+
+def test_can_claim_string_ids():
+    assert can_claim_ownership("1", ["2"], "2") is True
+
+
+def test_can_claim_garbage_is_false():
+    assert can_claim_ownership(None, [2], 2) is False  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------- #
+# pick_new_owner
+# --------------------------------------------------------------------------- #
+
+def test_pick_new_owner_returns_first_remaining():
+    assert pick_new_owner(1, [2, 3]) == 2
+
+
+def test_pick_new_owner_excludes_leaver():
+    # The leaver may still appear in a stale list; never re-pick them.
+    assert pick_new_owner(1, [1, 5]) == 5
+
+
+def test_pick_new_owner_none_when_nobody_left():
+    assert pick_new_owner(1, []) is None
+    assert pick_new_owner(1, [1]) is None  # only the leaver remains
+
+
+def test_pick_new_owner_ignores_none_entries():
+    assert pick_new_owner(1, [None, 7]) == 7  # type: ignore[list-item]

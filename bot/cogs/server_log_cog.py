@@ -56,6 +56,14 @@ def truncate(text: str | None, limit: int = 1024) -> str:
     return text[: limit - 1] + "…"
 
 
+def _env_flag(name: str, default: bool = True) -> bool:
+    """Přečte boolean přepínač z env (``1/0/true/false/yes/no``)."""
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on", "ano")
+
+
 def account_age_days(created_at: datetime, now: datetime | None = None) -> int:
     """Stáří účtu ve dnech (tz-aware). Pomocná čistá funkce pro logy/testy."""
     now = now or _utcnow()
@@ -97,6 +105,12 @@ class ServerLogCog(commands.Cog):
         self.log_channel_id = chan_id
         self._recent_sends: deque[float] = deque()
 
+        # Konfigurovatelné: co všechno logovat (env přepínače, výchozí zapnuto).
+        self._log_messages = _env_flag("SERVER_LOG_MESSAGES")
+        self._log_members = _env_flag("SERVER_LOG_MEMBERS")
+        self._log_roles = _env_flag("SERVER_LOG_ROLES")
+        self._log_voice = _env_flag("SERVER_LOG_VOICE")
+
     # --------------------------------------------------------------- helpers #
     def _rate_ok(self) -> bool:
         """Lehký posuvný rate-limit, ať nehammerujeme log kanál."""
@@ -135,7 +149,11 @@ class ServerLogCog(commands.Cog):
                 return
             chan = await self._resolve_channel()
             if chan is not None:
-                await chan.send(embed=embed)
+                # allowed_mentions=none → log nikdy nikoho nepingne (i mimo embed).
+                await chan.send(
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[ServerLog] send failed: {e}")
 
@@ -157,7 +175,10 @@ class ServerLogCog(commands.Cog):
     @commands.Cog.listener()
     async def on_message_delete(self, message: discord.Message) -> None:
         try:
-            if message.guild is None or self._is_bot_author(message):
+            if not self._log_messages or message.guild is None or self._is_bot_author(message):
+                return
+            # Prázdné smazání (jen embed/příloha, žádný text a žádné přílohy) přeskoč.
+            if not message.content and not message.attachments:
                 return
             embed = self._base_embed("Zpráva smazána", LogLevel.WARNING)
             embed.add_field(name="Autor", value=f"{message.author.mention} (`{message.author.id}`)", inline=True)
@@ -174,7 +195,7 @@ class ServerLogCog(commands.Cog):
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
         try:
-            if after.guild is None or self._is_bot_author(after):
+            if not self._log_messages or after.guild is None or self._is_bot_author(after):
                 return
             # Ignoruj falešné edity (embed unfurl bez změny obsahu).
             if before.content == after.content:
@@ -191,11 +212,44 @@ class ServerLogCog(commands.Cog):
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[ServerLog] on_message_edit failed: {e}")
 
+    @commands.Cog.listener()
+    async def on_bulk_message_delete(self, messages: list[discord.Message]) -> None:
+        """Hromadné smazání (purge / mod nástroj) — jeden souhrnný embed,
+        ať se log kanál nezahltí jednotlivými ``on_message_delete``."""
+        try:
+            if not self._log_messages or not messages:
+                return
+            first = messages[0]
+            if getattr(first, "guild", None) is None:
+                return
+            channel = getattr(first, "channel", None)
+            # Spočítej jen ne-botí zprávy do náhledu, ale celkový počet ukaž celý.
+            human = [m for m in messages if not self._is_bot_author(m)]
+            embed = self._base_embed("Hromadné smazání zpráv", LogLevel.WARNING)
+            embed.add_field(name="Kanál", value=getattr(channel, "mention", "—"), inline=True)
+            embed.add_field(name="Počet zpráv", value=str(len(messages)), inline=True)
+            # Náhled posledních pár smazaných zpráv (ořezaný).
+            preview_lines = []
+            for m in human[:10]:
+                author = getattr(getattr(m, "author", None), "display_name", "?")
+                content = redact_links(getattr(m, "content", "") or "")
+                preview_lines.append(f"**{author}:** {content or '—'}")
+            if preview_lines:
+                embed.add_field(
+                    name="Náhled",
+                    value=truncate("\n".join(preview_lines), 1024),
+                    inline=False,
+                )
+            embed.set_footer(text="Server Log • bulk_message_delete")
+            await self._send(embed)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[ServerLog] on_bulk_message_delete failed: {e}")
+
     # -------------------------------------------------------------- members #
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
         try:
-            if member.bot:
+            if not self._log_members or member.bot:
                 return
             age = account_age_days(member.created_at)
             count = member.guild.member_count if member.guild else 0
@@ -218,7 +272,7 @@ class ServerLogCog(commands.Cog):
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
         try:
-            if member.bot:
+            if not self._log_members or member.bot:
                 return
             count = member.guild.member_count if member.guild else 0
             roles = [r.mention for r in getattr(member, "roles", []) if r.name != "@everyone"]
@@ -236,14 +290,14 @@ class ServerLogCog(commands.Cog):
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
         try:
-            if after.bot:
+            if after.bot or not (self._log_members or self._log_roles):
                 return
             changes = False
             embed = self._base_embed("Člen upraven", LogLevel.INFO)
             embed.add_field(name="Uživatel", value=f"{after.mention} (`{after.id}`)", inline=False)
 
-            # Nickname
-            if before.nick != after.nick:
+            # Nickname (součást "members")
+            if self._log_members and before.nick != after.nick:
                 changes = True
                 embed.add_field(
                     name="Přezdívka",
@@ -254,7 +308,7 @@ class ServerLogCog(commands.Cog):
             # Role
             added, removed = diff_roles(
                 [r.id for r in before.roles], [r.id for r in after.roles]
-            )
+            ) if self._log_roles else ([], [])
             if added:
                 changes = True
                 embed.add_field(
@@ -286,7 +340,7 @@ class ServerLogCog(commands.Cog):
         after: discord.VoiceState,
     ) -> None:
         try:
-            if member.bot:
+            if not self._log_voice or member.bot:
                 return
             bchan = before.channel
             achan = after.channel

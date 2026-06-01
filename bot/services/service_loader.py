@@ -114,25 +114,22 @@ async def init_core_services(bot: discord.Client, config):
         # Don't raise - onboarding is not critical
 
     # Ensure KB schema (extensions, tables, indexes) so Help-Center is ready
-    # kb_schema_time = 0.0
-    # try:
-    #    from bot.database.queries.kb_queries import KBQueries
+    try:
+        if database_service.pool is not None:
+            from bot.database.queries.kb_queries import KBQueries
 
-    #    logger.info("Ensuring KB schema (extensions, tables, indexes)...")
-    #    t0 = datetime.utcnow()
-    #    await KBQueries.ensure_schema(database_service.pool)
-    #    kb_schema_time = (datetime.utcnow() - t0).total_seconds()
-    #    logger.info(f"KB schema ready in {kb_schema_time:.2f}s")
-    # except Exception as e:
-    #    logger.error(f"Failed to ensure KB schema: {e}")
-    #    if embed_logger:
-    #        try:
-    #            await embed_logger.log_error(
-    #                service="Service Loader", error=e, context="KB schema bootstrap failed"
-    #            )
-    #        except:
-    #            pass
-    #    # not fatal
+            logger.info("Ensuring KB schema (extensions, tables, indexes)...")
+            await KBQueries.ensure_schema(database_service.pool)
+            logger.info("KB schema ready")
+    except Exception as e:
+        logger.error(f"Failed to ensure KB schema (non-fatal): {e}")
+        if embed_logger:
+            try:
+                await embed_logger.log_error(
+                    service="Service Loader", error=e, context="KB schema bootstrap failed"
+                )
+            except Exception:
+                pass
 
     # Log successful core services initialization
     total_init_time = (datetime.utcnow() - _initialization_start).total_seconds()

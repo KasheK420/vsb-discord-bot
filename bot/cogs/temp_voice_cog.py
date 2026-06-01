@@ -26,8 +26,10 @@ from discord.ext import commands
 from bot.database.database_service import database_service
 from bot.database.queries.temp_voice_queries import TempVoiceQueries, VoiceHubQueries
 from bot.utils.temp_voice_logic import (
+    can_claim_ownership,
     clamp_user_limit,
     is_owner,
+    pick_new_owner,
     sanitize_rename,
     should_delete_channel,
     temp_channel_name,
@@ -186,8 +188,43 @@ class TempVoiceCog(commands.Cog):
         pool = database_service.pool
         if not await TempVoiceQueries.is_temp(pool, left.id):
             return
-        if should_delete_channel(_human_member_ids(left)):
+        remaining = _human_member_ids(left)
+        if should_delete_channel(remaining):
             await self._delete_temp_channel(left)
+            return
+        # Channel still occupied — if the owner just left, hand ownership to a
+        # remaining member so the channel stays manageable.
+        owner_id = await TempVoiceQueries.get_owner(pool, left.id)
+        if owner_id is not None and owner_id not in remaining:
+            new_owner = pick_new_owner(owner_id, remaining)
+            if new_owner is not None:
+                await TempVoiceQueries.set_owner(
+                    pool, channel_id=left.id, owner_id=new_owner
+                )
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(
+        self, channel: discord.abc.GuildChannel
+    ) -> None:
+        """Keep DB in sync when channels are deleted out-of-band.
+
+        * A tracked temp channel deleted manually -> drop its stale row.
+        * The configured hub channel deleted -> drop the hub config so joins
+          stop trying to spawn into a dead reference.
+        """
+        pool = database_service.pool
+        guild = getattr(channel, "guild", None)
+        if guild is None:
+            return
+        try:
+            if await TempVoiceQueries.is_temp(pool, channel.id):
+                await TempVoiceQueries.remove(pool, channel.id)
+                return
+            hub = await VoiceHubQueries.get_hub(pool, guild.id)
+            if hub and int(hub["hub_channel_id"]) == channel.id:
+                await VoiceHubQueries.clear_hub(pool, guild.id)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[TempVoice] channel delete sync failed: {e}")
 
     # -------------------------------------------------- owner-command helpers #
     async def _resolve_owned_channel(
@@ -311,6 +348,47 @@ class TempVoiceCog(commands.Cog):
             return await itx.response.send_message(f"Nepodařilo se: {e}", ephemeral=True)
         await itx.response.send_message(
             "🔒 Kanál zamknut." if locked else "🔓 Kanál odemknut.", ephemeral=True
+        )
+
+    @voice_group.command(
+        name="claim",
+        description="Převezme kanál, pokud jeho vlastník odešel.",
+    )
+    async def voice_claim(self, itx: Interaction) -> None:
+        pool = database_service.pool
+        member = itx.user
+        voice = getattr(member, "voice", None)
+        channel = voice.channel if voice else None
+        if not isinstance(channel, discord.VoiceChannel):
+            return await itx.response.send_message(
+                "⛔ Musíš být v dočasném hlasovém kanálu, který chceš převzít.",
+                ephemeral=True,
+            )
+        owner_id = await TempVoiceQueries.get_owner(pool, channel.id)
+        if owner_id is None:
+            return await itx.response.send_message(
+                "⛔ Tohle není dočasný hlasový kanál.", ephemeral=True
+            )
+        if is_owner(owner_id, member.id):
+            return await itx.response.send_message(
+                "Tento kanál už je tvůj. 🙂", ephemeral=True
+            )
+        present = _human_member_ids(channel)
+        if not can_claim_ownership(owner_id, present, member.id):
+            return await itx.response.send_message(
+                "⛔ Kanál nelze převzít – jeho vlastník je stále přítomen.",
+                ephemeral=True,
+            )
+        ok = await TempVoiceQueries.set_owner(
+            pool, channel_id=channel.id, owner_id=member.id
+        )
+        if not ok:
+            return await itx.response.send_message(
+                "Nepodařilo se převzít kanál, zkus to prosím znovu.", ephemeral=True
+            )
+        await itx.response.send_message(
+            "✅ Převzal/a jsi tento kanál. Teď ho můžeš spravovat přes `/voice`.",
+            ephemeral=True,
         )
 
     @voice_group.command(name="kick", description="Vyhodí uživatele z tvého kanálu.")

@@ -26,6 +26,7 @@ from bot.database.queries.stats_queries import (
     StatsQueries,
     clamp_days,
     merge_message_buffer,
+    utc_today_iso,
 )
 
 logger = logging.getLogger(__name__)
@@ -92,19 +93,22 @@ class StatsCog(commands.Cog):
     async def on_message(self, message: discord.Message):
         if message.guild is None or message.author.bot:
             return
-        key_iso = date.today().isoformat()
+        # Ignoruj systémové zprávy (join oznámení, pin, boost…) — nejsou "aktivita".
+        if getattr(message, "type", None) not in (None, discord.MessageType.default, discord.MessageType.reply):
+            return
+        key_iso = utc_today_iso()
         merge_message_buffer(self._guild_msg_buf, (key_iso, message.guild.id), 1)
         merge_message_buffer(self._chan_msg_buf, (key_iso, message.channel.id), 1)
         self._active_buf.setdefault((key_iso, message.guild.id), set()).add(message.author.id)
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
-        key = (date.today().isoformat(), member.guild.id)
+        key = (utc_today_iso(), member.guild.id)
         self._member_buf.setdefault(key, [0, 0])[0] += 1
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
-        key = (date.today().isoformat(), member.guild.id)
+        key = (utc_today_iso(), member.guild.id)
         self._member_buf.setdefault(key, [0, 0])[1] += 1
 
     @commands.Cog.listener()
@@ -136,7 +140,7 @@ class StatsCog(commands.Cog):
         secs = int(max(0, now - start))
         if secs <= 0:
             return
-        key = (date.today().isoformat(), user_id)
+        key = (utc_today_iso(), user_id)
         self._voice_buf[key] = self._voice_buf.get(key, 0) + secs
 
     def _close_all_voice_sessions(self) -> None:
@@ -219,11 +223,21 @@ class StatsCog(commands.Cog):
 
     group = app_commands.Group(name="stats", description="Statistiky serveru")
 
+    def _guild_id_for(self, itx: Interaction) -> int:
+        """Bezpečně zjistí guild_id (interakce > config), bez pádu když config chybí."""
+        cfg = getattr(self.bot, "config", None)
+        return int(itx.guild_id or getattr(cfg, "guild_id", 0) or 0)
+
     @group.command(name="serverstats", description="Přehled aktivity serveru")
     async def serverstats(self, itx: Interaction):
         await itx.response.defer(ephemeral=True)
         pool = database_service.pool
-        guild_id = itx.guild_id or self.bot.config.guild_id
+        if pool is None:
+            return await itx.followup.send(
+                "Statistiky teď nejsou dostupné (databáze je nedostupná). Zkus to prosím později.",
+                ephemeral=True,
+            )
+        guild_id = self._guild_id_for(itx)
         try:
             msgs_today = await StatsQueries.messages_in_range(pool, guild_id, 1)
             msgs_7d = await StatsQueries.messages_in_range(pool, guild_id, 7)
@@ -233,6 +247,7 @@ class StatsCog(commands.Cog):
             growth_30d = await StatsQueries.membership_in_range(pool, guild_id, 30)
             top_chans = await StatsQueries.top_channels(pool, 30, limit=5)
             top_users = await StatsQueries.top_users_by_messages(pool, limit=5)
+            top_voice = await StatsQueries.top_users_by_voice(pool, 30, limit=5)
 
             emb = discord.Embed(
                 title="📊 Statistiky serveru",
@@ -277,58 +292,90 @@ class StatsCog(commands.Cog):
                     ),
                     inline=False,
                 )
-            await itx.followup.send(embed=emb, ephemeral=True)
+            if top_voice:
+                emb.add_field(
+                    name="Top 5 ve voice (30d)",
+                    value="\n".join(
+                        f"**{i}.** <@{u['user_id']}> — {_fmt_duration(u['seconds'])}"
+                        for i, u in enumerate(top_voice, 1)
+                    ),
+                    inline=False,
+                )
+            emb.set_footer(text="Aktivní uživatelé jsou přibližný signál (součet denních oken).")
+            # V embedu mentiony nepingují, ale pro jistotu vypneme.
+            await itx.followup.send(
+                embed=emb, ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
         except Exception as e:
             logger.error(f"serverstats error: {e}")
             await itx.followup.send("Chyba při načítání statistik.", ephemeral=True)
+
+    async def _build_user_embed(self, target) -> discord.Embed:
+        """Sestaví embed se statistikami uživatele (sdíleno /userstats a /me)."""
+        pool = database_service.pool
+        xp_row = None
+        if pool is not None:
+            async with pool.acquire() as conn:
+                xp_row = await conn.fetchrow(
+                    "SELECT xp, level, messages, reactions_received FROM xp_stats WHERE user_id=$1",
+                    target.id,
+                )
+        voice_30d = await StatsQueries.voice_seconds_for_user(pool, target.id, 30)
+
+        joined = getattr(target, "joined_at", None)
+        joined_str = discord.utils.format_dt(joined, style="D") if joined else "neznámé"
+
+        emb = discord.Embed(
+            title=f"📈 Statistiky — {target.display_name}",
+            color=discord.Color.green(),
+            timestamp=datetime.now(timezone.utc),
+        )
+        if xp_row:
+            emb.add_field(name="Úroveň", value=f"**{xp_row['level']}**", inline=True)
+            emb.add_field(name="XP", value=f"**{xp_row['xp']}**", inline=True)
+            emb.add_field(name="Zprávy", value=f"**{xp_row['messages']}**", inline=True)
+            emb.add_field(
+                name="Reakce získané",
+                value=f"**{xp_row['reactions_received']}**",
+                inline=True,
+            )
+        elif pool is None:
+            emb.add_field(name="Aktivita", value="Databáze je nedostupná.", inline=False)
+        else:
+            emb.add_field(name="Aktivita", value="Zatím žádná data.", inline=False)
+        emb.add_field(
+            name="Hlasový čas (30d)",
+            value=f"**{_fmt_duration(voice_30d)}**",
+            inline=True,
+        )
+        emb.add_field(name="Připojen", value=joined_str, inline=True)
+        avatar = getattr(target, "display_avatar", None)
+        if avatar is not None:
+            emb.set_thumbnail(url=avatar.url)
+        return emb
 
     @group.command(name="userstats", description="Statistiky uživatele")
     @app_commands.describe(user="Uživatel (výchozí: ty)")
     async def userstats(self, itx: Interaction, user: discord.Member | None = None):
         await itx.response.defer(ephemeral=True)
         target = user or itx.user
-        pool = database_service.pool
         try:
-            xp_row = None
-            if pool is not None:
-                async with pool.acquire() as conn:
-                    xp_row = await conn.fetchrow(
-                        "SELECT xp, level, messages, reactions_received FROM xp_stats WHERE user_id=$1",
-                        target.id,
-                    )
-            voice_30d = await StatsQueries.voice_seconds_for_user(pool, target.id, 30)
-
-            joined = getattr(target, "joined_at", None)
-            joined_str = (
-                discord.utils.format_dt(joined, style="D") if joined else "neznámé"
-            )
-
-            emb = discord.Embed(
-                title=f"📈 Statistiky — {target.display_name}",
-                color=discord.Color.green(),
-                timestamp=datetime.now(timezone.utc),
-            )
-            if xp_row:
-                emb.add_field(name="Úroveň", value=f"**{xp_row['level']}**", inline=True)
-                emb.add_field(name="XP", value=f"**{xp_row['xp']}**", inline=True)
-                emb.add_field(name="Zprávy", value=f"**{xp_row['messages']}**", inline=True)
-                emb.add_field(
-                    name="Reakce získané",
-                    value=f"**{xp_row['reactions_received']}**",
-                    inline=True,
-                )
-            else:
-                emb.add_field(name="Aktivita", value="Zatím žádná data.", inline=False)
-            emb.add_field(
-                name="Hlasový čas (30d)",
-                value=f"**{_fmt_duration(voice_30d)}**",
-                inline=True,
-            )
-            emb.add_field(name="Připojen", value=joined_str, inline=True)
+            emb = await self._build_user_embed(target)
             await itx.followup.send(embed=emb, ephemeral=True)
         except Exception as e:
             logger.error(f"userstats error: {e}")
             await itx.followup.send("Chyba při načítání statistik uživatele.", ephemeral=True)
+
+    @group.command(name="me", description="Rychlý přehled tvých statistik")
+    async def me(self, itx: Interaction):
+        await itx.response.defer(ephemeral=True)
+        try:
+            emb = await self._build_user_embed(itx.user)
+            await itx.followup.send(embed=emb, ephemeral=True)
+        except Exception as e:
+            logger.error(f"stats me error: {e}")
+            await itx.followup.send("Chyba při načítání tvých statistik.", ephemeral=True)
 
     @group.command(name="topchannels", description="Žebříček kanálů podle aktivity")
     @app_commands.describe(days="Počet dní (1–90, výchozí 7)")

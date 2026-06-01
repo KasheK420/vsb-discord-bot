@@ -19,8 +19,10 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from bot.cogs.diagnostics_cog import (  # noqa: E402
+    REQUIRED_COGS,
     SELFTEST_COMPONENTS,
     build_selftest_report,
+    evaluate_required_cogs,
     format_component_line,
     status_icon,
     summarize_moderation,
@@ -200,6 +202,69 @@ def test_summarize_merges_rule_and_ai_categories():
     )
     assert "toxic_detected" in s["categories"]
     assert "spam" in s["categories"]
+
+
+def test_summarize_non_numeric_confidence_is_safe_zero():
+    # AI vrátí nečíselnou confidence -> nesmí spadnout, bere se 0.0
+    s = summarize_moderation(
+        suspicion_score=0,
+        violations=[],
+        ai_result={"is_appropriate": False, "confidence": "n/a", "severity": "high"},
+        dry_run=True,
+        ai_threshold=0.85,
+    )
+    assert s["confidence"] == 0.0
+    assert s["would_act"] is False  # pod prahem (0.0) a žádný rule hit
+
+
+def test_summarize_none_confidence_is_safe_zero():
+    s = summarize_moderation(
+        suspicion_score=0,
+        violations=[],
+        ai_result={"is_appropriate": False, "confidence": None, "severity": "high"},
+        dry_run=True,
+        ai_threshold=0.85,
+    )
+    assert s["confidence"] == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# evaluate_required_cogs
+# --------------------------------------------------------------------------- #
+
+
+def test_evaluate_required_cogs_all_present():
+    ok, detail = evaluate_required_cogs(REQUIRED_COGS)
+    assert ok is True
+    assert "vše přítomno" in detail
+
+
+def test_evaluate_required_cogs_reports_missing():
+    ok, detail = evaluate_required_cogs(["AdminCog", "AICog"])
+    assert ok is False
+    assert "HealthCog" in detail
+    assert "DiagnosticsCog" in detail
+
+
+def test_evaluate_required_cogs_ignores_extra_loaded():
+    loaded = REQUIRED_COGS + ["EconomyCog", "TicketCog"]
+    ok, _ = evaluate_required_cogs(loaded)
+    assert ok is True
+
+
+def test_evaluate_required_cogs_custom_required_list():
+    ok, detail = evaluate_required_cogs(["FooCog"], required=["FooCog", "BarCog"])
+    assert ok is False
+    assert "BarCog" in detail
+
+
+def test_evaluate_required_cogs_accepts_set():
+    ok, _ = evaluate_required_cogs(set(REQUIRED_COGS))
+    assert ok is True
+
+
+def test_key_cogs_in_selftest_components():
+    assert "key_cogs" in SELFTEST_COMPONENTS
 
 
 # --------------------------------------------------------------------------- #

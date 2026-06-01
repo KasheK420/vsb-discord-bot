@@ -143,67 +143,117 @@ class OnboardingExtrasCog(commands.Cog):
     )
 
     @autorole_group.command(name="add", description="Přidá roli do automatických rolí")
-    @app_commands.describe(role="Role, kterou dostane každý nový člen po příchodu")
-    async def autorole_add(self, itx: Interaction, role: discord.Role) -> None:
+    @app_commands.describe(
+        role="Role, kterou dostane každý nový člen po příchodu",
+        pro_boty="True = role pro nově příchozí boty místo lidí (výchozí: lidé)",
+    )
+    async def autorole_add(
+        self, itx: Interaction, role: discord.Role, pro_boty: bool = False
+    ) -> None:
         if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):
             return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
         if itx.guild is None:
             return await itx.response.send_message("Jen na serveru.", ephemeral=True)
+
+        # Reject roles the bot could never actually grant, so the admin finds out
+        # now instead of silently at every join.
+        if role.is_default():
+            return await itx.response.send_message(
+                "Roli **@everyone** nelze přidat (má ji každý automaticky).",
+                ephemeral=True,
+            )
+        if role.managed:
+            return await itx.response.send_message(
+                f"Role **{role.name}** je spravovaná integrací (bot/booster) "
+                "a nelze ji přidělovat ručně.",
+                ephemeral=True,
+            )
+        me = itx.guild.me
+        if me is not None and role >= me.top_role:
+            return await itx.response.send_message(
+                f"⚠️ Role **{role.name}** je výš (nebo stejně) jako moje nejvyšší "
+                "role, takže bych ji novým členům nedokázal přidělit. Posuň mou "
+                "roli výš a zkus to znovu.",
+                ephemeral=True,
+            )
+
         current = await OnboardingExtrasQueries.get_autoroles(
-            database_service.pool, itx.guild.id
+            database_service.pool, itx.guild.id, for_bots=pro_boty
         )
+        target = "boty" if pro_boty else "lidi"
         if role.id in current:
             return await itx.response.send_message(
-                f"Role **{role.name}** už je v seznamu.", ephemeral=True
+                f"Role **{role.name}** už je v seznamu (pro {target}).", ephemeral=True
             )
         current.append(role.id)
         await OnboardingExtrasQueries.set_autoroles(
-            database_service.pool, itx.guild.id, current
+            database_service.pool, itx.guild.id, current, for_bots=pro_boty
         )
         await itx.response.send_message(
-            f"✅ Role **{role.name}** přidána mezi automatické role.", ephemeral=True
+            f"✅ Role **{role.name}** přidána mezi automatické role (pro {target}).",
+            ephemeral=True,
         )
 
     @autorole_group.command(name="remove", description="Odebere roli z automatických rolí")
-    @app_commands.describe(role="Role, kterou chceš odebrat ze seznamu")
-    async def autorole_remove(self, itx: Interaction, role: discord.Role) -> None:
+    @app_commands.describe(
+        role="Role, kterou chceš odebrat ze seznamu",
+        pro_boty="True = odebrat ze seznamu pro boty (výchozí: lidé)",
+    )
+    async def autorole_remove(
+        self, itx: Interaction, role: discord.Role, pro_boty: bool = False
+    ) -> None:
         if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):
             return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
         if itx.guild is None:
             return await itx.response.send_message("Jen na serveru.", ephemeral=True)
         current = await OnboardingExtrasQueries.get_autoroles(
-            database_service.pool, itx.guild.id
+            database_service.pool, itx.guild.id, for_bots=pro_boty
         )
+        target = "boty" if pro_boty else "lidi"
         if role.id not in current:
             return await itx.response.send_message(
-                f"Role **{role.name}** v seznamu není.", ephemeral=True
+                f"Role **{role.name}** v seznamu (pro {target}) není.", ephemeral=True
             )
         current = [r for r in current if r != role.id]
         await OnboardingExtrasQueries.set_autoroles(
-            database_service.pool, itx.guild.id, current
+            database_service.pool, itx.guild.id, current, for_bots=pro_boty
         )
         await itx.response.send_message(
-            f"✅ Role **{role.name}** odebrána ze seznamu.", ephemeral=True
+            f"✅ Role **{role.name}** odebrána ze seznamu (pro {target}).",
+            ephemeral=True,
         )
 
     @autorole_group.command(name="list", description="Vypíše automatické role")
     async def autorole_list(self, itx: Interaction) -> None:
         if itx.guild is None:
             return await itx.response.send_message("Jen na serveru.", ephemeral=True)
-        ids = await OnboardingExtrasQueries.get_autoroles(
+        human_ids = await OnboardingExtrasQueries.get_autoroles(
             database_service.pool, itx.guild.id
         )
-        if not ids:
+        bot_ids = await OnboardingExtrasQueries.get_autoroles(
+            database_service.pool, itx.guild.id, for_bots=True
+        )
+        if not human_ids and not bot_ids:
             return await itx.response.send_message(
                 "Žádné automatické role nejsou nastaveny.", ephemeral=True
             )
-        lines = []
-        for rid in ids:
-            role = itx.guild.get_role(rid)
-            lines.append(f"• {role.mention if role else f'`{rid}` (smazaná?)'}")
-        await itx.response.send_message(
-            "**Automatické role:**\n" + "\n".join(lines), ephemeral=True
+
+        def _fmt(ids: list[int]) -> str:
+            if not ids:
+                return "• _žádné_"
+            out = []
+            for rid in ids:
+                role = itx.guild.get_role(rid)
+                out.append(f"• {role.mention if role else f'`{rid}` (smazaná?)'}")
+            return "\n".join(out)
+
+        msg = (
+            "**Automatické role pro lidi:**\n"
+            f"{_fmt(human_ids)}\n\n"
+            "**Automatické role pro boty:**\n"
+            f"{_fmt(bot_ids)}"
         )
+        await itx.response.send_message(msg, ephemeral=True)
 
     # ================================================================== #
     # 2) WELCOME CARD
@@ -235,6 +285,35 @@ class OnboardingExtrasCog(commands.Cog):
             )
         await itx.response.send_message(
             f"✅ Uvítací obrázek je nyní **{'zapnutý' if new_state else 'vypnutý'}**.",
+            ephemeral=True,
+        )
+
+    @welcomecard_group.command(
+        name="preview",
+        description="Zobrazí náhled uvítacího obrázku (jen tobě)",
+    )
+    async def welcomecard_preview(self, itx: Interaction) -> None:
+        if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):
+            return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
+        if itx.guild is None:
+            return await itx.response.send_message("Jen na serveru.", ephemeral=True)
+        if not _PIL_AVAILABLE:
+            return await itx.response.send_message(
+                "Pillow není dostupné, obrázek nelze vykreslit.", ephemeral=True
+            )
+        # Rendering + avatar fetch can take a moment — defer so we never hit the
+        # 3s interaction deadline.
+        await itx.response.defer(ephemeral=True)
+        member_number = itx.guild.member_count or len(itx.guild.members) or 1
+        buf = await self._render_welcome_card(itx.user, member_number)
+        if buf is None:
+            return await itx.followup.send(
+                "Náhled se nepodařilo vygenerovat.", ephemeral=True
+            )
+        file = discord.File(buf, filename="welcome-preview.png")
+        await itx.followup.send(
+            content="Náhled uvítacího obrázku (tvůj profil):",
+            file=file,
             ephemeral=True,
         )
 
@@ -354,18 +433,25 @@ class OnboardingExtrasCog(commands.Cog):
     # ================================================================== #
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
-        if member.bot:
-            return
-        # --- autorole ---
+        # --- autorole (humans get the human list, bots get the bot list) ---
         try:
             role_ids = await OnboardingExtrasQueries.get_autoroles(
-                database_service.pool, member.guild.id
+                database_service.pool, member.guild.id, for_bots=member.bot
             )
-            roles = [
-                r
-                for r in (member.guild.get_role(rid) for rid in role_ids)
-                if r is not None
-            ]
+            me = member.guild.me
+            roles = []
+            for rid in role_ids:
+                r = member.guild.get_role(rid)
+                # Skip roles we can't actually grant (deleted, @everyone, managed,
+                # or above the bot) so one bad entry doesn't abort the whole add.
+                if r is None or r.is_default() or r.managed:
+                    continue
+                if me is not None and r >= me.top_role:
+                    logger.warning(
+                        f"[OnboardingExtras] skipping autorole {r.id}: above my top role"
+                    )
+                    continue
+                roles.append(r)
             if roles:
                 await member.add_roles(*roles, reason="Autorole pro nového člena")
         except discord.Forbidden:
@@ -375,8 +461,9 @@ class OnboardingExtrasCog(commands.Cog):
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[OnboardingExtras] autorole failed: {e}")
 
-        # --- welcome card ---
-        await self._send_welcome_card(member)
+        # --- welcome card (humans only) ---
+        if not member.bot:
+            await self._send_welcome_card(member)
 
     # ================================================================== #
     # 3) TEMP ROLES
@@ -409,7 +496,17 @@ class OnboardingExtrasCog(commands.Cog):
         except DurationError as e:
             return await itx.response.send_message(str(e), ephemeral=True)
 
-        # Role hierarchy guard.
+        # Role sanity guards: @everyone and integration-managed roles can't be
+        # assigned by the bot, and a role at/above our top role is out of reach.
+        if role.is_default():
+            return await itx.response.send_message(
+                "Roli **@everyone** nelze přidělit dočasně.", ephemeral=True
+            )
+        if role.managed:
+            return await itx.response.send_message(
+                f"Role **{role.name}** je spravovaná integrací a nelze ji přidělit ručně.",
+                ephemeral=True,
+            )
         me = itx.guild.me
         if me is not None and role >= me.top_role:
             return await itx.response.send_message(

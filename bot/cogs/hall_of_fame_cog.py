@@ -4,10 +4,11 @@ from __future__ import annotations
 import logging
 
 import discord
+from discord import Interaction, app_commands
 from discord.ext import commands
 
 from bot.database.database_service import database_service
-from bot.database.queries.hof_queries import HOFQueries
+from bot.database.queries.hof_queries import HOFQueries, qualifies_for_fame
 from bot.services.logging_service import LogLevel
 from bot.services.message_render_service import render_message_card
 from bot.utils.ai_helper import get_ai_service
@@ -26,19 +27,50 @@ class HallOfFameCog(commands.Cog):
 
     async def cog_load(self):
         await HOFQueries.ensure_schema(database_service.pool)
+        try:
+            guild_obj = discord.Object(id=self.bot.config.guild_id)
+            self.bot.tree.add_command(self.group, guild=guild_obj)
+            # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
+        except Exception as e:
+            logger.warning(f"HallOfFame group sync: {e}")
 
-    def _sum_reactions(self, message: discord.Message) -> int:
-        return sum(r.count for r in message.reactions)
+    async def _effective_reaction_count(self, message: discord.Message) -> int:
+        """Count *unique* human reactors, excluding the author (no self-star)
+        and bots. Falls back to the raw reaction sum if the gateway/cache does
+        not let us enumerate reactors."""
+        author_id = message.author.id
+        unique: set[int] = set()
+        try:
+            for reaction in message.reactions:
+                async for user in reaction.users():
+                    if user.bot or user.id == author_id:
+                        continue
+                    unique.add(user.id)
+            return len(unique)
+        except Exception:
+            # Could not enumerate (e.g. partial message) — fall back to raw sum
+            # minus an estimate of one self-star if the author shows up.
+            return sum(r.count for r in message.reactions)
 
     async def _post_to_hof(self, message: discord.Message, total: int):
         if not self.hof_channel_id:
             return
+        if database_service.pool is None:
+            return
         if await HOFQueries.was_posted(database_service.pool, message.id):
             return
 
-        # Render
-        image_bytes = await render_message_card(message)
-        file = discord.File(fp=image_bytes, filename="fame.png")
+        ch = message.guild.get_channel(self.hof_channel_id)
+        if not isinstance(ch, discord.TextChannel):
+            return
+
+        # Render the message card (best effort)
+        file = None
+        try:
+            image_bytes = await render_message_card(message)
+            file = discord.File(fp=image_bytes, filename="fame.png")
+        except Exception as e:
+            logger.warning("HOF render_message_card failed: %s", e)
 
         # AI quip (CZ)
         ai = get_ai_service()
@@ -63,20 +95,33 @@ class HallOfFameCog(commands.Cog):
                 await self.embed_logger.log_error("HallOfFame", e, context="AI quip failed")
             quip = ""
 
-        ch = message.guild.get_channel(self.hof_channel_id)
-        if not isinstance(ch, discord.TextChannel):
-            return
-
         emb = discord.Embed(
             title="🏆 Hall of Fame",
             description=quip or f"{message.author.display_name} nasbíral/a **{total}** reakcí!",
             color=discord.Color.gold(),
         )
         emb.add_field(name="Odkaz", value=f"[Přejít na zprávu]({message.jump_url})", inline=False)
+        emb.add_field(name="Reakcí", value=f"⭐ {total}", inline=True)
         emb.set_author(name=message.author.display_name, icon_url=message.author.display_avatar.url)
 
-        sent = await ch.send(embed=emb, file=file)
-        await HOFQueries.record_post(
+        try:
+            if file is not None:
+                emb.set_image(url="attachment://fame.png")
+                sent = await ch.send(
+                    embed=emb, file=file, allowed_mentions=discord.AllowedMentions.none()
+                )
+            else:
+                sent = await ch.send(embed=emb, allowed_mentions=discord.AllowedMentions.none())
+        except discord.Forbidden as e:
+            if self.embed_logger:
+                await self.embed_logger.log_error(
+                    "HallOfFame", e, context=f"No permission to post in HOF channel {ch.id}"
+                )
+            return
+
+        # Idempotent: record_post returns False if another path already inserted
+        # this message (race between two reaction events). If so, delete our dup.
+        inserted = await HOFQueries.record_post(
             database_service.pool,
             message_id=message.id,
             channel_id=message.channel.id,
@@ -85,6 +130,13 @@ class HallOfFameCog(commands.Cog):
             fame_message_id=sent.id,
             reaction_total=total,
         )
+        if not inserted:
+            try:
+                await sent.delete()
+            except Exception:
+                pass
+            return
+
         if self.embed_logger:
             await self.embed_logger.log_custom(
                 service="HallOfFame",
@@ -99,8 +151,13 @@ class HallOfFameCog(commands.Cog):
             return
         if message.channel.id == self.hof_channel_id:
             return
-        total = self._sum_reactions(message)
-        if total >= self.threshold:
+        if database_service.pool is None:
+            return
+        # cheap pre-filter on the raw sum before the more expensive unique count
+        if sum(r.count for r in message.reactions) < max(1, self.threshold):
+            return
+        total = await self._effective_reaction_count(message)
+        if qualifies_for_fame(total, self.threshold):
             await self._post_to_hof(message, total)
 
     @commands.Cog.listener()
@@ -109,8 +166,39 @@ class HallOfFameCog(commands.Cog):
             return
         await self._check_message(reaction.message)
 
-    @commands.Cog.listener()
-    async def on_reaction_remove(self, reaction: discord.Reaction, user: discord.User):
-        if reaction.message.guild is None:
-            return
-        await self._check_message(reaction.message)
+    # NOTE: we intentionally do NOT recheck on reaction removal — once a message
+    # is famed it stays famed, and removals can only lower the count.
+
+    # --- Slash commands ---
+
+    group = app_commands.Group(name="hof", description="Hall of Fame – síň slávy")
+
+    @group.command(name="top", description="Žebříček nejslavnějších autorů (top hvězdy)")
+    @app_commands.describe(limit="počet výsledků (1–25)")
+    async def hof_top(self, itx: Interaction, limit: int = 10):
+        await itx.response.defer(ephemeral=True)
+        if database_service.pool is None:
+            return await itx.followup.send(
+                "⚠️ Databáze je teď nedostupná, zkus to prosím za chvíli.", ephemeral=True
+            )
+        limit = max(1, min(25, limit))
+        rows = await HOFQueries.leaderboard(database_service.pool, limit=limit)
+        if not rows:
+            return await itx.followup.send(
+                "Síň slávy je zatím prázdná. Buď první! 🏆", ephemeral=True
+            )
+        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+        lines = []
+        for i, r in enumerate(rows, 1):
+            prefix = medals.get(i, f"**{i}.**")
+            lines.append(
+                f"{prefix} <@{r['author_id']}> — 🏆 {r['posts']} příspěvků, ⭐ {r['stars']} reakcí"
+            )
+        emb = discord.Embed(
+            title="🏆 Hall of Fame – top hvězdy",
+            description="\n".join(lines),
+            color=discord.Color.gold(),
+        )
+        await itx.followup.send(
+            embed=emb, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )

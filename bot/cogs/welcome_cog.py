@@ -1,11 +1,13 @@
 # bot/cogs/welcome_cog.py
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import random
 
 import discord
+from discord import Interaction, app_commands
 from discord.ext import commands
 
 from bot.services.logging_service import LogLevel
@@ -13,6 +15,24 @@ from bot.services.tenor_service import TenorClient
 from bot.utils.ai_helper import get_ai_service  # uses your shared AIService accessor
 
 logger = logging.getLogger(__name__)
+
+# Hard wall-clock cap on the AI poem call so a hung Groq connection can never
+# stall the on_member_join flow (the underlying aiohttp POST has no timeout).
+_AI_POEM_TIMEOUT_S = 12.0
+
+# Public welcome/farewell messages echo the user's display name. Discord embeds
+# never resolve mentions, but the message `content` and DM bodies are plain text,
+# so we defang @everyone / @here defensively in any user-controlled name.
+_PUBLIC_ALLOWED_MENTIONS = discord.AllowedMentions(users=True, roles=False, everyone=False)
+
+
+def _defang_mentions(text: str) -> str:
+    """Insert a zero-width space after @ in mass-mention tokens so a crafted
+    display name like ``@everyone`` can't ping the server when echoed into plain
+    message content."""
+    if not text:
+        return text
+    return text.replace("@everyone", "@​everyone").replace("@here", "@​here")
 
 
 # -------- Fallback Czech templates (used only if AI call fails) --------
@@ -69,6 +89,11 @@ class WelcomeCog(commands.Cog):
     CZ welcome/goodbye:
     - On join: public poem in general channel (AI, gpt-oss-120b) + optional Tenor GIF + Czech DM instructions.
     - On leave/kick/ban: public farewell poem (AI) in general channel.
+
+    TODO(config): all channel ids are read via getattr() with graceful fallbacks
+    (general_channel_id -> welcome_channel_id). If/when config gains dedicated
+    `welcome_channel_id` / `general_channel_id` / `tenor_api_key` fields, no code
+    change is needed here. WELCOME_POEM_MODEL is overridable via env.
     """
 
     def __init__(self, bot: commands.Bot):
@@ -91,6 +116,11 @@ class WelcomeCog(commands.Cog):
 
         # Model for occasional AI generation in this cog
         self.poem_model = "gpt-oss-120b"
+
+        # A ban fires BOTH on_member_ban and on_member_remove, which would post two
+        # farewells. We stash freshly-banned user ids here so on_member_remove can
+        # skip them (the ban handler already posted the dark-red farewell).
+        self._recent_bans: set[int] = set()
 
     # ---------- helpers ----------
 
@@ -145,14 +175,19 @@ class WelcomeCog(commands.Cog):
         try:
             if ai:
                 # We force Czech, so we don't need the language-preservation helper.
-                text = await ai.quick_prompt(
-                    prompt=user_prompt,
-                    system_prompt=system_prompt,
-                    max_tokens=220,
-                    temperature=0.85,
-                    respect_input_language=False,
-                    model=model,
-                    purpose="welcome",
+                # Wrap in wait_for: the AI client itself has no request timeout, and
+                # on_member_join must never hang on a slow/stuck Groq call.
+                text = await asyncio.wait_for(
+                    ai.quick_prompt(
+                        prompt=user_prompt,
+                        system_prompt=system_prompt,
+                        max_tokens=220,
+                        temperature=0.85,
+                        respect_input_language=False,
+                        model=model,
+                        purpose="welcome",
+                    ),
+                    timeout=_AI_POEM_TIMEOUT_S,
                 )
                 text = (text or "").strip()
                 # Remove possible code fences or stray backticks
@@ -163,8 +198,20 @@ class WelcomeCog(commands.Cog):
                 if len(lines) > 6:
                     lines = lines[:6]
                 text = "\n".join(lines)
+        except asyncio.TimeoutError:
+            # Slow/stuck AI call — fall back silently to the canned poem.
+            if self.embed_logger:
+                await self.embed_logger.log_warning(
+                    title="Welcome básnička – timeout",
+                    description=(
+                        f"AI nestihla odpovědět do {_AI_POEM_TIMEOUT_S:.0f}s "
+                        f"(kind={kind}), použita záložní básnička."
+                    ),
+                )
+            text = ""
         except Exception as e:
-            # Log the underlying AI error, but don't break the user flow
+            # Covers BudgetExceededError, rate-limit, API errors, missing key, etc.
+            # Log the underlying AI error, but don't break the user flow.
             if self.embed_logger:
                 await self.embed_logger.log_error(
                     service="Welcome",
@@ -223,8 +270,9 @@ class WelcomeCog(commands.Cog):
         if not gif_url:
             gif_url = await self._fetch_tenor_gif("uvítání")
 
+        safe_name = _defang_mentions(member.display_name)
         embed = discord.Embed(
-            title=f"Vítej, {member.display_name}! 🎉",
+            title=f"Vítej, {safe_name}! 🎉",
             description=poem,
             color=discord.Color.green(),
         )
@@ -245,7 +293,7 @@ class WelcomeCog(commands.Cog):
             await channel.send(
                 content=f"Ahoj <@{member.id}>!",
                 embed=embed,
-                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+                allowed_mentions=_PUBLIC_ALLOWED_MENTIONS,
             )
             if self.embed_logger:
                 await self.embed_logger.log_custom(
@@ -280,7 +328,7 @@ class WelcomeCog(commands.Cog):
         )
 
         text = (
-            f"Ahoj {member.display_name}! 👋\n\n"
+            f"Ahoj {_defang_mentions(member.display_name)}! 👋\n\n"
             f"Vítej na **{member.guild.name}**.\n\n"
             f"**Jak začít:**\n"
             f"{verify_hint}\n"
@@ -290,7 +338,7 @@ class WelcomeCog(commands.Cog):
         )
 
         try:
-            await member.send(text)
+            await member.send(text, allowed_mentions=_PUBLIC_ALLOWED_MENTIONS)
             if self.embed_logger:
                 await self.embed_logger.log_custom(
                     service="Welcome",
@@ -327,7 +375,7 @@ class WelcomeCog(commands.Cog):
             gif_url = await self._fetch_tenor_gif("rozloučení")
 
         embed = discord.Embed(
-            title=f"Na rozloučenou, {user.name} 👋",
+            title=f"Na rozloučenou, {_defang_mentions(user.name)} 👋",
             description=poem,
             color=(
                 discord.Color.orange() if reason_label != "zabanován" else discord.Color.dark_red()
@@ -368,10 +416,22 @@ class WelcomeCog(commands.Cog):
     async def on_member_remove(self, member: discord.Member):
         if member.bot:
             return
+        # If this removal is the side effect of a ban, the ban handler already
+        # posted a farewell — don't post a second "odešel" message.
+        if member.id in self._recent_bans:
+            self._recent_bans.discard(member.id)
+            return
         await self._send_farewell_embed(member.guild, member, reason_label="odešel")
 
     @commands.Cog.listener()
     async def on_member_ban(self, guild: discord.Guild, user: discord.User):
         if user.bot:
             return
+        # Mark so the paired on_member_remove (fired by the same ban) is skipped.
+        self._recent_bans.add(user.id)
+        # Self-heal: drop the marker after a delay in case on_member_remove never
+        # arrives (e.g. the user was not a guild member), so the set can't grow.
+        asyncio.get_running_loop().call_later(
+            30.0, self._recent_bans.discard, user.id
+        )
         await self._send_farewell_embed(guild, user, reason_label="zabanován")

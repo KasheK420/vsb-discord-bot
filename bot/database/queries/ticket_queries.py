@@ -39,11 +39,17 @@ ACTIVE_STATES: frozenset[str] = frozenset({STATE_OPEN, STATE_CLAIMED})
 # Maximum number of simultaneously-open tickets a single user may hold.
 MAX_OPEN_TICKETS_PER_USER = 1
 
-# Allowed state transitions. Closing is terminal; a closed ticket cannot reopen.
+# Allowed state transitions.
+#   open    -> claimed | closed
+#   claimed -> closed
+#   closed  -> open      (staff can REOPEN a previously-closed ticket)
+# Note: reopening is gated additionally by the one-open-ticket-per-user rule at
+# the DB level (the partial-unique index), so a reopen fails if the user already
+# has another ticket open.
 _ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     STATE_OPEN: frozenset({STATE_CLAIMED, STATE_CLOSED}),
     STATE_CLAIMED: frozenset({STATE_CLOSED}),
-    STATE_CLOSED: frozenset(),
+    STATE_CLOSED: frozenset({STATE_OPEN}),
 }
 
 
@@ -246,6 +252,34 @@ class TicketQueries:
         return dict(row) if row else None
 
     @staticmethod
+    async def reopen(
+        pool: asyncpg.Pool | None, *, thread_id: int
+    ) -> dict[str, Any] | None:
+        """Reopen a previously-closed ticket (closed -> open).
+
+        Returns the row on success. Returns None if the ticket does not exist,
+        is not closed, or the reopen would violate the one-open-ticket-per-user
+        rule (the partial-unique index raises -> caught -> None).
+        """
+        if pool is None:
+            return None
+        async with pool.acquire() as conn:
+            try:
+                row = await conn.fetchrow(
+                    """
+                UPDATE support_tickets
+                   SET state='open', claimed_by=NULL, closed_at=NULL, closed_by=NULL
+                 WHERE thread_id=$1 AND state='closed'
+                RETURNING *
+                """,
+                    thread_id,
+                )
+            except asyncpg.UniqueViolationError:
+                # User already has another open ticket -> cannot reopen this one.
+                return None
+        return dict(row) if row else None
+
+    @staticmethod
     async def list_open(
         pool: asyncpg.Pool | None, *, guild_id: int, limit: int = 25
     ) -> list[dict[str, Any]]:
@@ -261,6 +295,15 @@ class TicketQueries:
                 limit,
             )
         return [dict(r) for r in rows]
+
+    @staticmethod
+    async def close_by_thread_silent(
+        pool: asyncpg.Pool | None, *, thread_id: int, closed_by: int
+    ) -> dict[str, Any] | None:
+        """Mark a ticket closed because its thread vanished (manual delete /
+        Discord cleanup). Same effect as :meth:`close` but intended for the
+        on_thread_delete path; returns the row that was closed (or None)."""
+        return await TicketQueries.close(pool, thread_id=thread_id, closed_by=closed_by)
 
     @staticmethod
     async def add_message(

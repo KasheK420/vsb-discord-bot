@@ -72,6 +72,14 @@ class HealthMonitorService:
         # process start for uptime (fallback when psutil not present)
         self._process_start = time.time()
 
+        # Prime psutil's cpu_percent so the first real reading isn't a bogus 0.0%.
+        # psutil.cpu_percent(interval=None) needs a prior call to establish a delta.
+        if psutil:
+            try:
+                psutil.cpu_percent(interval=None)
+            except Exception:
+                pass
+
     # ---------- Public API ----------
 
     def register_service(self, name: str, ok: bool, details: str = "", latency_ms: Optional[float] = None):
@@ -105,12 +113,41 @@ class HealthMonitorService:
         await self._ensure_message()
         await self._update_message()
 
+    async def repost_message(self):
+        """
+        Force a brand-new health message: delete the old one (best effort),
+        forget the stored id, then re-create and update. Used by /health post.
+        """
+        old = self._message
+        if old is not None:
+            try:
+                await old.delete()
+            except Exception:
+                pass  # already gone / no perms — orphan it, nothing fatal
+        self._message = None
+        self._store_message_id(0)
+        await self._ensure_message()
+        await self._update_message()
+
     # ---------- Core loop ----------
 
     async def _runner(self):
+        # Wait until the gateway is ready so self.bot.user / channels exist.
+        try:
+            ready = getattr(self.bot, "wait_until_ready", None)
+            if ready:
+                await self.bot.wait_until_ready()
+        except Exception:
+            pass
+
         await self._ensure_message()
         while True:
             try:
+                # If we never managed to obtain a message (channel missing at
+                # startup, bot not ready yet, etc.), keep retrying instead of
+                # spinning uselessly — _update_message would just return early.
+                if self._message is None:
+                    await self._ensure_message()
                 await self._update_message()
             except asyncio.CancelledError:
                 raise
@@ -141,15 +178,17 @@ class HealthMonitorService:
 
         # find a previous bot message with our fingerprint in the last ~50 messages
         fingerprint = self._title()
-        try:
-            async for m in chan.history(limit=50):
-                if m.author.id == self.bot.user.id and m.embeds:
-                    if m.embeds[0].title == fingerprint:
-                        self._message = m
-                        self._store_message_id(m.id)
-                        return
-        except Exception:
-            pass
+        bot_user_id = getattr(getattr(self.bot, "user", None), "id", None)
+        if bot_user_id is not None:
+            try:
+                async for m in chan.history(limit=50):
+                    if m.author.id == bot_user_id and m.embeds:
+                        if m.embeds[0].title == fingerprint:
+                            self._message = m
+                            self._store_message_id(m.id)
+                            return
+            except Exception:
+                pass
 
         # create a new message
         embed = discord.Embed(title=self._title(), description="Inicializace…", color=discord.Color.blurple())
@@ -303,10 +342,12 @@ class HealthMonitorService:
 
     # ---------- Embed crafting ----------
 
-    async def _update_message(self):
-        if not self._message:
-            return
-
+    async def build_snapshot_embed(self) -> discord.Embed:
+        """
+        Collect all metrics and return a fresh embed. Used both by the periodic
+        updater (_update_message) and by the on-demand /health snapshot command.
+        Fully graceful — every collector already handles its own failures.
+        """
         # Internet
         internet_ok, internet_lat_ms, internet_msg = await self._check_internet()
         # DB
@@ -397,9 +438,20 @@ class HealthMonitorService:
 
         # Footer
         embed.set_footer(text="Health Monitor · auto-refresh")
+        return embed
 
+    async def _update_message(self):
+        if not self._message:
+            return
+        embed = await self.build_snapshot_embed()
         try:
             await self._message.edit(embed=embed)
+        except discord.NotFound:
+            # Message was deleted out from under us — drop it so the runner
+            # re-creates a fresh one on the next tick.
+            logger.warning("[Health] tracked message vanished; will re-create")
+            self._message = None
+            self._store_message_id(0)
         except Exception as e:
             logger.error("[Health] Failed to edit message: %s", e)
 

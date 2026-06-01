@@ -26,7 +26,10 @@ from bot.cogs.onboarding_extras_cog import (  # noqa: E402
     format_member_ordinal,
     member_count_caption,
 )
-from bot.database.queries.onboarding_extras_queries import parse_role_ids  # noqa: E402
+from bot.database.queries.onboarding_extras_queries import (  # noqa: E402
+    OnboardingExtrasQueries,
+    parse_role_ids,
+)
 from bot.utils.utility_logic import DurationError  # noqa: E402
 
 
@@ -129,3 +132,87 @@ def test_parse_role_ids_skips_garbage_entries():
 @pytest.mark.parametrize("bad", [None, "", "not json", "{}", 123, {"a": 1}])
 def test_parse_role_ids_bad_input_returns_empty(bad):
     assert parse_role_ids(bad) == []
+
+
+# --------------------------------------------------------------------------- #
+# autorole human/bot column routing (query layer)
+# --------------------------------------------------------------------------- #
+#
+# We use a tiny fake asyncpg pool/connection so we can assert which COLUMN the
+# query targets for the human vs. bot autorole lists without a real database.
+
+
+class _FakeConn:
+    def __init__(self, row=None):
+        self._row = row
+        self.executed: list[tuple[str, tuple]] = []
+        self.fetched: list[tuple[str, tuple]] = []
+
+    async def fetchrow(self, sql, *args):
+        self.fetched.append((sql, args))
+        return self._row
+
+    async def execute(self, sql, *args):
+        self.executed.append((sql, args))
+
+
+class _FakeAcquire:
+    def __init__(self, conn):
+        self._conn = conn
+
+    async def __aenter__(self):
+        return self._conn
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakePool:
+    def __init__(self, row=None):
+        self.conn = _FakeConn(row)
+
+    def acquire(self):
+        return _FakeAcquire(self.conn)
+
+
+@pytest.mark.asyncio
+async def test_get_autoroles_none_pool_returns_empty():
+    assert await OnboardingExtrasQueries.get_autoroles(None, 1) == []
+    assert await OnboardingExtrasQueries.get_autoroles(None, 1, for_bots=True) == []
+
+
+@pytest.mark.asyncio
+async def test_get_autoroles_human_targets_role_ids_column():
+    pool = _FakePool(row={"role_ids": [1, 2], "bot_role_ids": [9]})
+    out = await OnboardingExtrasQueries.get_autoroles(pool, 123)
+    assert out == [1, 2]
+    sql = pool.conn.fetched[0][0]
+    assert "role_ids" in sql and "bot_role_ids" not in sql
+
+
+@pytest.mark.asyncio
+async def test_get_autoroles_bot_targets_bot_role_ids_column():
+    pool = _FakePool(row={"role_ids": [1, 2], "bot_role_ids": [9]})
+    out = await OnboardingExtrasQueries.get_autoroles(pool, 123, for_bots=True)
+    assert out == [9]
+    assert "bot_role_ids" in pool.conn.fetched[0][0]
+
+
+@pytest.mark.asyncio
+async def test_set_autoroles_bot_writes_bot_column_and_dedupes():
+    pool = _FakePool()
+    await OnboardingExtrasQueries.set_autoroles(
+        pool, 123, [5, 5, 7], for_bots=True
+    )
+    sql, args = pool.conn.executed[0]
+    assert "bot_role_ids" in sql
+    # payload is the JSON-encoded, de-duplicated list
+    assert args[1] == "[5, 7]"
+
+
+@pytest.mark.asyncio
+async def test_set_autoroles_human_writes_role_ids_column():
+    pool = _FakePool()
+    await OnboardingExtrasQueries.set_autoroles(pool, 123, [1, 2])
+    sql, _ = pool.conn.executed[0]
+    assert "role_ids" in sql and "bot_role_ids" not in sql

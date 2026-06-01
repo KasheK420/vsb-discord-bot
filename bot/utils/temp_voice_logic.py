@@ -70,6 +70,46 @@ def is_owner(owner_id: int, user_id: int) -> bool:
         return False
 
 
+def can_claim_ownership(
+    current_owner_id: int, present_member_ids: Sequence[int], claimer_id: int
+) -> bool:
+    """Pure: may ``claimer_id`` take over ownership of a temp channel?
+
+    Ownership can be claimed only when the current owner is **no longer
+    present** in the channel, the claimer **is** present, and the claimer is
+    not already the owner. ``present_member_ids`` are the human members
+    currently sitting in the channel.
+    """
+    try:
+        owner = int(current_owner_id)
+        claimer = int(claimer_id)
+    except (TypeError, ValueError):
+        return False
+    present = {int(m) for m in present_member_ids if m is not None}
+    if claimer not in present:
+        return False
+    if claimer == owner:
+        return False
+    return owner not in present
+
+
+def pick_new_owner(
+    leaving_owner_id: int, remaining_member_ids: Sequence[int]
+) -> int | None:
+    """Pure: when the owner leaves, choose the next owner from those who stay.
+
+    Returns the first remaining human member id (deterministic for tests), or
+    ``None`` if nobody (other than the leaver) is left — in which case the
+    channel will be torn down anyway.
+    """
+    try:
+        leaving = int(leaving_owner_id)
+    except (TypeError, ValueError):
+        leaving = None
+    candidates = [int(m) for m in remaining_member_ids if m is not None and int(m) != leaving]
+    return candidates[0] if candidates else None
+
+
 def should_delete_channel(member_ids: Sequence[int]) -> bool:
     """Decide whether an *existing* temp voice channel should be torn down.
 

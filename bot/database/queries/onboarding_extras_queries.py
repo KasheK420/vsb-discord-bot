@@ -59,9 +59,17 @@ class OnboardingExtrasQueries:
             await conn.execute(
                 """
             CREATE TABLE IF NOT EXISTS autorole_config(
-              guild_id  BIGINT PRIMARY KEY,
-              role_ids  JSONB NOT NULL DEFAULT '[]'::jsonb
+              guild_id      BIGINT PRIMARY KEY,
+              role_ids      JSONB NOT NULL DEFAULT '[]'::jsonb,
+              bot_role_ids  JSONB NOT NULL DEFAULT '[]'::jsonb
             );
+            """
+            )
+            # Backfill for instances created before bot_role_ids existed.
+            await conn.execute(
+                """
+            ALTER TABLE autorole_config
+              ADD COLUMN IF NOT EXISTS bot_role_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
             """
             )
             await conn.execute(
@@ -95,30 +103,43 @@ class OnboardingExtrasQueries:
     # autorole
     # --------------------------------------------------------------------- #
     @staticmethod
-    async def get_autoroles(pool: asyncpg.Pool | None, guild_id: int) -> list[int]:
+    async def get_autoroles(
+        pool: asyncpg.Pool | None, guild_id: int, *, for_bots: bool = False
+    ) -> list[int]:
+        """Return the autorole list for humans (default) or for bots.
+
+        ``for_bots`` selects the ``bot_role_ids`` column so bot accounts can get a
+        distinct set of roles (e.g. a "Bots" colour) separate from new humans.
+        """
         if pool is None:
             return []
+        column = "bot_role_ids" if for_bots else "role_ids"
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT role_ids FROM autorole_config WHERE guild_id=$1", guild_id
+                f"SELECT {column} FROM autorole_config WHERE guild_id=$1", guild_id
             )
         if not row:
             return []
-        return parse_role_ids(row["role_ids"])
+        return parse_role_ids(row[column])
 
     @staticmethod
     async def set_autoroles(
-        pool: asyncpg.Pool | None, guild_id: int, role_ids: list[int]
+        pool: asyncpg.Pool | None,
+        guild_id: int,
+        role_ids: list[int],
+        *,
+        for_bots: bool = False,
     ) -> None:
         if pool is None:
             return
+        column = "bot_role_ids" if for_bots else "role_ids"
         payload = json.dumps(parse_role_ids(role_ids))
         async with pool.acquire() as conn:
             await conn.execute(
-                """
-            INSERT INTO autorole_config(guild_id, role_ids)
+                f"""
+            INSERT INTO autorole_config(guild_id, {column})
             VALUES ($1, $2::jsonb)
-            ON CONFLICT (guild_id) DO UPDATE SET role_ids = EXCLUDED.role_ids
+            ON CONFLICT (guild_id) DO UPDATE SET {column} = EXCLUDED.{column}
             """,
                 guild_id,
                 payload,

@@ -3,10 +3,52 @@ from __future__ import annotations
 from typing import Any
 import asyncpg
 
+# Mapping of user-facing metric names (and a few aliases) to the underlying
+# shame_stats column. Kept module-level so it can be unit-tested without a DB.
+_METRIC_COLUMNS: dict[str, str] = {
+    "warnings": "warnings",
+    "warns": "warnings",
+    "warn": "warnings",
+    "kicks": "kicks",
+    "kick": "kicks",
+    "bans": "bans",
+    "ban": "bans",
+    "timeouts": "timeouts",
+    "timeout": "timeouts",
+}
+
+# Stable order used by the `total` metric and for tie-breaking.
+_METRIC_ORDER = ("warnings", "kicks", "bans", "timeouts")
+
+
+def normalize_metric(metric: str | None) -> str:
+    """Resolve a user-supplied metric string to a real shame_stats column.
+
+    Accepts singular/plural aliases (e.g. ``warn`` -> ``warnings``) and falls
+    back to ``warnings`` for anything unknown/empty. Pure (no DB), so unit
+    testable.
+    """
+    key = (metric or "").strip().lower()
+    return _METRIC_COLUMNS.get(key, "warnings")
+
+
+def clamp_limit(limit: Any, *, lo: int = 1, hi: int = 20, default: int = 10) -> int:
+    """Clamp a leaderboard/limit argument into ``[lo, hi]``.
+
+    Non-numeric input falls back to ``default``. Pure helper for unit tests.
+    """
+    try:
+        n = int(limit)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
 
 class ShameQueries:
     @staticmethod
     async def ensure_schema(pool: asyncpg.Pool) -> None:
+        if pool is None:
+            return
         async with pool.acquire() as conn:
             await conn.execute(
                 """
@@ -53,6 +95,8 @@ class ShameQueries:
         moderator_id: int | None  # Must be int
     ) -> None:
         """Add shame event. user_id and moderator_id must be int."""
+        if pool is None:
+            return
         kind = kind if kind in ("warn", "kick", "ban", "timeout") else "warn"
         col = {"warn": "warnings", "kick": "kicks", "ban": "bans", "timeout": "timeouts"}[kind]
         
@@ -78,15 +122,54 @@ class ShameQueries:
     @staticmethod
     async def get_stats(pool: asyncpg.Pool, user_id: int) -> dict[str, Any] | None:
         """Get user shame stats. user_id must be int."""
+        if pool is None:
+            return None
         async with pool.acquire() as conn:
             row = await conn.fetchrow("SELECT * FROM shame_stats WHERE user_id=$1", user_id)
         return dict(row) if row else None
+
+    @staticmethod
+    async def leaderboard(
+        pool: asyncpg.Pool, *, by: str = "warnings", limit: int = 10
+    ) -> list[dict[str, Any]]:
+        """Return the top offenders ordered by the requested metric.
+
+        ``by`` accepts the same aliases as :func:`normalize_metric`. The
+        special value ``total`` ranks by the sum of all four counters. Each row
+        contains user_id + all four counters so the caller can render a full
+        breakdown. Returns ``[]`` if the pool is unavailable.
+        """
+        if pool is None:
+            return []
+        limit = clamp_limit(limit)
+        col = normalize_metric(by) if by != "total" else None
+
+        if col is None:
+            order_expr = "(warnings + kicks + bans + timeouts)"
+        else:
+            order_expr = col
+
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"""
+                SELECT user_id, warnings, kicks, bans, timeouts,
+                       (warnings + kicks + bans + timeouts) AS total
+                FROM shame_stats
+                WHERE (warnings + kicks + bans + timeouts) > 0
+                ORDER BY {order_expr} DESC, last_event_at DESC, user_id ASC
+                LIMIT $1
+                """,
+                limit,
+            )
+        return [dict(r) for r in rows]
 
     @staticmethod
     async def get_recent_events(
         pool: asyncpg.Pool, user_id: int, limit: int = 10
     ) -> list[dict[str, Any]]:
         """Return the most recent moderation events for a user (newest first)."""
+        if pool is None:
+            return []
         limit = max(1, min(50, int(limit)))
         async with pool.acquire() as conn:
             rows = await conn.fetch(
@@ -108,6 +191,8 @@ class ShameQueries:
         Delete all events for a user and zero their stats counters.
         Returns the number of deleted event rows.
         """
+        if pool is None:
+            return 0
         async with pool.acquire() as conn:
             async with conn.transaction():
                 deleted = await conn.fetchval(

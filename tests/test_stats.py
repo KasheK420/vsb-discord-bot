@@ -22,12 +22,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from datetime import datetime, timezone  # noqa: E402
+
 from bot.cogs.stats_cog import _fmt_duration  # noqa: E402
 from bot.database.queries.stats_queries import (  # noqa: E402
     clamp_days,
     compute_growth,
     merge_message_buffer,
     top_n,
+    utc_today_iso,
 )
 
 
@@ -156,3 +159,22 @@ def test_fmt_duration_seconds_only():
 
 def test_fmt_duration_negative_clamped_to_zero():
     assert _fmt_duration(-100) == "0s"
+
+
+def test_fmt_duration_exact_hour_shows_zero_minutes():
+    assert _fmt_duration(3600) == "1h 0m"
+
+
+# --------------------------------------------------------------------------- #
+# UTC date key — collection and DB reads must agree on the day boundary.
+# --------------------------------------------------------------------------- #
+
+def test_utc_today_iso_matches_utc_date():
+    assert utc_today_iso() == datetime.now(timezone.utc).date().isoformat()
+
+
+def test_utc_today_iso_is_parseable_iso():
+    # Must round-trip through date.fromisoformat (used by the flush path).
+    from datetime import date as _date
+    parsed = _date.fromisoformat(utc_today_iso())
+    assert parsed == datetime.now(timezone.utc).date()
