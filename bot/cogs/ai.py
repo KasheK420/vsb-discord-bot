@@ -1007,11 +1007,14 @@ class AICog(commands.Cog):
                     )
                 return
 
-            # Post publicly as a reply
+            # Post publicly as a reply. Use a reference with fail_if_not_exists=False
+            # so that if the original message was deleted (by the user or moderation)
+            # between generating the reply and sending it, Discord sends a normal
+            # message instead of raising 400 (50035: Unknown message).
             try:
-                await message.reply(
+                await message.channel.send(
                     content=reply_text[:1900],
-                    mention_author=False,
+                    reference=message.to_reference(fail_if_not_exists=False),
                     allowed_mentions=discord.AllowedMentions(
                         users=True, roles=False, everyone=False, replied_user=False
                     ),
