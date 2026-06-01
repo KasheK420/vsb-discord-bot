@@ -556,32 +556,18 @@ class SmartModerationService:
             logger.warning("[Moderation] message.content is None — missing message_content intent?")
             return
 
-        # 1) Should moderate?
-        if not await self._should_moderate_message(message):
-            logger.debug(
-                "[Moderation] skip(should=false): author=%s channel=%s content=%r",
-                message.author.id,
-                getattr(message.channel, "name", "?"),
-                (message.content or "")[:80],
-            )
-            return
-
-        # 2) Rate limit
-        if await self._check_rate_limiting(message):
-            logger.info(
-                "[Moderation] ratelimit-hit: author=%s channel=%s",
-                message.author.id,
-                getattr(message.channel, "name", "?"),
-            )
-            return
-
-        # 3) Analýza obsahu
-        suspicion_score, violations = await self._analyze_message_content(message)
-
-        # 4) HARD FILTER: normalizované slury → okamžitě vysoká závažnost
+        # 1) HARD FILTER FIRST — runs REGARDLESS of exemptions so a detected slur
+        #    is ALWAYS at least logged (even for admins / whitelisted roles), and
+        #    enforced whenever the bot is actually able to.
         hard_norm = self._normalize_for_slurs(message.content or "")
         hard_terms = self.config.get("hard_terms", {}).get("hate_slurs", [])
         if any(term in hard_norm for term in hard_terms):
+            # Analyse for any extra co-occurring violations (best-effort).
+            try:
+                suspicion_score, violations = await self._analyze_message_content(message)
+            except Exception:
+                suspicion_score, violations = 0, []
+
             user_id = str(message.author.id)
             self.user_warnings.setdefault(user_id, [])
             warning = {
@@ -595,13 +581,53 @@ class SmartModerationService:
                 "channel": getattr(message.channel, "name", "?"),
                 "message_id": message.id,
             }
+
+            skip_reason = await self._enforcement_skip_reason(message)
+            if skip_reason:
+                # Detection stands; enforcement is impossible -> LOG ONLY so the
+                # owner can see the bot caught it (no warning recorded, no action).
+                logger.info(
+                    "[Moderation] hard-slur DETECTED but skipped: author=%s reason=%s",
+                    message.author.id, skip_reason,
+                )
+                if self.embed_logger:
+                    await self._log_moderation_incident(
+                        message, warning, "none", skip_reason=skip_reason
+                    )
+                return
+
+            # Enforcement possible -> record the warning, act, and log richly.
             self.user_warnings[user_id].append(warning)
-            action = self._determine_action("high", len(self.user_warnings[user_id]), warning["violations"])
+            action = self._determine_action(
+                "high", len(self.user_warnings[user_id]), warning["violations"]
+            )
             logger.info("[Moderation] hard-slur: author=%s action=%s", message.author.id, action)
             await self._execute_action(message, action, warning)
             if self.embed_logger:
                 await self._log_moderation_incident(message, warning, action)
             return
+
+        # 2) Should moderate the rest? (AI / rate-limit path stays gated for cost)
+        if not await self._should_moderate_message(message):
+            logger.debug(
+                "[Moderation] skip(should=false): author=%s channel=%s content=%r",
+                message.author.id,
+                getattr(message.channel, "name", "?"),
+                (message.content or "")[:80],
+            )
+            return
+
+        # 3) Rate limit
+        if await self._check_rate_limiting(message):
+            logger.info(
+                "[Moderation] ratelimit-hit: author=%s channel=%s",
+                message.author.id,
+                getattr(message.channel, "name", "?"),
+            )
+            return
+
+        # 4) Analýza obsahu
+        suspicion_score, violations = await self._analyze_message_content(message)
 
         # 5) AI volání (s kvótou a správným finally)
         daily_limit = self.config.get("limits", {}).get("daily_ai_limit", 500)
@@ -679,6 +705,42 @@ class SmartModerationService:
             return True
 
         return True
+
+    async def _enforcement_skip_reason(self, message: discord.Message) -> str | None:
+        """
+        Decide whether a *detected* violation can actually be enforced against
+        this author/channel. Returns a Czech skip-reason string when enforcement
+        must be SKIPPED (but the detection should still be logged), or ``None``
+        when the action can be carried out.
+
+        For hard slurs we deliberately do NOT honour role-based automod
+        exemptions (a slur is a slur). We only skip enforcement when:
+          - moderation is globally disabled,
+          - the channel is whitelisted,
+          - the author is a Discord administrator (the bot cannot mute them),
+          - the author's top role is >= the bot's top role (Discord refuses).
+        """
+        if not self.config.get("enabled", True):
+            return "přeskočeno: moderace je vypnutá"
+
+        if message.channel.id in self.config.get("whitelisted_channels", []):
+            return "přeskočeno: whitelisted kanál"
+
+        author = message.author
+        if getattr(author, "guild_permissions", None) and author.guild_permissions.administrator:
+            return "přeskočeno: administrátor (bot nemůže mutnout)"
+
+        guild = message.guild
+        bot_member = getattr(guild, "me", None) if guild else None
+        try:
+            target_top = author.top_role.position
+            bot_top = bot_member.top_role.position if bot_member else None
+        except Exception:
+            target_top = bot_top = None
+        if bot_top is not None and target_top is not None and target_top >= bot_top:
+            return "nelze: cíl má vyšší/stejnou roli než bot"
+
+        return None
 
     async def _check_rate_limiting(self, message: discord.Message) -> bool:
         """Check various rate limits and spam patterns"""
@@ -1599,35 +1661,91 @@ class SmartModerationService:
                     context=f"Cannot ban user {message.author.id} for severe violations",
                 )
 
-    async def _log_moderation_incident(self, message: discord.Message, warning: dict, action: str):
-        """Log detailed moderation incident"""
+    @staticmethod
+    def _escape_log_content(text: str, limit: int = 300) -> str:
+        """
+        Make user content safe to render inside a log embed: trim to ``limit``
+        chars and neutralise @everyone/@here and raw mentions so the log itself
+        never pings anyone.
+        """
+        snippet = (text or "")[:limit]
+        if not snippet:
+            return "*(prázdná zpráva)*"
+        # Break pings with a zero-width space after the trigger char.
+        snippet = snippet.replace("@", "@​").replace("<", "<​")
+        return snippet
+
+    async def _log_moderation_incident(
+        self,
+        message: discord.Message,
+        warning: dict,
+        action: str,
+        skip_reason: str | None = None,
+    ):
+        """
+        Log a detailed moderation incident (Czech labels).
+
+        Logs BOTH enforced actions and detected-but-skipped cases. When
+        ``skip_reason`` is provided no action was taken (e.g. the author is an
+        admin / has a whitelisted role / posted in a whitelisted channel) — the
+        detection is recorded anyway so the owner can see the bot caught it.
+        """
         if not self.embed_logger:
             return
 
-        severity_colors = {"low": LogLevel.INFO, "medium": LogLevel.WARNING, "high": LogLevel.ERROR}
+        severity = warning.get("severity", "low")
+        # Skipped detections are escalated visually (CRITICAL) so they stand out.
+        if skip_reason:
+            level = LogLevel.CRITICAL
+        else:
+            level = {
+                "low": LogLevel.INFO,
+                "medium": LogLevel.WARNING,
+                "high": LogLevel.ERROR,
+            }.get(severity, LogLevel.WARNING)
+
+        author = message.author
+        channel = message.channel
+        channel_name = getattr(channel, "name", "?")
+        channel_ref = getattr(channel, "mention", f"#{channel_name}")
+
+        ai_reason = warning.get("ai_reason") or ""
+        if len(ai_reason) > 200:
+            ai_reason = ai_reason[:200] + "..."
+        source = warning.get("source", "rule")
+        reason_text = f"zdroj: {source}" + (f" — {ai_reason}" if ai_reason else "")
+
+        if skip_reason:
+            title = f"Zachyceno (BEZ AKCE) — {str(severity).title()} závažnost"
+            description = (
+                f"Porušení **zachyceno**, ale akce nebyla provedena u "
+                f"<@{author.id}> ({skip_reason})."
+            )
+            action_field = f"⛔ {skip_reason}"
+        else:
+            title = f"Obsah moderován — {str(severity).title()} závažnost"
+            description = f"Automatická moderační akce proti <@{author.id}>."
+            action_field = action.replace("_", " ").title() if action else "—"
+
+        fields = {
+            "Kanál": f"#{channel_name} ({channel_ref})",
+            "Uživatel": f"{author} ({author.mention} | `{author.id}`)",
+            "Zpráva": self._escape_log_content(warning.get("message_content", "")),
+            "Kategorie/Porušení": ", ".join(warning.get("violations", [])[:8]) or "—",
+            "Závažnost": str(severity).title(),
+            "Rule score": str(warning.get("suspicion_score", 0)),
+            "Důvod (reasoning)": reason_text,
+            "Akce": action_field,
+            "Warning count": str(len(self.user_warnings.get(str(author.id), []))),
+            "Message ID": str(message.id),
+        }
 
         await self.embed_logger.log_custom(
             service="Smart Moderation",
-            title=f"Content Moderated - {warning['severity'].title()} Severity",
-            description=f"Automated moderation action taken against <@{message.author.id}>",
-            level=severity_colors.get(warning["severity"], LogLevel.WARNING),
-            fields={
-                "User": f"<@{message.author.id}>",
-                "Action": action.replace("_", " ").title(),
-                "Violations": ", ".join(warning["violations"][:5]),
-                "Suspicion Score": str(warning["suspicion_score"]),
-                "AI Reason": (
-                    warning["ai_reason"][:100] + "..."
-                    if len(warning["ai_reason"]) > 100
-                    else warning["ai_reason"]
-                    if warning["ai_reason"]
-                    else "N/A"
-                ),
-                "Channel": message.channel.mention,
-                "Warning Count": str(len(self.user_warnings.get(str(message.author.id), []))),
-                "AI Calls Today": f"{self.ai_calls_today}/{self.config.get('limits', {}).get('daily_ai_limit', 500)}",
-                "Message ID": str(message.id),
-            },
+            title=title,
+            description=description,
+            level=level,
+            fields=fields,
         )
 
     async def _has_whitelisted_role(self, member: discord.Member) -> bool:

@@ -489,3 +489,205 @@ def test_pii_never_escalates_even_with_spam_flag(svc):
         "low", 50, ["personal_data_leak"], is_spam=True
     )
     assert action == "review_only"
+
+
+# --------------------------------------------------------------------------- #
+# Whitelist narrowing (regular/veteran must no longer be exempt)
+# --------------------------------------------------------------------------- #
+
+def test_whitelisted_roles_no_longer_contain_regular_or_veteran(svc):
+    wl = [r.lower() for r in svc.config.get("whitelisted_roles", [])]
+    assert "regular" not in wl
+    assert "veteran" not in wl
+    # Exactly the moderation roles remain.
+    assert set(wl) == {"admin", "mod", "moderator"}
+
+
+# --------------------------------------------------------------------------- #
+# Rich violation logging + log-on-skip (exempt/admin)
+# --------------------------------------------------------------------------- #
+
+class _CapturingLogger:
+    """Minimal stand-in for EmbedLogger that records log_custom() calls."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def log_custom(self, *, service, title, description, level=None, fields=None, footer=None):
+        self.calls.append(
+            {
+                "service": service,
+                "title": title,
+                "description": description,
+                "level": level,
+                "fields": fields or {},
+            }
+        )
+
+    async def log_error(self, **kwargs):  # pragma: no cover - safety no-op
+        self.calls.append({"error": kwargs})
+
+
+class _FakeRole:
+    def __init__(self, name="member", position=1):
+        self.name = name
+        self.position = position
+
+
+class _FakePerms:
+    def __init__(self, administrator=False):
+        self.administrator = administrator
+
+
+class _FakeAuthor:
+    bot = False
+
+    def __init__(self, uid=286560250578862080, admin=False, top_pos=1, name="Pepa#1234"):
+        self.id = uid
+        self._name = name
+        self.guild_permissions = _FakePerms(administrator=admin)
+        self.top_role = _FakeRole("member", top_pos)
+        self.roles = [self.top_role]
+        self.premium_since = None
+        self.created_at = None
+        self.joined_at = None
+        self.mention = f"<@{uid}>"
+
+    def __str__(self):
+        return self._name
+
+
+class _FakeChannel:
+    def __init__(self, cid=999000111, name="general"):
+        self.id = cid
+        self.name = name
+        self.mention = f"<#{cid}>"
+
+
+class _FakeGuildMe:
+    def __init__(self, top_pos=100):
+        self.top_role = _FakeRole("bot", top_pos)
+
+
+class _FakeGuild:
+    def __init__(self, bot_top=100):
+        self.me = _FakeGuildMe(bot_top)
+
+
+class _FakeMessage:
+    def __init__(self, content, author=None, channel=None, guild=None, mid=555):
+        self.content = content
+        self.author = author or _FakeAuthor()
+        self.channel = channel or _FakeChannel()
+        self.guild = guild or _FakeGuild()
+        self.id = mid
+        self.deleted = False
+        self.mentions = []
+        self.role_mentions = []
+        self.channel_mentions = []
+        self.attachments = []
+
+    async def delete(self):
+        self.deleted = True
+
+
+def _fresh_service():
+    """A service instance with a capturing logger and dry-run forced off-path.
+
+    We don't exercise real Discord enforcement here; we patch _execute_action to
+    just record that it was called so we can assert action-vs-skip behaviour.
+    """
+    s = SmartModerationService()
+    s.embed_logger = _CapturingLogger()
+    s.executed = []
+
+    async def _fake_execute(message, action, warning):
+        s.executed.append(action)
+
+    s._execute_action = _fake_execute  # type: ignore[assignment]
+    return s
+
+
+def test_hard_slur_from_normal_user_acts_and_logs_rich():
+    import asyncio
+
+    s = _fresh_service()
+    author = _FakeAuthor(uid=286560250578862080, admin=False, top_pos=1, name="Pepa#1234")
+    channel = _FakeChannel(cid=123456, name="kurna")
+    msg = _FakeMessage("ty seš negr", author=author, channel=channel, mid=777)
+
+    asyncio.run(s.on_message(msg))
+
+    # An action was attempted (enforcement possible) ...
+    assert s.executed, "expected an enforcement action for a normal user's slur"
+    assert s.executed[0].startswith("timeout:")
+
+    # ... and a rich incident was logged.
+    assert len(s.embed_logger.calls) == 1
+    call = s.embed_logger.calls[0]
+    f = call["fields"]
+    # Channel name + mention present.
+    assert "kurna" in f["Kanál"]
+    # User tag + mention + raw ID present.
+    assert "Pepa#1234" in f["Uživatel"]
+    assert "286560250578862080" in f["Uživatel"]
+    # Actual content present (ping-neutralised).
+    assert "negr" in f["Zpráva"]
+    assert "@everyone" not in f["Zpráva"] or "@​" in f["Zpráva"]
+    # Violations / severity / score / reasoning / action present.
+    assert "hate_detected" in f["Kategorie/Porušení"]
+    assert f["Závažnost"] == "High"
+    assert int(f["Rule score"]) >= 50
+    assert "zdroj: rule" in f["Důvod (reasoning)"]
+    assert f["Akce"].lower().startswith("timeout")
+    assert f["Message ID"] == "777"
+
+
+def test_hard_slur_with_everyone_does_not_ping_in_log():
+    import asyncio
+
+    s = _fresh_service()
+    msg = _FakeMessage("@everyone you are a faggot nigga")
+    asyncio.run(s.on_message(msg))
+    assert s.embed_logger.calls, "expected the slur to be detected and logged"
+    f = s.embed_logger.calls[0]["fields"]
+    # The raw @everyone must be broken up so the log can't ping.
+    assert "@everyone" not in f["Zpráva"]
+
+
+def test_hard_slur_from_admin_is_logged_with_skip_reason_and_no_action():
+    import asyncio
+
+    s = _fresh_service()
+    admin = _FakeAuthor(uid=42, admin=True, name="Admin#0001")
+    msg = _FakeMessage("such a faggot nigga", author=admin)
+
+    asyncio.run(s.on_message(msg))
+
+    # No enforcement was attempted.
+    assert s.executed == []
+    # No warning was recorded for the admin.
+    assert "42" not in s.user_warnings or s.user_warnings.get("42") in (None, [])
+    # But the detection WAS logged, with a skip reason in the Akce field.
+    assert len(s.embed_logger.calls) == 1
+    f = s.embed_logger.calls[0]["fields"]
+    assert "administrátor" in f["Akce"].lower()
+    assert "faggot" in f["Zpráva"]
+    assert "Admin#0001" in f["Uživatel"]
+    assert "hate_detected" in f["Kategorie/Porušení"]
+
+
+def test_hard_slur_in_whitelisted_channel_is_logged_with_skip_reason():
+    import asyncio
+
+    s = _fresh_service()
+    wl_id = s.config.get("whitelisted_channels", [0])[0]
+    ch = _FakeChannel(cid=wl_id, name="vip")
+    msg = _FakeMessage("negr", channel=ch)
+
+    asyncio.run(s.on_message(msg))
+
+    assert s.executed == []
+    assert len(s.embed_logger.calls) == 1
+    f = s.embed_logger.calls[0]["fields"]
+    assert "whitelisted kanál" in f["Akce"].lower()

@@ -48,11 +48,7 @@
   "whitelisted_roles": [
     "admin",
     "mod",
-    "regular",
-    "veteran",
-    "moderator",
-    "admin",
-    "teacher"
+    "moderator"
   ],
   "blacklisted_channels": [],
   "blacklisted_roles": [],
