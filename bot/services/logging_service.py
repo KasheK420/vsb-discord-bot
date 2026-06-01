@@ -505,6 +505,12 @@ class EmbedLogger:
         try:
             from bot.database.queries.log_threads_queries import LogThreadsQueries
 
+            # Ensure the table exists. setup() may have run before the DB pool
+            # was ready (pool was None -> ensure_schema no-op), so create it now
+            # that we actually have a pool. CREATE TABLE IF NOT EXISTS is cheap.
+            if not getattr(self, "_log_threads_schema_ready", False):
+                await LogThreadsQueries.ensure_schema(pool)
+                self._log_threads_schema_ready = True
             await LogThreadsQueries.upsert(
                 pool,
                 category=category.name,
