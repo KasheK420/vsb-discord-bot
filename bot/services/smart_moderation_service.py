@@ -544,7 +544,25 @@ class SmartModerationService:
             await self._handle_reaction_spam(user, reaction.message.channel)
 
     async def on_message(self, message: discord.Message):
-        """Comprehensive message filtering with hard-filter for slurs (robust + noisy)."""
+        """
+        Context-aware moderation pipeline.
+
+        DESIGN (owner-mandated): regex / hard-terms are ONLY a cheap PRE-FILTER
+        that decides whether to spend an AI call. The AI — which understands
+        context, intent and language — is what DECIDES the action. A raw regex
+        hit NEVER punishes on its own (regex can't tell a real insult from a
+        quote, a discussion about the word, or another language).
+
+        Flow:
+          0) sanity
+          1) BEHAVIOURAL fast-paths (rate-limit / spam / raid) stay rule-based —
+             those are objective signals and need no AI.
+          2) Rule analysis + hard-slur scan -> CANDIDATE detection (trigger only).
+          3) Candidate -> call AI moderate_content() to judge CONTEXT.
+          4) Action ONLY from the AI verdict (confidence-gated, severity != low).
+             AI says appropriate -> NO action, quiet audit log ("AI cleared").
+             AI unavailable / budget out / error -> review fallback, NO blind action.
+        """
         # 0) sanity
         if message.author.bot:
             logger.debug("[Moderation] skip(bot): %s", message.author.id)
@@ -556,68 +574,37 @@ class SmartModerationService:
             logger.warning("[Moderation] message.content is None — missing message_content intent?")
             return
 
-        # 1) HARD FILTER FIRST — runs REGARDLESS of exemptions so a detected slur
-        #    is ALWAYS at least logged (even for admins / whitelisted roles), and
-        #    enforced whenever the bot is actually able to.
+        # 1) Detect a hard-slur candidate up front (regardless of exemptions) so
+        #    we can still QUIETLY audit it later. This is detection only.
         hard_norm = self._normalize_for_slurs(message.content or "")
         hard_terms = self.config.get("hard_terms", {}).get("hate_slurs", [])
-        if any(term in hard_norm for term in hard_terms):
-            # Analyse for any extra co-occurring violations (best-effort).
-            try:
-                suspicion_score, violations = await self._analyze_message_content(message)
-            except Exception:
-                suspicion_score, violations = 0, []
+        hard_slur_hit = any(term in hard_norm for term in hard_terms)
+        matched_hard_terms = [t for t in hard_terms if t in hard_norm]
 
-            user_id = str(message.author.id)
-            self.user_warnings.setdefault(user_id, [])
-            warning = {
-                "timestamp": datetime.now(UTC),
-                "violations": sorted(set(violations + ["hate_detected"])),
-                "severity": "high",
-                "suspicion_score": max(suspicion_score, 50),
-                "ai_reason": "Hard filter matched: hate slur",
-                "source": "rule",
-                "message_content": (message.content or "")[:200],
-                "channel": getattr(message.channel, "name", "?"),
-                "message_id": message.id,
-            }
-
-            skip_reason = await self._enforcement_skip_reason(message)
-            if skip_reason:
-                # Detection stands; enforcement is impossible -> LOG ONLY so the
-                # owner can see the bot caught it (no warning recorded, no action).
-                logger.info(
-                    "[Moderation] hard-slur DETECTED but skipped: author=%s reason=%s",
-                    message.author.id, skip_reason,
+        # 2) Should we moderate at all? (exemptions / length / cost gating). Hard
+        #    slurs by an exempt author are still audited below, just never acted on.
+        should_moderate = await self._should_moderate_message(message)
+        if not should_moderate:
+            if hard_slur_hit:
+                # Exempt author (admin / whitelisted role / channel) said a slur:
+                # we cannot/should not enforce, but the owner still wants an audit.
+                skip_reason = await self._enforcement_skip_reason(message) or (
+                    "přeskočeno: uživatel/kanál je vyňat z automoderace"
                 )
-                if self.embed_logger:
-                    await self._log_moderation_incident(
-                        message, warning, "none", skip_reason=skip_reason
-                    )
-                return
-
-            # Enforcement possible -> record the warning, act, and log richly.
-            self.user_warnings[user_id].append(warning)
-            action = self._determine_action(
-                "high", len(self.user_warnings[user_id]), warning["violations"]
-            )
-            logger.info("[Moderation] hard-slur: author=%s action=%s", message.author.id, action)
-            await self._execute_action(message, action, warning)
-            if self.embed_logger:
-                await self._log_moderation_incident(message, warning, action)
+                await self._audit_unenforced_candidate(
+                    message, matched_hard_terms, ["hate_detected"], 50, skip_reason
+                )
+            else:
+                logger.debug(
+                    "[Moderation] skip(should=false): author=%s channel=%s content=%r",
+                    message.author.id,
+                    getattr(message.channel, "name", "?"),
+                    (message.content or "")[:80],
+                )
             return
 
-        # 2) Should moderate the rest? (AI / rate-limit path stays gated for cost)
-        if not await self._should_moderate_message(message):
-            logger.debug(
-                "[Moderation] skip(should=false): author=%s channel=%s content=%r",
-                message.author.id,
-                getattr(message.channel, "name", "?"),
-                (message.content or "")[:80],
-            )
-            return
-
-        # 3) Rate limit
+        # 3) BEHAVIOURAL fast-path (rule-based, NO AI): rate-limit / duplicate /
+        #    cross-channel spam / raid. Objective signals -> immediate rule action.
         if await self._check_rate_limiting(message):
             logger.info(
                 "[Moderation] ratelimit-hit: author=%s channel=%s",
@@ -626,23 +613,29 @@ class SmartModerationService:
             )
             return
 
-        # 4) Analýza obsahu
+        # 4) Rule content analysis -> CANDIDATE (suspicion_score, violations).
         suspicion_score, violations = await self._analyze_message_content(message)
+        is_candidate = suspicion_score > 0 or hard_slur_hit
 
-        # 5) AI volání (s kvótou a správným finally)
+        if not is_candidate:
+            logger.debug(
+                "[Moderation] pass(no-candidate): author=%s score=%s viol=%s",
+                message.author.id, suspicion_score, violations,
+            )
+            return
+
+        # 5) CANDIDATE -> the AI decides. Spend a bounded AI call to judge context.
         daily_limit = self.config.get("limits", {}).get("daily_ai_limit", 500)
-        if suspicion_score > 0 and self.ai_calls_today < daily_limit:
+        budget_left = self.ai_calls_today < daily_limit
+
+        ai_result = None
+        ai_failed = False
+        if budget_left:
             try:
                 self.ai_calls_today += 1
                 ai_result = await moderate_message(message.content)
-                if not ai_result.get("is_appropriate", True):
-                    await self._handle_inappropriate_content(message, ai_result, violations, suspicion_score)
-                else:
-                    logger.debug(
-                        "[Moderation] ai-ok: author=%s score=%s viol=%s",
-                        message.author.id, suspicion_score, violations,
-                    )
             except Exception as e:
+                ai_failed = True
                 logger.error("AI moderation failed: %s", e)
                 if self.embed_logger:
                     await self.embed_logger.log_error(
@@ -653,19 +646,215 @@ class SmartModerationService:
             finally:
                 self.ai_calls_today = max(0, min(self.ai_calls_today, daily_limit))
         else:
-            manual_thr = self.config.get("review_queues", {}).get("manual_review_required_threshold", 12)
-            if suspicion_score >= manual_thr:
-                logger.info(
-                    "[Moderation] manual-review: author=%s score=%s viol=%s",
-                    message.author.id, suspicion_score, violations,
-                )
-                await self._queue_for_manual_review(message, violations, suspicion_score)
-            else:
-                logger.debug(
-                    "[Moderation] pass: author=%s score=%s viol=%s",
-                    message.author.id, suspicion_score, violations,
-                )
+            logger.info(
+                "[Moderation] ai-budget-exhausted: author=%s score=%s viol=%s",
+                message.author.id, suspicion_score, violations,
+            )
 
+        # 6) AI UNAVAILABLE (budget exhausted / transport error). Do NOT punish
+        #    blindly from regex. Route to review so a human can look.
+        #    Optional opt-in: hard_slur_act_without_ai lets the owner re-enable
+        #    rule-only enforcement for hard slurs (default OFF per owner policy).
+        if ai_result is None:
+            ai_cfg = self.config.get("ai_moderation", {})
+            act_without_ai = ai_cfg.get("hard_slur_act_without_ai", False)
+            if hard_slur_hit and act_without_ai:
+                await self._enforce_hard_slur_without_ai(
+                    message, matched_hard_terms, violations, suspicion_score
+                )
+                return
+            await self._review_candidate_without_ai(
+                message,
+                matched_hard_terms if hard_slur_hit else [],
+                violations,
+                suspicion_score,
+                ai_failed=ai_failed,
+            )
+            return
+
+        # 7) AI verdict available -> the AI DECIDES.
+        if ai_result.get("is_appropriate", True):
+            # Context is fine (quote / discussion / other language / reclaimed).
+            # No action. Quiet audit so the owner has a trail, NOT a CRITICAL spam.
+            await self._log_ai_cleared(
+                message, matched_hard_terms, violations, suspicion_score, ai_result
+            )
+            return
+
+        # AI confirmed an actual violation -> confidence-gated punitive path.
+        await self._handle_inappropriate_content(
+            message, ai_result, violations, suspicion_score
+        )
+
+    async def _log_ai_cleared(
+        self,
+        message: discord.Message,
+        matched_terms: list[str],
+        violations: list[str],
+        suspicion_score: int,
+        ai_result: dict,
+    ):
+        """
+        Quiet audit when the regex pre-filter flagged a message but the AI judged
+        the CONTEXT as fine (citation / meta-discussion / other language /
+        reclaimed). No action is taken; we log at INFO/DEBUG (never CRITICAL) so
+        the owner has an audit trail without spam.
+        """
+        term_str = ", ".join(matched_terms) if matched_terms else ", ".join(violations[:3]) or "n/a"
+        reason = (ai_result.get("reason") or "")[:200]
+        logger.info(
+            "[Moderation] ai-cleared: regex matched %r but AI judged OK (author=%s, conf=%s): %s",
+            term_str, message.author.id, ai_result.get("confidence"), reason,
+        )
+        if not self.embed_logger:
+            return
+        await self.embed_logger.log_custom(
+            service="Smart Moderation",
+            title="AI vyhodnotila jako OK (bez akce)",
+            description=(
+                f"Regex/pre-filtr zachytil podezřelý výraz u <@{message.author.id}>, "
+                f"ale AI podle kontextu rozhodla, že je to v pořádku — žádná akce."
+            ),
+            level=LogLevel.INFO,
+            fields={
+                "Uživatel": f"{message.author} ({message.author.mention} | `{message.author.id}`)",
+                "Kanál": getattr(message.channel, "mention", "?"),
+                "Zachycený výraz": term_str,
+                "Pravidla (pre-filtr)": ", ".join(violations[:6]) or "—",
+                "AI verdikt": "is_appropriate=true",
+                "AI confidence": str(ai_result.get("confidence")),
+                "AI důvod": reason or "—",
+                "Zpráva": self._escape_log_content(message.content or ""),
+            },
+        )
+
+    async def _review_candidate_without_ai(
+        self,
+        message: discord.Message,
+        matched_terms: list[str],
+        violations: list[str],
+        suspicion_score: int,
+        *,
+        ai_failed: bool,
+    ):
+        """
+        AI is unavailable (budget exhausted or error). We refuse to punish from
+        regex alone — instead the candidate is logged to the mod-log "⏳ ke
+        kontrole (AI nedostupná)" and pushed to the manual review queue so a human
+        decides. No autonomous action.
+        """
+        why = "AI chyba" if ai_failed else "AI rozpočet vyčerpán"
+        term_str = ", ".join(matched_terms) if matched_terms else ", ".join(violations[:3]) or "n/a"
+        all_violations = sorted(set(violations + (["hate_detected"] if matched_terms else [])))
+        logger.info(
+            "[Moderation] candidate-to-review (AI unavailable: %s): author=%s terms=%s viol=%s",
+            why, message.author.id, term_str, all_violations,
+        )
+
+        # Always queue for human review (independent of the score threshold —
+        # the whole point is that nobody decided yet).
+        await self._queue_for_manual_review(message, all_violations, max(suspicion_score, 1))
+
+        if self.embed_logger:
+            await self.embed_logger.log_custom(
+                service="Smart Moderation",
+                title="⏳ Ke kontrole (AI nedostupná)",
+                description=(
+                    f"Pre-filtr zachytil podezřelý obsah u <@{message.author.id}>, "
+                    f"ale AI nemohla rozhodnout ({why}). **Žádná automatická akce** — "
+                    f"čeká na ruční kontrolu."
+                ),
+                level=LogLevel.WARNING,
+                fields={
+                    "Uživatel": f"{message.author} ({message.author.mention} | `{message.author.id}`)",
+                    "Kanál": getattr(message.channel, "mention", "?"),
+                    "Zachycený výraz": term_str,
+                    "Pravidla (pre-filtr)": ", ".join(all_violations[:6]) or "—",
+                    "Rule score": str(suspicion_score),
+                    "Důvod nedostupnosti": why,
+                    "Zpráva": self._escape_log_content(message.content or ""),
+                },
+            )
+
+    async def _audit_unenforced_candidate(
+        self,
+        message: discord.Message,
+        matched_terms: list[str],
+        violations: list[str],
+        suspicion_score: int,
+        skip_reason: str,
+    ):
+        """
+        An exempt author (admin / whitelisted role / channel) tripped the
+        pre-filter. We do not run the AI nor enforce, but the owner still wants a
+        record that the bot saw it. Logged via the existing rich incident logger
+        with a skip reason (no warning recorded, no action).
+        """
+        logger.info(
+            "[Moderation] candidate DETECTED but unenforced: author=%s reason=%s",
+            message.author.id, skip_reason,
+        )
+        warning = {
+            "timestamp": datetime.now(UTC),
+            "violations": sorted(set(violations + (["hate_detected"] if matched_terms else []))),
+            "severity": "high" if matched_terms else "medium",
+            "suspicion_score": max(suspicion_score, 50 if matched_terms else suspicion_score),
+            "ai_reason": "Pre-filtr zachytil (AI nevolána — uživatel/kanál vyňat)",
+            "source": "rule",
+            "message_content": (message.content or "")[:200],
+            "channel": getattr(message.channel, "name", "?"),
+            "message_id": message.id,
+        }
+        if self.embed_logger:
+            await self._log_moderation_incident(
+                message, warning, "none", skip_reason=skip_reason
+            )
+
+    async def _enforce_hard_slur_without_ai(
+        self,
+        message: discord.Message,
+        matched_terms: list[str],
+        violations: list[str],
+        suspicion_score: int,
+    ):
+        """
+        Opt-in legacy path (config ai_moderation.hard_slur_act_without_ai=true):
+        enforce on a hard-slur regex hit even when AI is unavailable. OFF by
+        default per owner policy. Still goes through the central _execute_action
+        gate (dry-run / human-in-loop respected).
+        """
+        skip_reason = await self._enforcement_skip_reason(message)
+        all_violations = sorted(set(violations + ["hate_detected"]))
+        warning = {
+            "timestamp": datetime.now(UTC),
+            "violations": all_violations,
+            "severity": "high",
+            "suspicion_score": max(suspicion_score, 50),
+            "ai_reason": "Hard slur (AI nedostupná, hard_slur_act_without_ai=true)",
+            "source": "rule",
+            "message_content": (message.content or "")[:200],
+            "channel": getattr(message.channel, "name", "?"),
+            "message_id": message.id,
+        }
+        if skip_reason:
+            if self.embed_logger:
+                await self._log_moderation_incident(
+                    message, warning, "none", skip_reason=skip_reason
+                )
+            return
+        user_id = str(message.author.id)
+        self.user_warnings.setdefault(user_id, [])
+        self.user_warnings[user_id].append(warning)
+        action = self._determine_action(
+            "high", len(self.user_warnings[user_id]), all_violations
+        )
+        logger.info(
+            "[Moderation] hard-slur (no-AI opt-in): author=%s action=%s",
+            message.author.id, action,
+        )
+        await self._execute_action(message, action, warning)
+        if self.embed_logger:
+            await self._log_moderation_incident(message, warning, action)
 
 
     async def _should_moderate_message(self, message: discord.Message) -> bool:

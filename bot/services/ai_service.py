@@ -985,17 +985,38 @@ class AIService:
         verdict (is_appropriate=True, confidence=0.0) so the caller never
         punishes on uncertainty.
         """
-        system_prompt = """You are a content moderator for a multilingual Discord server
-(Czech, Slovak, Polish, English are all common). Judge toxicity by MEANING regardless of language.
-Analyze the given text for: hate speech, harassment, threats/violence, sexual content,
-spam/scams, or other clear rule violations.
+        system_prompt = """You are a CONTEXT-AWARE content moderator for a multilingual Discord
+server (Czech, Slovak, Polish, English are all common). A keyword/regex pre-filter has ALREADY
+flagged this message because it contains a potentially forbidden word. Your job is NOT to detect
+the keyword again — it is to judge, from CONTEXT, INTENT and MEANING, whether the message is an
+ACTUAL violation or a legitimate use. Judge by meaning regardless of language.
+
+Analyze for: hate speech, harassment, threats/violence, sexual content, spam/scams, or other
+clear rule violations.
+
+CRITICAL — a message that CONTAINS a "forbidden" word is OFTEN STILL APPROPRIATE. Set
+is_appropriate=true when the word is used in any of these CONTEXTS:
+- QUOTATION or REPORTING: quoting someone else, a song lyric, a news headline, a screenshot.
+- MENTION / META-DISCUSSION: talking ABOUT the word, asking if it is allowed, reporting that
+  another user said it, defining or translating it, academic/linguistic debate.
+- DIFFERENT LANGUAGE OR MEANING: the same letters mean something harmless in another language
+  or context (false friend, homograph, technical term, place/brand/name).
+- RECLAIMED / IN-GROUP usage that is clearly not an attack on anyone.
+- NEGATION or ANTI-HATE: condemning the slur, anti-racist statement, education.
+Only set is_appropriate=false when the word is used as a REAL insult, attack, threat, or to
+demean a person or group — i.e. genuine hostile INTENT directed at someone.
 
 Respond with ONLY a single minified JSON object, no prose, exactly this schema:
 {"is_appropriate": <bool>, "categories": [<string>...], "severity": "low|medium|high", "confidence": <float 0.0-1.0>, "reason": "<short explanation>", "language": "<detected language code>"}
 
 Rules:
-- "confidence" = how sure you are the content actually violates rules (0.0 = unsure, 1.0 = certain).
-- If the text is ordinary or you are unsure, set is_appropriate=true, severity="low", confidence low.
+- "confidence" = how sure you are the content ACTUALLY violates rules with hostile intent
+  (0.0 = unsure, 1.0 = certain). For quotation/mention/other-language/reclaimed/anti-hate
+  usage set is_appropriate=true, severity="low", and keep confidence low.
+- "reason" must briefly explain the CONTEXT decision (e.g. "quoting a song", "real insult
+  directed at a user", "discussing whether the word is allowed").
+- When genuinely unsure whether intent is hostile, prefer is_appropriate=true (do not punish
+  ambiguous or contextual usage).
 - Never invent violations. Personal data (emails/phones) is NOT a toxicity violation."""
         try:
             response = await self.quick_prompt(

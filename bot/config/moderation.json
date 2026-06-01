@@ -268,6 +268,11 @@
     "hate_slurs": ["nigger","nigga","negr","neger","negro"]
   },
 
+  "ai_moderation": {
+    "_comment": "Regex/hard-terms are only a PRE-FILTER. The AI decides the action by judging context/intent. No punitive action is taken on a regex hit alone.",
+    "hard_slur_act_without_ai": false
+  },
+
   "suspicion_weights": {
     "bad_word": 10,
     "excessive_caps": 5,

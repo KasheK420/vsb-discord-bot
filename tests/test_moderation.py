@@ -591,6 +591,31 @@ class _FakeMessage:
         self.deleted = True
 
 
+def _set_ai_verdict(monkeypatch, *, is_appropriate, severity="high", confidence=0.95,
+                    categories=None, reason="test", raise_exc=None):
+    """
+    Patch the AI moderation call used by on_message
+    (bot.services.smart_moderation_service.moderate_message) with a deterministic
+    fake verdict (or an exception to simulate AI being unavailable).
+    """
+    import bot.services.smart_moderation_service as mod
+
+    async def _fake(content):
+        if raise_exc is not None:
+            raise raise_exc
+        return {
+            "is_appropriate": is_appropriate,
+            "categories": categories if categories is not None else ["hate"],
+            "violations": categories if categories is not None else ["hate"],
+            "severity": severity,
+            "confidence": confidence,
+            "reason": reason,
+            "language": "cs",
+        }
+
+    monkeypatch.setattr(mod, "moderate_message", _fake)
+
+
 def _fresh_service():
     """A service instance with a capturing logger and dry-run forced off-path.
 
@@ -608,9 +633,12 @@ def _fresh_service():
     return s
 
 
-def test_hard_slur_from_normal_user_acts_and_logs_rich():
+def test_slur_confirmed_by_ai_acts_and_logs_rich(monkeypatch):
+    # NEW FLOW: regex is only a pre-filter; the AI CONFIRMS the slur -> action.
     import asyncio
 
+    _set_ai_verdict(monkeypatch, is_appropriate=False, severity="high",
+                    confidence=0.95, categories=["hate"], reason="real insult")
     s = _fresh_service()
     author = _FakeAuthor(uid=286560250578862080, admin=False, top_pos=1, name="Pepa#1234")
     channel = _FakeChannel(cid=123456, name="kurna")
@@ -618,45 +646,135 @@ def test_hard_slur_from_normal_user_acts_and_logs_rich():
 
     asyncio.run(s.on_message(msg))
 
-    # An action was attempted (enforcement possible) ...
-    assert s.executed, "expected an enforcement action for a normal user's slur"
+    # An action was attempted (AI confirmed) ...
+    assert s.executed, "expected an enforcement action after AI confirmed the slur"
     assert s.executed[0].startswith("timeout:")
 
-    # ... and a rich incident was logged.
-    assert len(s.embed_logger.calls) == 1
-    call = s.embed_logger.calls[0]
-    f = call["fields"]
-    # Channel name + mention present.
+    # ... and a rich incident was logged (source AI, with reason).
+    incidents = [c for c in s.embed_logger.calls if c.get("fields", {}).get("Message ID")]
+    assert incidents, "expected a rich moderation incident log"
+    f = incidents[-1]["fields"]
     assert "kurna" in f["Kanál"]
-    # User tag + mention + raw ID present.
     assert "Pepa#1234" in f["Uživatel"]
     assert "286560250578862080" in f["Uživatel"]
-    # Actual content present (ping-neutralised).
     assert "negr" in f["Zpráva"]
-    assert "@everyone" not in f["Zpráva"] or "@​" in f["Zpráva"]
-    # Violations / severity / score / reasoning / action present.
-    assert "hate_detected" in f["Kategorie/Porušení"]
     assert f["Závažnost"] == "High"
-    assert int(f["Rule score"]) >= 50
-    assert "zdroj: rule" in f["Důvod (reasoning)"]
+    assert "real insult" in f["Důvod (reasoning)"]
     assert f["Akce"].lower().startswith("timeout")
     assert f["Message ID"] == "777"
 
 
-def test_hard_slur_with_everyone_does_not_ping_in_log():
+def test_slur_cleared_by_ai_context_takes_no_action(monkeypatch):
+    # AI judges the CONTEXT as OK (quote / discussion / other language) -> NO action.
     import asyncio
 
+    _set_ai_verdict(monkeypatch, is_appropriate=True, severity="low",
+                    confidence=0.2, reason="quoting a song lyric")
+    s = _fresh_service()
+    msg = _FakeMessage("ten song má ve refrénu 'negr', divný", mid=801)
+
+    asyncio.run(s.on_message(msg))
+
+    # No enforcement.
+    assert s.executed == []
+    # A quiet (non-CRITICAL) audit log was emitted, NOT a punitive incident.
+    assert len(s.embed_logger.calls) == 1
+    call = s.embed_logger.calls[0]
+    assert "OK" in call["title"] or "cleared" in call["title"].lower()
+    assert str(call["level"]).endswith("INFO") or "INFO" in str(call["level"])
+    f = call["fields"]
+    assert "quoting a song lyric" in f["AI důvod"]
+
+
+def test_slur_ai_unavailable_routes_to_review_no_action(monkeypatch):
+    # AI raises (unavailable) -> NO blind regex action; candidate goes to review.
+    import asyncio
+
+    _set_ai_verdict(monkeypatch, is_appropriate=False, raise_exc=RuntimeError("groq down"))
+    s = _fresh_service()
+    msg = _FakeMessage("ty seš negr", mid=802)
+
+    asyncio.run(s.on_message(msg))
+
+    assert s.executed == [], "must NOT punish from regex when AI is unavailable"
+    # It must be queued for manual review.
+    assert len(s.review_queue) == 1
+    # And a "ke kontrole (AI nedostupná)" log emitted (not CRITICAL action).
+    titles = " ".join(c.get("title", "") for c in s.embed_logger.calls)
+    assert "ke kontrole" in titles.lower() or "kontrole" in titles.lower()
+
+
+def test_slur_ai_budget_exhausted_routes_to_review(monkeypatch):
+    # Budget exhausted -> AI not called -> review fallback, no action.
+    import asyncio
+
+    _set_ai_verdict(monkeypatch, is_appropriate=False)  # would confirm, but won't be called
+    s = _fresh_service()
+    s.config["limits"]["daily_ai_limit"] = 0  # force budget exhausted
+    s.ai_calls_today = 0
+    msg = _FakeMessage("ty seš negr", mid=803)
+
+    asyncio.run(s.on_message(msg))
+
+    assert s.executed == []
+    assert len(s.review_queue) == 1
+
+
+def test_hard_slur_act_without_ai_flag_enforces(monkeypatch):
+    # Opt-in: hard_slur_act_without_ai=true -> enforce on hard slur even when AI fails.
+    import asyncio
+
+    _set_ai_verdict(monkeypatch, is_appropriate=False, raise_exc=RuntimeError("down"))
+    s = _fresh_service()
+    s.config.setdefault("ai_moderation", {})["hard_slur_act_without_ai"] = True
+    msg = _FakeMessage("ty seš negr", mid=804)
+
+    asyncio.run(s.on_message(msg))
+
+    assert s.executed, "opt-in flag must enforce on hard slur without AI"
+    assert s.executed[0].startswith("timeout:")
+
+
+def test_slur_cleared_by_ai_does_not_ping_in_log(monkeypatch):
+    import asyncio
+
+    _set_ai_verdict(monkeypatch, is_appropriate=True, severity="low", confidence=0.1)
+    s = _fresh_service()
+    msg = _FakeMessage("@everyone diskuze o slově nigga v rapu")
+    asyncio.run(s.on_message(msg))
+    assert s.embed_logger.calls
+    f = s.embed_logger.calls[0]["fields"]
+    assert "@everyone" not in f["Zpráva"]
+
+
+def test_confirmed_slur_with_everyone_does_not_ping_in_log(monkeypatch):
+    import asyncio
+
+    _set_ai_verdict(monkeypatch, is_appropriate=False, severity="high", confidence=0.95)
     s = _fresh_service()
     msg = _FakeMessage("@everyone you are a faggot nigga")
     asyncio.run(s.on_message(msg))
-    assert s.embed_logger.calls, "expected the slur to be detected and logged"
-    f = s.embed_logger.calls[0]["fields"]
+    incidents = [c for c in s.embed_logger.calls if c.get("fields", {}).get("Zpráva")]
+    assert incidents
+    f = incidents[-1]["fields"]
     # The raw @everyone must be broken up so the log can't ping.
     assert "@everyone" not in f["Zpráva"]
 
 
-def test_hard_slur_from_admin_is_logged_with_skip_reason_and_no_action():
+def test_hard_slur_from_admin_is_audited_no_ai_no_action(monkeypatch):
+    # Exempt admin trips the pre-filter: NO AI call, NO action, but audited.
     import asyncio
+
+    called = {"ai": False}
+
+    import bot.services.smart_moderation_service as mod
+
+    async def _fake(content):
+        called["ai"] = True
+        return {"is_appropriate": False, "severity": "high", "confidence": 0.99,
+                "categories": ["hate"], "violations": ["hate"], "reason": "x", "language": "cs"}
+
+    monkeypatch.setattr(mod, "moderate_message", _fake)
 
     s = _fresh_service()
     admin = _FakeAuthor(uid=42, admin=True, name="Admin#0001")
@@ -664,9 +782,9 @@ def test_hard_slur_from_admin_is_logged_with_skip_reason_and_no_action():
 
     asyncio.run(s.on_message(msg))
 
-    # No enforcement was attempted.
+    # No enforcement, no AI spent on an exempt author.
     assert s.executed == []
-    # No warning was recorded for the admin.
+    assert called["ai"] is False
     assert "42" not in s.user_warnings or s.user_warnings.get("42") in (None, [])
     # But the detection WAS logged, with a skip reason in the Akce field.
     assert len(s.embed_logger.calls) == 1
@@ -677,9 +795,10 @@ def test_hard_slur_from_admin_is_logged_with_skip_reason_and_no_action():
     assert "hate_detected" in f["Kategorie/Porušení"]
 
 
-def test_hard_slur_in_whitelisted_channel_is_logged_with_skip_reason():
+def test_hard_slur_in_whitelisted_channel_is_audited_with_skip_reason(monkeypatch):
     import asyncio
 
+    _set_ai_verdict(monkeypatch, is_appropriate=False)  # must not be called
     s = _fresh_service()
     wl_id = s.config.get("whitelisted_channels", [0])[0]
     ch = _FakeChannel(cid=wl_id, name="vip")
@@ -691,3 +810,31 @@ def test_hard_slur_in_whitelisted_channel_is_logged_with_skip_reason():
     assert len(s.embed_logger.calls) == 1
     f = s.embed_logger.calls[0]["fields"]
     assert "whitelisted kanál" in f["Akce"].lower()
+
+
+def test_behavioural_spam_stays_rule_based_no_ai(monkeypatch):
+    # Cross-channel/duplicate spam is an objective signal -> rule action, NO AI.
+    import asyncio
+
+    called = {"ai": False}
+    import bot.services.smart_moderation_service as mod
+
+    async def _fake(content):
+        called["ai"] = True
+        return {"is_appropriate": True, "severity": "low", "confidence": 0.0,
+                "categories": [], "violations": [], "reason": "", "language": "cs"}
+
+    monkeypatch.setattr(mod, "moderate_message", _fake)
+
+    s = _fresh_service()
+    # Force the behavioural fast-path to trip immediately (objective rule signal).
+    async def _always_spam(message):
+        s.executed.append("rule_spam")
+        return True
+    s._check_rate_limiting = _always_spam  # type: ignore[assignment]
+
+    msg = _FakeMessage("naprosto neškodná zpráva o ničem", mid=901)
+    asyncio.run(s.on_message(msg))
+
+    assert "rule_spam" in s.executed
+    assert called["ai"] is False, "behavioural spam must NOT spend an AI call"
