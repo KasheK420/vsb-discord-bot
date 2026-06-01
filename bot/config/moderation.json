@@ -2,7 +2,7 @@
   "version": "1.2.0",
   "updated_at": "2025-08-27T00:00:00Z",
   "enabled": true,
-  "dry_run": true,
+  "dry_run": false,
   "server_type": "university",
   "timezone": "Europe/Warsaw",
 
