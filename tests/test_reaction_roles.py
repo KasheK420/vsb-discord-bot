@@ -117,3 +117,25 @@ def test_is_role_assignable(managed, is_default, pos, bot_top, ok):
 )
 def test_parse_roles(raw, expected):
     assert parse_roles(raw) == expected
+
+
+# --------------------------------------------------------------------------- #
+# Discord-level staff gating. All three reactionrole_* commands manage roles and
+# are pure-staff, so each carries guild_only + Manage Roles default_permissions.
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "cmd_name",
+    ["reactionrole_create", "reactionrole_list", "reactionrole_delete"],
+)
+def test_reactionrole_commands_guild_only_and_manage_roles_gated(cmd_name):
+    import discord
+    from discord import app_commands
+
+    from bot.cogs.reaction_roles_cog import ReactionRolesCog
+
+    cmd = getattr(ReactionRolesCog, cmd_name)
+    assert isinstance(cmd, app_commands.Command)
+    assert cmd.guild_only is True
+    assert cmd.default_permissions == discord.Permissions(manage_roles=True)

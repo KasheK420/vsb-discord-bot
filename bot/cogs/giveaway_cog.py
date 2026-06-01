@@ -119,7 +119,12 @@ class GiveawayCog(commands.Cog):
         if self.check_giveaways.is_running():
             self.check_giveaways.cancel()
 
-    group = app_commands.Group(name="giveaway", description="Giveaway / soutěže")
+    group = app_commands.Group(
+        name="giveaway",
+        description="Giveaway / soutěže",
+        guild_only=True,
+        default_permissions=discord.Permissions(manage_guild=True),
+    )
 
     def _is_admin(self, member: discord.Member) -> bool:
         if member.guild_permissions.manage_guild or member.guild_permissions.administrator:

@@ -277,3 +277,67 @@ def test_humanize_lead_czech_grammar():
     assert _humanize_lead(48) == "za 2 dny"
     assert _humanize_lead(96) == "za 4 dny"
     assert _humanize_lead(120) == "za 5 dní"
+
+
+# --------------------------------------------------------------------------- #
+# Server-vs-user split. /event is a MIXED group (create = staff; list/info =
+# user-facing), so it must NOT be Discord default-permission gated — otherwise
+# Discord would hide list/info from everyone. The staff-only /event create
+# therefore enforces its gate IN-HANDLER instead.
+# --------------------------------------------------------------------------- #
+
+
+def test_event_group_is_mixed_and_not_default_permission_gated():
+    from discord import app_commands
+
+    from bot.cogs.events_cog import EventsCog
+
+    grp = EventsCog.group
+    assert isinstance(grp, app_commands.Group)
+    # Mixed group -> no default_permissions (would hide user subcommands too).
+    assert grp.default_permissions is None
+
+
+@pytest.mark.asyncio
+async def test_event_create_rejects_non_admin_in_handler():
+    """Staff subcommand inside the mixed group must reject non-admins itself."""
+    from bot.cogs.events_cog import EventsCog
+
+    cog = EventsCog.__new__(EventsCog)  # skip __init__ (no bot/loop needed)
+    cog.admin_role_id = 999
+
+    class _Perms:
+        manage_guild = False
+        administrator = False
+
+    class _Member:  # minimal discord.Member stand-in
+        guild_permissions = _Perms()
+        roles: list = []
+        id = 1
+
+    sent = {}
+
+    class _Resp:
+        async def send_message(self, content, **kwargs):
+            sent["content"] = content
+            sent["ephemeral"] = kwargs.get("ephemeral")
+
+    class _Itx:
+        user = _Member()
+        response = _Resp()
+
+    # isinstance(user, discord.Member) check: patch discord.Member to our stub.
+    import discord
+
+    orig_member = discord.Member
+    discord.Member = _Member  # type: ignore[assignment]
+    try:
+        # callback is the underlying coroutine on the bound Command.
+        await EventsCog.create.callback(
+            cog, _Itx(), nazev="X", kdy="2999-01-01 10:00"
+        )
+    finally:
+        discord.Member = orig_member  # type: ignore[assignment]
+
+    assert sent.get("ephemeral") is True
+    assert "admin" in sent["content"].lower()

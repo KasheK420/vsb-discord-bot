@@ -383,7 +383,10 @@ class SelfRolesCog(commands.Cog):
     """Dropdown (select-menu) self-role panels."""
 
     group = app_commands.Group(
-        name="selfrole_menu", description="Self-role dropdown menu (admin)"
+        name="selfrole_menu",
+        description="Self-role dropdown menu (admin)",
+        guild_only=True,
+        default_permissions=discord.Permissions(manage_roles=True),
     )
 
     def __init__(self, bot: commands.Bot):
@@ -568,6 +571,8 @@ class SelfRolesCog(commands.Cog):
         name="selfrole_classes",
         description="Rychlé menu z nakonfigurovaných rolí ročníků/tříd (admin)",
     )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_roles=True)
     async def selfrole_classes(self, interaction: Interaction):
         if not isinstance(interaction.user, discord.Member) or not self._is_admin(
             interaction.user

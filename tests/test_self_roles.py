@@ -255,3 +255,35 @@ def test_builder_mode_bounds(mode, count, expected):
     v.mode = mode
     v.order = list(range(count))
     assert v._bounds() == expected
+
+
+# --------------------------------------------------------------------------- #
+# Discord-level staff gating. The /selfrole_menu group and the standalone
+# /selfrole_classes command are management surfaces (publishing menus); the
+# published menu itself is used by members via the persistent view, not a
+# command, so gating the management commands behind Manage Roles is correct.
+# --------------------------------------------------------------------------- #
+
+
+def test_selfrole_menu_group_guild_only_and_manage_roles_gated():
+    import discord
+    from discord import app_commands
+
+    from bot.cogs.self_roles_cog import SelfRolesCog
+
+    grp = SelfRolesCog.group
+    assert isinstance(grp, app_commands.Group)
+    assert grp.guild_only is True
+    assert grp.default_permissions == discord.Permissions(manage_roles=True)
+
+
+def test_selfrole_classes_command_guild_only_and_manage_roles_gated():
+    import discord
+    from discord import app_commands
+
+    from bot.cogs.self_roles_cog import SelfRolesCog
+
+    cmd = SelfRolesCog.selfrole_classes
+    assert isinstance(cmd, app_commands.Command)
+    assert cmd.guild_only is True
+    assert cmd.default_permissions == discord.Permissions(manage_roles=True)

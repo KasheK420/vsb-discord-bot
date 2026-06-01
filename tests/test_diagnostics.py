@@ -292,7 +292,7 @@ def test_diag_group_is_guild_only_and_staff_gated():
 
 def test_diag_group_has_all_slash_subcommands():
     names = {c.name for c in DiagnosticsCog.diag.commands}
-    assert names == {"selftest", "modtest", "authtest", "aitest"}
+    assert names == {"selftest", "modtest", "authtest", "aitest", "functest"}
 
 
 def test_diagnostics_cog_no_flat_app_commands():
@@ -315,7 +315,7 @@ def test_diagnostics_cog_no_flat_app_commands():
 def test_diagnostics_cog_keeps_prefix_commands():
     # Prefix `!` varianty zůstávají pro pohodlí.
     cmd_names = {c.name for c in DiagnosticsCog.__cog_commands__}
-    for expected in ("selftest", "modtest", "authtest", "aitest"):
+    for expected in ("selftest", "modtest", "authtest", "aitest", "functest"):
         assert expected in cmd_names
 
 

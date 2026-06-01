@@ -234,6 +234,10 @@ class EventsCog(commands.Cog):
         kanal: discord.TextChannel | None = None,
         pripominky: str | None = None,
     ) -> None:
+        # Staff-only subcommand inside a mixed group (list/info are user-facing),
+        # so the group can't be Discord-gated — guard here instead.
+        if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):
+            return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
         try:
             start_at = parse_event_datetime(kdy)
         except EventTimeError as e:

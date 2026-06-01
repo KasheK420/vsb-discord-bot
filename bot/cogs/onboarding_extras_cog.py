@@ -139,7 +139,10 @@ class OnboardingExtrasCog(commands.Cog):
     # 1) AUTOROLE
     # ================================================================== #
     autorole_group = app_commands.Group(
-        name="autorole", description="Automatické role pro nové členy (admin)"
+        name="autorole",
+        description="Automatické role pro nové členy (admin)",
+        guild_only=True,
+        default_permissions=discord.Permissions(manage_roles=True),
     )
 
     @autorole_group.command(name="add", description="Přidá roli do automatických rolí")
@@ -259,7 +262,10 @@ class OnboardingExtrasCog(commands.Cog):
     # 2) WELCOME CARD
     # ================================================================== #
     welcomecard_group = app_commands.Group(
-        name="welcomecard", description="Uvítací obrázek pro nové členy (admin)"
+        name="welcomecard",
+        description="Uvítací obrázek pro nové členy (admin)",
+        guild_only=True,
+        default_permissions=discord.Permissions(manage_guild=True),
     )
 
     @welcomecard_group.command(
@@ -469,7 +475,10 @@ class OnboardingExtrasCog(commands.Cog):
     # 3) TEMP ROLES
     # ================================================================== #
     temprole_group = app_commands.Group(
-        name="temprole", description="Dočasné role (admin)"
+        name="temprole",
+        description="Dočasné role (admin)",
+        guild_only=True,
+        default_permissions=discord.Permissions(manage_roles=True),
     )
 
     @temprole_group.command(

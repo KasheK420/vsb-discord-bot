@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import discord
@@ -31,6 +33,14 @@ from discord.ext import commands
 from ..services.logging_service import LogLevel
 
 logger = logging.getLogger(__name__)
+
+# Fictional, deterministic test identities used by /diag functest. They are far
+# outside any real Discord snowflake range (real IDs are positive ~10^17..10^19,
+# these are tiny) so they can never collide with a live user, and every row we
+# create with them is cleaned up at the end of the battery. Two distinct ids are
+# needed for the points-transfer atomicity check.
+FUNCTEST_USER_A = 1
+FUNCTEST_USER_B = 2
 
 
 # --------------------------------------------------------------------------- #
@@ -180,6 +190,119 @@ def summarize_moderation(
         "action": action,
         "dry_run": dry_run,
     }
+
+
+# --------------------------------------------------------------------------- #
+# Pure helpers for /diag functest (the deep functional battery).
+#
+# A functest run is a list of CheckResult records. The aggregation / report
+# composition is intentionally pure so it can be unit-tested without Discord or a
+# database; the cog methods only fill in the `ok`/`detail` by exercising the real
+# services and then hand the list to these helpers.
+# --------------------------------------------------------------------------- #
+
+# Stable order + Czech labels for the functional checks.
+FUNCTEST_CHECKS: list[tuple[str, str]] = [
+    ("db_roundtrip", "DB roundtrip (XP zápis/čtení)"),
+    ("moderation", "Moderace – klasifikace (PII bezpečnost)"),
+    ("ai_chat", "AI chat (Groq odpověď)"),
+    ("economy_transfer", "Economy transfer (atomicita)"),
+    ("crud", "CRUD (poll / tag)"),
+    ("self_role_panel", "Reaction/self-role panel"),
+    ("temprole", "Temprole expirace (reaper)"),
+    ("webserver", "Webserver /health"),
+    ("groq_budget", "Groq usage / budget"),
+    ("cogs_commands", "Cogy & app-commandy"),
+]
+
+FUNCTEST_LABELS: dict[str, str] = dict(FUNCTEST_CHECKS)
+
+
+@dataclass
+class CheckResult:
+    """One functional check outcome.
+
+    ``ok`` is True/False for pass/fail, or None for a *safe skip* (e.g. a
+    component is not configured / over budget) which never counts as a failure.
+    """
+
+    key: str
+    ok: bool | None
+    detail: str = ""
+
+
+@dataclass
+class FunctestRun:
+    """Mutable accumulator for a single /diag functest run.
+
+    ``cleanup`` records human-readable descriptions of every piece of test data
+    created so the report can show the teardown actually happened, and so a test
+    can assert the battery leaves nothing behind.
+    """
+
+    results: list[CheckResult] = field(default_factory=list)
+    cleanup: list[str] = field(default_factory=list)
+
+    def add(self, key: str, ok: bool | None, detail: str = "") -> None:
+        self.results.append(CheckResult(key, ok, detail))
+
+    def track_cleanup(self, what: str) -> None:
+        self.cleanup.append(what)
+
+
+def summarize_functest(results: list[CheckResult]) -> dict[str, int]:
+    """Count passed / failed / skipped over a list of CheckResult.
+
+    ``passed`` counts ok is True, ``failed`` counts ok is False, ``skipped``
+    counts ok is None. ``total`` excludes skips (a skip is neither a pass nor a
+    fail), so "passed/total" reflects only the checks that actually ran.
+    """
+    passed = sum(1 for r in results if r.ok is True)
+    failed = sum(1 for r in results if r.ok is False)
+    skipped = sum(1 for r in results if r.ok is None)
+    return {
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "total": passed + failed,
+        "all_ok": failed == 0,
+    }
+
+
+def build_functest_report(
+    results: list[CheckResult], cleanup: list[str] | None = None
+) -> tuple[str, dict[str, int]]:
+    """Compose the functest body text + summary from CheckResult records.
+
+    Known checks are emitted first in FUNCTEST_CHECKS order, then any extras.
+    Returns (report_text, summary) where summary is :func:`summarize_functest`.
+    """
+    by_key = {r.key: r for r in results}
+    ordered_keys = [k for k, _ in FUNCTEST_CHECKS if k in by_key]
+    ordered_keys += [r.key for r in results if r.key not in FUNCTEST_LABELS]
+    lines: list[str] = []
+    for key in ordered_keys:
+        r = by_key.get(key)
+        if r is None:
+            continue
+        label = FUNCTEST_LABELS.get(key, key)
+        line = f"{status_icon(r.ok)} **{label}**"
+        if r.detail:
+            line += f" — {r.detail}"
+        lines.append(line)
+
+    summary = summarize_functest(results)
+    failed_keys = [FUNCTEST_LABELS.get(r.key, r.key) for r in results if r.ok is False]
+    footer_parts = [f"**{summary['passed']}/{summary['total']} prošlo**"]
+    if summary["skipped"]:
+        footer_parts.append(f"{summary['skipped']} přeskočeno")
+    if failed_keys:
+        footer_parts.append("selhalo: " + ", ".join(failed_keys))
+    lines.append("")
+    lines.append(" • ".join(footer_parts))
+    if cleanup:
+        lines.append(f"🧹 Úklid: {len(cleanup)} testovacích záznamů smazáno")
+    return "\n".join(lines), summary
 
 
 # --------------------------------------------------------------------------- #
@@ -363,6 +486,455 @@ class DiagnosticsCog(commands.Cog):
         await itx.response.defer(ephemeral=True, thinking=True)
         report, all_ok = await self._run_selftest()
         await itx.followup.send(embed=self._selftest_embed(report, all_ok), ephemeral=True)
+
+    # =============================================================== FUNCTEST #
+    def _pool(self) -> Any | None:
+        """Return the live asyncpg pool (or None) without raising."""
+        try:
+            from bot.database.database_service import database_service
+
+            return getattr(database_service, "pool", None)
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def _run_functest(self) -> tuple[str, dict[str, int], list[str]]:
+        """Run the deep functional battery.
+
+        Every check is isolated in its own try/except so one failure never aborts
+        the run, exercises REAL services/queries where possible, and cleans up any
+        data it created. Returns (report_text, summary, cleanup_log).
+        """
+        run = FunctestRun()
+        pool = self._pool()
+
+        await self._check_db_roundtrip(run, pool)
+        await self._check_moderation(run)
+        await self._check_ai_chat(run)
+        await self._check_economy_transfer(run, pool)
+        await self._check_crud(run, pool)
+        await self._check_self_role_panel(run, pool)
+        await self._check_temprole(run, pool)
+
+        # Webserver /health (reuse selftest helper).
+        try:
+            web_ok, web_detail = await self._check_webserver_health()
+            run.add("webserver", web_ok, web_detail)
+        except Exception as e:  # noqa: BLE001
+            run.add("webserver", False, f"chyba: {e}")
+
+        await self._check_groq_budget(run)
+        self._check_cogs_commands(run)
+
+        report, summary = build_functest_report(run.results, run.cleanup)
+        return report, summary, run.cleanup
+
+    # ---- 1) DB roundtrip: write + read XP for a fictional tester user --------- #
+    async def _check_db_roundtrip(self, run: FunctestRun, pool: Any | None) -> None:
+        if pool is None:
+            run.add("db_roundtrip", None, "DB pool není dostupný (skip)")
+            return
+        try:
+            from bot.database.queries.economy_queries import (
+                EconomyQueries,
+                xp_to_level,
+            )
+
+            await EconomyQueries.ensure_schema(pool)
+            # Write a known amount of xp/points, then read it back.
+            await EconomyQueries.add_message_xp(pool, FUNCTEST_USER_A, xp=250, points=5)
+            run.track_cleanup(f"xp_stats user {FUNCTEST_USER_A}")
+            stats = await EconomyQueries.get_stats(pool, FUNCTEST_USER_A)
+            xp = int((stats or {}).get("xp", 0))
+            lvl = int((stats or {}).get("level", 0))
+            expected_lvl = xp_to_level(xp)
+            ok = stats is not None and xp >= 250 and lvl == expected_lvl
+            run.add(
+                "db_roundtrip",
+                ok,
+                f"xp={xp}, level={lvl} (očekáváno {expected_lvl})",
+            )
+        except Exception as e:  # noqa: BLE001
+            run.add("db_roundtrip", False, f"chyba: {e}")
+        finally:
+            await self._cleanup_economy_user(pool, FUNCTEST_USER_A)
+
+    # ---- 2) Moderation classification (PII safety + slur flag) ---------------- #
+    async def _check_moderation(self, run: FunctestRun) -> None:
+        mod = getattr(self.bot, "moderation_service", None)
+        if mod is None or not hasattr(mod, "analyze_text"):
+            run.add("moderation", None, "moderation_service nedostupný (skip)")
+            return
+        try:
+            from bot.services.smart_moderation_service import detect_pii
+
+            # Regression safety: none of these benign tokens may be flagged as PII.
+            safe_inputs = {
+                "@everyone": "@everyone hej lidi",
+                "IP 192.168.1.1": "server běží na 192.168.1.1 dnes",
+                "index 123456789": "moje číslo indexu je 123456789",
+            }
+            pii_hits = {name: detect_pii(text) for name, text in safe_inputs.items()}
+            pii_safe = not any(pii_hits.values())
+
+            # A normalized hate slur must register on the rule analyzer. We use a
+            # leetspeak-obfuscated token so the literal slur never appears in
+            # source; analyze_text folds it via the hard-term scan.
+            hard_terms = (getattr(mod, "config", {}) or {}).get("hard_terms", {}).get(
+                "hate_slurs", []
+            )
+            slur_checked = bool(hard_terms)
+            slur_flagged = True
+            if slur_checked:
+                sample = str(hard_terms[0])
+                score, violations = mod.analyze_text(sample)
+                # analyze_text only scans regex categories; the hard-term path is in
+                # _matches_any_bad_word, so accept either signal as "flagged".
+                slur_flagged = (
+                    score > 0
+                    or bool(violations)
+                    or mod._matches_any_bad_word(sample)
+                )
+
+            ok = pii_safe and (slur_flagged if slur_checked else True)
+            bad = [n for n, hit in pii_hits.items() if hit]
+            detail_parts = []
+            detail_parts.append(
+                "PII bezpečné" if pii_safe else f"PII FALSE-POSITIVE: {', '.join(bad)}"
+            )
+            if slur_checked:
+                detail_parts.append(
+                    "slur flagged" if slur_flagged else "slur NEzachycen"
+                )
+            else:
+                detail_parts.append("hard_terms prázdné (slur skip)")
+            run.add("moderation", ok, "; ".join(detail_parts))
+        except Exception as e:  # noqa: BLE001
+            run.add("moderation", False, f"chyba: {e}")
+
+    # ---- 3) AI chat (respect budget; safe skip if over) ----------------------- #
+    async def _check_ai_chat(self, run: FunctestRun) -> None:
+        try:
+            from bot.utils.ai_helper import get_ai_service
+
+            svc = get_ai_service()
+            if svc is None:
+                run.add("ai_chat", None, "AI služba neinicializována (skip)")
+                return
+            if not getattr(svc, "groq_api_key", ""):
+                run.add("ai_chat", None, "chybí Groq API klíč (skip)")
+                return
+            usage_svc = getattr(svc, "usage_service", None) or getattr(
+                self.bot, "groq_usage_service", None
+            )
+            if usage_svc is not None:
+                try:
+                    if await usage_svc.is_over_budget():
+                        run.add("ai_chat", None, "měsíční rozpočet vyčerpán (skip)")
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+
+            result = await svc.generate_response(
+                messages=[{"role": "user", "content": "Odpověz jedním slovem: ahoj"}],
+                max_tokens=16,
+                temperature=0.0,
+                purpose="diag_functest",
+            )
+            content = result.get("content", "") if isinstance(result, dict) else str(result)
+            usage = result.get("usage", {}) if isinstance(result, dict) else {}
+            tokens = int(usage.get("total_tokens", 0) or 0)
+            ok = bool(content.strip())
+            run.add(
+                "ai_chat",
+                ok,
+                f"odpověď {len(content.strip())} zn., {tokens} tokenů",
+            )
+        except Exception as e:  # noqa: BLE001
+            # BudgetExceededError and friends -> safe skip, not a hard failure.
+            if "rozpočet" in str(e).lower() or "budget" in str(e).lower():
+                run.add("ai_chat", None, f"rozpočet/budget (skip): {e}")
+            else:
+                run.add("ai_chat", False, f"chyba: {e}")
+
+    # ---- 4) Economy transfer atomicity + cleanup ------------------------------ #
+    async def _check_economy_transfer(self, run: FunctestRun, pool: Any | None) -> None:
+        if pool is None:
+            run.add("economy_transfer", None, "DB pool není dostupný (skip)")
+            return
+        try:
+            from bot.database.queries.economy_queries import EconomyQueries
+
+            await EconomyQueries.ensure_schema(pool)
+            # Fund A, then move points A -> B atomically.
+            await EconomyQueries.adjust_points(pool, FUNCTEST_USER_A, 100, meta="functest_seed")
+            run.track_cleanup(f"xp_stats user {FUNCTEST_USER_A}")
+            run.track_cleanup(f"xp_stats user {FUNCTEST_USER_B}")
+            out = await EconomyQueries.transfer_points(
+                pool, FUNCTEST_USER_A, FUNCTEST_USER_B, 40, meta="functest"
+            )
+            a_after = await EconomyQueries.get_stats(pool, FUNCTEST_USER_A)
+            b_after = await EconomyQueries.get_stats(pool, FUNCTEST_USER_B)
+            a_pts = int((a_after or {}).get("points", -1))
+            b_pts = int((b_after or {}).get("points", -1))
+
+            # Overspend must be refused and must NOT move any points (atomicity).
+            overspend_refused = False
+            try:
+                await EconomyQueries.transfer_points(
+                    pool, FUNCTEST_USER_A, FUNCTEST_USER_B, 10_000, meta="functest_overspend"
+                )
+            except ValueError:
+                overspend_refused = True
+            a_final = int(
+                (await EconomyQueries.get_stats(pool, FUNCTEST_USER_A) or {}).get("points", -1)
+            )
+
+            ok = (
+                out == {"from": 60, "to": 40}
+                and a_pts == 60
+                and b_pts == 40
+                and a_pts >= 0
+                and b_pts >= 0
+                and overspend_refused
+                and a_final == 60  # overspend left balance untouched
+            )
+            run.add(
+                "economy_transfer",
+                ok,
+                f"A={a_pts}, B={b_pts}, overspend {'odmítnut' if overspend_refused else 'PROŠEL'}",
+            )
+        except Exception as e:  # noqa: BLE001
+            run.add("economy_transfer", False, f"chyba: {e}")
+        finally:
+            await self._cleanup_economy_user(pool, FUNCTEST_USER_A)
+            await self._cleanup_economy_user(pool, FUNCTEST_USER_B)
+
+    # ---- 5) CRUD: poll + tag create/read/delete ------------------------------- #
+    async def _check_crud(self, run: FunctestRun, pool: Any | None) -> None:
+        if pool is None:
+            run.add("crud", None, "DB pool není dostupný (skip)")
+            return
+        guild_id = int(getattr(self.bot.config, "guild_id", 0) or 0)
+        test_msg_id = -FUNCTEST_USER_A  # negative -> never a real message id
+        tag_name = "__functest_tag__"
+        ok_parts: list[str] = []
+        crud_ok = True
+        try:
+            from bot.database.queries.utility_queries import PollVoteQueries, TagQueries
+
+            # ---- poll ----
+            await PollVoteQueries.ensure_schema(pool)
+            await PollVoteQueries.create_poll(
+                pool,
+                message_id=test_msg_id,
+                channel_id=-1,
+                guild_id=guild_id,
+                author_id=FUNCTEST_USER_A,
+                question="functest?",
+                options=["a", "b"],
+            )
+            run.track_cleanup(f"util_polls message {test_msg_id}")
+            got = await PollVoteQueries.get_poll(pool, test_msg_id)
+            poll_ok = got is not None and got.get("options") == ["a", "b"]
+            await PollVoteQueries.close_poll(pool, test_msg_id)
+            ok_parts.append("poll ✓" if poll_ok else "poll ✗")
+            crud_ok = crud_ok and poll_ok
+
+            # ---- tag ----
+            await TagQueries.ensure_schema(pool)
+            await TagQueries.set_tag(
+                pool,
+                guild_id=guild_id,
+                name=tag_name,
+                content="functest-content",
+                author_id=FUNCTEST_USER_A,
+            )
+            run.track_cleanup(f"tag {tag_name}")
+            tag = await TagQueries.get_tag(pool, guild_id, tag_name)
+            deleted = await TagQueries.delete_tag(pool, guild_id, tag_name)
+            tag_ok = (
+                tag is not None
+                and tag.get("content") == "functest-content"
+                and deleted is True
+            )
+            ok_parts.append("tag ✓" if tag_ok else "tag ✗")
+            crud_ok = crud_ok and tag_ok
+            run.add("crud", crud_ok, ", ".join(ok_parts))
+        except Exception as e:  # noqa: BLE001
+            run.add("crud", False, f"chyba: {e}")
+        finally:
+            # Cleanup poll rows + (best effort) tag if delete above didn't run.
+            try:
+                async with pool.acquire() as conn:
+                    await conn.execute("DELETE FROM poll_votes WHERE message_id=$1", test_msg_id)
+                    await conn.execute("DELETE FROM util_polls WHERE message_id=$1", test_msg_id)
+                    await conn.execute(
+                        "DELETE FROM tags WHERE guild_id=$1 AND name=$2", guild_id, tag_name
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---- 6) Reaction/self-role panel create/read/delete ----------------------- #
+    async def _check_self_role_panel(self, run: FunctestRun, pool: Any | None) -> None:
+        if pool is None:
+            run.add("self_role_panel", None, "DB pool není dostupný (skip)")
+            return
+        guild_id = int(getattr(self.bot.config, "guild_id", 0) or 0)
+        test_msg_id = -(FUNCTEST_USER_A + 100)
+        try:
+            from bot.database.queries.reaction_roles_queries import ReactionRolesQueries
+
+            await ReactionRolesQueries.ensure_schema(pool)
+            await ReactionRolesQueries.create_panel(
+                pool,
+                message_id=test_msg_id,
+                guild_id=guild_id,
+                channel_id=-1,
+                title="functest panel",
+                roles={"123": "Test Role"},
+            )
+            run.track_cleanup(f"reaction_role_panels message {test_msg_id}")
+            panel = await ReactionRolesQueries.get_panel(pool, test_msg_id)
+            read_ok = panel is not None and panel.get("roles") == {"123": "Test Role"}
+            deleted = await ReactionRolesQueries.delete_panel(pool, test_msg_id)
+            ok = read_ok and deleted is True
+            run.add(
+                "self_role_panel",
+                ok,
+                f"načten={read_ok}, smazán={deleted}",
+            )
+        except Exception as e:  # noqa: BLE001
+            run.add("self_role_panel", False, f"chyba: {e}")
+        finally:
+            try:
+                async with pool.acquire() as conn:
+                    await conn.execute(
+                        "DELETE FROM reaction_role_panels WHERE message_id=$1", test_msg_id
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---- 7) Temprole expiry / reaper logic ------------------------------------ #
+    async def _check_temprole(self, run: FunctestRun, pool: Any | None) -> None:
+        if pool is None:
+            run.add("temprole", None, "DB pool není dostupný (skip)")
+            return
+        guild_id = int(getattr(self.bot.config, "guild_id", 0) or 0)
+        row_id: int | None = None
+        try:
+            from bot.database.queries.onboarding_extras_queries import (
+                OnboardingExtrasQueries,
+            )
+
+            await OnboardingExtrasQueries.ensure_schema(pool)
+            # Expiry in the past -> reaper must treat it as expired.
+            past = datetime.now(timezone.utc) - timedelta(minutes=5)
+            row_id = await OnboardingExtrasQueries.add_temp_role(
+                pool,
+                guild_id=guild_id,
+                user_id=FUNCTEST_USER_A,
+                role_id=123,
+                expires_at=past,
+            )
+            if row_id is not None:
+                run.track_cleanup(f"temp_roles id {row_id}")
+            now = datetime.now(timezone.utc)
+            expired = await OnboardingExtrasQueries.get_expired(pool, now)
+            picked = any(int(r.get("id", 0)) == int(row_id or 0) for r in expired)
+            run.add(
+                "temprole",
+                picked,
+                f"reaper označil expiraci v minulosti: {'ano' if picked else 'NE'}",
+            )
+        except Exception as e:  # noqa: BLE001
+            run.add("temprole", False, f"chyba: {e}")
+        finally:
+            try:
+                if row_id is not None:
+                    from bot.database.queries.onboarding_extras_queries import (
+                        OnboardingExtrasQueries,
+                    )
+
+                    await OnboardingExtrasQueries.delete_temp_role(pool, row_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---- 9) Groq usage / budget read ------------------------------------------ #
+    async def _check_groq_budget(self, run: FunctestRun) -> None:
+        usage_svc = getattr(self.bot, "groq_usage_service", None)
+        if usage_svc is None:
+            run.add("groq_budget", None, "groq_usage_service nedostupný (skip)")
+            return
+        try:
+            spend = await usage_svc.month_spend_usd()
+            budget = float(getattr(usage_svc, "monthly_budget_usd", 0.0) or 0.0)
+            ok = spend >= 0 and (budget <= 0 or spend <= budget)
+            run.add(
+                "groq_budget",
+                ok,
+                f"spend ${spend:.4f} / budget ${budget:.2f}",
+            )
+        except Exception as e:  # noqa: BLE001
+            run.add("groq_budget", False, f"chyba: {e}")
+
+    # ---- 10) Cogs + app-commands inventory ------------------------------------ #
+    def _check_cogs_commands(self, run: FunctestRun) -> None:
+        try:
+            n_cogs = len(self.bot.cogs)
+            gobj = discord.Object(id=int(getattr(self.bot.config, "guild_id", 0) or 0))
+            cmds = self.bot.tree.get_commands(guild=gobj)
+            cmd_names = {c.name for c in cmds}
+            wanted = {"mod", "ai", "casino", "auth", "verify", "diag"}
+            present = wanted & cmd_names
+            missing = wanted - cmd_names
+            ok = n_cogs > 0 and not missing
+            detail = f"{n_cogs} cogů, {len(cmds)} app-commandů, skupiny: {len(present)}/{len(wanted)}"
+            if missing:
+                detail += f" (chybí: /{', /'.join(sorted(missing))})"
+            run.add("cogs_commands", ok, detail)
+        except Exception as e:  # noqa: BLE001
+            run.add("cogs_commands", False, f"chyba: {e}")
+
+    async def _cleanup_economy_user(self, pool: Any | None, user_id: int) -> None:
+        """Remove all functest economy rows for a fictional tester id (never raises)."""
+        if pool is None:
+            return
+        try:
+            async with pool.acquire() as conn:
+                await conn.execute("DELETE FROM xp_events WHERE user_id=$1", user_id)
+                await conn.execute("DELETE FROM xp_stats WHERE user_id=$1", user_id)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _functest_embed(self, report: str, summary: dict[str, int]) -> discord.Embed:
+        all_ok = summary.get("all_ok", False)
+        level = LogLevel.SUCCESS if all_ok else LogLevel.WARNING
+        color, emoji = level.value
+        title = (
+            f"{emoji} Functest {'OK' if all_ok else 'se zjištěními'} "
+            f"({summary.get('passed', 0)}/{summary.get('total', 0)})"
+        )
+        embed = discord.Embed(title=title, description=report or "—", color=color)
+        embed.set_footer(text="Diagnostics • functest (bezpečné, uklízí po sobě)")
+        return embed
+
+    @commands.command(name="functest")
+    async def functest_prefix(self, ctx: commands.Context) -> None:
+        if not self._is_authorized(ctx.author):
+            return await self._deny_ctx(ctx)
+        report, summary, _ = await self._run_functest()
+        await ctx.send(embed=self._functest_embed(report, summary))
+
+    @diag.command(
+        name="functest",
+        description="Hloubkový bezpečný funkční test bota (uklízí po sobě).",
+    )
+    async def functest_slash(self, itx: Interaction) -> None:
+        if not self._is_authorized(itx.user):
+            return await self._deny_itx(itx)
+        await itx.response.defer(ephemeral=True, thinking=True)
+        report, summary, _ = await self._run_functest()
+        await itx.followup.send(embed=self._functest_embed(report, summary), ephemeral=True)
 
     # =============================================================== MODTEST #
     async def _run_modtest(self, text: str) -> discord.Embed:

@@ -259,7 +259,10 @@ class TempVoiceCog(commands.Cog):
 
     # --------------------------------------------------------- /voicehub group #
     voicehub_group = app_commands.Group(
-        name="voicehub", description="Správa hub kanálu (join-to-create)"
+        name="voicehub",
+        description="Správa hub kanálu (join-to-create)",
+        guild_only=True,
+        default_permissions=discord.Permissions(manage_channels=True),
     )
 
     @voicehub_group.command(

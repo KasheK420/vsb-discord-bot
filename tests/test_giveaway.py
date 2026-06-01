@@ -67,3 +67,22 @@ def test_csprng_is_reasonably_uniform():
     assert set(seen) == set(entrants)  # everyone wins at least once
     # No entrant should be wildly over-represented (>60% of 2000 draws).
     assert max(seen.values()) < 1200
+
+
+# --------------------------------------------------------------------------- #
+# Discord-level staff gating. The /giveaway group is pure-staff (start/end/
+# reroll); members participate via the persistent 🎉 button, not a subcommand,
+# so gating the whole group behind Manage Server is correct.
+# --------------------------------------------------------------------------- #
+
+
+def test_giveaway_group_guild_only_and_manage_guild_gated():
+    import discord
+    from discord import app_commands
+
+    from bot.cogs.giveaway_cog import GiveawayCog
+
+    grp = GiveawayCog.group
+    assert isinstance(grp, app_commands.Group)
+    assert grp.guild_only is True
+    assert grp.default_permissions == discord.Permissions(manage_guild=True)

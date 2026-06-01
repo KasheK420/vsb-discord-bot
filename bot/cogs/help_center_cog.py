@@ -320,6 +320,7 @@ class HelpCenterCog(commands.Cog):
         await interaction.followup.send(f"✅ KB saved (id `{art_id}`)", ephemeral=True)
 
     @group.command(name="search", description="Search KB manually (test what the bot would find)")
+    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.describe(query="What to search for", limit="How many results")
     async def kb_search(self, interaction: Interaction, query: str, limit: int | None = 5):
         await interaction.response.defer(ephemeral=True)

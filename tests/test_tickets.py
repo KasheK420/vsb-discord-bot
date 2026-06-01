@@ -172,3 +172,21 @@ def test_can_open_new_ticket_bad_input_is_safe():
 
 def test_default_limit_is_one():
     assert MAX_OPEN_TICKETS_PER_USER == 1
+
+
+# --------------------------------------------------------------------------- #
+# Server-vs-user split. /ticket is a MIXED group: panel/list are staff, but
+# /ticket close may be used by the ticket's opener too. It therefore must NOT be
+# Discord default-permission gated; each staff path checks _member_is_staff
+# in-handler instead.
+# --------------------------------------------------------------------------- #
+
+
+def test_ticket_group_is_mixed_and_not_default_permission_gated():
+    from discord import app_commands
+
+    from bot.cogs.ticket_cog import TicketCog
+
+    grp = TicketCog.group
+    assert isinstance(grp, app_commands.Group)
+    assert grp.default_permissions is None

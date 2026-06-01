@@ -313,6 +313,8 @@ class ReactionRolesCog(commands.Cog):
         name="reactionrole_create",
         description="Vytvoří panel s tlačítky pro self-assign rolí (admin)",
     )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_roles=True)
     @app_commands.describe(title="Nadpis panelu")
     async def reactionrole_create(self, interaction: Interaction, title: str = "Vyber si role"):
         if not isinstance(interaction.user, discord.Member) or not self._is_admin(
@@ -332,6 +334,8 @@ class ReactionRolesCog(commands.Cog):
         name="reactionrole_list",
         description="Vypíše reaction-role panely na serveru (admin)",
     )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_roles=True)
     async def reactionrole_list(self, interaction: Interaction):
         if not isinstance(interaction.user, discord.Member) or not self._is_admin(
             interaction.user
@@ -360,6 +364,8 @@ class ReactionRolesCog(commands.Cog):
         name="reactionrole_delete",
         description="Smaže reaction-role panel podle message_id (admin)",
     )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_roles=True)
     @app_commands.describe(message_id="ID zprávy s panelem")
     async def reactionrole_delete(self, interaction: Interaction, message_id: str):
         if not isinstance(interaction.user, discord.Member) or not self._is_admin(

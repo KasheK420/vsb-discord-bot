@@ -189,3 +189,33 @@ def test_pick_new_owner_none_when_nobody_left():
 
 def test_pick_new_owner_ignores_none_entries():
     assert pick_new_owner(1, [None, 7]) == 7  # type: ignore[list-item]
+
+
+# --------------------------------------------------------------------------- #
+# Discord-level gating. /voicehub is pure-staff (set hub) -> Manage Channels.
+# /voice is the temp-channel OWNER control surface (user-facing) -> NOT gated.
+# --------------------------------------------------------------------------- #
+
+
+def test_voicehub_group_guild_only_and_manage_channels_gated():
+    import discord
+    from discord import app_commands
+
+    from bot.cogs.temp_voice_cog import TempVoiceCog
+
+    grp = TempVoiceCog.voicehub_group
+    assert isinstance(grp, app_commands.Group)
+    assert grp.guild_only is True
+    assert grp.default_permissions == discord.Permissions(manage_channels=True)
+
+
+def test_voice_group_is_not_default_permission_gated():
+    # The /voice group is used by ordinary members to manage the temp channel
+    # they own, so Discord must NOT hide it behind a staff permission.
+    from discord import app_commands
+
+    from bot.cogs.temp_voice_cog import TempVoiceCog
+
+    grp = TempVoiceCog.voice_group
+    assert isinstance(grp, app_commands.Group)
+    assert grp.default_permissions is None

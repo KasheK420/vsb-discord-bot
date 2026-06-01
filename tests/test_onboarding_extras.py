@@ -216,3 +216,45 @@ async def test_set_autoroles_human_writes_role_ids_column():
     await OnboardingExtrasQueries.set_autoroles(pool, 123, [1, 2])
     sql, _ = pool.conn.executed[0]
     assert "role_ids" in sql and "bot_role_ids" not in sql
+
+
+# --------------------------------------------------------------------------- #
+# Discord-level staff gating (default_permissions + guild_only) on the pure-staff
+# command groups. autorole/temprole manage roles; welcomecard manages the guild.
+# --------------------------------------------------------------------------- #
+
+
+def test_autorole_group_guild_only_and_manage_roles_gated():
+    import discord
+    from discord import app_commands
+
+    from bot.cogs.onboarding_extras_cog import OnboardingExtrasCog
+
+    grp = OnboardingExtrasCog.autorole_group
+    assert isinstance(grp, app_commands.Group)
+    assert grp.guild_only is True
+    assert grp.default_permissions == discord.Permissions(manage_roles=True)
+
+
+def test_temprole_group_guild_only_and_manage_roles_gated():
+    import discord
+    from discord import app_commands
+
+    from bot.cogs.onboarding_extras_cog import OnboardingExtrasCog
+
+    grp = OnboardingExtrasCog.temprole_group
+    assert isinstance(grp, app_commands.Group)
+    assert grp.guild_only is True
+    assert grp.default_permissions == discord.Permissions(manage_roles=True)
+
+
+def test_welcomecard_group_guild_only_and_manage_guild_gated():
+    import discord
+    from discord import app_commands
+
+    from bot.cogs.onboarding_extras_cog import OnboardingExtrasCog
+
+    grp = OnboardingExtrasCog.welcomecard_group
+    assert isinstance(grp, app_commands.Group)
+    assert grp.guild_only is True
+    assert grp.default_permissions == discord.Permissions(manage_guild=True)
