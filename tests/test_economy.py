@@ -342,3 +342,310 @@ def test_spend_points_rejects_non_positive_amount():
             await EconomyQueries.spend_points(pool, 1, -5, meta="neg")
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# pool-is-None graceful guards (read methods must not raise when DB is down)
+# --------------------------------------------------------------------------- #
+
+def test_read_methods_tolerate_none_pool():
+    from bot.database.queries.shop_queries import ShopQueries
+
+    async def run():
+        assert await EconomyQueries.get_stats(None, 1) is None
+        assert await EconomyQueries.leaderboard(None) == []
+        assert await EconomyQueries.count_users(None) == 0
+        # award with amount<=0 returns a default dict and must not crash
+        out = await EconomyQueries.award_points(None, 1, 0, meta="x")
+        assert out["points"] == 0
+        # ensure_schema is a no-op
+        await EconomyQueries.ensure_schema(None)
+        await EconomyQueries.add_message_xp(None, 1, 5, 1)
+        # shop read guards
+        assert await ShopQueries.list_items(None) == []
+        assert await ShopQueries.get_item(None, 1) is None
+        await ShopQueries.ensure_schema(None)
+
+    asyncio.run(run())
+
+
+def test_spend_and_adjust_raise_on_none_pool():
+    async def run():
+        with pytest.raises(RuntimeError):
+            await EconomyQueries.adjust_points(None, 1, 10)
+        with pytest.raises(RuntimeError):
+            await EconomyQueries.transfer_points(None, 1, 2, 10)
+        with pytest.raises(RuntimeError):
+            await EconomyQueries.claim_daily(None, 1, base_reward=100)
+
+    asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# Casino / gambling pure math: house edge & correctness
+# --------------------------------------------------------------------------- #
+
+def test_baccarat_total_ace_is_one_face_is_zero():
+    from bot.cogs.casino_cog import _baccarat_total
+
+    # A counts as 1, 10/J/Q/K as 0, mod 10
+    assert _baccarat_total(["A♠", "K♥"]) == 1          # 1 + 0
+    assert _baccarat_total(["10♦", "Q♣"]) == 0          # 0 + 0
+    assert _baccarat_total(["9♠", "7♥"]) == 6           # 16 mod 10
+    assert _baccarat_total(["5♠", "5♥"]) == 0           # 10 mod 10
+    assert _baccarat_total(["A♠", "2♥", "3♦"]) == 6     # 1+2+3
+
+
+def test_crash_point_has_house_edge_and_bounds():
+    from bot.cogs.casino_cog import CRASH_HOUSE_EDGE, _crash_point
+
+    pts = [_crash_point() for _ in range(20000)]
+    assert all(1.0 <= p <= 25.0 for p in pts)
+    # A flat 1.0x always-cash-out strategy returns exactly the bet, but any real
+    # target >1 yields E[payout] = (1 - edge). Empirically, the mean of
+    # min(1, target) style payout for target slightly above 1 must be < 1.
+    # Check the survival law: fraction reaching >=2.0x ~ (1-edge)/2.
+    frac_2x = sum(1 for p in pts if p >= 2.0) / len(pts)
+    expected = (1 - CRASH_HOUSE_EDGE) / 2.0
+    assert abs(frac_2x - expected) < 0.02, (frac_2x, expected)
+
+
+def test_mines_multiplier_monotonic_and_edged():
+    from bot.cogs.casino_cog import CRASH_HOUSE_EDGE, CasinoCog, MinesView
+
+    # Build a MinesView without touching Discord internals.
+    cog = CasinoCog.__new__(CasinoCog)
+    v = MinesView.__new__(MinesView)
+    v.SIZE = 5
+    v.bet = 100
+    v.mines = 3
+
+    # multiplier strictly increases with each safe reveal
+    prev = 0.0
+    mults = []
+    for k in range(0, 10):
+        v.safe_count = k
+        m = v._multiplier()
+        mults.append(m)
+        if k == 0:
+            assert m == 1.0
+        else:
+            assert m > prev
+        prev = m
+
+    # House edge: the fair (zero-edge) multiplier for the first safe reveal is
+    # total/safe = 25/22; ours must be (1-edge) * that.
+    v.safe_count = 1
+    fair = 25 / 22
+    assert abs(v._multiplier() - (1 - CRASH_HOUSE_EDGE) * fair) < 1e-9
+
+
+def test_slots_rtp_is_below_one():
+    """Sanity: slots must be a net sink over many spins (house edge > 0)."""
+    from bot.cogs.gambling_cog import NUM_LINES, evaluate_grid, spin_slots
+
+    bet_per_line = 1
+    spins = 40000
+    total_bet = 0
+    total_win = 0
+    for _ in range(spins):
+        grid = spin_slots()
+        win, _ = evaluate_grid(grid, bet_per_line)
+        total_bet += bet_per_line * NUM_LINES
+        total_win += win
+    rtp = total_win / total_bet
+    # Expect a healthy-but-not-crazy RTP (~0.92) and always < 1 (house wins long-run).
+    assert 0.8 < rtp < 1.0, rtp
+
+
+# --------------------------------------------------------------------------- #
+# Multi-user fake pool for transfer / daily / leaderboard paging
+# --------------------------------------------------------------------------- #
+
+class _MultiConn:
+    """Fake asyncpg connection backed by a {user_id: row} dict, implementing the
+    handful of SQL shapes used by transfer_points / claim_daily / leaderboard."""
+
+    def __init__(self, store: dict):
+        self.store = store
+
+    def transaction(self):
+        conn = self
+
+        class _Tx:
+            async def __aenter__(self_):
+                return conn
+
+            async def __aexit__(self_, *exc):
+                return False
+
+        return _Tx()
+
+    def _row(self, uid):
+        return self.store.setdefault(
+            uid,
+            {
+                "user_id": uid,
+                "xp": 0,
+                "points": 0,
+                "level": 1,
+                "messages": 0,
+                "reactions_received": 0,
+                "daily_last_claim": None,
+                "daily_streak": 0,
+            },
+        )
+
+    async def execute(self, sql: str, *args):
+        s = " ".join(sql.split())
+        if s.startswith("INSERT INTO xp_stats(user_id"):
+            self._row(args[0])
+        elif "points = points - $2" in s:
+            self._row(args[0])["points"] -= args[1]
+        elif "points = points + $2" in s and "daily_last_claim = now()" not in s:
+            self._row(args[0])["points"] += args[1]
+        elif "daily_last_claim = now()" in s:
+            r = self._row(args[0])
+            r["points"] += args[1]
+            r["daily_streak"] = args[2]
+            r["daily_last_claim"] = self.store["__now__"]
+        elif s.startswith("INSERT INTO xp_events"):
+            pass
+
+    async def fetch(self, sql: str, *args):
+        s = " ".join(sql.split())
+        if "FOR UPDATE" in s and "ANY($1" in s:
+            return [{"user_id": u} for u in args[0]]
+        if s.startswith("SELECT user_id, xp, points"):
+            by = "xp"
+            for col in ("points", "messages", "reactions_received", "xp"):
+                if f"ORDER BY {col}" in s:
+                    by = col
+                    break
+            limit, offset = args[0], args[1]
+            rows = sorted(
+                (r for r in self.store.values() if isinstance(r, dict) and "user_id" in r),
+                key=lambda r: (-r[by], r["user_id"]),
+            )
+            return [dict(r) for r in rows[offset : offset + limit]]
+        return []
+
+    async def fetchrow(self, sql: str, *args):
+        s = " ".join(sql.split())
+        if "FOR UPDATE" in s:
+            return dict(self._row(args[0]))
+        if s.startswith("SELECT points FROM xp_stats"):
+            return {"points": self._row(args[0])["points"]}
+        return dict(self._row(args[0]))
+
+    async def fetchval(self, sql: str, *args):
+        s = " ".join(sql.split())
+        if "now()" in s and "SELECT now()" in s:
+            return self.store["__now__"]
+        if s.startswith("SELECT COUNT(*)"):
+            return sum(1 for k in self.store if isinstance(k, int))
+        if s.startswith("SELECT points FROM xp_stats"):
+            return self._row(args[0])["points"]
+        return None
+
+
+class _MultiPool:
+    def __init__(self):
+        from datetime import datetime, timezone
+
+        self.store: dict = {"__now__": datetime(2026, 1, 1, tzinfo=timezone.utc)}
+
+    def acquire(self):
+        conn = _MultiConn(self.store)
+
+        class _Acq:
+            async def __aenter__(self_):
+                return conn
+
+            async def __aexit__(self_, *exc):
+                return False
+
+        return _Acq()
+
+
+def test_transfer_points_moves_balance():
+    pool = _MultiPool()
+    pool.store[1] = {"user_id": 1, "points": 500, "xp": 0, "level": 1, "messages": 0,
+                     "reactions_received": 0, "daily_last_claim": None, "daily_streak": 0}
+    pool.store[2] = {"user_id": 2, "points": 0, "xp": 0, "level": 1, "messages": 0,
+                     "reactions_received": 0, "daily_last_claim": None, "daily_streak": 0}
+
+    async def run():
+        res = await EconomyQueries.transfer_points(pool, 1, 2, 200, meta="t")
+        return res
+
+    res = asyncio.run(run())
+    assert res["from"] == 300
+    assert res["to"] == 200
+
+
+def test_transfer_points_rejects_insufficient_and_self():
+    pool = _MultiPool()
+    pool.store[1] = {"user_id": 1, "points": 50, "xp": 0, "level": 1, "messages": 0,
+                     "reactions_received": 0, "daily_last_claim": None, "daily_streak": 0}
+
+    async def run():
+        with pytest.raises(ValueError):
+            await EconomyQueries.transfer_points(pool, 1, 2, 100, meta="t")  # insufficient
+        with pytest.raises(ValueError):
+            await EconomyQueries.transfer_points(pool, 1, 1, 10, meta="t")  # self
+        with pytest.raises(ValueError):
+            await EconomyQueries.transfer_points(pool, 1, 2, 0, meta="t")  # non-positive
+
+    asyncio.run(run())
+    # balance unchanged after all the rejected transfers
+    assert pool.store[1]["points"] == 50
+
+
+def test_claim_daily_grants_then_blocks_until_cooldown():
+    from datetime import timedelta
+
+    pool = _MultiPool()
+
+    async def run():
+        first = await EconomyQueries.claim_daily(pool, 7, base_reward=100, streak_bonus=25)
+        # immediate second attempt is blocked
+        second = await EconomyQueries.claim_daily(pool, 7, base_reward=100, streak_bonus=25)
+        # advance time past the 24h cooldown -> claimable again, streak grows
+        pool.store["__now__"] += timedelta(hours=25)
+        third = await EconomyQueries.claim_daily(pool, 7, base_reward=100, streak_bonus=25)
+        return first, second, third
+
+    first, second, third = asyncio.run(run())
+    assert first["claimed"] is True
+    assert first["reward"] == 100      # streak 1 -> no bonus
+    assert first["streak"] == 1
+    assert second["claimed"] is False
+    assert second["retry_after"] > 0
+    assert third["claimed"] is True
+    assert third["streak"] == 2
+    assert third["reward"] == 125      # streak 2 -> +1 bonus day * 25
+
+
+def test_leaderboard_paging_offset():
+    pool = _MultiPool()
+    # seed 25 users with descending points
+    for i in range(1, 26):
+        pool.store[i] = {"user_id": i, "points": i * 10, "xp": i, "level": 1,
+                         "messages": 0, "reactions_received": 0,
+                         "daily_last_claim": None, "daily_streak": 0}
+
+    async def run():
+        total = await EconomyQueries.count_users(pool)
+        page0 = await EconomyQueries.leaderboard(pool, by="points", limit=10, offset=0)
+        page1 = await EconomyQueries.leaderboard(pool, by="points", limit=10, offset=10)
+        return total, page0, page1
+
+    total, page0, page1 = asyncio.run(run())
+    assert total == 25
+    assert len(page0) == 10
+    # highest points first (user 25 -> 250)
+    assert page0[0]["user_id"] == 25
+    assert page0[0]["points"] == 250
+    # second page continues without overlap
+    assert page1[0]["user_id"] == 15

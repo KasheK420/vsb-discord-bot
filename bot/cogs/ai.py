@@ -148,6 +148,17 @@ class AICog(commands.Cog):
 
     async def cog_load(self):
         """Called by discord.py when the cog is fully loaded."""
+        # Propagate serious-channel config into the AI service so persona gating
+        # works for mention replies as well (the service-side check).
+        try:
+            ai_service = get_ai_service()
+            if ai_service is not None:
+                ids = self._serious_channel_ids()
+                if ids:
+                    ai_service.serious_channel_ids = set(ids)
+        except Exception:
+            pass
+
         # Register to your guild for instant availability
         try:
             gobj = discord.Object(id=self.bot.config.guild_id)
@@ -602,6 +613,73 @@ class AICog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ Improve failed: {e}", ephemeral=True)
 
+    @app_commands.command(
+        name="ai_reset", description="Vymaž svou konverzační paměť s AI (začni znovu)."
+    )
+    async def ai_reset(self, interaction: Interaction):
+        """Let a user wipe their own per-user AI conversation memory."""
+        ai_service = get_ai_service()
+        if not ai_service:
+            return await interaction.response.send_message(
+                "❌ AI služba není dostupná.", ephemeral=True
+            )
+        try:
+            ai_service.clear_chat_history(str(interaction.user.id))
+        except Exception:
+            pass
+        if self.embed_logger:
+            await self.embed_logger.log_custom(
+                service="AI Commands",
+                title="AI Memory Reset",
+                description=f"<@{interaction.user.id}> reset their own AI memory",
+                level=LogLevel.INFO,
+                fields={"Command": "/ai_reset", "User": f"<@{interaction.user.id}>"},
+            )
+        await interaction.response.send_message(
+            "🧹 Tvoje konverzační paměť s AI byla smazána. Začínáme s čistým štítem!",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="ai_lang", description="Nastav, jakým jazykem ti má AI odpovídat."
+    )
+    @app_commands.describe(language="Jazyk odpovědí (nebo 'auto' pro detekci)")
+    @app_commands.choices(
+        language=[
+            app_commands.Choice(name="Čeština", value="cs"),
+            app_commands.Choice(name="Slovenčina", value="sk"),
+            app_commands.Choice(name="Polski", value="pl"),
+            app_commands.Choice(name="English", value="en"),
+            app_commands.Choice(name="Auto (detekce z textu)", value="auto"),
+        ]
+    )
+    async def ai_lang(self, interaction: Interaction, language: str):
+        ai_service = get_ai_service()
+        if not ai_service:
+            return await interaction.response.send_message(
+                "❌ AI služba není dostupná.", ephemeral=True
+            )
+        try:
+            ai_service.set_user_language(str(interaction.user.id), language)
+        except Exception as e:
+            return await interaction.response.send_message(
+                f"❌ Nepodařilo se nastavit jazyk: {e}", ephemeral=True
+            )
+        labels = {"cs": "čeština", "sk": "slovenčina", "pl": "polski", "en": "English",
+                  "auto": "auto (detekce)"}
+        if self.embed_logger:
+            await self.embed_logger.log_custom(
+                service="AI Commands",
+                title="AI Language Preference Set",
+                description=f"<@{interaction.user.id}> set AI language preference",
+                level=LogLevel.INFO,
+                fields={"Command": "/ai_lang", "Language": labels.get(language, language)},
+            )
+        await interaction.response.send_message(
+            f"🌐 Hotovo, budu ti odpovídat: **{labels.get(language, language)}**.",
+            ephemeral=True,
+        )
+
     # Context Menu (Right-click) Commands on a Message
     async def _ctx_ai_reply(self, interaction: Interaction, message: discord.Message):
         """Generate a short reply to the selected message."""
@@ -717,7 +795,7 @@ class AICog(commands.Cog):
                     service="AI Service",
                     title="User Limit Reached",
                     description=f"<@{interaction.user.id}> hit AI usage cap",
-                    level=LogLevel.Warning if hasattr(LogLevel, "Warning") else LogLevel.WARNING,
+                    level=LogLevel.WARNING,
                     fields={
                         "Hour": f"{counters['hour']}/{ai_service.user_limits['per_hour']}",
                         "Day": f"{counters['day']}/{ai_service.user_limits['per_day']}",
@@ -807,11 +885,41 @@ class AICog(commands.Cog):
             # Optional: give moderation a breath (uncomment if needed)
             # await asyncio.sleep(0.15)
 
-            # --- USAGE LIMIT GUARD ---
             ai_service = get_ai_service()
             if not ai_service:
                 return
 
+            # Strip the bot mention(s) from the text early to detect empty pings.
+            raw = message.content or ""
+            clean_text = raw.replace(self.bot.user.mention, "")
+            clean_text = clean_text.replace(f"<@{bot_id}>", "").replace(f"<@!{bot_id}>", "").strip()
+
+            # If this is a reply to another message, treat the replied-to content
+            # as the subject when the user only pinged the bot (e.g. "@bot ?").
+            replied_to: discord.Message | None = None
+            ref = getattr(message, "reference", None)
+            if ref is not None:
+                replied_to = getattr(ref, "resolved", None)
+                if replied_to is None and getattr(ref, "message_id", None):
+                    try:
+                        replied_to = await message.channel.fetch_message(ref.message_id)
+                    except Exception:
+                        replied_to = None
+
+            # Empty mention with no reply context: nudge the user instead of
+            # feeding the model a bare mention (which produced "dumb" replies).
+            if not clean_text and not (replied_to and replied_to.content):
+                try:
+                    await message.reply(
+                        content="Ahoj! Napiš mi za zmínku i otázku 🙂 (např. `@bot jak na rekurzi v Pythonu?`)",
+                        mention_author=False,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except Exception:
+                    pass
+                return
+
+            # --- USAGE LIMIT GUARD ---
             allowed, counters = ai_service.check_and_count_user(str(message.author.id))
             if not allowed:
                 if self.embed_logger:
@@ -829,9 +937,20 @@ class AICog(commands.Cog):
                     )
                 return
 
+            # Build the effective query: the user's text, or (if they only pinged
+            # the bot) the message they replied to.
+            effective_query = clean_text
+            if not effective_query and replied_to and replied_to.content:
+                effective_query = replied_to.content
+            elif clean_text and replied_to and replied_to.content:
+                # User asked about a specific message — give the model both.
+                effective_query = (
+                    f"{clean_text}\n\n[Reaguje na zprávu od "
+                    f"{replied_to.author.display_name}]: {replied_to.content[:600]}"
+                )
+
             # Detect "serious"/informational messages (avoid goofy persona).
-            raw = message.content or ""
-            is_serious = self._looks_serious(raw)
+            is_serious = self._looks_serious(effective_query)
 
             # Channel-level serious gating (informational/serious channels).
             channel_is_serious = self._channel_is_serious(message.channel)
@@ -849,28 +968,27 @@ class AICog(commands.Cog):
                 pass
             history_lines = list(reversed(history_lines))
 
-            # Strip the bot mention from the text
-            clean_text = raw.replace(self.bot.user.mention, "").strip()
-
             # Optional KB grounding: pull a couple of relevant server facts.
-            kb_facts = await self._kb_grounding(clean_text if clean_text else raw)
+            kb_facts = await self._kb_grounding(effective_query)
 
             # Personas only when enabled AND neither message nor channel is serious.
             use_persona = personas_enabled and not is_serious and not channel_is_serious
 
-            # Generate reply (funny personas by default, but off for serious)
+            # Generate reply (funny personas by default, but off for serious).
+            # Show a typing indicator so users see the bot "thinking".
             try:
-                reply_text = await ai_service.generate_chat_reply(
-                    user_message=clean_text if clean_text else raw,
-                    conversation_context=history_lines,
-                    user_id=str(message.author.id),
-                    channel_id=getattr(message.channel, "id", None),
-                    temperature=0.65 if use_persona else 0.5,
-                    model=None,  # use current default chat model
-                    funny=use_persona,
-                    persona=None,  # let AI service pick randomly
-                    kb_facts=kb_facts,
-                )
+                async with message.channel.typing():
+                    reply_text = await ai_service.generate_chat_reply(
+                        user_message=effective_query,
+                        conversation_context=history_lines,
+                        user_id=str(message.author.id),
+                        channel_id=getattr(message.channel, "id", None),
+                        temperature=0.65 if use_persona else 0.45,
+                        model=None,  # use current default chat model
+                        funny=use_persona,
+                        persona=None,  # let AI service pick randomly
+                        kb_facts=kb_facts,
+                    )
             except BudgetExceededError as e:
                 # NEVER silent: tell the user the budget is exhausted.
                 try:
@@ -973,12 +1091,33 @@ class AICog(commands.Cog):
         em.add_field(name="Útrata (odhad)", value=f"${spend:.4f}", inline=True)
         em.add_field(name="Rozpočet", value=f"${budget:.2f}", inline=True)
         em.add_field(name="Zbývá", value=f"${remaining:.4f}", inline=True)
-        em.add_field(name="Vyčerpáno", value=f"{pct:.1f}%", inline=True)
+
+        # Visual budget bar (10 segments).
+        filled = max(0, min(10, int(round(pct / 10.0))))
+        bar = "█" * filled + "░" * (10 - filled)
+        em.add_field(name="Vyčerpáno", value=f"`{bar}` {pct:.1f}%", inline=False)
+
         em.add_field(
             name="Tokeny",
             value=f"in {data['total_prompt_tokens']:,} / out {data['total_completion_tokens']:,}",
             inline=True,
         )
+
+        # Cache effectiveness (token savings indicator).
+        ai = get_ai_service()
+        if ai and hasattr(ai, "cache_stats"):
+            try:
+                cs = ai.cache_stats()
+                em.add_field(
+                    name="Cache",
+                    value=(
+                        f"hits {cs['hits']} / miss {cs['misses']} "
+                        f"({cs['hit_ratio'] * 100:.0f}% hit, size {cs['size']})"
+                    ),
+                    inline=True,
+                )
+            except Exception:
+                pass
 
         if data["by_purpose"]:
             lines = [

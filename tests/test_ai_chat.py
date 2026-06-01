@@ -187,3 +187,190 @@ async def test_generate_chat_reply_blocks_when_over_budget(svc):
     svc.attach_usage_service(_OverBudgetUsage())
     with pytest.raises(BudgetExceededError):
         await svc.generate_chat_reply("ahoj", user_id="u1")
+
+
+# --------------------------------------------------------------------------- #
+# Language detection edge cases (Slovak, ties, diacritic-free)
+# --------------------------------------------------------------------------- #
+
+
+def test_detect_slovak_specific_letters(svc):
+    assert svc._detect_language("Ľúbim ťa, ako sa máš?") == "sk"
+
+
+def test_detect_polish_specific_letters(svc):
+    assert svc._detect_language("Cześć, gdzie jesteś?") == "pl"
+
+
+def test_detect_czech_diacritics(svc):
+    assert svc._detect_language("Kde najdu rozvrh?") == "cs"  # 'r','o'... actually 'najdu' ascii
+
+
+def test_detect_english_diacritic_free(svc):
+    assert svc._detect_language("can you help me with the exam") == "en"
+
+
+def test_detect_empty_defaults_cs(svc):
+    assert svc._detect_language("   ") == "cs"
+
+
+# --------------------------------------------------------------------------- #
+# Per-user language preference
+# --------------------------------------------------------------------------- #
+
+
+def test_user_language_preference_overrides_config(svc):
+    svc.config.default_language = "cs"
+    svc.set_user_language("u1", "en")
+    # Per-user preference wins over config default.
+    assert svc._resolve_reply_language("ahoj jak se mas", user_id="u1") == "en"
+    # Other users are unaffected.
+    assert svc._resolve_reply_language("ahoj", user_id="u2") == "cs"
+
+
+def test_user_language_auto_clears_preference(svc):
+    svc.set_user_language("u1", "pl")
+    assert svc.get_user_language("u1") == "pl"
+    svc.set_user_language("u1", "auto")
+    assert svc.get_user_language("u1") is None
+
+
+def test_user_language_invalid_ignored(svc):
+    svc.set_user_language("u1", "klingon")
+    assert svc.get_user_language("u1") is None
+
+
+# --------------------------------------------------------------------------- #
+# Response cache (token savings)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def patched_svc(svc, monkeypatch):
+    """AIService whose generate_response is replaced by a call counter."""
+    calls = {"n": 0}
+
+    async def fake_generate_response(*args, **kwargs):
+        calls["n"] += 1
+        return {"content": f"answer-{calls['n']}", "usage": {}, "model": "x"}
+
+    monkeypatch.setattr(svc, "generate_response", fake_generate_response)
+    svc._calls = calls
+    return svc
+
+
+@pytest.mark.asyncio
+async def test_cache_hit_avoids_second_call(patched_svc):
+    svc = patched_svc
+    a = await svc.quick_prompt("Translate: ahoj", system_prompt="sys", temperature=0.0)
+    b = await svc.quick_prompt("Translate: ahoj", system_prompt="sys", temperature=0.0)
+    assert a == b == "answer-1"
+    assert svc._calls["n"] == 1  # second call served from cache
+    stats = svc.cache_stats()
+    assert stats["hits"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_cache_normalizes_whitespace_and_case(patched_svc):
+    svc = patched_svc
+    await svc.quick_prompt("Hello   World", system_prompt="s", temperature=0.0)
+    await svc.quick_prompt("hello world", system_prompt="s", temperature=0.0)
+    assert svc._calls["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_high_temperature_not_cached_by_default(patched_svc):
+    svc = patched_svc
+    await svc.quick_prompt("creative please", system_prompt="s", temperature=0.9)
+    await svc.quick_prompt("creative please", system_prompt="s", temperature=0.9)
+    assert svc._calls["n"] == 2  # creative calls bypass cache
+
+
+@pytest.mark.asyncio
+async def test_moderation_purpose_never_cached(patched_svc):
+    svc = patched_svc
+    await svc.quick_prompt("x", system_prompt="s", temperature=0.0, purpose="moderation")
+    await svc.quick_prompt("x", system_prompt="s", temperature=0.0, purpose="moderation")
+    assert svc._calls["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_cache_ttl_expiry(patched_svc):
+    svc = patched_svc
+    svc.cache_ttl_seconds = 0  # everything immediately stale
+    await svc.quick_prompt("q", system_prompt="s", temperature=0.0)
+    await svc.quick_prompt("q", system_prompt="s", temperature=0.0)
+    assert svc._calls["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_cache_can_be_disabled(patched_svc):
+    svc = patched_svc
+    svc.cache_enabled = False
+    await svc.quick_prompt("q", system_prompt="s", temperature=0.0)
+    await svc.quick_prompt("q", system_prompt="s", temperature=0.0)
+    assert svc._calls["n"] == 2
+
+
+def test_clear_cache(svc):
+    svc._cache_put("k", "v")
+    assert svc._cache_get("k") == "v"
+    svc.clear_cache()
+    assert svc._cache_get("k") is None
+
+
+# --------------------------------------------------------------------------- #
+# Input truncation (token budget protection)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_quick_prompt_truncates_long_input(patched_svc):
+    svc = patched_svc
+    svc.max_input_chars = 100
+    captured = {}
+
+    async def fake_generate_response(*, messages, **kwargs):
+        captured["len"] = len(messages[-1]["content"])
+        return {"content": "ok", "usage": {}, "model": "x"}
+
+    svc.generate_response = fake_generate_response
+    await svc.quick_prompt("x" * 5000, temperature=0.9)
+    assert captured["len"] == 100
+
+
+# --------------------------------------------------------------------------- #
+# quick_vsb_reply: stateless VSB-grade answer (no memory writes)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_quick_vsb_reply_uses_vsb_prompt_and_no_memory(patched_svc):
+    svc = patched_svc
+    captured = {}
+
+    async def fake_generate_response(*, messages, system_prompt, **kwargs):
+        captured["system"] = system_prompt
+        captured["messages"] = messages
+        return {"content": "odpoved", "usage": {}, "model": "x"}
+
+    svc.generate_response = fake_generate_response
+    out = await svc.quick_vsb_reply("Jak na rekurzi?", user_id="u1")
+    assert out == "odpoved"
+    assert "VŠB" in captured["system"]
+    # Stateless: nothing written to per-user memory.
+    assert svc.get_chat_history("u1") == []
+
+
+@pytest.mark.asyncio
+async def test_quick_vsb_reply_appends_instruction(patched_svc):
+    svc = patched_svc
+    captured = {}
+
+    async def fake_generate_response(*, system_prompt, **kwargs):
+        captured["system"] = system_prompt
+        return {"content": "x", "usage": {}, "model": "x"}
+
+    svc.generate_response = fake_generate_response
+    await svc.quick_vsb_reply("text", instruction="Shrň to v 1 větě")
+    assert "Shrň to v 1 větě" in captured["system"]

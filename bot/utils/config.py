@@ -119,6 +119,10 @@ class Config:
     serious_channel_ids: list[int] = field(
         default_factory=lambda: [int(x) for x in _split_csv("AI_SERIOUS_CHANNEL_IDS")]
     )
+    # AI response cache (token savings for repeated low-temperature prompts) + input cap
+    ai_cache_enabled: bool = _env_bool("AI_CACHE_ENABLED", True)
+    ai_cache_ttl_seconds: int = int(os.getenv("AI_CACHE_TTL_SECONDS", "600") or "600")
+    ai_max_input_chars: int = int(os.getenv("AI_MAX_INPUT_CHARS", "4000") or "4000")
 
     # NEW: Tenor GIF integration
     tenor_api_key: str = os.getenv("TENOR_API_KEY", "") or ""
@@ -145,6 +149,10 @@ class Config:
     xp_per_reaction_received: int = int(os.getenv("XP_PER_REACTION_RECEIVED", "2") or "2")
     points_per_reaction_received: int = int(os.getenv("POINTS_PER_REACTION_RECEIVED", "1") or "1")
     xp_daily_cap: int = int(os.getenv("XP_DAILY_CAP", "500") or "500")
+    # /xp daily reward (streak-based)
+    daily_reward_base: int = int(os.getenv("DAILY_REWARD_BASE", "100") or "100")
+    daily_reward_streak_bonus: int = int(os.getenv("DAILY_REWARD_STREAK_BONUS", "25") or "25")
+    daily_reward_cooldown_hours: int = int(os.getenv("DAILY_REWARD_COOLDOWN_HOURS", "24") or "24")
 
     # Gambling & Shop
     gambling_channel_id: int = int(os.getenv("GAMBLING_CHANNEL_ID", "0") or "0")

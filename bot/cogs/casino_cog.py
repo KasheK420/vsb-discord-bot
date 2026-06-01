@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import random
 import secrets
 
 import discord
@@ -104,6 +103,24 @@ def _cards_str(cards: list[str]) -> str:
     return " ".join(cards)
 
 
+def _baccarat_total(cards: list[str]) -> int:
+    """Baccarat hand total: 10/J/Q/K = 0, A = 1, others face value, mod 10.
+
+    Single source of truth used by both the live display and the settlement
+    logic (the old display path mistakenly scored an Ace as 10)."""
+    t = 0
+    for c in cards:
+        r = c[:-1]
+        if r in ("10", "J", "Q", "K"):
+            v = 0
+        elif r == "A":
+            v = 1
+        else:
+            v = int(r)
+        t += v
+    return t % 10
+
+
 # ----------------- Casino Cog -----------------
 class CasinoCog(commands.Cog):
     """Další casino hry (Blackjack, RPS, Coinflip, Mines) řízené přes embed & tlačítka (ephemeral)."""
@@ -129,7 +146,9 @@ class CasinoCog(commands.Cog):
         self.lottery_tickets: dict[int, int] = {}
 
     async def cog_load(self):
-        """Hydrate the persisted lottery round (graceful if DB is down)."""
+        """Hydrate the persisted lottery round (graceful if DB is down) and
+        start the draw loop. The loop was previously defined but never started,
+        so the lottery never actually paid out."""
         try:
             await LotteryQueries.ensure_schema(database_service.pool)
             state = await LotteryQueries.load_state(database_service.pool)
@@ -139,6 +158,13 @@ class CasinoCog(commands.Cog):
             # DB unavailable: start empty, never crash the cog.
             self.lottery_pool = 0
             self.lottery_tickets = {}
+        if not self.draw_lottery.is_running():
+            self.draw_lottery.start()
+
+    async def cog_unload(self):
+        """Stop the draw loop cleanly on reload/shutdown."""
+        if self.draw_lottery.is_running():
+            self.draw_lottery.cancel()
 
     # -------------- utility --------------
     def _check_channel(self, itx: Interaction) -> bool:
@@ -168,12 +194,19 @@ class CasinoCog(commands.Cog):
         if not self.lottery_tickets:
             return  # nothing to draw
 
-        # weighted pick
+        # Snapshot and immediately clear the in-memory round *before* any await,
+        # so a concurrent /lottery buy cannot be folded into this draw or get the
+        # winner paid twice. The pool/tickets are local snapshots from here on.
         tickets: list[tuple[int, int]] = list(self.lottery_tickets.items())  # (user_id, count)
+        pool_snapshot = self.lottery_pool
+        self.lottery_tickets = {}
+        self.lottery_pool = 0
+
+        # weighted pick (secrets-backed, money outcome)
         population = [uid for (uid, cnt) in tickets for _ in range(cnt)]
         winner = secrets.choice(population)
-        prize = int(self.lottery_pool * 0.9)  # 90% to winner
-        carry = self.lottery_pool - prize
+        prize = int(pool_snapshot * 0.9)  # 90% to winner, 10% carries over
+        carry = pool_snapshot - prize
 
         # pay
         if prize > 0:
@@ -197,13 +230,19 @@ class CasinoCog(commands.Cog):
                 except Exception:
                     pass
 
-        # reset round (carryover) — persist so the carry survives a restart
-        self.lottery_pool = carry
-        self.lottery_tickets.clear()
+        # carryover: in-memory round already cleared above; fold the carry back
+        # in (a concurrent buy during the awaits may have already grown the pool,
+        # so add rather than overwrite) and persist so it survives a restart.
+        self.lottery_pool += carry
         try:
-            await LotteryQueries.reset_round(database_service.pool, carry)
+            await LotteryQueries.reset_round(database_service.pool, self.lottery_pool)
         except Exception:
             pass
+
+    @draw_lottery.before_loop
+    async def _before_draw_lottery(self):
+        # Don't tick until the gateway is ready (channels/users resolvable).
+        await self.bot.wait_until_ready()
 
     # -------------- BLACKJACK --------------
     @app_commands.command(name="blackjack", description="Zahraj si blackjack (21).")
@@ -545,6 +584,8 @@ class BlackjackView(_SafeView):
         self.bet = initial_bet
         self.double_used = False
         self.closed = False
+        # double-click / double-spend guard for the action buttons
+        self._processing = False
 
         # fairness
         self.server_seed = secrets.token_hex(16)
@@ -557,6 +598,10 @@ class BlackjackView(_SafeView):
         self.player: list[str] = []
         self.dealer: list[str] = []
         self.revealed = False
+        # populated by _finish so the result line survives into build_embed()
+        # (needed for the immediate-blackjack path where start_game settles
+        # before the first message is even sent).
+        self.result_line: str | None = None
 
     async def interaction_check(self, itx: Interaction) -> bool:
         if itx.user.id != self.user_id:
@@ -601,6 +646,9 @@ class BlackjackView(_SafeView):
 
         bal_hint = f"💰 Sázka: **{self.bet}**  •  Zůstatek: **{self._balance_hint()}**"
         emb.add_field(name="Stav", value=bal_hint, inline=False)
+
+        if self.result_line:
+            emb.add_field(name="Výsledek", value=self.result_line, inline=False)
 
         emb.set_footer(
             text=f"Fairness: SHA256 = {self.deck_hash}"
@@ -703,13 +751,12 @@ class BlackjackView(_SafeView):
 
         bal = await _get_points(self.user_id)
 
+        # Stash the result so build_embed renders it (covers the immediate-BJ
+        # path where the first message is sent by the command after settling).
+        self.result_line = f"{result}\nBilance: **{delta:+d}**  •  Nový zůstatek: **{bal}**"
+
         # Final embed
         final_emb = self.build_embed()
-        final_emb.add_field(
-            name="Výsledek",
-            value=f"{result}\nBilance: **{delta:+d}**  •  Nový zůstatek: **{bal}**",
-            inline=False,
-        )
         final_emb.set_footer(text=f"Fairness: SHA256={self.deck_hash} • seed={self.server_seed}")
 
         self._disable_all()
@@ -720,39 +767,56 @@ class BlackjackView(_SafeView):
     # Buttons
     @discord.ui.button(label="Hit", style=discord.ButtonStyle.primary, custom_id="hit")
     async def hit(self, itx: Interaction, _: discord.ui.Button):
-        self.player.append(self.deck.pop())
-        p_total, _ = _hand_total(self.player)
-        if p_total > 21:
-            # bust → finish
-            await self._finish(final=True, itx=itx)
+        if self._processing or self.revealed or self.closed:
             return
-        await self._safe_edit(itx, embed=self.build_embed(), view=self)
+        self._processing = True
+        try:
+            self.player.append(self.deck.pop())
+            p_total, _ = _hand_total(self.player)
+            if p_total > 21:
+                # bust → finish
+                await self._finish(final=True, itx=itx)
+                return
+            await self._safe_edit(itx, embed=self.build_embed(), view=self)
+        finally:
+            self._processing = False
 
     @discord.ui.button(label="Stand", style=discord.ButtonStyle.success, custom_id="stand")
     async def stand(self, itx: Interaction, _: discord.ui.Button):
-        await self._finish(final=True, itx=itx)
+        if self._processing or self.revealed or self.closed:
+            return
+        self._processing = True
+        try:
+            await self._finish(final=True, itx=itx)
+        finally:
+            self._processing = False
 
     @discord.ui.button(label="Double", style=discord.ButtonStyle.danger, custom_id="double")
     async def double(self, itx: Interaction, btn: discord.ui.Button):
+        if self._processing or self.revealed or self.closed:
+            return
         # Only first action
         if self.double_used or len(self.player) != 2:
             return await self._safe_send(itx, "Double nyní nelze.", ephemeral=True)
-
-        # Charge extra bet
+        self._processing = True
         try:
-            await EconomyQueries.spend_points(
-                database_service.pool, self.user_id, self.bet, meta="blackjack:double"
-            )
-        except Exception:
-            bal = await _get_points(self.user_id)
-            return await self._safe_send(
-                itx, f"Nedostatek bodů pro double. Zůstatek: {bal}.", ephemeral=True
-            )
+            # Charge extra bet
+            try:
+                await EconomyQueries.spend_points(
+                    database_service.pool, self.user_id, self.bet, meta="blackjack:double"
+                )
+            except Exception:
+                bal = await _get_points(self.user_id)
+                return await self._safe_send(
+                    itx, f"Nedostatek bodů pro double. Zůstatek: {bal}.", ephemeral=True
+                )
 
-        self.double_used = True
-        # draw one and stand
-        self.player.append(self.deck.pop())
-        await self._finish(final=True, itx=itx)
+            self.double_used = True
+            # draw one and stand
+            self.player.append(self.deck.pop())
+            await self._finish(final=True, itx=itx)
+        finally:
+            self._processing = False
 
     async def on_timeout(self) -> None:
         if self.closed or self.revealed:
@@ -803,7 +867,7 @@ class RPSView(_SafeView):
         )
         await asyncio.sleep(1.0)
 
-        bot = random.choice([c for _, c in self.CHOICES])
+        bot = secrets.choice([c for _, c in self.CHOICES])
         res = {
             ("rock", "scissors"): 1,
             ("paper", "rock"): 1,
@@ -884,7 +948,7 @@ class CoinflipView(_SafeView):
             await asyncio.sleep(0.4)
             await self._safe_edit(itx, embed=self.build_embed("…"), view=self)
 
-        outcome = random.choice(["Heads", "Tails"])
+        outcome = secrets.choice(["Heads", "Tails"])
         win = outcome == pick
 
         delta = 0
@@ -930,6 +994,10 @@ class MinesView(_SafeView):
         self.placed = False
         self.safe_count = 0
         self.dead = False
+        # set once the round is settled (boom or cashout) so a double-click on
+        # Cash Out / a final tile can't pay out / resolve twice.
+        self._settled = False
+        self._processing = False
 
         # Precompute random order for placement fairness
         self._seed = secrets.token_hex(8)
@@ -964,21 +1032,44 @@ class MinesView(_SafeView):
         emb.add_field(name="Sázka", value=str(self.bet))
         emb.add_field(name="Miny", value=str(self.mines))
         emb.add_field(name="Bezpečné odhaleno", value=str(self.safe_count))
+        if not self.dead and self.safe_count > 0:
+            emb.add_field(
+                name="Aktuální výplata",
+                value=f"{self._multiplier():.2f}× → **{self._payout()}** bodů",
+                inline=False,
+            )
         if note:
             emb.add_field(name="Info", value=note, inline=False)
         emb.set_footer(text=f"Seed: {self._seed}")
         return emb
 
+    def _multiplier(self) -> float:
+        """Fair Mines multiplier with a house edge.
+
+        After revealing ``safe_count`` safe tiles on a 25-tile board with
+        ``mines`` mines, the probability of having survived this far is
+        ``prod_{i=0..k-1} (safe_tiles - i) / (total_tiles - i)``. The zero-edge
+        fair multiplier is the reciprocal of that survival probability; we then
+        multiply by (1 - edge) so the house keeps a small margin. Returns 1.0
+        when nothing safe has been revealed yet (so a 0-reveal cashout is just a
+        refund, never disabled — but see cashout()).
+        """
+        if self.safe_count <= 0:
+            return 1.0  # nothing revealed yet -> cashout would just refund
+        total = self.SIZE * self.SIZE  # 25
+        safe_tiles = total - self.mines
+        survival = 1.0
+        for i in range(self.safe_count):
+            survival *= (safe_tiles - i) / (total - i)
+        if survival <= 0:
+            return 1.0
+        return (1.0 - CRASH_HOUSE_EDGE) / survival
+
     def _payout(self) -> int:
-        # Jednoduchá křivka multiplikátoru podle počtu bezpečných odhalení a počtu min.
-        # Není to kasino-matematika, ale je čitelná a roste s rizikem.
-        base = 1.0
-        step = max(0.10, self.mines * 0.08)  # víc min → rychlejší růst
-        mult = base + self.safe_count * step
-        return int(self.bet * mult)
+        return int(self.bet * self._multiplier())
 
     async def pick(self, itx: Interaction, r: int, c: int, btn: discord.ui.Button):
-        if self.dead:
+        if self.dead or self._settled:
             return await self._safe_send(itx, "Hra skončila.", ephemeral=True)
         if self.revealed[r][c]:
             return await self._safe_send(itx, "Už odhaleno.", ephemeral=True)
@@ -1028,25 +1119,34 @@ class MinesView(_SafeView):
         )
 
     async def cashout(self, itx: Interaction):
-        if self.dead:
+        if self.dead or self._settled or self._processing:
             return
-        payout = self._payout()
-        delta = payout - self.bet
-        if payout > 0:
-            await EconomyQueries.award_points(
-                database_service.pool, self.user_id, payout, meta=f"mines:cashout:{self.mines}"
+        if self.safe_count <= 0:
+            return await self._safe_send(
+                itx, "Nejdřív odhal aspoň jedno bezpečné pole.", ephemeral=True
             )
-        bal = await _get_points(self.user_id)
+        self._processing = True
+        try:
+            self._settled = True
+            payout = self._payout()
+            delta = payout - self.bet
+            if payout > 0:
+                await EconomyQueries.award_points(
+                    database_service.pool, self.user_id, payout, meta=f"mines:cashout:{self.mines}"
+                )
+            bal = await _get_points(self.user_id)
 
-        # lock board
-        for item in self.children:
-            if isinstance(item, discord.ui.Button):
-                item.disabled = True
+            # lock board
+            for item in self.children:
+                if isinstance(item, discord.ui.Button):
+                    item.disabled = True
 
-        emb = self.build_embed(
-            note=f"💰 Cash Out: výplata **{payout}** • Bilance: **{delta:+d}** • Nový zůstatek: **{bal}**"
-        )
-        await self._safe_edit(itx, embed=emb, view=self)
+            emb = self.build_embed(
+                note=f"💰 Cash Out: výplata **{payout}** • Bilance: **{delta:+d}** • Nový zůstatek: **{bal}**"
+            )
+            await self._safe_edit(itx, embed=emb, view=self)
+        finally:
+            self._processing = False
 
 
 # ================= ROULETTE VIEW =================
@@ -1063,6 +1163,8 @@ class RouletteView(_SafeView):
         self.balance_hint = balance
         # bets: list of dicts {"type":..., "value":..., "amt":...}
         self.bets: list[dict] = []
+        self.spun = False
+        self._processing = False
 
         # Controls
         self.add_item(
@@ -1236,85 +1338,96 @@ class RouletteView(_SafeView):
         await self._safe_edit(itx, embed=self.build_embed(), view=self)
 
     async def _spin(self, itx: Interaction):
-        # charge total
-        _, total = self._bets_summary()
-        if total <= 0:
-            return await self._safe_send(itx, "Žádné sázky.", ephemeral=True)
-
-        # check balance fresh
-        bal = await _get_points(itx.user.id)
-        if bal < total:
-            return await self._safe_send(
-                itx, f"Nedostatek bodů. Potřeba: {total}, zůstatek: {bal}.", ephemeral=True
-            )
+        if self.spun or self._processing:
+            return await self._safe_send(itx, "Kolo se už točilo.", ephemeral=True)
+        self._processing = True
         try:
-            await EconomyQueries.spend_points(
-                database_service.pool, itx.user.id, total, meta="roulette:bet"
-            )
-        except Exception:
+            # charge total
+            _, total = self._bets_summary()
+            if total <= 0:
+                return await self._safe_send(itx, "Žádné sázky.", ephemeral=True)
+
+            # check balance fresh
             bal = await _get_points(itx.user.id)
-            return await self._safe_send(itx, f"Nedostatek bodů. Zůstatek: {bal}.", ephemeral=True)
+            if bal < total:
+                return await self._safe_send(
+                    itx, f"Nedostatek bodů. Potřeba: {total}, zůstatek: {bal}.", ephemeral=True
+                )
+            try:
+                await EconomyQueries.spend_points(
+                    database_service.pool, itx.user.id, total, meta="roulette:bet"
+                )
+            except Exception:
+                bal = await _get_points(itx.user.id)
+                return await self._safe_send(
+                    itx, f"Nedostatek bodů. Zůstatek: {bal}.", ephemeral=True
+                )
 
-        # spin anim
-        await self._safe_edit(itx, embed=self.build_embed("Točím… 🎲"), view=self)
-        await asyncio.sleep(1.2)
+            # past the point of no refund: lock the round in
+            self.spun = True
 
-        n = random.randint(0, 36)
-        color = "🟢" if n == 0 else ("🔴" if n in self.REDS else "⚫")
-        outcome = f"{color} **{n}**"
-        win_total = 0
+            # spin anim
+            await self._safe_edit(itx, embed=self.build_embed("Točím… 🎲"), view=self)
+            await asyncio.sleep(1.2)
 
-        for b in self.bets:
-            amt = b["amt"]
-            kind = b["type"]
-            val = b["value"]
-            if kind == "STRAIGHT":
-                if n == val:
-                    win_total += amt * 36
-            elif kind in ("RED", "BLACK"):
-                ok = (n in self.REDS) if kind == "RED" else (n in self.BLACKS)
-                if n != 0 and ok:
-                    win_total += amt * 2
-            elif kind in ("ODD", "EVEN"):
-                if n != 0:
-                    ok = (n % 2 == 1) if kind == "ODD" else (n % 2 == 0)
-                    if ok:
+            n = secrets.randbelow(37)  # 0–36, secrets-backed (real points at stake)
+            color = "🟢" if n == 0 else ("🔴" if n in self.REDS else "⚫")
+            outcome = f"{color} **{n}**"
+            win_total = 0
+
+            for b in self.bets:
+                amt = b["amt"]
+                kind = b["type"]
+                val = b["value"]
+                if kind == "STRAIGHT":
+                    if n == val:
+                        win_total += amt * 36
+                elif kind in ("RED", "BLACK"):
+                    ok = (n in self.REDS) if kind == "RED" else (n in self.BLACKS)
+                    if n != 0 and ok:
                         win_total += amt * 2
-            elif kind in ("LOW", "HIGH"):
-                if kind == "LOW" and (1 <= n <= 18):
-                    win_total += amt * 2
-                if kind == "HIGH" and (19 <= n <= 36):
-                    win_total += amt * 2
-            elif kind == "DOZEN":
-                if val == 1 and (1 <= n <= 12):
-                    win_total += amt * 3
-                if val == 2 and (13 <= n <= 24):
-                    win_total += amt * 3
-                if val == 3 and (25 <= n <= 36):
-                    win_total += amt * 3
-            elif kind == "COL":
-                mod = n % 3
-                if n != 0:
-                    if val == 1 and mod == 1:
+                elif kind in ("ODD", "EVEN"):
+                    if n != 0:
+                        ok = (n % 2 == 1) if kind == "ODD" else (n % 2 == 0)
+                        if ok:
+                            win_total += amt * 2
+                elif kind in ("LOW", "HIGH"):
+                    if kind == "LOW" and (1 <= n <= 18):
+                        win_total += amt * 2
+                    if kind == "HIGH" and (19 <= n <= 36):
+                        win_total += amt * 2
+                elif kind == "DOZEN":
+                    if val == 1 and (1 <= n <= 12):
                         win_total += amt * 3
-                    if val == 2 and mod == 2:
+                    if val == 2 and (13 <= n <= 24):
                         win_total += amt * 3
-                    if val == 3 and mod == 0:
+                    if val == 3 and (25 <= n <= 36):
                         win_total += amt * 3
+                elif kind == "COL":
+                    mod = n % 3
+                    if n != 0:
+                        if val == 1 and mod == 1:
+                            win_total += amt * 3
+                        if val == 2 and mod == 2:
+                            win_total += amt * 3
+                        if val == 3 and mod == 0:
+                            win_total += amt * 3
 
-        if win_total > 0:
-            await EconomyQueries.award_points(
-                database_service.pool, itx.user.id, win_total, meta="roulette:win"
-            )
+            if win_total > 0:
+                await EconomyQueries.award_points(
+                    database_service.pool, itx.user.id, win_total, meta="roulette:win"
+                )
 
-        new_bal = await _get_points(itx.user.id)
-        delta = win_total - total
-        text = f"Výsledek: {outcome}\nBilance: **{delta:+d}** • Nový zůstatek: **{new_bal}**"
-        # lock bets after round
-        for c in self.children:
-            if isinstance(c, discord.ui.Button) or isinstance(c, discord.ui.Select):
-                c.disabled = True
-        await self._safe_edit(itx, embed=self.build_embed(text), view=self)
+            new_bal = await _get_points(itx.user.id)
+            delta = win_total - total
+            text = f"Výsledek: {outcome}\nBilance: **{delta:+d}** • Nový zůstatek: **{new_bal}**"
+            # lock bets after round
+            for c in self.children:
+                if isinstance(c, discord.ui.Button) or isinstance(c, discord.ui.Select):
+                    c.disabled = True
+            await self._safe_edit(itx, embed=self.build_embed(text), view=self)
+        finally:
+            self._processing = False
 
     async def on_timeout(self) -> None:
         for c in self.children:
@@ -1334,6 +1447,7 @@ class BaccaratView(_SafeView):
         self.player: list[str] = []
         self.banker: list[str] = []
         self.ended = False
+        self._processing = False
 
         self.deal_btn = discord.ui.Button(label="Deal", style=discord.ButtonStyle.success)
         self.deal_btn.callback = self.deal  # type: ignore
@@ -1344,8 +1458,8 @@ class BaccaratView(_SafeView):
         emb.add_field(name="Sázka", value=str(self.bet))
         emb.add_field(name="Strana", value=self.side.capitalize())
         if self.player:
-            p_total = sum(min(_card_value(c[:-1])[-1], 10) for c in self.player) % 10
-            b_total = sum(min(_card_value(c[:-1])[-1], 10) for c in self.banker) % 10
+            p_total = _baccarat_total(self.player)
+            b_total = _baccarat_total(self.banker)
             emb.add_field(
                 name="Player", value=f"{_cards_str(self.player)}  (**{p_total}**)", inline=False
             )
@@ -1357,24 +1471,17 @@ class BaccaratView(_SafeView):
         return emb
 
     async def deal(self, itx: Interaction):
-        if self.ended:
+        if self.ended or self._processing:
             return
+        self._processing = True
         # Initial two each
         self.player = [self.deck.pop(), self.deck.pop()]
         self.banker = [self.deck.pop(), self.deck.pop()]
         await self._safe_edit(itx, embed=self.build_embed("Rozdáno…"), view=self)
         await asyncio.sleep(1.0)
 
-        def total9(cards: list[str]) -> int:
-            t = 0
-            for c in cards:
-                r = c[:-1]
-                v = 10 if r in ("10", "J", "Q", "K") else (1 if r == "A" else int(r))
-                t += v
-            return t % 10
-
-        p = total9(self.player)
-        b = total9(self.banker)
+        p = _baccarat_total(self.player)
+        b = _baccarat_total(self.banker)
 
         # Naturals
         if p in (8, 9) or b in (8, 9):
@@ -1390,7 +1497,7 @@ class BaccaratView(_SafeView):
                 itx, embed=self.build_embed("Player bere třetí kartu…"), view=self
             )
             await asyncio.sleep(1.0)
-            p = total9(self.player)
+            p = _baccarat_total(self.player)
 
         # Banker draw rule (simplified correct rules)
         def banker_drawn(b_total: int, p_third: str | None) -> bool:
@@ -1429,21 +1536,14 @@ class BaccaratView(_SafeView):
 
     async def _finish(self, itx: Interaction):
         self.ended = True
+        self._processing = False
         # lock button
         for i in self.children:
             if isinstance(i, discord.ui.Button):
                 i.disabled = True
 
-        def total9(cards: list[str]) -> int:
-            t = 0
-            for c in cards:
-                r = c[:-1]
-                v = 10 if r in ("10", "J", "Q", "K") else (1 if r == "A" else int(r))
-                t += v
-            return t % 10
-
-        p = total9(self.player)
-        b = total9(self.banker)
+        p = _baccarat_total(self.player)
+        b = _baccarat_total(self.banker)
 
         if p > b:
             winner = "player"
@@ -1484,18 +1584,39 @@ class BaccaratView(_SafeView):
 
 
 # ================= CRASH VIEW =================
+# House edge applied to the multiplier-style games (crash, mines). 4% keeps the
+# games fun but ensures the casino is a slow net sink rather than a money printer.
+CRASH_HOUSE_EDGE = 0.04
+
+
+def _crash_point(edge: float = CRASH_HOUSE_EDGE, cap: float = 25.0) -> float:
+    """Provably-fair-style crash multiplier with a real house edge.
+
+    Uses the standard crash formula m = (1 - edge) / (1 - U), U ~ U[0,1).
+    With this distribution P(crash >= x) = (1 - edge) / x for x >= 1, so the
+    expected payout for a player who would cash out at any fixed target is
+    exactly (1 - edge) — i.e. the house keeps `edge` on average regardless of
+    strategy. Drawn from `secrets` because real points are at stake.
+    """
+    u = secrets.SystemRandom().random()
+    # guard against u extremely close to 1 producing inf
+    m = (1.0 - edge) / max(1e-9, (1.0 - u))
+    return float(min(cap, max(1.0, m)))
+
+
 class CrashView(_SafeView):
     def __init__(self, cog: CasinoCog, user_id: int, bet: int):
         super().__init__(timeout=120)
         self.cog = cog
         self.user_id = user_id
         self.bet = bet
-        # precompute crash point (heavy tail, capped)
-        # 1.00 + Exp(λ=1.0), cap 25x
-        self.crash_at = min(25.0, 1.0 + random.expovariate(1.0))
+        # Crash point drawn with a proper house edge (see _crash_point).
+        self.crash_at = _crash_point()
         self.running = False
         self.stopped = False
         self.current = 1.00
+        # guard so a fast double-click can't cash out twice
+        self._processing = False
 
         self.cash_btn = discord.ui.Button(label="Cash Out", style=discord.ButtonStyle.success)
         self.cash_btn.callback = self.cashout  # type: ignore
@@ -1533,23 +1654,29 @@ class CrashView(_SafeView):
             await self._safe_edit(itx, embed=self.build_embed(self.current), view=self)
 
     async def cashout(self, itx: Interaction):
-        if self.stopped:
+        if self.stopped or self._processing:
             return
+        self._processing = True
         self.stopped = True
         self.cash_btn.disabled = True
-        payout = int(self.bet * self.current)
-        if payout > 0:
-            await EconomyQueries.award_points(
-                database_service.pool, self.user_id, payout, meta="crash:cashout"
+        try:
+            payout = int(self.bet * self.current)
+            delta = payout - self.bet
+            if payout > 0:
+                await EconomyQueries.award_points(
+                    database_service.pool, self.user_id, payout, meta="crash:cashout"
+                )
+            bal = await _get_points(self.user_id)
+            await self._safe_edit(
+                itx,
+                embed=self.build_embed(
+                    self.current,
+                    note=f"💰 Cashout @ **{self.current:.2f}×** → **{payout}** • Bilance: **{delta:+d}** • Nový zůstatek: **{bal}**",
+                ),
+                view=self,
             )
-        bal = await _get_points(self.user_id)
-        await self._safe_edit(
-            itx,
-            embed=self.build_embed(
-                self.current, note=f"💰 Cashout: **{payout}** • Nový zůstatek: **{bal}**"
-            ),
-            view=self,
-        )
+        finally:
+            self._processing = False
 
 
 # ================= HIGHER / LOWER VIEW =================
@@ -1562,6 +1689,8 @@ class HigherLowerView(_SafeView):
         self.deck = _draw_deck(4)
         self.current: str | None = None
         self.mult = 1.0  # grows by 1.2× per correct guess
+        self.ended = False
+        self._processing = False
 
         self.btn_hi = discord.ui.Button(label="Higher", style=discord.ButtonStyle.primary)
         self.btn_lo = discord.ui.Button(label="Lower", style=discord.ButtonStyle.primary)
@@ -1600,44 +1729,63 @@ class HigherLowerView(_SafeView):
         await self._resolve(itx, higher=False)
 
     async def _resolve(self, itx: Interaction, *, higher: bool):
-        # draw next
-        nxt = self.deck.pop()
-        assert self.current is not None
-        ok = (
-            (self._rank_val(nxt) > self._rank_val(self.current))
-            if higher
-            else (self._rank_val(nxt) < self._rank_val(self.current))
-        )
-
-        if ok:
-            self.mult *= 1.2
-            self.current = nxt
-            await self._safe_edit(
-                itx, embed=self.build_embed(note=f"✅ Správně! Nová karta: **{nxt}**"), view=self
+        if self.ended or self._processing:
+            return
+        self._processing = True
+        try:
+            # draw next
+            nxt = self.deck.pop()
+            assert self.current is not None
+            ok = (
+                (self._rank_val(nxt) > self._rank_val(self.current))
+                if higher
+                else (self._rank_val(nxt) < self._rank_val(self.current))
             )
-        else:
-            # lose
+
+            if ok:
+                self.mult *= 1.2
+                self.current = nxt
+                await self._safe_edit(
+                    itx,
+                    embed=self.build_embed(note=f"✅ Správně! Nová karta: **{nxt}**"),
+                    view=self,
+                )
+            else:
+                # lose (ties also lose — that's the house edge)
+                self.ended = True
+                for b in self.children:
+                    if isinstance(b, discord.ui.Button):
+                        b.disabled = True
+                await self._safe_edit(
+                    itx,
+                    embed=self.build_embed(note=f"❌ Špatně! Byla karta **{nxt}**. Prohra."),
+                    view=self,
+                )
+        finally:
+            self._processing = False
+
+    async def cashout(self, itx: Interaction):
+        if self.ended or self._processing:
+            return
+        self._processing = True
+        self.ended = True
+        try:
             for b in self.children:
                 if isinstance(b, discord.ui.Button):
                     b.disabled = True
+            payout = int(self.bet * self.mult)
+            delta = payout - self.bet
+            if payout > 0:
+                await EconomyQueries.award_points(
+                    database_service.pool, self.user_id, payout, meta="hol:cashout"
+                )
+            bal = await _get_points(self.user_id)
             await self._safe_edit(
                 itx,
-                embed=self.build_embed(note=f"❌ Špatně! Byla karta **{nxt}**. Prohra."),
+                embed=self.build_embed(
+                    note=f"💰 Cash Out: **{payout}** • Bilance: **{delta:+d}** • Nový zůstatek: **{bal}**"
+                ),
                 view=self,
             )
-
-    async def cashout(self, itx: Interaction):
-        for b in self.children:
-            if isinstance(b, discord.ui.Button):
-                b.disabled = True
-        payout = int(self.bet * self.mult)
-        if payout > 0:
-            await EconomyQueries.award_points(
-                database_service.pool, self.user_id, payout, meta="hol:cashout"
-            )
-        bal = await _get_points(self.user_id)
-        await self._safe_edit(
-            itx,
-            embed=self.build_embed(note=f"💰 Cash Out: **{payout}** • Nový zůstatek: **{bal}**"),
-            view=self,
-        )
+        finally:
+            self._processing = False

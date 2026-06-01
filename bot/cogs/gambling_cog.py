@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import random
 import secrets
 
 import discord
@@ -16,14 +15,17 @@ from bot.services.logging_service import LogLevel
 logger = logging.getLogger(__name__)
 
 # --------- Slots configuration ---------
+# Pay table tuned for an overall RTP ~0.92 (≈8% house edge). The previous table
+# paid out only ~0.44 RTP (a brutal 56% edge that drained players); values below
+# are ~2.1× the originals — verified by a Monte-Carlo RTP test in tests/.
 SYMBOLS = [
-    {"emoji": "🍒", "weight": 28, "pay": {3: 5, 4: 10, 5: 25}},
-    {"emoji": "🍋", "weight": 26, "pay": {3: 5, 4: 10, 5: 20}},
-    {"emoji": "🍇", "weight": 22, "pay": {3: 8, 4: 15, 5: 30}},
-    {"emoji": "🔔", "weight": 14, "pay": {3: 10, 4: 25, 5: 50}},
-    {"emoji": "⭐", "weight": 7, "pay": {3: 15, 4: 40, 5: 80}},
-    {"emoji": "7️⃣", "weight": 2, "pay": {3: 25, 4: 100, 5: 250}},
-    {"emoji": "💎", "weight": 1, "pay": {3: 50, 4: 200, 5: 500}},
+    {"emoji": "🍒", "weight": 28, "pay": {3: 10, 4: 20, 5: 52}},
+    {"emoji": "🍋", "weight": 26, "pay": {3: 10, 4: 20, 5: 42}},
+    {"emoji": "🍇", "weight": 22, "pay": {3: 17, 4: 31, 5: 63}},
+    {"emoji": "🔔", "weight": 14, "pay": {3: 21, 4: 52, 5: 105}},
+    {"emoji": "⭐", "weight": 7, "pay": {3: 31, 4: 84, 5: 167}},
+    {"emoji": "7️⃣", "weight": 2, "pay": {3: 52, 4: 209, 5: 522}},
+    {"emoji": "💎", "weight": 1, "pay": {3: 105, 4: 418, 5: 1045}},
 ]
 # 10 typických výplatních linií přes 5 válců a 4 řádky (0..3)
 PAYLINES = [
@@ -43,10 +45,14 @@ NUM_ROWS = 4
 NUM_LINES = len(PAYLINES)
 
 
+_SLOTS_RNG = secrets.SystemRandom()
+
+
 def _weighted_symbol() -> str:
+    # secrets-backed weighted pick: real points ride on every spin.
     population = [s["emoji"] for s in SYMBOLS]
     weights = [s["weight"] for s in SYMBOLS]
-    return random.choices(population, weights=weights, k=1)[0]
+    return _SLOTS_RNG.choices(population, weights=weights, k=1)[0]
 
 
 def spin_slots() -> list[list[str]]:

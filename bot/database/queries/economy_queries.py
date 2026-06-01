@@ -47,7 +47,9 @@ def level_to_xp(level: int) -> int:
 
 class EconomyQueries:
     @staticmethod
-    async def ensure_schema(pool: asyncpg.Pool) -> None:
+    async def ensure_schema(pool: asyncpg.Pool | None) -> None:
+        if pool is None:
+            return
         async with pool.acquire() as conn:
             await conn.execute(
                 """
@@ -80,6 +82,14 @@ class EconomyQueries:
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_xp_events_user_at ON xp_events(user_id, at desc);"
             )
+            # Daily-reward bookkeeping (added incrementally; older tables get the
+            # columns via ALTER so existing data — 13+ users — is preserved).
+            await conn.execute(
+                "ALTER TABLE xp_stats ADD COLUMN IF NOT EXISTS daily_last_claim TIMESTAMPTZ;"
+            )
+            await conn.execute(
+                "ALTER TABLE xp_stats ADD COLUMN IF NOT EXISTS daily_streak INT NOT NULL DEFAULT 0;"
+            )
 
     @staticmethod
     async def _ensure_row(conn: asyncpg.Connection, user_id: int) -> None:
@@ -94,8 +104,10 @@ class EconomyQueries:
         )
 
     @staticmethod
-    async def add_message_xp(pool: asyncpg.Pool, user_id: int, xp: int, points: int) -> None:
-        """Add XP and points for a message. user_id must be int."""
+    async def add_message_xp(pool: asyncpg.Pool | None, user_id: int, xp: int, points: int) -> None:
+        """Add XP and points for a message. user_id must be int. No-op if pool is None."""
+        if pool is None:
+            return
         async with pool.acquire() as conn:
             await EconomyQueries._ensure_row(conn, user_id)
             await conn.execute(
@@ -127,9 +139,11 @@ class EconomyQueries:
 
     @staticmethod
     async def add_reaction_received(
-        pool: asyncpg.Pool, user_id: int, xp: int, points: int, meta: str
+        pool: asyncpg.Pool | None, user_id: int, xp: int, points: int, meta: str
     ) -> None:
-        """Add XP for reaction received. user_id must be int."""
+        """Add XP for reaction received. user_id must be int. No-op if pool is None."""
+        if pool is None:
+            return
         async with pool.acquire() as conn:
             await EconomyQueries._ensure_row(conn, user_id)
             await conn.execute(
@@ -161,22 +175,30 @@ class EconomyQueries:
             )
 
     @staticmethod
-    async def get_stats(pool: asyncpg.Pool, user_id: int) -> dict[str, Any] | None:
-        """Get user stats. user_id must be int."""
+    async def get_stats(pool: asyncpg.Pool | None, user_id: int) -> dict[str, Any] | None:
+        """Get user stats. user_id must be int. Returns None if pool is None."""
+        if pool is None:
+            return None
         async with pool.acquire() as conn:
             row = await conn.fetchrow("SELECT * FROM xp_stats WHERE user_id=$1", user_id)
         return dict(row) if row else None
 
     @staticmethod
     async def adjust_points(
-        pool: asyncpg.Pool,
+        pool: asyncpg.Pool | None,
         user_id: int,
         delta_points: int,
         *,
         delta_xp: int = 0,
         meta: str = "adjust",
     ) -> dict[str, Any]:
-        """Atomic points adjustment. user_id must be int."""
+        """Atomic points adjustment. user_id must be int.
+
+        Raises RuntimeError if pool is None so callers (casino/shop) treat a DB
+        outage like any other failed spend/award and show a friendly message,
+        rather than silently swallowing a bet."""
+        if pool is None:
+            raise RuntimeError("Databáze není dostupná")
         async with pool.acquire() as conn:
             async with conn.transaction():
                 await EconomyQueries._ensure_row(conn, user_id)
@@ -236,21 +258,176 @@ class EconomyQueries:
 
     @staticmethod
     async def leaderboard(
-        pool: asyncpg.Pool, by: str = "xp", limit: int = 10
+        pool: asyncpg.Pool | None, by: str = "xp", limit: int = 10, offset: int = 0
     ) -> list[dict[str, Any]]:
-        """Get leaderboard. Returns list with user_id as BIGINT."""
+        """Get leaderboard page. Returns list with user_id as BIGINT.
+
+        ``by`` is whitelisted (never interpolated raw) to avoid SQL injection.
+        ``offset`` supports paging. Empty list if pool is None.
+        """
+        if pool is None:
+            return []
         by = by if by in ("xp", "points", "messages", "reactions_received") else "xp"
+        limit = max(1, int(limit))
+        offset = max(0, int(offset))
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""
             SELECT user_id, xp, points, messages, reactions_received, level
             FROM xp_stats
-            ORDER BY {by} DESC
-            LIMIT $1
+            ORDER BY {by} DESC, user_id ASC
+            LIMIT $1 OFFSET $2
             """,
                 limit,
+                offset,
             )
         return [dict(r) for r in rows]
+
+    @staticmethod
+    async def count_users(pool: asyncpg.Pool | None) -> int:
+        """Total number of rows in xp_stats (for leaderboard paging). 0 if no DB."""
+        if pool is None:
+            return 0
+        async with pool.acquire() as conn:
+            val = await conn.fetchval("SELECT COUNT(*) FROM xp_stats")
+        return int(val or 0)
+
+    @staticmethod
+    async def transfer_points(
+        pool: asyncpg.Pool | None,
+        from_user: int,
+        to_user: int,
+        amount: int,
+        *,
+        meta: str = "pay",
+    ) -> dict[str, Any]:
+        """Atomically move ``amount`` points from one user to another.
+
+        Both rows are locked in a deterministic order (lowest id first) inside a
+        single transaction so two simultaneous transfers can never deadlock or
+        double-spend. Raises ValueError on bad amount / insufficient funds /
+        self-transfer; RuntimeError if the DB is down.
+        Returns {'from': <from points>, 'to': <to points>}.
+        """
+        if pool is None:
+            raise RuntimeError("Databáze není dostupná")
+        if amount <= 0:
+            raise ValueError("Amount must be > 0")
+        if from_user == to_user:
+            raise ValueError("Cannot transfer to self")
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await EconomyQueries._ensure_row(conn, from_user)
+                await EconomyQueries._ensure_row(conn, to_user)
+                # Lock both rows in a stable order to avoid deadlocks.
+                lo, hi = sorted((from_user, to_user))
+                await conn.fetch(
+                    "SELECT user_id FROM xp_stats WHERE user_id = ANY($1::bigint[]) ORDER BY user_id FOR UPDATE",
+                    [lo, hi],
+                )
+                src = await conn.fetchrow("SELECT points FROM xp_stats WHERE user_id=$1", from_user)
+                if int(src["points"]) < amount:
+                    raise ValueError("Insufficient points")
+                await conn.execute(
+                    "UPDATE xp_stats SET points = points - $2, last_updated = now() WHERE user_id=$1",
+                    from_user,
+                    amount,
+                )
+                await conn.execute(
+                    "UPDATE xp_stats SET points = points + $2, last_updated = now() WHERE user_id=$1",
+                    to_user,
+                    amount,
+                )
+                await conn.execute(
+                    "INSERT INTO xp_events(user_id, kind, delta_xp, delta_points, meta) VALUES ($1,'transfer_out',0,$2,$3)",
+                    from_user,
+                    -amount,
+                    meta,
+                )
+                await conn.execute(
+                    "INSERT INTO xp_events(user_id, kind, delta_xp, delta_points, meta) VALUES ($1,'transfer_in',0,$2,$3)",
+                    to_user,
+                    amount,
+                    meta,
+                )
+                fp = await conn.fetchval("SELECT points FROM xp_stats WHERE user_id=$1", from_user)
+                tp = await conn.fetchval("SELECT points FROM xp_stats WHERE user_id=$1", to_user)
+                return {"from": int(fp), "to": int(tp)}
+
+    @staticmethod
+    async def claim_daily(
+        pool: asyncpg.Pool | None,
+        user_id: int,
+        *,
+        base_reward: int,
+        streak_bonus: int = 0,
+        cooldown_hours: int = 24,
+        max_streak_bonus_days: int = 7,
+    ) -> dict[str, Any]:
+        """Atomically grant the daily reward if the cooldown has elapsed.
+
+        Returns one of:
+          {'claimed': True,  'reward': int, 'streak': int, 'points': int}
+          {'claimed': False, 'retry_after': <seconds:int>, 'points': int}
+
+        The whole read-decide-write happens under ``FOR UPDATE`` so two clicks in
+        the same second cannot both pay out. Streak grows while claims stay within
+        2× the cooldown window, otherwise it resets to 1.
+        """
+        if pool is None:
+            raise RuntimeError("Databáze není dostupná")
+        cooldown_secs = cooldown_hours * 3600
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await EconomyQueries._ensure_row(conn, user_id)
+                row = await conn.fetchrow(
+                    "SELECT points, daily_last_claim, daily_streak FROM xp_stats WHERE user_id=$1 FOR UPDATE",
+                    user_id,
+                )
+                now = await conn.fetchval("SELECT now()")
+                last = row["daily_last_claim"]
+                if last is not None:
+                    elapsed = (now - last).total_seconds()
+                    if elapsed < cooldown_secs:
+                        return {
+                            "claimed": False,
+                            "retry_after": int(cooldown_secs - elapsed),
+                            "points": int(row["points"]),
+                        }
+                    # If they claimed within 2× window keep the streak, else reset.
+                    streak = (int(row["daily_streak"]) + 1) if elapsed <= 2 * cooldown_secs else 1
+                else:
+                    streak = 1
+                bonus_days = min(streak, max_streak_bonus_days) - 1
+                reward = base_reward + streak_bonus * max(0, bonus_days)
+                await conn.execute(
+                    """
+                    UPDATE xp_stats
+                       SET points = points + $2,
+                           daily_last_claim = now(),
+                           daily_streak = $3,
+                           last_updated = now()
+                     WHERE user_id = $1
+                    """,
+                    user_id,
+                    reward,
+                    streak,
+                )
+                await conn.execute(
+                    "INSERT INTO xp_events(user_id, kind, delta_xp, delta_points, meta) VALUES ($1,'daily',0,$2,$3)",
+                    user_id,
+                    reward,
+                    f"streak={streak}",
+                )
+                new_points = await conn.fetchval(
+                    "SELECT points FROM xp_stats WHERE user_id=$1", user_id
+                )
+                return {
+                    "claimed": True,
+                    "reward": reward,
+                    "streak": streak,
+                    "points": int(new_points),
+                }
 
 
 class LotteryQueries:

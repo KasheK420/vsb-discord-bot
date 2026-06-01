@@ -81,3 +81,43 @@ class ShameQueries:
         async with pool.acquire() as conn:
             row = await conn.fetchrow("SELECT * FROM shame_stats WHERE user_id=$1", user_id)
         return dict(row) if row else None
+
+    @staticmethod
+    async def get_recent_events(
+        pool: asyncpg.Pool, user_id: int, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        """Return the most recent moderation events for a user (newest first)."""
+        limit = max(1, min(50, int(limit)))
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT id, kind, reason, at, moderator_id
+                FROM shame_events
+                WHERE user_id=$1
+                ORDER BY at DESC
+                LIMIT $2
+                """,
+                user_id,
+                limit,
+            )
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    async def clear_user(pool: asyncpg.Pool, user_id: int) -> int:
+        """
+        Delete all events for a user and zero their stats counters.
+        Returns the number of deleted event rows.
+        """
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                deleted = await conn.fetchval(
+                    "WITH d AS (DELETE FROM shame_events WHERE user_id=$1 RETURNING 1)"
+                    " SELECT count(*) FROM d",
+                    user_id,
+                )
+                await conn.execute(
+                    "UPDATE shame_stats SET warnings=0, kicks=0, bans=0, timeouts=0,"
+                    " last_event_at=now() WHERE user_id=$1",
+                    user_id,
+                )
+        return int(deleted or 0)

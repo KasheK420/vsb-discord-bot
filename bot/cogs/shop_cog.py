@@ -52,6 +52,8 @@ class ShopCog(commands.Cog):
     @app_commands.describe(item_id="ID položky", qty="Množství (default 1)")
     async def shop_buy(self, itx: Interaction, item_id: int, qty: int = 1):
         await itx.response.defer(ephemeral=True)
+        if qty <= 0:
+            return await itx.followup.send("Množství musí být kladné.", ephemeral=True)
         # Validate item
         item = await ShopQueries.get_item(database_service.pool, item_id)
         if not item:
@@ -84,8 +86,12 @@ class ShopCog(commands.Cog):
             ephemeral=True,
         )
 
-        # Announce to channel
-        ch = itx.guild.get_channel(self.announce_id) if self.announce_id else None
+        # Announce to channel (guild-only; ignore in DMs)
+        ch = (
+            itx.guild.get_channel(self.announce_id)
+            if (self.announce_id and itx.guild is not None)
+            else None
+        )
         if isinstance(ch, discord.TextChannel):
             admin_ping = f"<@&{self.admin_role_id}>" if self.admin_role_id else "@admin"
             emb = discord.Embed(

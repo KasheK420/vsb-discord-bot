@@ -47,6 +47,12 @@ class EconomyCog(commands.Cog):
         self.xp_rx = getattr(bot.config, "xp_per_reaction_received", 2)
         self.pt_rx = getattr(bot.config, "points_per_reaction_received", 1)
         self.daily_cap = getattr(bot.config, "xp_daily_cap", 500)
+        # Daily-reward tuning (config flags optional; sensible defaults).
+        # TODO(config): expose DAILY_REWARD_BASE / DAILY_REWARD_STREAK_BONUS /
+        # DAILY_REWARD_COOLDOWN_HOURS in bot/utils/config.py.
+        self.daily_reward = getattr(bot.config, "daily_reward_base", 100)
+        self.daily_streak_bonus = getattr(bot.config, "daily_reward_streak_bonus", 25)
+        self.daily_cooldown_hours = getattr(bot.config, "daily_reward_cooldown_hours", 24)
         self._last_msg_ts: dict[int, float] = {}
         # key: (reactor_id, author_id) -> last awarded timestamp
         self._last_rx_ts: dict[tuple[int, int], float] = {}
@@ -153,28 +159,162 @@ class EconomyCog(commands.Cog):
             logger.error(f"Error getting stats: {e}")
             await itx.followup.send("Chyba při načítání dat.", ephemeral=True)
 
-    @group.command(name="top", description="Žebříček podle XP/bodů")
-    @app_commands.describe(by="xp|points|messages|reactions_received", limit="počet (max 20)")
-    async def xp_top(self, itx: Interaction, by: str = "xp", limit: int = 10):
-        """Show leaderboard."""
+    @group.command(name="top", description="Žebříček podle XP/bodů (se stránkováním)")
+    @app_commands.describe(by="Podle čeho řadit")
+    @app_commands.choices(
+        by=[
+            app_commands.Choice(name="XP", value="xp"),
+            app_commands.Choice(name="Body", value="points"),
+            app_commands.Choice(name="Zprávy", value="messages"),
+            app_commands.Choice(name="Reakce získané", value="reactions_received"),
+        ]
+    )
+    async def xp_top(self, itx: Interaction, by: app_commands.Choice[str] | None = None):
+        """Show paginated leaderboard."""
         await itx.response.defer(ephemeral=True)
-        limit = max(1, min(limit, 20))
-        
+        sort_by = by.value if by else "xp"
         try:
-            rows = await EconomyQueries.leaderboard(database_service.pool, by=by, limit=limit)
-            if not rows:
+            total = await EconomyQueries.count_users(database_service.pool)
+            if total == 0:
                 return await itx.followup.send("Žádná data zatím nejsou.", ephemeral=True)
-                
-            lines = []
-            for i, r in enumerate(rows, 1):
-                lines.append(
-                    f"**{i}.** <@{r['user_id']}> — XP:{r['xp']} Body:{r['points']} "
-                    f"Msg:{r['messages']} Rx:{r['reactions_received']}"
-                )
-            await itx.followup.send("\n".join(lines), ephemeral=True)
+            view = LeaderboardView(sort_by=sort_by, total=total)
+            content = await view.render()
+            await itx.followup.send(content, view=view, ephemeral=True)
         except Exception as e:
             logger.error(f"Error getting leaderboard: {e}")
             await itx.followup.send("Chyba při načítání žebříčku.", ephemeral=True)
+
+    @group.command(name="balance", description="Zobrazí tvůj zůstatek bodů")
+    async def xp_balance(self, itx: Interaction):
+        """Quick balance check (alias-friendly entrypoint)."""
+        await itx.response.defer(ephemeral=True)
+        try:
+            st = await EconomyQueries.get_stats(database_service.pool, itx.user.id)
+            pts = int(st["points"]) if st else 0
+            await itx.followup.send(f"💰 **Zůstatek:** {pts} bodů", ephemeral=True)
+        except Exception as e:
+            logger.error(f"Error getting balance: {e}")
+            await itx.followup.send("Chyba při načítání zůstatku.", ephemeral=True)
+
+    @group.command(name="daily", description="Vyber si denní odměnu v bodech (každých 24 h)")
+    async def xp_daily(self, itx: Interaction):
+        """Claim the daily points reward (24h cooldown, streak bonus)."""
+        await itx.response.defer(ephemeral=True)
+        try:
+            res = await EconomyQueries.claim_daily(
+                database_service.pool,
+                itx.user.id,
+                base_reward=self.daily_reward,
+                streak_bonus=self.daily_streak_bonus,
+                cooldown_hours=self.daily_cooldown_hours,
+            )
+        except Exception as e:
+            logger.error(f"Error claiming daily: {e}")
+            return await itx.followup.send(
+                "Denní odměnu se teď nepodařilo vyzvednout (DB nedostupná?).", ephemeral=True
+            )
+        if not res.get("claimed"):
+            secs = int(res.get("retry_after", 0))
+            h, rem = divmod(secs, 3600)
+            m = rem // 60
+            return await itx.followup.send(
+                f"⏳ Denní odměnu sis už vybral. Zkus to znovu za **{h} h {m} min**.\n"
+                f"💰 Zůstatek: **{res.get('points', 0)}** bodů",
+                ephemeral=True,
+            )
+        await itx.followup.send(
+            f"🎁 Denní odměna: **+{res['reward']}** bodů "
+            f"(série **{res['streak']}** dní)\n"
+            f"💰 Nový zůstatek: **{res['points']}** bodů",
+            ephemeral=True,
+        )
+
+    @group.command(name="pay", description="Převeď body jinému uživateli")
+    @app_commands.describe(user="Komu", amount="Kolik bodů")
+    async def xp_pay(self, itx: Interaction, user: discord.User, amount: int):
+        """Transfer points to another user (atomic, with all the guards)."""
+        await itx.response.defer(ephemeral=True)
+        if amount <= 0:
+            return await itx.followup.send("Částka musí být kladná.", ephemeral=True)
+        if user.bot:
+            return await itx.followup.send("Botům body posílat nelze.", ephemeral=True)
+        if user.id == itx.user.id:
+            return await itx.followup.send("Sám sobě body poslat nemůžeš.", ephemeral=True)
+        try:
+            res = await EconomyQueries.transfer_points(
+                database_service.pool,
+                itx.user.id,
+                user.id,
+                amount,
+                meta=f"pay:{itx.user.id}->{user.id}",
+            )
+        except ValueError:
+            st = await EconomyQueries.get_stats(database_service.pool, itx.user.id)
+            bal = int(st["points"]) if st else 0
+            return await itx.followup.send(
+                f"Nedostatek bodů. Zůstatek: **{bal}**.", ephemeral=True
+            )
+        except Exception as e:
+            logger.error(f"Error transferring points: {e}")
+            return await itx.followup.send("Převod se nezdařil (DB nedostupná?).", ephemeral=True)
+        await itx.followup.send(
+            f"✅ Posláno **{amount}** bodů uživateli {user.mention}.\n"
+            f"💰 Tvůj nový zůstatek: **{res['from']}** bodů",
+            ephemeral=True,
+        )
+
+
+class LeaderboardView(discord.ui.View):
+    """Paged leaderboard. Prev/Next buttons re-query a single page (10 rows)."""
+
+    PAGE_SIZE = 10
+    _LABELS = {
+        "xp": "XP",
+        "points": "Body",
+        "messages": "Zprávy",
+        "reactions_received": "Reakce",
+    }
+
+    def __init__(self, *, sort_by: str, total: int):
+        super().__init__(timeout=120)
+        self.sort_by = sort_by if sort_by in self._LABELS else "xp"
+        self.total = total
+        self.page = 0
+        self.max_page = max(0, (total - 1) // self.PAGE_SIZE)
+        self._sync_buttons()
+
+    def _sync_buttons(self):
+        self.prev_btn.disabled = self.page <= 0
+        self.next_btn.disabled = self.page >= self.max_page
+
+    async def render(self) -> str:
+        offset = self.page * self.PAGE_SIZE
+        rows = await EconomyQueries.leaderboard(
+            database_service.pool, by=self.sort_by, limit=self.PAGE_SIZE, offset=offset
+        )
+        self._sync_buttons()
+        if not rows:
+            return "Žádná data na této stránce."
+        header = f"🏆 **Žebříček — {self._LABELS[self.sort_by]}** (str. {self.page + 1}/{self.max_page + 1})"
+        lines = [header]
+        for i, r in enumerate(rows, start=offset + 1):
+            lines.append(
+                f"**{i}.** <@{r['user_id']}> — XP:{r['xp']} Body:{r['points']} "
+                f"Msg:{r['messages']} Rx:{r['reactions_received']}"
+            )
+        return "\n".join(lines)
+
+    @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary)
+    async def prev_btn(self, itx: Interaction, _: discord.ui.Button):
+        if self.page > 0:
+            self.page -= 1
+        await itx.response.edit_message(content=await self.render(), view=self)
+
+    @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary)
+    async def next_btn(self, itx: Interaction, _: discord.ui.Button):
+        if self.page < self.max_page:
+            self.page += 1
+        await itx.response.edit_message(content=await self.render(), view=self)
 
 
 async def setup(bot: commands.Bot):

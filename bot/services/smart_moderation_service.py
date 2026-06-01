@@ -58,6 +58,122 @@ _PHONE_RE = re.compile(
 )
 
 
+# Discord hard limit for a single timeout (communication disabled) is 28 days.
+MAX_TIMEOUT_SECONDS = 28 * 24 * 3600
+
+_DURATION_TOKEN_RE = re.compile(r"(?i)\s*(\d+)\s*([smhdw])")
+_DURATION_UNIT_SECONDS = {
+    "s": 1,
+    "m": 60,
+    "h": 3600,
+    "d": 86400,
+    "w": 604800,
+}
+
+
+def parse_duration(text: str | int | None) -> int | None:
+    """
+    Parse a human moderation duration into seconds.
+
+    Accepts:
+      - compound tokens: "10m", "1h30m", "2d", "1w", "45s", "90" (bare = seconds)
+      - integers / numeric strings (treated as seconds)
+
+    Returns the clamped number of seconds in the inclusive range
+    [1, MAX_TIMEOUT_SECONDS], or None when the input cannot be parsed or is
+    non-positive. This is a pure helper (no Discord/DB) so it is unit-testable.
+    """
+    if text is None:
+        return None
+    if isinstance(text, bool):  # guard: bool is an int subclass
+        return None
+    if isinstance(text, (int, float)):
+        seconds = int(text)
+    else:
+        s = str(text).strip().lower()
+        if not s:
+            return None
+        if s.isdigit():
+            seconds = int(s)
+        else:
+            matches = _DURATION_TOKEN_RE.findall(s)
+            if not matches:
+                return None
+            # Reject stray characters that are not part of a recognised token.
+            consumed = "".join(f"{n}{u}" for n, u in matches)
+            if consumed != re.sub(r"\s+", "", s):
+                return None
+            seconds = sum(int(n) * _DURATION_UNIT_SECONDS[u] for n, u in matches)
+
+    if seconds <= 0:
+        return None
+    return min(seconds, MAX_TIMEOUT_SECONDS)
+
+
+def format_duration(seconds: int) -> str:
+    """Human-readable Czech-ish compact duration (e.g. '1h 10m', '45s')."""
+    seconds = int(seconds)
+    if seconds <= 0:
+        return "0s"
+    parts = []
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+        if seconds >= size:
+            qty, seconds = divmod(seconds, size)
+            parts.append(f"{qty}{unit}")
+    return " ".join(parts)
+
+
+def validate_mod_target(
+    *,
+    target_id: int,
+    actor_id: int,
+    bot_id: int,
+    target_is_admin: bool = False,
+    target_top_role: int | None = None,
+    actor_top_role: int | None = None,
+    bot_top_role: int | None = None,
+    guild_owner_id: int | None = None,
+    require_role_hierarchy: bool = True,
+) -> str | None:
+    """
+    Pure validation of a manual moderation target. Returns a Czech error string
+    when the action must be refused, or None when it is allowed.
+
+    Order of checks (most important first):
+      - cannot target yourself
+      - cannot target the bot
+      - cannot target the guild owner
+      - cannot target an administrator (manual escalations stay human-to-human)
+      - role hierarchy: actor must be strictly above target, and the bot must be
+        strictly above target (so Discord will actually let the action through)
+
+    Role positions are optional integers (Discord role.position); when not
+    supplied the hierarchy checks for that party are skipped.
+    """
+    if target_id == actor_id:
+        return "Nemůžeš provést tuto akci sám na sobě."
+    if target_id == bot_id:
+        return "Nemůžu provést tuto akci sám na sobě (bot)."
+    if guild_owner_id is not None and target_id == guild_owner_id:
+        return "Nelze cílit na majitele serveru."
+    if target_is_admin:
+        return "Cíl je administrátor – manuální akci musí provést člověk přímo."
+    if require_role_hierarchy:
+        if (
+            actor_top_role is not None
+            and target_top_role is not None
+            and target_top_role >= actor_top_role
+        ):
+            return "Cíl má stejnou nebo vyšší roli než ty – akci nelze provést."
+        if (
+            bot_top_role is not None
+            and target_top_role is not None
+            and target_top_role >= bot_top_role
+        ):
+            return "Cíl má vyšší roli než bot – Discord akci nepovolí."
+    return None
+
+
 def normalize_violation(name: str) -> str:
     """Strip the conventional '_detected' suffix so violation names match config keys."""
     if not name:
@@ -110,6 +226,9 @@ class SmartModerationService:
         self.ai_calls_today = 0
         self.compiled_regex = {}  # Cache compiled regex patterns
         self.review_queue = []  # Manual review queue
+        # Runtime dry-run override set via /dryrun. None = defer to config/env;
+        # True/False forces shadow mode on/off for the running process only.
+        self._dry_run_override: bool | None = None
 
         # Rate limiting tracking
         self.user_rate_limits = defaultdict(deque)
@@ -890,13 +1009,61 @@ class SmartModerationService:
         )
 
     def _is_dry_run(self) -> bool:
-        """Dry-run is on if either the JSON config or the env flag requests it."""
+        """
+        Dry-run is on if:
+          - a runtime override (set via /dryrun) is active, OR
+          - the JSON config requests it, OR
+          - the env flag requests it.
+
+        The runtime override (when not None) takes precedence over config/env so
+        an admin can flip shadow mode at runtime without editing .env + restart.
+        """
+        if self._dry_run_override is not None:
+            return bool(self._dry_run_override)
         try:
             cfg = Config()
             env_flag = cfg.mod_dry_run
         except Exception:
             env_flag = True  # fail safe
         return bool(self.config.get("dry_run", False) or env_flag)
+
+    def set_dry_run(self, enabled: bool | None) -> bool:
+        """
+        Set (or clear, with None) the runtime dry-run override.
+
+        Returns the effective dry-run state after applying the override. Pass
+        None to clear the override and fall back to config/env again.
+        """
+        self._dry_run_override = None if enabled is None else bool(enabled)
+        effective = self._is_dry_run()
+        logger.info(
+            "[Moderation] dry-run override set to %s (effective=%s)",
+            self._dry_run_override,
+            effective,
+        )
+        return effective
+
+    def get_runtime_status(self) -> dict:
+        """Lightweight runtime view for /modconfig (no heavy config dump)."""
+        try:
+            threshold = Config().mod_ai_confidence_threshold
+        except Exception:
+            threshold = 0.85
+        limits = self.config.get("limits", {})
+        return {
+            "enabled": self.config.get("enabled", False),
+            "version": self.config.get("version", "unknown"),
+            "dry_run_effective": self._is_dry_run(),
+            "dry_run_override": self._dry_run_override,
+            "dry_run_config": self.config.get("dry_run", False),
+            "ai_confidence_threshold": threshold,
+            "daily_ai_limit": limits.get("daily_ai_limit", 500),
+            "ai_calls_today": self.ai_calls_today,
+            "warning_threshold": self.config.get("warning_threshold", 3),
+            "anti_raid_enabled": self.config.get("anti_raid", {}).get("enabled", False),
+            "review_queue_size": len(self.review_queue),
+            "bad_word_categories": len(self.config.get("bad_words", {})),
+        }
 
     async def _get_mod_log_channel(self):
         """Resolve the mod-log channel for dry-run / human-in-the-loop embeds."""

@@ -400,34 +400,16 @@ async def smart_reply(
     service = get_ai_service()
     if not service:
         logger.error("AI service not available for smart reply")
-        return "I'm having trouble thinking right now, please try again later!"
-
-    # Build context from conversation
-    context_text = ""
-    if conversation_context:
-        context_text = "\n".join(conversation_context[-5:])  # Last 5 messages
-
-    system_prompt = f"""You are a {bot_personality} on the VSB-TUO student Discord server.
-
-Reply in the same language as the user (default Czech). Be friendly and clear.
-
-Previous conversation context:
-{context_text}
-
-Respond naturally and helpfully. Keep replies reasonably short and to the point,
-but give as much detail as the question genuinely needs — do NOT cut yourself off
-after one sentence. If the user asks for code, give a minimal runnable example."""
-
-    # Unified reply length cap (~400 tokens) shared with generate_chat_reply.
-    max_tokens = getattr(service, "CHAT_MAX_TOKENS", 400)
+        return "Teď nemůžu přemýšlet, zkus to prosím za chvíli!"
 
     try:
-        result = await service.quick_prompt(
-            prompt=user_message,
-            system_prompt=system_prompt,
-            max_tokens=max_tokens,
-            temperature=0.7,
-            purpose="chat",
+        # Route through the unified VSB-grade prompt (Czech default, language
+        # detection, anti-hallucination guidance) instead of a generic English
+        # 'helpful bot' prompt. Stateless: no per-user memory writes here.
+        result = await service.quick_vsb_reply(
+            user_message=user_message,
+            conversation_context=conversation_context,
+            temperature=0.6,
         )
 
         # Log smart reply request
@@ -456,7 +438,7 @@ after one sentence. If the user asks for code, give a minimal runnable example."
                 error=e,
                 context=f"smart_reply failed - message: {user_message[:50]}..., personality: {bot_personality}",
             )
-        return "I'm having trouble generating a response right now, please try again later!"
+        return "Teď se mi nedaří vygenerovat odpověď, zkus to prosím za chvíli!"
 
 
 async def analyze_sentiment(text: str) -> dict[str, Any]:
