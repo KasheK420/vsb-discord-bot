@@ -215,11 +215,13 @@ class WelcomeCog(commands.Cog):
 
         poem = await self._generate_cz_poem(member.display_name, kind="welcome")
 
-        # Try name-based GIF, fallback to generic Czech terms
-        gif_url = await (
-            self._fetch_tenor_gif(f"{member.display_name} vítání")
-            or self._fetch_tenor_gif("uvítání")
-        )
+        # Try name-based GIF, fallback to generic Czech terms.
+        # Note: each _fetch_tenor_gif call must be awaited individually — awaiting
+        # `(coro_a or coro_b)` would only ever await coro_a (a coroutine object is
+        # always truthy) and leave coro_b un-awaited, so the fallback never ran.
+        gif_url = await self._fetch_tenor_gif(f"{member.display_name} vítání")
+        if not gif_url:
+            gif_url = await self._fetch_tenor_gif("uvítání")
 
         embed = discord.Embed(
             title=f"Vítej, {member.display_name}! 🎉",
@@ -318,9 +320,11 @@ class WelcomeCog(commands.Cog):
         poem = await self._generate_cz_poem(
             getattr(user, "display_name", user.name), kind=f"farewell:{reason_label}"
         )
-        gif_url = await (
-            self._fetch_tenor_gif(f"{user.name} rozloučení") or self._fetch_tenor_gif("rozloučení")
-        )
+        # See note in _send_welcome_embed: await each call separately so the
+        # generic fallback actually runs when the name-based query yields nothing.
+        gif_url = await self._fetch_tenor_gif(f"{user.name} rozloučení")
+        if not gif_url:
+            gif_url = await self._fetch_tenor_gif("rozloučení")
 
         embed = discord.Embed(
             title=f"Na rozloučenou, {user.name} 👋",

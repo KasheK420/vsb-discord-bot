@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import secrets
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -69,6 +70,93 @@ def _first_ip_from_headers(headers: Optional[dict]) -> Optional[str]:
     return None
 
 
+# Default TTL for a pending CAS auth state (minutes). VŠB CAS tickets are
+# short-lived; 15 minutes is plenty for a user to complete the SSO login.
+CAS_STATE_TTL_MINUTES = 15
+
+
+def hash_state(state: str, discord_id: int | str, secret: str) -> str:
+    """Deterministic, single-use-friendly hash for a pending CAS state.
+
+    Mirrors the working gatekeeper pattern: ``sha256(state:discord_id:secret)``.
+    The plaintext ``state`` travels in the CAS ``service`` URL; only the hash is
+    persisted, so a DB leak does not reveal usable state tokens. Pure + testable.
+    """
+    return hashlib.sha256(
+        f"{state}:{discord_id}:{secret}".encode()
+    ).hexdigest()
+
+
+def is_state_expired(
+    created_at: datetime,
+    now: Optional[datetime] = None,
+    ttl_minutes: int = CAS_STATE_TTL_MINUTES,
+) -> bool:
+    """Return True when a pending state created at ``created_at`` has expired.
+
+    Naive datetimes are treated as UTC (the codebase historically stored
+    ``datetime.utcnow()`` naive). Pure + testable.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now >= created_at + timedelta(minutes=ttl_minutes)
+
+
+def state_is_usable(record: Optional[Dict[str, Any]], now: Optional[datetime] = None) -> bool:
+    """Decide whether a pending-auth record may be consumed.
+
+    A record is usable iff it exists, has not been marked ``used`` and has not
+    expired. Pure + testable (the in-memory and DB paths both funnel through it).
+    """
+    if not record:
+        return False
+    if record.get("used"):
+        return False
+    created_at = record.get("timestamp") or record.get("created_at")
+    if not isinstance(created_at, datetime):
+        # No usable timestamp -> treat as expired/invalid rather than trusting it.
+        return False
+    return not is_state_expired(created_at, now=now)
+
+
+# Affiliation/group markers that classify a CAS principal as teaching staff.
+_TEACHER_AFFILIATIONS = ("employee", "faculty", "staff", "teacher")
+_TEACHER_GROUPS = ("employees", "staff", "faculty", "teachers")
+
+USER_TYPE_STUDENT = 0
+USER_TYPE_TEACHER = 2
+
+
+def classify_user_type(groups: Any, affiliations: Any) -> int:
+    """Return USER_TYPE_TEACHER (2) or USER_TYPE_STUDENT (0) from CAS attrs.
+
+    Tolerates ``None``/strings/lists. Pure + testable; the instance method
+    ``determine_user_type`` delegates here so the logging side-effects stay out
+    of the unit-testable core.
+    """
+    def _as_list(v: Any) -> list[str]:
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [p for p in (s.strip() for s in v.split(",")) if p]
+        try:
+            return [str(x) for x in v]
+        except TypeError:
+            return []
+
+    for affiliation in _as_list(affiliations):
+        if any(ta in affiliation.lower() for ta in _TEACHER_AFFILIATIONS):
+            return USER_TYPE_TEACHER
+    for group in _as_list(groups):
+        if any(tg in group.lower() for tg in _TEACHER_GROUPS):
+            return USER_TYPE_TEACHER
+    return USER_TYPE_STUDENT
+
+
 class AuthService:
     def __init__(self, bot: discord.Client, db_pool, embed_logger: EmbedLogger):
         self.bot = bot
@@ -81,15 +169,39 @@ class AuthService:
         self.cas_login_url = f"{self.cas_server_url}/login"
         self.cas_validate_url = f"{self.cas_server_url}/p3/serviceValidate"
         self.cas_logout_url = f"{self.cas_server_url}/logout"
-        self.service_url = "https://sso.vsb-discord.cz/callback"
-        
-        # State storage - don't pop until successful
+        # Service string MUST be byte-identical on /login and /serviceValidate.
+        # Registered with VŠB; overridable via env for staging without code change.
+        self.service_url = os.getenv(
+            "CAS_SERVICE_URL", "https://sso.vsb-discord.cz/callback"
+        )
+
+        # Secret used to derive persisted state hashes. Falls back to the bot
+        # token so existing deployments need no new env var; CAS_STATE_SECRET
+        # can be set to rotate independently.
+        self.state_secret = (
+            os.getenv("CAS_STATE_SECRET")
+            or getattr(self.config, "bot_token", None)
+            or "vsb-cas-state-secret-fallback"
+        )
+
+        # In-memory fallback state storage (used when DB pool is None, and as a
+        # warm cache so the plaintext->hash mapping is available without a scan).
+        # Persisted copy lives in cas_auth_state; survives restarts. Don't pop
+        # until successful.
         self.pending_auths: Dict[str, Dict[str, Any]] = {}
-        
+
+        # Anti-replay for tickets. Kept in-memory: CAS tickets are single-use and
+        # short-lived server-side, so a bounded in-process set is sufficient and
+        # avoids per-callback DB writes. (Persisting these is a possible future
+        # hardening if the bot is ever horizontally scaled.)
         self.used_tickets: Set[str] = set()
+
+        # Lazily ensure the cas_auth_state table exists (best-effort).
+        self._schema_ready = False
 
     async def setup(self):
         """Initialize service and register commands"""
+        await self.ensure_schema()
         await self.register_button_handlers()
 
         if self.embed_logger:
@@ -105,21 +217,86 @@ class AuthService:
                 ],
             )
 
+    async def ensure_schema(self):
+        """Create the cas_auth_state table if missing (best-effort, idempotent).
+
+        Non-destructive: only CREATE TABLE/INDEX IF NOT EXISTS. Never touches the
+        existing ``users`` table. Safe to call repeatedly.
+        """
+        if self._schema_ready:
+            return
+        if self.db_pool is None:
+            logger.warning(
+                "AuthService.ensure_schema: no DB pool, CAS state will be in-memory only"
+            )
+            return
+        try:
+            async with self.db_pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS cas_auth_state (
+                        state_hash  TEXT PRIMARY KEY,
+                        discord_id  BIGINT NOT NULL,
+                        meta        JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        expires_at  TIMESTAMPTZ NOT NULL,
+                        used        BOOLEAN NOT NULL DEFAULT FALSE
+                    );
+                    """
+                )
+                await conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_cas_auth_state_expires "
+                    "ON cas_auth_state(expires_at);"
+                )
+            self._schema_ready = True
+            logger.info("AuthService.ensure_schema: cas_auth_state ready")
+        except Exception as e:
+            # Don't block auth startup; we degrade to in-memory state.
+            logger.warning(f"AuthService.ensure_schema failed (using in-memory state): {e}")
+
     async def register_button_handlers(self):
-        """Register button interaction handlers"""
-        @self.bot.event
-        async def on_interaction(interaction: discord.Interaction):
-            if interaction.type != discord.InteractionType.component:
-                return
-            if interaction.data.get("custom_id") == "auth_sso":
-                await self.handle_auth_button(interaction)
+        """Register button interaction handler.
+
+        Uses ``bot.add_listener`` (NOT ``@bot.event``) so we don't clobber other
+        on_interaction handlers (e.g. OnboardingService role buttons). We only
+        act on the ``auth_sso`` component and ignore everything else.
+        """
+        async def _on_interaction(interaction: discord.Interaction):
+            try:
+                if interaction.type != discord.InteractionType.component:
+                    return
+                if (interaction.data or {}).get("custom_id") == "auth_sso":
+                    await self.handle_auth_button(interaction)
+            except Exception as e:
+                logger.exception(f"auth_sso on_interaction handler error: {e}")
+
+        self.bot.add_listener(_on_interaction, "on_interaction")
+        logger.info("AuthService: on_interaction listener registered (add_listener)")
 
     async def handle_auth_button(self, interaction: discord.Interaction):
         """Handle SSO authentication button click."""
         user_id = str(interaction.user.id)
         username = interaction.user.name
 
-        # Check if already verified
+        # DB-down resilience: if we can't reach the database at all, generating a
+        # state we cannot persist (and cannot validate on callback) would silently
+        # fail later. Tell the user clearly instead.
+        if self.db_pool is None:
+            try:
+                await interaction.response.send_message(
+                    "⚠️ Ověření je dočasně nedostupné (výpadek databáze). "
+                    "Zkus to prosím za chvíli.\n"
+                    "Verification is temporarily unavailable (database outage). "
+                    "Please try again shortly.",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+            logger.warning("handle_auth_button: db_pool is None, refused auth start")
+            return
+
+        # Check if already verified (non-fatal: a transient read error should not
+        # block a user who genuinely needs to verify).
         try:
             existing_user = await self.user_queries.get_user_by_id(int(user_id))
             if existing_user and existing_user.activity == 1:
@@ -177,15 +354,37 @@ class AuthService:
         )
 
     def generate_cas_login_url(self, discord_user_id: str, extra_meta: Optional[Dict[str, Any]] = None) -> str:
-        """Generate CAS login URL with service parameter & persist pending state."""
+        """Generate CAS login URL with service parameter & persist pending state.
+
+        Persistence strategy:
+          * Always store in-memory immediately (same-process callbacks work even
+            if the DB write is in flight or fails).
+          * Best-effort, fire-and-forget DB write to ``cas_auth_state`` so a bot
+            restart between login and callback can still validate the state.
+        Only the SHA-256 hash of the state is persisted; the plaintext lives only
+        in the CAS service URL handed to the user.
+        """
         state = secrets.token_urlsafe(32)
+        now = datetime.now(timezone.utc)
 
         self.pending_auths[state] = {
             "discord_user_id": discord_user_id,
-            "timestamp": datetime.utcnow(),
+            "timestamp": now,
             "ip_address": None,
             "discord_meta": extra_meta or {},
+            "used": False,
         }
+
+        # Best-effort durable persistence (does not block URL generation).
+        if self.db_pool is not None:
+            try:
+                asyncio.create_task(
+                    self._persist_pending_state(state, discord_user_id, extra_meta or {}, now)
+                )
+            except RuntimeError:
+                # No running loop (e.g. called from sync test context) — in-memory
+                # store above is still authoritative for this process.
+                logger.debug("generate_cas_login_url: no running loop, skipped DB persist")
 
         if self.embed_logger:
             asyncio.create_task(
@@ -208,6 +407,132 @@ class AuthService:
         params = {"service": service_url_with_state}
         return f"{self.cas_login_url}?{urllib.parse.urlencode(params)}"
 
+    # ------------------------------------------------------------------ #
+    # Persisted CAS state (cas_auth_state) — survives restarts.
+    # ------------------------------------------------------------------ #
+
+    async def _persist_pending_state(
+        self,
+        state: str,
+        discord_user_id: str,
+        extra_meta: Dict[str, Any],
+        created_at: datetime,
+    ) -> None:
+        """Insert the hashed state into cas_auth_state (best-effort)."""
+        if self.db_pool is None:
+            return
+        await self.ensure_schema()
+        try:
+            discord_id_int = int(discord_user_id)
+        except (TypeError, ValueError):
+            logger.warning(f"_persist_pending_state: non-int discord id {discord_user_id!r}")
+            return
+        state_hash = hash_state(state, discord_id_int, self.state_secret)
+        expires_at = created_at + timedelta(minutes=CAS_STATE_TTL_MINUTES)
+        try:
+            async with self.db_pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO cas_auth_state
+                        (state_hash, discord_id, meta, created_at, expires_at, used)
+                    VALUES ($1, $2, $3::jsonb, $4, $5, FALSE)
+                    ON CONFLICT (state_hash) DO NOTHING
+                    """,
+                    state_hash,
+                    discord_id_int,
+                    json.dumps(extra_meta or {}),
+                    created_at,
+                    expires_at,
+                )
+        except Exception as e:
+            logger.warning(f"_persist_pending_state failed (in-memory still valid): {e}")
+
+    async def _lookup_db_state(self, state: str) -> Optional[Dict[str, Any]]:
+        """Find a usable (unexpired, unused) persisted state for ``state``.
+
+        Reconstructs the hash per candidate row (we don't know discord_id until
+        we match), mirroring the gatekeeper pattern. Returns an auth_info dict
+        shaped like the in-memory record, or None.
+        """
+        if self.db_pool is None:
+            return None
+        try:
+            async with self.db_pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT state_hash, discord_id, meta, created_at, used
+                    FROM cas_auth_state
+                    WHERE used = FALSE AND expires_at > now()
+                    """
+                )
+        except Exception as e:
+            logger.warning(f"_lookup_db_state query failed: {e}")
+            return None
+
+        for row in rows:
+            candidate = hash_state(state, row["discord_id"], self.state_secret)
+            if candidate == row["state_hash"]:
+                meta = row["meta"]
+                if isinstance(meta, str):
+                    try:
+                        meta = json.loads(meta)
+                    except Exception:
+                        meta = {}
+                return {
+                    "discord_user_id": str(row["discord_id"]),
+                    "timestamp": row["created_at"],
+                    "discord_meta": meta or {},
+                    "used": row["used"],
+                    "_state_hash": row["state_hash"],
+                    "_from_db": True,
+                }
+        return None
+
+    async def _resolve_pending_state(self, state: str) -> Optional[Dict[str, Any]]:
+        """Resolve a pending auth from memory first, then DB. Enforces TTL/used."""
+        record = self.pending_auths.get(state)
+        if state_is_usable(record):
+            return record
+        # Fall back to durable store (e.g. after a restart).
+        db_record = await self._lookup_db_state(state)
+        if state_is_usable(db_record):
+            return db_record
+        return None
+
+    async def _consume_state(self, state: str, record: Dict[str, Any]) -> None:
+        """Single-use: mark the state consumed in both memory and DB."""
+        self.pending_auths.pop(state, None)
+        state_hash = record.get("_state_hash")
+        if state_hash is None and self.db_pool is not None:
+            # Best-effort: derive hash to mark used even if we matched in-memory.
+            try:
+                state_hash = hash_state(
+                    state, int(record["discord_user_id"]), self.state_secret
+                )
+            except Exception:
+                state_hash = None
+        if state_hash and self.db_pool is not None:
+            try:
+                async with self.db_pool.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE cas_auth_state SET used = TRUE WHERE state_hash = $1",
+                        state_hash,
+                    )
+            except Exception as e:
+                logger.warning(f"_consume_state: failed to mark used: {e}")
+
+    async def cleanup_expired_states_db(self) -> None:
+        """Delete expired/used persisted states (best-effort housekeeping)."""
+        if self.db_pool is None:
+            return
+        try:
+            async with self.db_pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM cas_auth_state WHERE used = TRUE OR expires_at < now()"
+                )
+        except Exception as e:
+            logger.warning(f"cleanup_expired_states_db failed: {e}")
+
     async def process_cas_callback(
         self,
         ticket: str,
@@ -216,30 +541,42 @@ class AuthService:
         request_headers: Optional[dict] = None,
     ) -> dict:
         """Process CAS callback - fixed to handle duplicates and preserve state."""
-        # 1) Validate that we actually have a pending state (do NOT consume it yet)
-        if state not in self.pending_auths:
+        # 0) Anti-replay: a CAS ticket may only be redeemed once.
+        if ticket in self.used_tickets:
             if self.embed_logger:
                 await self.embed_logger.log_auth_failure(
                     user_id="Unknown",
-                    reason="Invalid state parameter",
-                    error_details=f"State '{state[:8]}…' not found in pending authentications",
+                    reason="Replayed CAS ticket",
+                    error_details=f"Ticket '{ticket[:8]}…' was already used",
                 )
-            raise ValueError("Invalid state parameter")
+            raise ValueError("Ticket already used")
 
-        auth_info = self.pending_auths.get(state)
+        # 1) Resolve pending state from memory or the durable store (do NOT
+        #    consume it yet). Enforces TTL + single-use.
+        auth_info = await self._resolve_pending_state(state)
         if not auth_info:
             if self.embed_logger:
                 await self.embed_logger.log_auth_failure(
                     user_id="Unknown",
-                    reason="Invalid state parameter (empty record)",
-                    error_details=f"State '{state[:8]}…' exists but has empty auth record",
+                    reason="Invalid or expired state parameter",
+                    error_details=(
+                        f"State '{state[:8]}…' not found / expired / already used"
+                    ),
                 )
             raise ValueError("Invalid state parameter")
 
         discord_user_id: str = auth_info["discord_user_id"]
-        pending_started = auth_info.get("timestamp")
+        pending_started = auth_info.get("timestamp") or auth_info.get("created_at")
         ip_from_headers = _first_ip_from_headers(request_headers)
         login_ip = ip_from_headers or client_ip
+
+        # tz-safe age calculation (timestamps may be aware (new) or naive (legacy)).
+        auth_age_s = "unknown"
+        if isinstance(pending_started, datetime):
+            started = pending_started
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+            auth_age_s = str((datetime.now(timezone.utc) - started).total_seconds())
 
         if self.embed_logger:
             await self.embed_logger.log_custom(
@@ -251,10 +588,7 @@ class AuthService:
                     "User": f"<@{discord_user_id}>",
                     "Ticket": ticket[:8] + "…",
                     "State": state[:8] + "…",
-                    "Auth Age (s)": (
-                        str((datetime.utcnow() - pending_started).total_seconds())
-                        if pending_started else "unknown"
-                    ),
+                    "Auth Age (s)": auth_age_s,
                     "Client IP": login_ip or "unknown",
                 },
             )
@@ -271,8 +605,9 @@ class AuthService:
                 login_ip=login_ip,
             )
 
-            # 4) Success path: now it's safe to consume the state and burn the ticket.
-            self.pending_auths.pop(state, None)
+            # 4) Success path: now it's safe to consume the state (single-use,
+            #    in memory AND in the durable store) and burn the ticket.
+            await self._consume_state(state, auth_info)
             self.used_tickets.add(ticket)
             if len(self.used_tickets) > 1000:
                 # keep a trimmed recent set
@@ -607,48 +942,30 @@ class AuthService:
 
 
     def determine_user_type(self, groups: list, affiliations: list) -> int:
-        """Determine if user is student (0) or teacher (2)."""
-        teacher_affiliations = ["employee", "faculty", "staff", "teacher"]
-        for affiliation in affiliations:
-            if any(ta in affiliation.lower() for ta in teacher_affiliations):
-                if self.embed_logger:
-                    asyncio.create_task(
-                        self.embed_logger.log_custom(
-                            service="Authentication",
-                            title="User Type Determined",
-                            description="User classified as teacher based on affiliations",
-                            level=LogLevel.INFO,
-                            fields={"Type": "Teacher", "Reason": f"Affiliation: {affiliation}"},
-                        )
-                    )
-                return 2
+        """Determine if user is student (0) or teacher (2).
 
-        teacher_groups = ["employees", "staff", "faculty", "teachers"]
-        for group in groups:
-            if any(tg in group.lower() for tg in teacher_groups):
-                if self.embed_logger:
-                    asyncio.create_task(
-                        self.embed_logger.log_custom(
-                            service="Authentication",
-                            title="User Type Determined",
-                            description="User classified as teacher based on groups",
-                            level=LogLevel.INFO,
-                            fields={"Type": "Teacher", "Reason": f"Group: {group}"},
-                        )
-                    )
-                return 2
+        Core classification lives in the pure ``classify_user_type`` (unit-tested
+        without Discord/DB); this wrapper only adds the embed-log side-effects.
+        """
+        user_type = classify_user_type(groups, affiliations)
 
         if self.embed_logger:
+            if user_type == USER_TYPE_TEACHER:
+                title_desc = ("Teacher", "User classified as teacher based on CAS attributes")
+                reason = "Matched teacher affiliation/group marker"
+            else:
+                title_desc = ("Student", "User classified as student (default)")
+                reason = "No teacher indicators found"
             asyncio.create_task(
                 self.embed_logger.log_custom(
                     service="Authentication",
                     title="User Type Determined",
-                    description="User classified as student (default)",
+                    description=title_desc[1],
                     level=LogLevel.INFO,
-                    fields={"Type": "Student", "Reason": "No teacher indicators found"},
+                    fields={"Type": title_desc[0], "Reason": reason},
                 )
             )
-        return 0
+        return user_type
 
     async def assign_discord_role(self, discord_user_id: str, user_type: int):
         """Assign appropriate Discord role to user."""
@@ -702,11 +1019,27 @@ class AuthService:
         return secrets.token_urlsafe(8)[:8]
 
     async def cleanup_expired_auths(self):
-        """Clean up expired authentication attempts (older than 1 hour)."""
-        cutoff_time = datetime.utcnow() - timedelta(hours=1)
-        expired_states = [s for s, info in self.pending_auths.items() if info["timestamp"] < cutoff_time]
+        """Clean up expired authentication attempts (older than 1 hour).
+
+        Tolerant of both tz-aware (new) and naive (legacy) timestamps. Also runs
+        durable-store housekeeping.
+        """
+        cutoff_time = datetime.now(timezone.utc) - timedelta(hours=1)
+
+        def _expired(info: Dict[str, Any]) -> bool:
+            ts = info.get("timestamp")
+            if not isinstance(ts, datetime):
+                return True
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            return ts < cutoff_time
+
+        expired_states = [s for s, info in self.pending_auths.items() if _expired(info)]
         for s in expired_states:
             del self.pending_auths[s]
+
+        # Durable-store housekeeping (best-effort, no-op when DB down).
+        await self.cleanup_expired_states_db()
 
         if expired_states and self.embed_logger:
             await self.embed_logger.log_custom(

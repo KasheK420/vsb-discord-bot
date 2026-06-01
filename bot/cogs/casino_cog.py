@@ -1151,6 +1151,17 @@ class RouletteView(_SafeView):
         sel.callback = on_select  # type: ignore
         self.add_item(sel)
 
+        # Wire every control button to the central router. Without this the
+        # buttons had no callback at all, so clicking any of them produced an
+        # "interaction failed" error (only the Straight select worked).
+        for item in self.children:
+            if isinstance(item, discord.ui.Button) and item.custom_id:
+
+                async def _btn_cb(itx: Interaction, _cid=item.custom_id):
+                    await self.interaction_check_and_route(itx, _cid)
+
+                item.callback = _btn_cb  # type: ignore
+
     async def interaction_check(self, itx: Interaction) -> bool:
         return itx.user.id == self.user_id
 

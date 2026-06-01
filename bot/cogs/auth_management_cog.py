@@ -175,11 +175,11 @@ class AuthManagementCog(commands.Cog):
         if roles_to_remove:
             await member.remove_roles(*roles_to_remove, reason="Yearly re-verification required")
             
-        # Update database
+        # Update database (users.id is BIGINT — pass an int, not a str)
         async with self.db_pool.acquire() as conn:
             await conn.execute(
                 "UPDATE users SET activity = 0 WHERE id = $1",
-                str(member.id)
+                member.id
             )
             
     @tasks.loop(hours=24)
@@ -371,7 +371,7 @@ class AuthManagementCog(commands.Cog):
         async with self.db_pool.acquire() as conn:
             row = await conn.fetchrow(
                 "SELECT * FROM users WHERE id = $1",
-                str(user.id)
+                user.id
             )
             
         if not row:
@@ -455,12 +455,12 @@ class AuthManagementCog(commands.Cog):
     async def claim_role(self, interaction: discord.Interaction, role_type: str):
         """Allow users to claim Host or Absolvent roles"""
         user_id = str(interaction.user.id)
-        
-        # Check if user is verified
+
+        # Check if user is verified (users.id is BIGINT — query with int)
         async with self.db_pool.acquire() as conn:
             row = await conn.fetchrow(
                 "SELECT activity FROM users WHERE id = $1",
-                user_id
+                interaction.user.id
             )
             
         if not row or row['activity'] != 1:

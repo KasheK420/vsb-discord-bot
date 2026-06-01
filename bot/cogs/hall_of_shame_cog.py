@@ -101,7 +101,7 @@ class HallOfShameCog(commands.Cog):
     @group.command(name="user", description="Statistiky přestupků uživatele")
     async def shame_user(self, itx: Interaction, user: discord.User):
         await itx.response.defer(ephemeral=True)
-        st = await ShameQueries.stats(database_service.pool, user.id)
+        st = await ShameQueries.get_stats(database_service.pool, user.id)
         if not st:
             return await itx.followup.send("Uživatel nemá zaznamenané přestupky.", ephemeral=True)
         msg = (
