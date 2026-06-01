@@ -389,22 +389,9 @@ class AICog(commands.Cog):
                 prompt=prompt, system_context="You are a helpful Discord assistant.", max_length=350
             )
 
-            if self.embed_logger:
-                await self.embed_logger.log_custom(
-                    service="AI Commands",
-                    title="AI Question Answered",
-                    description=f"<@{interaction.user.id}> asked AI a question",
-                    level=LogLevel.SUCCESS,
-                    fields={
-                        "Command": "/ai_ask",
-                        "User": f"<@{interaction.user.id}>",
-                        "Question Length": f"{len(prompt)} chars",
-                        "Answer Length": f"{len(answer)} chars",
-                        "Visibility": "Public" if public else "Private",
-                        "Status": "✅ Success",
-                    },
-                )
-
+            # Per-command success embed removed: the user receives the answer
+            # directly, and AI activity is aggregated centrally in AIService
+            # (bump + periodic flush_summary). Errors are still logged below.
             await interaction.followup.send(answer[:1900], ephemeral=not public)
         except Exception as e:
             logger.exception("ai_ask failed")

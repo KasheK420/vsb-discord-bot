@@ -135,29 +135,34 @@ async def init_core_services(bot: discord.Client, config):
     total_init_time = (datetime.utcnow() - _initialization_start).total_seconds()
     logger.info(f"Core services initialization completed in {total_init_time:.2f}s")
 
-    if embed_logger:
-        try:
-            await embed_logger.log_custom(
-                service="Service Loader",
-                title="Core Services Initialized",
-                description="All core services started successfully",
-                level=LogLevel.SUCCESS,
-                fields={
-                    "Database": f"✅ Ready ({db_init_time:.2f}s)",
-                    "Authentication": f"✅ Ready ({auth_init_time:.2f}s)",
-                    "Web Server": f"✅ Running ({web_init_time:.2f}s)",
-                    "Onboarding": "✅ Ready",
-                    # "KB Schema": f"{'✅ Ready' if kb_schema_time>0 else '⚠️ Skipped'}"
-                    # + (f" ({kb_schema_time:.2f}s)" if kb_schema_time > 0 else ""),
-                    "Embed Logger": "✅ Active",
-                    "Total Init Time": f"{total_init_time:.2f}s",
-                    "Status": "🟢 All systems operational",
-                },
-            )
-        except Exception as e:
-            logger.warning(f"Failed to log core services initialization: {e}")
+    # Fold into the single self-updating startup status embed when available
+    # (bot._update_startup_status), instead of a standalone "Core Services
+    # Initialized" embed. Graceful fallback to a one-off log otherwise.
+    await _update_startup(
+        bot,
+        embed_logger,
+        "Core services ready",
+        Database=f"✅ {db_init_time:.2f}s",
+        Authentication=f"✅ {auth_init_time:.2f}s",
+        Web_Server=f"✅ {web_init_time:.2f}s",
+    )
 
     return embed_logger, auth, web
+
+
+async def _update_startup(bot, embed_logger, phase: str, **fields):
+    """
+    Drive the bot's single self-updating startup status embed if the helper is
+    present (graceful). Falls back to nothing when neither the bot helper nor a
+    logger is available — startup phases are not critical to persist.
+    """
+    helper = getattr(bot, "_update_startup_status", None)
+    if helper is not None:
+        try:
+            await helper(phase, level=LogLevel.SUCCESS, **fields)
+            return
+        except Exception as e:
+            logger.debug(f"Startup status update failed (non-fatal): {e}")
 
 
 async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | None) -> float:
@@ -273,37 +278,14 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         except Exception as e:
             logger.warning(f"Health registry preload failed: {e}")
 
-        if embed_logger:
-            gen_id = getattr(bot.config, "general_channel_id", 0) or getattr(
-                bot.config, "welcome_channel_id", 0
-            )
-            forum_id = getattr(bot.config, "help_forum_channel_id", 0)
-            fame_id = getattr(bot.config, "fame_channel_id", 0)
-            shame_id = getattr(bot.config, "shame_channel_id", 0)
-            gamble_id = getattr(bot.config, "casino_channel_id", 0)
-            shop_announce = getattr(bot.config, "shop_announce_channel_id", 0)
-            verify_id = getattr(bot.config, "verification_channel_id", 0)
-
-            await embed_logger.log_custom(
-                service="Service Loader",
-                title="Community Cogs Loaded",
-                description="All community features are active",
-                level=LogLevel.SUCCESS,
-                fields={
-                    "Welcome/Goodbye": f"<#{gen_id}>" if gen_id else "n/a",
-                    "Help-Center Forum": f"<#{forum_id}>" if forum_id else "n/a",
-                    "Hall of Fame": f"<#{fame_id}>" if fame_id else "n/a",
-                    "Hall of Shame": f"<#{shame_id}>" if shame_id else "n/a",
-                    "Gambling": f"<#{gamble_id}>" if gamble_id else "n/a",
-                    "Shop announce": f"<#{shop_announce}>" if shop_announce else "n/a",
-                    "Verification": f"<#{verify_id}>" if verify_id else "n/a",
-                    "Health Monitor": f"<#{getattr(bot.config, 'health_channel_id', 0)}>" if getattr(bot.config, "health_channel_id", 0) else "n/a",
-                    "Auth Management": "✅ Active",
-                    "XP/Economy": (
-                        "enabled" if getattr(bot.config, "xp_enabled", True) else "disabled"
-                    ),
-                },
-            )
+        # Fold into the single startup status embed (community cog count) rather
+        # than a separate "Community Cogs Loaded" channel-listing embed.
+        await _update_startup(
+            bot,
+            embed_logger,
+            "Community cogs loaded",
+            Community_Cogs=f"✅ {dt:.2f}s",
+        )
         return dt
     except Exception as e:
         logger.error(f"Failed to load community cogs: {e}")
@@ -403,36 +385,26 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
     total_ai_mod_time = (datetime.utcnow() - start_time).total_seconds()
     logger.info(f"AI and moderation services initialization completed in {total_ai_mod_time:.2f}s")
 
-    if embed_logger:
-        try:
-            from bot.utils.ai_helper import get_ai_service
+    try:
+        from bot.utils.ai_helper import get_ai_service
 
-            ai_service = get_ai_service()
-            ai_status = "✅ Ready" if ai_service and ai_service.groq_api_key else "⚠️ No API key"
-            mod_status = (
-                "✅ Ready" if _moderation and _moderation.config.get("enabled") else "⚠️ Disabled"
-            )
-            community_status = "✅ Loaded" if community_time > 0 else "⚠️ Not loaded"
+        ai_service = get_ai_service()
+        ai_status = "✅ Ready" if ai_service and ai_service.groq_api_key else "⚠️ No API key"
+        mod_status = (
+            "✅ Ready" if _moderation and _moderation.config.get("enabled") else "⚠️ Disabled"
+        )
 
-            await embed_logger.log_custom(
-                service="Service Loader",
-                title="AI & Moderation Services Initialized",
-                description="AI and moderation services startup completed",
-                level=LogLevel.SUCCESS,
-                fields={
-                    "AI Service": f"{ai_status} ({ai_init_time:.2f}s)",
-                    "Moderation Service": f"{mod_status} ({mod_init_time:.2f}s)",
-                    "Community Cogs": f"{community_status} ({community_time:.2f}s)",
-                    "AI Provider": "Groq API",
-                    "Moderation Version": (
-                        _moderation.config.get("version", "unknown") if _moderation else "N/A"
-                    ),
-                    "Total Init Time": f"{total_ai_mod_time:.2f}s",
-                    "Status": "🟢 Enhanced services active",
-                },
-            )
-        except Exception as e:
-            logger.warning(f"Failed to log AI/moderation initialization: {e}")
+        # Fold into the single startup status embed instead of a standalone
+        # "AI & Moderation Services Initialized" embed.
+        await _update_startup(
+            bot,
+            embed_logger,
+            "AI & moderation ready",
+            AI_Service=f"{ai_status} ({ai_init_time:.2f}s)",
+            Moderation=f"{mod_status} ({mod_init_time:.2f}s)",
+        )
+    except Exception as e:
+        logger.warning(f"Failed to log AI/moderation initialization: {e}")
 
 
 def get_onboarding():

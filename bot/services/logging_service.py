@@ -5,7 +5,10 @@ Enhanced with comprehensive logging capabilities
 """
 
 import asyncio
+import hashlib
 import logging
+import os
+import time
 import traceback
 from datetime import datetime
 from enum import Enum
@@ -15,6 +18,23 @@ import discord
 from discord import Color, Embed
 
 logger = logging.getLogger(__name__)
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    """Parse a boolean environment flag (1/true/yes/on/ano => True)."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    raw = raw.strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on", "ano", "y")
+
+
+# Default TTL (seconds) for the dedup window.
+DEFAULT_DEDUP_TTL = 30.0
+# Default interval (seconds) for the periodic aggregation flush loop.
+DEFAULT_FLUSH_INTERVAL = 15 * 60
 
 
 class LogLevel(Enum):
@@ -33,17 +53,180 @@ class LogLevel(Enum):
 
 
 class LogCategory(Enum):
-    """Categories for different services"""
+    """
+    Categories for different services.
 
+    Each category maps to a dedicated thread inside the admin log channel
+    (EmbedLogger v2). The value is used as the thread name.
+
+    The first block is the v2 canonical set required by the new threaded
+    logging design. The second block is kept for backwards compatibility with
+    any existing imports/usages of the original enum members.
+    """
+
+    # --- v2 canonical categories (one thread each) ---
+    STARTUP = "Startup"
     AUTH = "Authentication"
-    DATABASE = "Database"
     MODERATION = "Moderation"
-    SYSTEM = "System"
-    USER = "User Action"
-    ERROR = "Error"
     AI = "AI Service"
+    ECONOMY = "Economy"
+    MEMBER = "Member"
+    SECURITY = "Security"
+    ERROR = "Error"
+    SYSTEM = "System"
+
+    # --- legacy members kept for backwards compatibility ---
+    DATABASE = "Database"
+    USER = "User Action"
     WEB = "Web Server"
     COMMAND = "Command"
+
+
+# --------------------------------------------------------------------------- #
+# Pure helper logic (no Discord / async) — fully unit-testable.
+# --------------------------------------------------------------------------- #
+
+
+def infer_category(service: str | None) -> LogCategory:
+    """
+    Derive a :class:`LogCategory` from a free-form ``service`` string used by
+    the legacy ``log_custom(service, ...)`` call sites.
+
+    Mapping rules (case-insensitive, longest/most-specific wins):
+
+      * starts with "AI"                                  -> AI
+      * "Smart Moderation"/"AI Moderation"/"Moderation"   -> MODERATION
+      * "Bot Startup"/"Onboarding"/"Config Validator"/
+        "Bot Status"                                      -> STARTUP
+      * starts with "Auth" or "Verification"              -> AUTH
+      * "Economy"/"Shop"/"Casino"                         -> ECONOMY
+      * "Web Server"                                      -> SECURITY
+      * "Member"                                          -> MEMBER
+      * anything else                                     -> SYSTEM
+    """
+    if not service:
+        return LogCategory.SYSTEM
+
+    s = service.strip()
+    low = s.lower()
+
+    # AI* (e.g. "AI", "AI Service", "AI Chat") — but "AI Moderation" is moderation.
+    if low in ("ai moderation", "smart moderation", "moderation"):
+        return LogCategory.MODERATION
+    if low.startswith("ai"):
+        return LogCategory.AI
+    if low in ("bot startup", "onboarding", "config validator", "bot status"):
+        return LogCategory.STARTUP
+    if low.startswith("auth") or low.startswith("verification"):
+        return LogCategory.AUTH
+    if low in ("economy", "shop", "casino"):
+        return LogCategory.ECONOMY
+    if low == "web server":
+        return LogCategory.SECURITY
+    if low.startswith("member"):
+        return LogCategory.MEMBER
+    return LogCategory.SYSTEM
+
+
+def _normalize_fields(
+    fields: list[tuple] | dict[str, Any] | None,
+) -> tuple[tuple[str, str], ...]:
+    """Normalize fields into a sorted, hashable tuple of (name, value) pairs."""
+    if not fields:
+        return tuple()
+
+    pairs: list[tuple[str, str]] = []
+    if isinstance(fields, dict):
+        for k, v in fields.items():
+            pairs.append((str(k), str(v)))
+    else:
+        for field in fields:
+            try:
+                name = str(field[0])
+                value = str(field[1]) if len(field) > 1 else ""
+            except Exception:
+                continue
+            pairs.append((name, value))
+
+    return tuple(sorted(pairs))
+
+
+def compute_dedup_key(
+    category: LogCategory,
+    title: str,
+    fields: list[tuple] | dict[str, Any] | None = None,
+    dedup_key: str | None = None,
+) -> str:
+    """
+    Build a stable dedup key. If ``dedup_key`` is provided it is used verbatim
+    (prefixed with the category to keep per-category isolation); otherwise a
+    hash of (category, title, sorted-fields) is used.
+    """
+    if dedup_key is not None:
+        return f"{category.name}:{dedup_key}"
+
+    norm = _normalize_fields(fields)
+    payload = repr((category.name, title or "", norm))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+    return f"{category.name}:{digest}"
+
+
+class _DedupCache:
+    """
+    Tiny TTL cache for duplicate suppression. ``is_duplicate`` returns True if
+    the key was seen within ``ttl`` seconds; otherwise records it and returns
+    False. Time source is injectable for deterministic testing.
+    """
+
+    def __init__(self, ttl: float = DEFAULT_DEDUP_TTL, time_func=time.monotonic):
+        self.ttl = float(ttl)
+        self._time = time_func
+        self._seen: dict[str, float] = {}
+
+    def _prune(self, now: float) -> None:
+        expired = [k for k, t in self._seen.items() if (now - t) >= self.ttl]
+        for k in expired:
+            self._seen.pop(k, None)
+
+    def is_duplicate(self, key: str) -> bool:
+        now = self._time()
+        self._prune(now)
+        last = self._seen.get(key)
+        if last is not None and (now - last) < self.ttl:
+            return True
+        self._seen[key] = now
+        return False
+
+    def clear(self) -> None:
+        self._seen.clear()
+
+
+class _CounterStore:
+    """
+    In-memory per-(category, metric) counters for high-frequency event
+    aggregation. Pure logic, no Discord. Used by ``bump`` / ``flush_summary``.
+    """
+
+    def __init__(self):
+        # { category_name: { metric: count } }
+        self._counters: dict[str, dict[str, int]] = {}
+
+    def bump(self, category: LogCategory, metric: str, n: int = 1) -> int:
+        cat = self._counters.setdefault(category.name, {})
+        cat[metric] = cat.get(metric, 0) + int(n)
+        return cat[metric]
+
+    def snapshot(self, category: LogCategory) -> dict[str, int]:
+        return dict(self._counters.get(category.name, {}))
+
+    def reset(self, category: LogCategory) -> dict[str, int]:
+        """Return current counters for the category and zero them out."""
+        snap = self.snapshot(category)
+        self._counters[category.name] = {}
+        return snap
+
+    def is_empty(self, category: LogCategory) -> bool:
+        return not self._counters.get(category.name)
 
 
 class EmbedLogger:
@@ -69,6 +252,28 @@ class EmbedLogger:
 
         # Rate limiting to prevent spam
         self.rate_limit = {"messages": [], "max_per_minute": 30, "similar_message_cache": {}}
+
+        # ----------------------- EmbedLogger v2 state ----------------------- #
+        # Whether to use per-category threads (graceful fallback to main chan).
+        self.use_threads: bool = _env_flag("LOG_USE_THREADS", default=True)
+        # Cache of category -> Thread object (resolved/created in setup()).
+        self._threads: dict[LogCategory, discord.Thread] = {}
+        # TTL dedup cache.
+        self._dedup = _DedupCache(
+            ttl=float(os.getenv("LOG_DEDUP_TTL", DEFAULT_DEDUP_TTL))
+        )
+        # Self-updating status messages keyed by an arbitrary string.
+        # { key: (channel_or_thread, message_id) }
+        self._status_messages: dict[str, tuple[Any, int]] = {}
+        # Aggregation counters.
+        self._counters = _CounterStore()
+        # Periodic flush loop task + its configuration.
+        self._flush_task: asyncio.Task | None = None
+        self._flush_interval: float = float(
+            os.getenv("LOG_FLUSH_INTERVAL", DEFAULT_FLUSH_INTERVAL)
+        )
+        # Registered periodic flush jobs: list of (category, key, title).
+        self._flush_jobs: list[tuple[LogCategory, str, str]] = []
 
     async def _resolve_channel(self) -> discord.TextChannel | discord.Thread | None:
         """Resolve the admin channel reliably via API with cache fallback."""
@@ -100,6 +305,12 @@ class EmbedLogger:
             return False
 
         self._setup_done = True
+
+        # v2: ensure per-category threads (graceful: failures fall back to main).
+        await self._ensure_threads()
+        # v2: start the periodic aggregation flush loop.
+        self._start_flush_loop()
+
         await self.log_system_event(
             title="🚀 Enhanced Logging System Started",
             description="Comprehensive admin logging system initialized and ready",
@@ -124,6 +335,8 @@ class EmbedLogger:
             if self.admin_channel:
                 self._setup_done = True
                 logger.info(f"Admin log channel {self.admin_channel_id} resolved on retry.")
+                await self._ensure_threads()
+                self._start_flush_loop()
                 await self.log_system_event(
                     title="🟢 Logger Reconnected",
                     description="Admin log channel resolved after retry",
@@ -200,6 +413,286 @@ class EmbedLogger:
             self.stats["logs_failed"] += 1
 
         return None
+
+    # --------------------------------------------------------------------- #
+    # EmbedLogger v2 — threads, dedup, self-updating status, aggregation
+    # --------------------------------------------------------------------- #
+
+    async def _ensure_threads(self) -> None:
+        """
+        Ensure one thread exists per :class:`LogCategory` inside the admin
+        channel. Reuses existing threads (matched by name), creates missing
+        ones, and caches the resolved thread objects.
+
+        Fully graceful: if threads are disabled, the channel is not a text
+        channel, or permissions/API fail, the category simply falls back to
+        the main channel (no exception propagates).
+        """
+        if not self.use_threads:
+            return
+
+        channel = self.admin_channel
+        # Threads can only be created from a TextChannel (not from a Thread,
+        # ForumChannel, DM, etc.). Anything else -> graceful fallback.
+        # Duck-typed: must NOT itself be a Thread and must expose create_thread.
+        if isinstance(channel, discord.Thread) or not hasattr(channel, "create_thread"):
+            logger.info(
+                "EmbedLogger: admin channel cannot host threads; "
+                "per-category threads disabled, using main channel."
+            )
+            return
+
+        # Build a name -> thread lookup from existing (active + archived) threads.
+        existing: dict[str, discord.Thread] = {}
+        try:
+            for th in channel.threads:
+                existing[th.name] = th
+        except Exception as e:
+            logger.debug(f"EmbedLogger: could not enumerate active threads: {e}")
+
+        # Best-effort: also scan archived public threads to avoid duplicates.
+        try:
+            async for th in channel.archived_threads(limit=100):
+                existing.setdefault(th.name, th)
+        except Exception as e:
+            logger.debug(f"EmbedLogger: could not enumerate archived threads: {e}")
+
+        for category in LogCategory:
+            thread_name = self._thread_name(category)
+            th = existing.get(thread_name)
+            if th is None:
+                th = await self._create_thread(channel, thread_name)
+            if th is not None:
+                self._threads[category] = th
+
+    @staticmethod
+    def _thread_name(category: LogCategory) -> str:
+        """Stable, human-readable thread name for a category."""
+        return f"📁 {category.value}"
+
+    async def _create_thread(
+        self, channel: discord.TextChannel, name: str
+    ) -> discord.Thread | None:
+        """Create a public thread; return None on any failure (graceful)."""
+        try:
+            return await channel.create_thread(
+                name=name,
+                type=discord.ChannelType.public_thread,
+                auto_archive_duration=10080,  # 7 days
+            )
+        except Exception as e:
+            logger.debug(f"EmbedLogger: failed to create thread '{name}': {e}")
+            return None
+
+    def _target_for(self, category: LogCategory):
+        """
+        Return the send target for a category: the cached thread if present,
+        otherwise the main admin channel (graceful fallback).
+        """
+        th = self._threads.get(category)
+        if th is not None:
+            return th
+        return self.admin_channel
+
+    async def _safe_send_to(
+        self, target, embed: Embed
+    ) -> discord.Message | None:
+        """
+        Send an embed to a specific target (thread or channel) with graceful
+        error handling. Falls back to the main admin channel if a thread was
+        deleted/archived. Never raises into the caller.
+        """
+        if target is None:
+            target = self.admin_channel
+        if target is None:
+            return None
+
+        try:
+            message = await target.send(embed=embed)
+            self.stats["logs_sent"] += 1
+            return message
+        except discord.HTTPException as e:
+            # Thread might be archived/deleted (10003/10008) -> retry on main.
+            if target is not self.admin_channel and self.admin_channel is not None:
+                # Drop the dead thread from cache so we don't keep retrying it.
+                for cat, th in list(self._threads.items()):
+                    if th is target:
+                        self._threads.pop(cat, None)
+                try:
+                    message = await self.admin_channel.send(embed=embed)
+                    self.stats["logs_sent"] += 1
+                    return message
+                except Exception as e2:
+                    logger.debug(f"EmbedLogger fallback send failed: {e2}")
+            else:
+                if getattr(e, "status", None) == 429:
+                    logger.warning("Discord rate limited admin logging")
+                else:
+                    logger.debug(f"Failed to send admin embed: {e}")
+            self.stats["logs_failed"] += 1
+        except Exception as e:
+            logger.debug(f"Failed to send admin embed to target: {e}")
+            self.stats["logs_failed"] += 1
+        return None
+
+    async def log_event(
+        self,
+        category: LogCategory,
+        title: str,
+        description: str,
+        level: LogLevel = LogLevel.INFO,
+        fields: list[tuple] | dict[str, Any] | None = None,
+        dedup_key: str | None = None,
+    ) -> discord.Message | None:
+        """
+        v2 primary entrypoint: post an embed into the thread for ``category``
+        (graceful fallback to the main channel), with TTL deduplication.
+
+        Returns the sent message, or None if it was deduped/dropped.
+        """
+        key = compute_dedup_key(category, title, fields, dedup_key)
+        if self._dedup.is_duplicate(key):
+            logger.debug(f"EmbedLogger: deduped event {key}")
+            return None
+
+        # Lazily resolve channel if setup raced ahead of ready.
+        if not self.admin_channel:
+            self.admin_channel = await self._resolve_channel()
+            if self.admin_channel:
+                self._setup_done = True
+
+        embed = self._create_base_embed(title, description, level)
+        self._add_fields_to_embed(embed, fields)
+        embed.set_footer(text=f"{category.value} • Category Log")
+
+        return await self._safe_send_to(self._target_for(category), embed)
+
+    async def update_status(
+        self,
+        key: str,
+        category: LogCategory,
+        title: str,
+        description: str,
+        level: LogLevel = LogLevel.INFO,
+        fields: list[tuple] | dict[str, Any] | None = None,
+    ) -> discord.Message | None:
+        """
+        Maintain a SINGLE self-updating message per ``key``. If a message for
+        the key already exists it is edited in place; otherwise a new one is
+        posted. If the tracked message was deleted, it is transparently
+        re-posted. Never raises into the caller.
+        """
+        if not self.admin_channel:
+            self.admin_channel = await self._resolve_channel()
+            if self.admin_channel:
+                self._setup_done = True
+
+        embed = self._create_base_embed(title, description, level)
+        self._add_fields_to_embed(embed, fields)
+        embed.set_footer(text=f"{category.value} • Live Status")
+
+        target = self._target_for(category)
+        tracked = self._status_messages.get(key)
+
+        if tracked is not None:
+            tracked_target, message_id = tracked
+            try:
+                msg = await tracked_target.fetch_message(message_id)
+                await msg.edit(embed=embed)
+                return msg
+            except Exception as e:
+                # Message deleted / not found -> drop and re-post below.
+                logger.debug(f"EmbedLogger: status '{key}' edit failed, re-post: {e}")
+                self._status_messages.pop(key, None)
+
+        msg = await self._safe_send_to(target, embed)
+        if msg is not None:
+            # Remember the *actual* channel the message landed in (handles
+            # thread->main fallback) so future edits target the right place.
+            self._status_messages[key] = (msg.channel, msg.id)
+        return msg
+
+    def bump(self, category: LogCategory, metric: str, n: int = 1) -> int:
+        """Increment an in-memory aggregation counter. Returns new value."""
+        return self._counters.bump(category, metric, n)
+
+    async def flush_summary(
+        self,
+        category: LogCategory,
+        key: str,
+        title: str,
+        description: str | None = None,
+    ) -> discord.Message | None:
+        """
+        Post/update (via :meth:`update_status`) a summary embed of the
+        accumulated counters for ``category`` and reset them to zero.
+
+        If there is nothing to report, this is a no-op (returns None).
+        """
+        if self._counters.is_empty(category):
+            return None
+
+        counts = self._counters.reset(category)
+        fields = [(metric, str(value), True) for metric, value in sorted(counts.items())]
+        return await self.update_status(
+            key=key,
+            category=category,
+            title=title,
+            description=description or "Aggregated activity summary",
+            level=LogLevel.INFO,
+            fields=fields,
+        )
+
+    def register_flush_job(self, category: LogCategory, key: str, title: str) -> None:
+        """
+        Register a (category, key, title) job to be flushed by the periodic
+        loop. Safe to call before or after setup.
+        """
+        job = (category, key, title)
+        if job not in self._flush_jobs:
+            self._flush_jobs.append(job)
+
+    def _start_flush_loop(self) -> None:
+        """Start the periodic aggregation flush loop (idempotent, graceful)."""
+        if self._flush_task is not None and not self._flush_task.done():
+            return
+        if self._flush_interval <= 0:
+            return
+        try:
+            self._flush_task = asyncio.create_task(self._flush_loop())
+        except RuntimeError:
+            # No running event loop (e.g. unit tests) -> skip silently.
+            logger.debug("EmbedLogger: no event loop for flush task; skipping")
+
+    async def _flush_loop(self) -> None:
+        """Periodically flush all registered aggregation jobs."""
+        try:
+            while True:
+                await asyncio.sleep(self._flush_interval)
+                for category, key, title in list(self._flush_jobs):
+                    try:
+                        await self.flush_summary(category, key, title)
+                    except Exception as e:
+                        logger.debug(f"EmbedLogger: flush job {key} failed: {e}")
+        except asyncio.CancelledError:
+            # Final flush on shutdown (best effort).
+            for category, key, title in list(self._flush_jobs):
+                try:
+                    await self.flush_summary(category, key, title)
+                except Exception:
+                    pass
+            raise
+
+    async def shutdown(self) -> None:
+        """Cancel the flush loop gracefully (final flush happens on cancel)."""
+        task = self._flush_task
+        self._flush_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
 
     def _create_base_embed(self, title: str, description: str, level: LogLevel) -> Embed:
         """Create base embed with consistent formatting"""
@@ -400,12 +893,14 @@ class EmbedLogger:
         level: LogLevel = LogLevel.INFO,
         fields: list[tuple] | dict[str, Any] | None = None,
     ):
-        """Log system events with detailed information"""
-        embed = self._create_base_embed(title, description, level)
-        self._add_fields_to_embed(embed, fields)
-        embed.set_footer(text="System Event Monitor")
-
-        await self._safe_send(embed, f"system_{title.replace(' ', '_').lower()}")
+        """Log system events with detailed information (routed to SYSTEM thread)."""
+        await self.log_event(
+            category=LogCategory.SYSTEM,
+            title=title,
+            description=description,
+            level=level,
+            fields=fields,
+        )
 
     async def log_service_event(
         self,
@@ -510,7 +1005,20 @@ class EmbedLogger:
         )
 
         embed.set_footer(text="Error Monitor • Automatic incident tracking")
-        await self._safe_send(embed, f"error_{service}_{error_type}".lower())
+
+        # v2: route to the ERROR thread with dedup (service+error type).
+        dedup_key = f"error_{service}_{error_type}".lower()
+        key = compute_dedup_key(LogCategory.ERROR, "Service Error", None, dedup_key)
+        if self._dedup.is_duplicate(key):
+            logger.debug(f"EmbedLogger: deduped error {key}")
+            return
+
+        if not self.admin_channel:
+            self.admin_channel = await self._resolve_channel()
+            if self.admin_channel:
+                self._setup_done = True
+
+        await self._safe_send_to(self._target_for(LogCategory.ERROR), embed)
 
     # --------------- Moderation & Security Logging ---------------
 
@@ -634,21 +1142,40 @@ class EmbedLogger:
         fields: list[tuple] | dict[str, Any] | None = None,
         footer: str | None = None,
     ):
-        """Log custom events with flexible formatting"""
-        embed = self._create_base_embed(
-            title=f"[{service}] {title}", description=description, level=level
-        )
+        """
+        Log custom events with flexible formatting.
 
-        self._add_fields_to_embed(embed, fields)
-        embed.set_footer(text=footer or f"{service} Service Monitor")
-
-        # Track service statistics
+        v2: the ``service`` string is mapped to a :class:`LogCategory` and the
+        event is routed through :meth:`log_event` (per-category thread + TTL
+        dedup). Behaviour ("something gets logged") and the signature are kept
+        backwards compatible.
+        """
+        # Track service statistics (unchanged behaviour).
         if service not in self.stats["logs_by_service"]:
             self.stats["logs_by_service"][service] = 0
         self.stats["logs_by_service"][service] += 1
 
-        content_hash = f"custom_{service}_{title}".lower().replace(" ", "_")
-        await self._safe_send(embed, content_hash)
+        category = infer_category(service)
+
+        embed = self._create_base_embed(
+            title=f"[{service}] {title}", description=description, level=level
+        )
+        self._add_fields_to_embed(embed, fields)
+        embed.set_footer(text=footer or f"{service} Service Monitor")
+
+        # Dedup by service+title (preserves the old content-hash semantics).
+        dedup_key = f"custom_{service}_{title}".lower().replace(" ", "_")
+        key = compute_dedup_key(category, title, fields, dedup_key)
+        if self._dedup.is_duplicate(key):
+            logger.debug(f"EmbedLogger: deduped custom log {key}")
+            return
+
+        if not self.admin_channel:
+            self.admin_channel = await self._resolve_channel()
+            if self.admin_channel:
+                self._setup_done = True
+
+        await self._safe_send_to(self._target_for(category), embed)
 
     # --------------- Convenience Methods ---------------
 

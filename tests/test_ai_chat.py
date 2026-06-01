@@ -374,3 +374,198 @@ async def test_quick_vsb_reply_appends_instruction(patched_svc):
     svc.generate_response = fake_generate_response
     await svc.quick_vsb_reply("text", instruction="Shrň to v 1 větě")
     assert "Shrň to v 1 větě" in captured["system"]
+
+
+# --------------------------------------------------------------------------- #
+# Logging cleanup: per-request AI activity is AGGREGATED (bump), not a
+# per-request "AI Request Completed" embed. See logging_service EmbedLogger v2.
+# --------------------------------------------------------------------------- #
+
+
+from bot.services.logging_service import LogCategory  # noqa: E402
+
+
+class _FakeAggLogger:
+    """
+    Minimal stand-in for EmbedLogger v2 exposing exactly the methods the AI
+    service relies on for aggregation. Records bumps and any log_custom calls so
+    tests can assert that NO per-request embed is emitted.
+    """
+
+    def __init__(self):
+        self.counters: dict[tuple[str, str], int] = {}
+        self.flush_jobs: list[tuple] = []
+        self.custom_logs: list[dict] = []
+        self.errors: list[dict] = []
+
+    def bump(self, category, metric, n=1):
+        key = (category.name, metric)
+        self.counters[key] = self.counters.get(key, 0) + int(n)
+        return self.counters[key]
+
+    def register_flush_job(self, category, key, title):
+        self.flush_jobs.append((category, key, title))
+
+    async def log_custom(self, **kwargs):
+        self.custom_logs.append(kwargs)
+
+    async def log_system_event(self, **kwargs):
+        self.custom_logs.append({"title": kwargs.get("title")})
+
+    async def log_error(self, **kwargs):
+        self.errors.append(kwargs)
+
+
+class _FakeResp:
+    def __init__(self, payload):
+        self.status = 200
+        self._payload = payload
+
+    async def json(self):
+        return self._payload
+
+    async def text(self):  # pragma: no cover - only on error paths
+        return ""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+
+class _FakeSession:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def post(self, *a, **k):
+        return _FakeResp(self._payload)
+
+    def get(self, *a, **k):  # pragma: no cover - not used here
+        return _FakeResp({"data": []})
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_generate_response_aggregates_instead_of_per_request_embed(svc, monkeypatch):
+    """generate_response must bump AI counters and NOT emit a per-request embed."""
+    logger_fake = _FakeAggLogger()
+    svc.embed_logger = logger_fake
+    # Pretend the requested model is supported (skip the fallback log path).
+    svc.supported_api_models = set()
+
+    payload = {
+        "choices": [{"message": {"content": "hello"}, "finish_reason": "stop"}],
+        "usage": {"total_tokens": 42, "prompt_tokens": 30, "completion_tokens": 12},
+        "model": "llama-x",
+    }
+
+    import bot.services.ai_service as ai_mod
+
+    monkeypatch.setattr(ai_mod.aiohttp, "ClientSession", lambda: _FakeSession(payload))
+
+    out = await svc.generate_response(messages=[{"role": "user", "content": "hi"}])
+    assert out["content"] == "hello"
+
+    # Aggregated: one request + 42 tokens bumped into the AI category.
+    assert logger_fake.counters[(LogCategory.AI.name, "requests")] == 1
+    assert logger_fake.counters[(LogCategory.AI.name, "tokens")] == 42
+    # No per-request "AI Request Completed" embed was emitted.
+    titles = [c.get("title") for c in logger_fake.custom_logs]
+    assert "AI Request Completed" not in titles
+
+
+@pytest.mark.asyncio
+async def test_setup_registers_ai_activity_flush_job():
+    s = AIService()
+    logger_fake = _FakeAggLogger()
+    # No API key -> setup returns early after registering the flush job.
+    s.config.groq_api_key = None
+    await s.setup(logger_fake)
+    assert any(job[1] == "ai_activity_summary" for job in logger_fake.flush_jobs)
+    assert logger_fake.flush_jobs[0][0] is LogCategory.AI
+
+
+@pytest.mark.asyncio
+async def test_generate_response_graceful_without_bump(svc, monkeypatch):
+    """A legacy logger without bump() must not break response generation."""
+
+    class _LegacyLogger:
+        async def log_custom(self, **kwargs):
+            pass
+
+        async def log_error(self, **kwargs):
+            pass
+
+    svc.embed_logger = _LegacyLogger()
+    svc.supported_api_models = set()
+
+    payload = {
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"total_tokens": 5},
+        "model": "m",
+    }
+    import bot.services.ai_service as ai_mod
+
+    monkeypatch.setattr(ai_mod.aiohttp, "ClientSession", lambda: _FakeSession(payload))
+
+    out = await svc.generate_response(messages=[{"role": "user", "content": "hi"}])
+    assert out["content"] == "ok"
+
+
+# --------------------------------------------------------------------------- #
+# ai_helper: no duplicate logging (AI Question Processed / Content Moderation
+# Alert removed; aggregation/moderation handled elsewhere).
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_ask_ai_does_not_log_per_question_embed(svc, monkeypatch):
+    import bot.utils.ai_helper as helper
+
+    logger_fake = _FakeAggLogger()
+    svc.embed_logger = logger_fake
+
+    async def fake_quick_prompt(**kwargs):
+        return "answer"
+
+    monkeypatch.setattr(svc, "quick_prompt", fake_quick_prompt)
+    monkeypatch.setattr(helper, "_ai_service_instance", svc)
+
+    out = await helper.ask_ai("question")
+    assert out == "answer"
+    titles = [c.get("title") for c in logger_fake.custom_logs]
+    assert "AI Question Processed" not in titles
+
+
+@pytest.mark.asyncio
+async def test_moderate_message_does_not_log_duplicate_alert(svc, monkeypatch):
+    import bot.utils.ai_helper as helper
+
+    logger_fake = _FakeAggLogger()
+    svc.embed_logger = logger_fake
+
+    async def fake_moderate_content(content):
+        # Flagged content: ai_helper must NOT add its own "Content Moderation Alert".
+        return {
+            "is_appropriate": False,
+            "categories": ["harassment"],
+            "violations": ["harassment"],
+            "severity": "high",
+            "confidence": 0.9,
+            "reason": "bad",
+            "language": "en",
+        }
+
+    monkeypatch.setattr(svc, "moderate_content", fake_moderate_content)
+    monkeypatch.setattr(helper, "_ai_service_instance", svc)
+
+    res = await helper.moderate_message("nasty text")
+    assert res["is_appropriate"] is False
+    titles = [c.get("title") for c in logger_fake.custom_logs]
+    assert "Content Moderation Alert" not in titles

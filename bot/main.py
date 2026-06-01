@@ -42,6 +42,49 @@ class VSBBot(commands.Bot):
         self.auth_service: AuthService | None = None
         self.web_server: OAuthWebServer | None = None
         self.startup_time = None
+        # Accumulated startup phase fields for the single self-updating
+        # "Bot Startup" status embed (replaces the old ~8-embed cascade).
+        self._startup_status_fields: dict[str, str] = {}
+
+    async def _update_startup_status(
+        self,
+        phase: str,
+        *,
+        level: "LogLevel | None" = None,
+        **fields: str,
+    ):
+        """
+        Maintain ONE self-updating startup status embed (key="bot_startup")
+        instead of emitting a separate embed per startup phase.
+
+        Each call records the current `phase` plus any extra fields and edits
+        the same message in place via EmbedLogger.update_status. Falls back
+        gracefully (does nothing) if the logger lacks update_status (older
+        logger) or is not configured.
+        """
+        if not self.embed_logger:
+            return
+        # Graceful fallback: legacy logger without the v2 self-update API.
+        if not hasattr(self.embed_logger, "update_status"):
+            return
+
+        from bot.services.logging_service import LogCategory, LogLevel as _LL
+
+        self._startup_status_fields["Phase"] = phase
+        for k, v in fields.items():
+            self._startup_status_fields[k.replace("_", " ")] = str(v)
+
+        try:
+            await self.embed_logger.update_status(
+                key="bot_startup",
+                category=LogCategory.STARTUP,
+                title="🚀 Bot Startup",
+                description=f"Phase: **{phase}**",
+                level=level or _LL.INFO,
+                fields=dict(self._startup_status_fields),
+            )
+        except Exception as e:
+            logging.getLogger(__name__).debug(f"Startup status update failed: {e}")
 
     async def setup_hook(self):
         """Called when the bot is starting up"""
@@ -81,20 +124,13 @@ class VSBBot(commands.Bot):
             except Exception as e:
                 logging.getLogger(__name__).warning(f"Embed logger setup failed: {e}")
 
-        # Log that we're starting post-login tasks
-        if self.embed_logger:
-            await self.embed_logger.log_custom(
-                service="Bot Startup",
-                title="Post-Login Initialization",
-                description="Bot is ready, starting post-login setup",
-                level=LogLevel.INFO,
-                fields={
-                    "Bot User": f"{self.user.name}#{self.user.discriminator}",
-                    "Bot ID": str(self.user.id),
-                    "Guild Count": str(len(self.guilds)),
-                    "Cached Users": str(len(self.users)),
-                },
-            )
+        # Begin the single self-updating startup status embed.
+        await self._update_startup_status(
+            "Post-login init",
+            Bot_User=f"{self.user.name}#{self.user.discriminator}",
+            Bot_ID=str(self.user.id),
+            Guild_Count=str(len(self.guilds)),
+        )
 
         # --- Validate configured entities (channels, roles, users) ---
         try:
@@ -142,18 +178,11 @@ class VSBBot(commands.Bot):
             await self.add_cog(VerificationCog(self, get_onboarding()))
             await self.add_cog(AICog(self))
 
-            if self.embed_logger:
-                await self.embed_logger.log_custom(
-                    service="Bot Startup",
-                    title="Cogs Loaded",
-                    description="All bot cogs loaded successfully",
-                    level=LogLevel.SUCCESS,
-                    fields={
-                        "Cogs Loaded": "AdminCog, VerificationCog, AICog",
-                        "Total Cogs": str(len(self.cogs)),
-                        "Status": "All loaded",
-                    },
-                )
+            await self._update_startup_status(
+                "Cogs loaded",
+                level=LogLevel.SUCCESS,
+                Cogs_Loaded=str(len(self.cogs)),
+            )
 
             logger.info(f"Loaded {len(self.cogs)} cogs successfully")
 
@@ -174,17 +203,11 @@ class VSBBot(commands.Bot):
             onboarding = get_onboarding()
             if onboarding:
                 await onboarding.ensure_verification_message(self)
-                if self.embed_logger:
-                    await self.embed_logger.log_custom(
-                        service="Bot Startup",
-                        title="Welcome Message Ensured",
-                        description="Verification message posted in welcome channel",
-                        level=LogLevel.SUCCESS,
-                        fields={
-                            "Channel": f"<#{self.config.welcome_channel_id}>",
-                            "Status": "Ready for verification",
-                        },
-                    )
+                await self._update_startup_status(
+                    "Onboarding ready",
+                    level=LogLevel.SUCCESS,
+                    Welcome_Channel=f"<#{self.config.welcome_channel_id}>",
+                )
         except Exception as e:
             logger.error(f"Failed to ensure welcome message: {e}")
             if self.embed_logger:
@@ -362,19 +385,12 @@ class VSBBot(commands.Bot):
                 cleared_global = False
                 logger.warning(f"Global scope cleanup failed (non-fatal): {e}")
 
-            if self.embed_logger:
-                await self.embed_logger.log_custom(
-                    service="Bot Startup",
-                    title="Commands Synced",
-                    description="Slash commands registered (guild-only, instant)",
-                    level=LogLevel.SUCCESS,
-                    fields={
-                        "Guild ID": str(self.config.guild_id),
-                        "Guild Commands": str(len(synced_guild)),
-                        "Global Scope": "🧹 Cleared" if cleared_global else "⚠️ Not cleared",
-                        "Sync": "✅ Immediate (guild-scoped)",
-                    },
-                )
+            await self._update_startup_status(
+                "Commands synced",
+                level=LogLevel.SUCCESS,
+                Commands_Synced=str(len(synced_guild)),
+                Global_Scope="🧹 Cleared" if cleared_global else "⚠️ Not cleared",
+            )
         except Exception as e:
             logger.exception("Slash command sync failed")
             if self.embed_logger:
@@ -401,30 +417,18 @@ class VSBBot(commands.Bot):
             )
         )
 
-        if self.embed_logger:
-            guild_info = []
-            for guild in self.guilds:
-                member_count = guild.member_count or len([m for m in guild.members if not m.bot])
-                guild_info.append(f"{guild.name} ({member_count} members)")
-
-            await self.embed_logger.log_custom(
-                service="Bot Status",
-                title="🚀 Bot Ready",
-                description="VSB Discord Bot is now online and ready to serve!",
-                level=LogLevel.SUCCESS,
-                fields={
-                    "Bot": f"{self.user.name}#{self.user.discriminator}",
-                    "Bot ID": str(self.user.id),
-                    "Startup Time": f"{startup_duration:.2f}s" if startup_duration else "Unknown",
-                    "Guilds": str(len(self.guilds)),
-                    "Guild Details": "\n".join(guild_info[:3])
-                    + ("..." if len(guild_info) > 3 else ""),
-                    "Cached Users": str(len(self.users)),
-                    "Cogs Loaded": str(len(self.cogs)),
-                    "Activity": "Watching for verification requests",
-                    "Status": "🟢 Online and Ready",
-                },
-            )
+        # Finalize the single self-updating startup status embed: Bot Ready is
+        # the last phase update of the same "bot_startup" message (no separate
+        # embed). on_ready can fire more than once (reconnects); update_status
+        # simply re-edits the same message, so this stays a single embed.
+        await self._update_startup_status(
+            "Bot ready 🟢",
+            level=LogLevel.SUCCESS,
+            Startup_Time=f"{startup_duration:.2f}s" if startup_duration else "Unknown",
+            Guilds=str(len(self.guilds)),
+            Cached_Users=str(len(self.users)),
+            Cogs_Loaded=str(len(self.cogs)),
+        )
 
     async def on_guild_join(self, guild: discord.Guild):
         """Called when bot joins a new guild"""

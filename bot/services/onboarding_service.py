@@ -108,18 +108,9 @@ class OnboardingService:
                     },
                 )
 
-        if self.embed_logger and messages_deleted > 0:
-            await self.embed_logger.log_custom(
-                service="Onboarding Service",
-                title="Old Messages Cleaned",
-                description="Removed old verification messages before posting new ones",
-                level=LogLevel.INFO,
-                fields={
-                    "Channel": f"<#{verification_channel_id}>",
-                    "Messages Deleted": str(messages_deleted),
-                    "Status": "✅ Cleaned",
-                },
-            )
+        # "Old Messages Cleaned" used to be its own startup embed. It is now
+        # folded into the single self-updating startup status embed (the count
+        # is surfaced alongside "Verification posted" below). No separate embed.
 
         pistachio = discord.Color.from_str("#8BC34A")
 
@@ -194,24 +185,21 @@ class OnboardingService:
                 f"(msg IDs: {msg1.id}, {msg2.id})"
             )
 
-            if self.embed_logger:
-                await self.embed_logger.log_custom(
-                    service="Onboarding Service",
-                    title="Verification Messages Posted",
-                    description="Verification & role-selection messages successfully posted",
-                    level=LogLevel.SUCCESS,
-                    fields={
-                        "Channel": f"<#{verification_channel_id}>",
-                        "Verification Msg ID": str(msg1.id),
-                        "Roles Msg ID": str(msg2.id),
-                        "Guild": guild.name,
-                        "Old Messages Deleted": str(messages_deleted),
-                        "Embed1 Title": embed_verification.title,
-                        "Embed2 Title": embed_roles.title,
-                        "Button IDs": "auth_sso, role_host_*, role_absolvent_*",
-                        "Status": "✅ Ready for users",
-                    },
-                )
+            # Fold into the single self-updating startup status embed instead of
+            # a standalone "Verification Messages Posted" embed. Graceful: only
+            # if the bot exposes the startup-status helper, else stay silent
+            # (this is a non-critical startup phase already implied by readiness).
+            helper = getattr(bot, "_update_startup_status", None)
+            if helper is not None:
+                try:
+                    await helper(
+                        "Verification posted",
+                        level=LogLevel.SUCCESS,
+                        Verification_Channel=f"<#{verification_channel_id}>",
+                        Old_Messages_Cleaned=str(messages_deleted),
+                    )
+                except Exception as e:
+                    logger.debug(f"Startup status update (onboarding) failed: {e}")
 
         except discord.Forbidden:
             error = Exception(f"No permission to send messages in channel {verification_channel_id}")

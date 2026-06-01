@@ -147,22 +147,9 @@ async def ask_ai(
             temperature=creativity,
         )
 
-        # Log successful request
-        if service.embed_logger:
-            await service.embed_logger.log_custom(
-                service="AI Helper",
-                title="AI Question Processed",
-                description="AI helper function completed successfully",
-                level=LogLevel.SUCCESS,
-                fields={
-                    "Function": "ask_ai",
-                    "Prompt Length": f"{len(prompt)} chars",
-                    "Response Length": f"{len(result)} chars",
-                    "System Context": "Yes" if system_context else "No",
-                    "Creativity": str(creativity),
-                },
-            )
-
+        # NOTE: success is no longer logged here. Per-request AI activity is
+        # aggregated centrally in AIService.generate_response (bump + periodic
+        # flush_summary) to avoid a per-call embed. Errors are still logged.
         return result
     except Exception as e:
         logger.error(f"ask_ai failed: {e}")
@@ -204,25 +191,11 @@ async def moderate_message(content: str) -> dict[str, Any]:
         }
 
     try:
-        result = await service.moderate_content(content)
-
-        # Log moderation request
-        if service.embed_logger and not result.get("is_appropriate", True):
-            await service.embed_logger.log_custom(
-                service="AI Helper",
-                title="Content Moderation Alert",
-                description="AI helper flagged inappropriate content",
-                level=LogLevel.WARNING,
-                fields={
-                    "Function": "moderate_message",
-                    "Content Length": f"{len(content)} chars",
-                    "Is Appropriate": str(result.get("is_appropriate", True)),
-                    "Severity": result.get("severity", "unknown"),
-                    "Violations": ", ".join(result.get("violations", [])),
-                },
-            )
-
-        return result
+        # Moderation is logged at a SINGLE place: AIService.moderate_content
+        # emits the "Content Flagged" embed, and the moderation pipeline
+        # (smart_moderation_service) logs the actual action taken. This helper
+        # no longer logs a duplicate "Content Moderation Alert".
+        return await service.moderate_content(content)
     except Exception as e:
         logger.error(f"moderate_message failed: {e}")
         if service and service.embed_logger:

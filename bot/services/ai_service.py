@@ -14,7 +14,7 @@ from typing import Any
 
 import aiohttp
 
-from bot.services.logging_service import EmbedLogger, LogLevel
+from bot.services.logging_service import EmbedLogger, LogCategory, LogLevel
 
 from ..utils.config import Config
 
@@ -638,6 +638,21 @@ class AIService:
         """Initialize AI service"""
         self.embed_logger = embed_logger
 
+        # Register a periodic flush job that turns the per-request aggregation
+        # counters (bumped in generate_response) into ONE self-updating
+        # "AI aktivita (dnes)" embed instead of an embed per request.
+        # Graceful: older loggers without register_flush_job simply skip this
+        # (and per-request bump() calls become no-ops via hasattr checks).
+        if self.embed_logger is not None and hasattr(self.embed_logger, "register_flush_job"):
+            try:
+                self.embed_logger.register_flush_job(
+                    LogCategory.AI,
+                    "ai_activity_summary",
+                    "🤖 AI aktivita (dnes)",
+                )
+            except Exception as e:
+                logger.debug("AI activity flush job registration failed (non-fatal): %s", e)
+
         # Get Groq API key from config
         self.groq_api_key = getattr(self.config, "groq_api_key", None)
 
@@ -828,22 +843,18 @@ class AIService:
                         except Exception as rec_err:
                             logger.debug("record_usage failed (non-fatal): %s", rec_err)
 
-                    if self.embed_logger:
-                        pretty = model_info["display"] if model_info else api_model
-                        await self.embed_logger.log_custom(
-                            service="AI Service",
-                            title="AI Request Completed",
-                            description="Successfully generated AI response",
-                            level=LogLevel.SUCCESS,
-                            fields={
-                                "Model": f"{pretty} → `{api_model}`",
-                                "Response Time": f"{response_time:.2f}s",
-                                "Tokens Used": f"{total_tokens} ({usage.get('prompt_tokens', 0)}+{usage.get('completion_tokens', 0)})",
-                                "Response Length": f"{len(content)} chars",
-                                "Temperature": str(temperature),
-                                "Max Tokens": str(max_tokens),
-                            },
-                        )
+                    # Aggregate per-request activity into in-memory counters
+                    # instead of emitting one embed per request. A registered
+                    # flush job (see setup) periodically rolls these up into a
+                    # single self-updating "AI aktivita (dnes)" embed.
+                    # Graceful: skip entirely on loggers without bump().
+                    if self.embed_logger is not None and hasattr(self.embed_logger, "bump"):
+                        try:
+                            self.embed_logger.bump(LogCategory.AI, "requests")
+                            if total_tokens:
+                                self.embed_logger.bump(LogCategory.AI, "tokens", total_tokens)
+                        except Exception as agg_err:
+                            logger.debug("AI activity bump failed (non-fatal): %s", agg_err)
 
                     return {
                         "content": content,
