@@ -231,6 +231,10 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         from bot.cogs.server_log_cog import ServerLogCog
         from bot.cogs.diagnostics_cog import DiagnosticsCog
         from bot.cogs.onboarding_extras_cog import OnboardingExtrasCog
+        from bot.cogs.ticket_cog import TicketCog
+        from bot.cogs.self_roles_cog import SelfRolesCog
+        from bot.cogs.temp_voice_cog import TempVoiceCog
+        from bot.cogs.events_cog import EventsCog
 
         await _try_add("LevelingCog", lambda: LevelingCog(bot))
         await _try_add("ReactionRolesCog", lambda: ReactionRolesCog(bot))
@@ -241,6 +245,10 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         await _try_add("ServerLogCog", lambda: ServerLogCog(bot))
         await _try_add("DiagnosticsCog", lambda: DiagnosticsCog(bot))
         await _try_add("OnboardingExtrasCog", lambda: OnboardingExtrasCog(bot))
+        await _try_add("TicketCog", lambda: TicketCog(bot))
+        await _try_add("SelfRolesCog", lambda: SelfRolesCog(bot))
+        await _try_add("TempVoiceCog", lambda: TempVoiceCog(bot))
+        await _try_add("EventsCog", lambda: EventsCog(bot))
 
         dt = (datetime.utcnow() - t0).total_seconds()
         logger.info(f"Community cogs loaded in {dt:.2f}s")
