@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import logging
+import time
 
 import discord
 from discord import Interaction, app_commands
@@ -50,7 +51,17 @@ class HallOfFameCog(commands.Cog):
         self.bot = bot
         self.embed_logger = getattr(bot, "embed_logger", None)
         self.hof_channel_id = getattr(bot.config, "hall_of_fame_channel_id", 0)
-        self.threshold = getattr(bot.config, "fame_reaction_threshold", 5)
+        self.threshold = getattr(bot.config, "fame_reaction_threshold", 20)
+        # --- Rate-limit protection -------------------------------------------
+        # Enumerating reactors (reaction.users()) is one API call *per reaction*
+        # on the message. Running it on every on_reaction_add for a popular post
+        # caused 429 storms in production. We gate the expensive count behind:
+        #   * an in-memory set of already-famed messages (no API, no DB), and
+        #   * a per-message cooldown so a burst of reactions can't trigger an
+        #     enumeration each.
+        self._famed: set[int] = set()
+        self._last_enum: dict[int, float] = {}
+        self._enum_cooldown_sec = 60.0
 
     async def cog_load(self):
         await HOFQueries.ensure_schema(database_service.pool)
@@ -97,7 +108,7 @@ class HallOfFameCog(commands.Cog):
         # The image is the *main* visual; if it fails we fall back below.
         rendered: bytes | None = None
         try:
-            rendered = await render_message_card(message)
+            rendered = await render_message_card(message, stars=total)
         except Exception as e:
             logger.warning("HOF render_message_card failed: %s", e)
             rendered = None
@@ -174,12 +185,38 @@ class HallOfFameCog(commands.Cog):
             return
         if database_service.pool is None:
             return
-        # cheap pre-filter on the raw sum before the more expensive unique count
+        # 1) Already famed this run? Cheapest possible exit (no API, no DB).
+        if message.id in self._famed:
+            return
+        # 2) Cheap pre-filter on the raw reaction sum (reads cache, no API call).
         if sum(r.count for r in message.reactions) < max(1, self.threshold):
             return
+        # 3) Throttle the expensive unique-reactor enumeration per message so a
+        #    burst of reactions on one popular post can't fire an API call each.
+        now = time.monotonic()
+        last = self._last_enum.get(message.id)
+        if last is not None and (now - last) < self._enum_cooldown_sec:
+            return
+        self._last_enum[message.id] = now
+        self._prune_enum_cache(now)
+        # 4) Skip enumeration entirely if it's already in the Hall of Fame (DB).
+        if await HOFQueries.was_posted(database_service.pool, message.id):
+            self._famed.add(message.id)
+            return
+        # 5) Only now (rarely) do the expensive unique-reactor count.
         total = await self._effective_reaction_count(message)
         if qualifies_for_fame(total, self.threshold):
+            self._famed.add(message.id)
             await self._post_to_hof(message, total)
+
+    def _prune_enum_cache(self, now: float) -> None:
+        """Cap memory: drop reaction-enumeration cooldown entries older than 10
+        minutes once the cache grows past a small bound."""
+        if len(self._last_enum) <= 512:
+            return
+        cutoff = now - 600
+        for mid in [m for m, t in self._last_enum.items() if t < cutoff]:
+            self._last_enum.pop(mid, None)
 
     @commands.Cog.listener()
     async def on_reaction_add(self, reaction: discord.Reaction, user: discord.User):
