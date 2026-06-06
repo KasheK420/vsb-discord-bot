@@ -614,11 +614,61 @@ class EmbedLogger:
             )
             return None
 
+    async def _find_thread_by_name(self, channel, name: str):
+        """
+        Find an existing thread (active OR archived) under ``channel`` whose name
+        equals ``name``.
+
+        This lets the logger re-bind to threads created by a *previous* run when
+        the persisted id store was lost/cleared (e.g. DB reset, fresh deploy with
+        an empty table). Without this, a missing persisted id makes the bot create
+        a brand-new thread and silently abandon the old one the user is still
+        watching — exactly the "threads exist but stopped logging" symptom.
+
+        Best-effort / graceful: any API error falls through to ``None`` so the
+        caller creates a fresh thread instead.
+        """
+        # Active threads currently attached to the parent channel.
+        try:
+            for th in (getattr(channel, "threads", None) or []):
+                if getattr(th, "name", None) == name:
+                    return th
+        except Exception as e:
+            logger.debug(f"EmbedLogger: active-thread scan failed: {e}")
+        # Archived public threads (paginated async iterator in discord.py).
+        try:
+            async for th in channel.archived_threads(limit=100):
+                if getattr(th, "name", None) == name:
+                    return th
+        except Exception as e:
+            logger.debug(f"EmbedLogger: archived-thread scan failed: {e}")
+        return None
+
+    async def _reactivate_thread(self, thread):
+        """Make a reused thread usable again: unarchive it if needed.
+
+        Returns the live thread, or ``None`` if it can't be reactivated (locked,
+        or missing Manage Threads) so the caller creates a fresh one instead of
+        looping forever on a dead thread — sending to an archived thread raises
+        and would otherwise fall back to the main channel on every single log.
+        """
+        if not getattr(thread, "archived", False):
+            return thread
+        if getattr(thread, "locked", False):
+            logger.debug("EmbedLogger: reused thread is locked; will create a new one.")
+            return None
+        try:
+            return await thread.edit(archived=False)
+        except Exception as e:
+            logger.debug(f"EmbedLogger: could not unarchive reused thread: {e}")
+            return None
+
     async def _get_thread_for(self, category: LogCategory) -> discord.Thread | None:
         """
         Lazily resolve the thread for ``category``: return the cached thread if
-        present, otherwise reuse a persisted thread (by id), otherwise create a
-        new one (once) and persist its id.
+        present, otherwise reuse a persisted thread (by id), otherwise re-bind to
+        an existing thread with the same name, otherwise create a new one (once)
+        and persist its id.
 
         Returns ``None`` (so the caller falls back to the main channel) when
         threads are disabled, the admin channel cannot host threads, or creation
@@ -647,10 +697,22 @@ class EmbedLogger:
             if cached is not None:
                 return cached
 
-            # 1) Reuse a persisted thread by id (survives restarts, no 429).
+            # 1) Reuse a thread we already know: persisted id first (survives
+            #    restarts, no 429), then re-bind by NAME (recovers threads after
+            #    a lost/empty persistence store instead of spawning duplicates
+            #    and abandoning the threads the user is still watching).
             th = await self._resolve_persisted_thread(category)
+            if th is None:
+                th = await self._find_thread_by_name(channel, self._thread_name(category))
 
-            # 2) Otherwise create a fresh one (lazily, one category at a time).
+            # 2) Make sure the reused thread is usable (unarchive if needed). If
+            #    it can't be revived (locked / no perms), drop it and create one.
+            if th is not None:
+                th = await self._reactivate_thread(th)
+            if th is not None:
+                await self._persist_thread(category, th.id)
+
+            # 3) Otherwise create a fresh one (lazily, one category at a time).
             if th is None:
                 th = await self._create_thread(channel, self._thread_name(category))
                 if th is not None:
@@ -727,6 +789,39 @@ class EmbedLogger:
             logger.debug(f"Failed to send admin embed to target: {e}")
             self.stats["logs_failed"] += 1
         return None
+
+    async def _route(
+        self,
+        category: LogCategory,
+        embed: Embed,
+        *,
+        dedup_title: str = "",
+        dedup_fields: list[tuple] | dict[str, Any] | None = None,
+        dedup_key: str | None = None,
+        dedup: bool = True,
+    ) -> discord.Message | None:
+        """
+        Single routing path shared by EVERY specialised ``log_*`` method: post
+        ``embed`` into ``category``'s thread (lazy create / reuse-by-id /
+        reuse-by-name / persist) with optional TTL dedup, falling back to the
+        main admin channel only when no thread is available.
+
+        Before v2 consolidation, the specialised methods (auth, moderation,
+        security, command, performance, database, service) used the legacy
+        :meth:`_safe_send` which always targeted the MAIN channel — so their
+        events never reached the per-category threads. Routing them through here
+        fixes "logging into the threads stopped working".
+        """
+        if dedup:
+            key = compute_dedup_key(category, dedup_title, dedup_fields, dedup_key)
+            if self._dedup.is_duplicate(key):
+                logger.debug(f"EmbedLogger: deduped routed event {key}")
+                return None
+        if not self.admin_channel:
+            self.admin_channel = await self._resolve_channel()
+            if self.admin_channel:
+                self._setup_done = True
+        return await self._safe_send_to(await self._target_for_async(category), embed)
 
     async def log_event(
         self,
@@ -961,7 +1056,13 @@ class EmbedLogger:
         embed.set_footer(text="VSB SSO Authentication • Step 1/3")
         embed.set_thumbnail(url="https://cdn.discordapp.com/embed/avatars/0.png")
 
-        message = await self._safe_send(embed, f"auth_start_{user_id}")
+        message = await self._route(
+            LogCategory.AUTH,
+            embed,
+            dedup_title="Authentication Started",
+            dedup_key=f"auth_start_{user_id}",
+            dedup=False,
+        )
         if message:
             self.pending_embeds[user_id] = message
             return message.id
@@ -1023,11 +1124,11 @@ class EmbedLogger:
             try:
                 await message.edit(embed=embed)
             except Exception:
-                await self._safe_send(embed, f"auth_success_{user_id}")
+                await self._route(LogCategory.AUTH, embed, dedup=False)
             finally:
                 self.pending_embeds.pop(user_id, None)
         else:
-            await self._safe_send(embed, f"auth_success_{user_id}")
+            await self._route(LogCategory.AUTH, embed, dedup=False)
 
     async def log_auth_failure(self, user_id: str, reason: str, error_details: str | None = None):
         """Log authentication failure with detailed error information"""
@@ -1071,11 +1172,11 @@ class EmbedLogger:
             try:
                 await message.edit(embed=embed)
             except Exception:
-                await self._safe_send(embed, f"auth_failure_{user_id}")
+                await self._route(LogCategory.AUTH, embed, dedup=False)
             finally:
                 self.pending_embeds.pop(user_id, None)
         else:
-            await self._safe_send(embed, f"auth_failure_{user_id}")
+            await self._route(LogCategory.AUTH, embed, dedup=False)
 
     # --------------- System & Service Logging Methods ---------------
 
@@ -1118,8 +1219,11 @@ class EmbedLogger:
             self.stats["logs_by_service"][service_name] = 0
         self.stats["logs_by_service"][service_name] += 1
 
-        await self._safe_send(
-            embed, f"service_{service_name}_{event_type}".lower().replace(" ", "_")
+        await self._route(
+            infer_category(service_name),
+            embed,
+            dedup_title=f"[{service_name}] {event_type}",
+            dedup_key=f"service_{service_name}_{event_type}".lower().replace(" ", "_"),
         )
 
     async def log_database_operation(
@@ -1143,10 +1247,13 @@ class EmbedLogger:
         )
 
         if details:
-            # Safely truncate SQL details
-            safe_details = details.replace(
-                self.bot.config.db_password if hasattr(self.bot, "config") else "", "[REDACTED]"
-            )
+            # Safely truncate SQL details. Guard against an empty password
+            # needle — str.replace("", x) splices x between every character and
+            # would corrupt the SQL rather than redact it.
+            safe_details = details
+            pw = getattr(getattr(self.bot, "config", None), "db_password", "") or ""
+            if pw:
+                safe_details = safe_details.replace(pw, "[REDACTED]")
             truncated_details = (
                 safe_details[:500] + "..." if len(safe_details) > 500 else safe_details
             )
@@ -1155,7 +1262,12 @@ class EmbedLogger:
             )
 
         embed.set_footer(text="Database Monitor")
-        await self._safe_send(embed, f"db_{operation}_{table}".lower())
+        await self._route(
+            LogCategory.DATABASE,
+            embed,
+            dedup_title="Database Operation",
+            dedup_key=f"db_{operation}_{table}".lower(),
+        )
 
     async def log_error(self, service: str, error: Exception, context: str | None = None):
         """Log errors with full context and debugging information"""
@@ -1247,7 +1359,12 @@ class EmbedLogger:
             self._add_fields_to_embed(embed, additional_info)
 
         embed.set_footer(text="Moderation Monitor • Audit Trail")
-        await self._safe_send(embed, f"moderation_{action}_{target_id}".lower().replace(" ", "_"))
+        await self._route(
+            LogCategory.MODERATION,
+            embed,
+            dedup_title="Moderation Action",
+            dedup_key=f"moderation_{action}_{target_id}".lower().replace(" ", "_"),
+        )
 
     async def log_security_event(
         self,
@@ -1286,7 +1403,12 @@ class EmbedLogger:
             self._add_fields_to_embed(embed, details)
 
         embed.set_footer(text="Security Monitor • Real-time threat detection")
-        await self._safe_send(embed, f"security_{event_type}_{severity}".lower().replace(" ", "_"))
+        await self._route(
+            LogCategory.SECURITY,
+            embed,
+            dedup_title=f"Security Event - {event_type}",
+            dedup_key=f"security_{event_type}_{severity}".lower().replace(" ", "_"),
+        )
 
     # --------------- Performance & Monitoring ---------------
 
@@ -1322,7 +1444,12 @@ class EmbedLogger:
             self._add_fields_to_embed(embed, additional_metrics)
 
         embed.set_footer(text="Performance Monitor • Real-time metrics")
-        await self._safe_send(embed, f"perf_{operation}".lower().replace(" ", "_"))
+        await self._route(
+            LogCategory.SYSTEM,
+            embed,
+            dedup_title="Performance Metric",
+            dedup_key=f"perf_{operation}".lower().replace(" ", "_"),
+        )
 
     # --------------- Custom & Generic Logging ---------------
 
@@ -1416,7 +1543,12 @@ class EmbedLogger:
         self._add_fields_to_embed(embed, fields)
         embed.set_footer(text="Command Monitor • User action tracking")
 
-        await self._safe_send(embed, f"command_{command}_{actor_id}")
+        await self._route(
+            LogCategory.COMMAND,
+            embed,
+            dedup_title=title,
+            dedup_key=f"command_{command}_{actor_id}",
+        )
 
     async def log_warning(
         self,

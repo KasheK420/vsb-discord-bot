@@ -519,6 +519,74 @@ def test_log_error_routes_to_error_thread():
     assert len(err_thread.sent) == 1
 
 
+# --------------------------------------------------------------------------- #
+# v2 consolidation: specialised log_* methods must route into category threads
+# (regression: they used the legacy _safe_send -> MAIN channel).
+# --------------------------------------------------------------------------- #
+
+def test_log_moderation_action_routes_to_moderation_thread():
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=True)
+    asyncio.run(el._ensure_threads())
+    asyncio.run(el.log_moderation_action("1", "ban", "2", reason="spam"))
+    assert len(chan.sent) == 0  # NOT the main channel
+    assert len(el._threads[LogCategory.MODERATION].sent) == 1
+
+
+def test_log_security_event_routes_to_security_thread():
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=True)
+    asyncio.run(el._ensure_threads())
+    asyncio.run(el.log_security_event("intrusion", "suspicious login", severity="high"))
+    assert len(chan.sent) == 0
+    assert len(el._threads[LogCategory.SECURITY].sent) == 1
+
+
+def test_log_auth_success_routes_to_auth_thread():
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=True)
+    asyncio.run(el._ensure_threads())
+    asyncio.run(
+        el.log_auth_success("42", {"uid": "abc", "mail": "x@vsb.cz", "givenName": "A", "sn": "B"})
+    )
+    assert len(chan.sent) == 0
+    assert len(el._threads[LogCategory.AUTH].sent) == 1
+
+
+def test_log_command_routes_to_thread_not_main():
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=True)
+    asyncio.run(el._ensure_threads())
+    asyncio.run(el.log_command(42, "ping"))
+    assert len(chan.sent) == 0
+    assert LogCategory.COMMAND in el._threads
+    assert len(el._threads[LogCategory.COMMAND].sent) == 1
+
+
+def test_log_database_operation_routes_to_database_thread():
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=True)
+    asyncio.run(el._ensure_threads())
+    asyncio.run(el.log_database_operation("INSERT", "users", affected_rows=1))
+    assert len(chan.sent) == 0
+    assert LogCategory.DATABASE in el._threads
+    assert len(el._threads[LogCategory.DATABASE].sent) == 1
+
+
+def test_reuse_existing_thread_by_name_instead_of_creating():
+    """A persisted-id miss must re-bind to an existing same-named thread (created
+    by a previous run) instead of spawning a duplicate and abandoning the old."""
+    chan = FakeTextChannel()
+    existing = FakeThread(EmbedLogger._thread_name(LogCategory.AI))
+    chan.threads.append(existing)
+    el = _make_logger(chan, use_threads=True)
+    asyncio.run(el._ensure_threads())
+    asyncio.run(el.log_event(LogCategory.AI, "Req", "desc"))
+    assert chan.created_thread_names == []           # no new thread created
+    assert el._threads[LogCategory.AI] is existing    # re-bound to the old one
+    assert len(existing.sent) == 1
+
+
 def test_startup_cascade_collapses_into_single_status_embed():
     """
     The startup cascade (services -> cogs -> commands -> onboarding -> ready)
