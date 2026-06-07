@@ -2,20 +2,21 @@
 """
 Hall of Fame message-card renderer.
 
-Renders an awarded Discord message as a polished "Golden Trophy" card (PNG):
-rounded gold-framed panel, warm glow, round avatar with a gold ring, the
-message content in a bubble, reaction pills and a vector star with the reaction
-count.
+Renders an awarded Discord message as a clean "Discord-faithful" card (PNG):
+a thin gold "HALL OF FAME" ribbon on top, then the message rendered like a real
+Discord post — round avatar, name + timestamp, the content with full color
+emoji (Unicode AND custom server emoji), and the reaction bar as pills.
 
 Cross-platform fonts (no binaries committed to the repo):
-  * Linux/Docker  : DejaVu Sans (text) + Noto Color Emoji (emoji), installed via
-                    apt in the Dockerfile.
+  * Linux/Docker  : DejaVu Sans (text) + Noto Color Emoji (Unicode emoji),
+                    installed via apt in the Dockerfile.
   * Windows (dev) : Segoe UI + Segoe UI Emoji.
   * Fallback      : Pillow's bundled bitmap font (never crashes).
 
-The trophy/star is drawn as a vector so it looks identical everywhere. Color
-emoji are rendered glyph-by-glyph and resized, which works for both scalable
-(COLR, Segoe) and fixed-size bitmap (CBDT, Noto) emoji fonts.
+Custom server emoji (``<:name:id>`` / ``<a:name:id>``) are not Unicode; they are
+fetched from the Discord CDN and drawn inline. Unicode emoji are rendered
+glyph-by-glyph and resized, which works for both scalable (COLR, Segoe) and
+fixed-size bitmap (CBDT, Noto) emoji fonts. The HoF star is drawn as a vector.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ import io
 import logging
 import math
 import os
+import re
 from functools import lru_cache
 
 import aiohttp
@@ -34,6 +36,9 @@ logger = logging.getLogger(__name__)
 # Defense-in-depth against decompression-bomb images fetched from the CDN.
 Image.MAX_IMAGE_PIXELS = 24_000_000
 _MAX_FETCH_BYTES = 8 * 1024 * 1024  # 8 MiB cap on remote avatar/emoji images
+
+# Custom Discord emoji in message content: <:name:id> or <a:name:id> (animated).
+_CUSTOM_EMOJI_RE = re.compile(r"<(a?):(\w+):(\d+)>")
 
 # --------------------------------------------------------------------------- #
 # Fonts — discovered at runtime, Linux first, then Windows, then bundled.
@@ -57,6 +62,10 @@ _EMOJI_FONTS = [
 
 GOLD = (255, 196, 70)
 GOLD_SOFT = (240, 206, 120)
+DISCORD_BG = (49, 51, 56)
+RIBBON_BG = (38, 32, 18)
+PILL_BG = (43, 45, 49)
+PILL_BD = (60, 63, 70)
 
 
 def _first_existing(paths: list[str]) -> str | None:
@@ -84,7 +93,7 @@ def _emoji_path() -> str | None:
 
 @lru_cache(maxsize=1024)
 def _render_emoji(ch: str, px: int) -> Image.Image | None:
-    """Render a single emoji cluster to an RGBA image of height ~px.
+    """Render a single Unicode emoji cluster to an RGBA image of height ~px.
 
     Tries the requested size first (works for scalable COLR fonts like Segoe);
     falls back to the font's native bitmap strikes (Noto Color Emoji = 109px)
@@ -156,9 +165,39 @@ def _safe_open(data: bytes | None) -> Image.Image | None:
         return None
 
 
+async def _prefetch_custom_emoji(content: str, px: int) -> dict[str, Image.Image]:
+    """Download every custom emoji referenced in ``content`` once, sized to ~px.
+
+    Returns ``{emoji_id: RGBA image}``. Missing/failed emoji are simply absent
+    (the drawer then falls back to ``:name:``). Sync drawing later reads this
+    cache, mirroring how the avatar is prefetched.
+    """
+    cache: dict[str, Image.Image] = {}
+    for animated, _name, eid in {m.groups() for m in _CUSTOM_EMOJI_RE.finditer(content)}:
+        ext = "gif" if animated else "png"
+        img = _safe_open(await _fetch_bytes(f"https://cdn.discordapp.com/emojis/{eid}.{ext}"))
+        if img is None and animated:  # animated fetch failed → try static frame
+            img = _safe_open(await _fetch_bytes(f"https://cdn.discordapp.com/emojis/{eid}.png"))
+        if img is not None:
+            img = img.convert("RGBA")
+            if img.height != px:
+                ratio = px / img.height
+                img = img.resize((max(1, round(img.width * ratio)), px), Image.LANCZOS)
+            cache[eid] = img
+    return cache
+
+
 # --------------------------------------------------------------------------- #
 # Drawing primitives
 # --------------------------------------------------------------------------- #
+def _circle(im: Image.Image, size: int) -> Image.Image:
+    im = im.convert("RGBA").resize((size, size), Image.LANCZOS)
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
+    im.putalpha(mask)
+    return im
+
+
 def _diag_gradient(w: int, h: int, c1, c2) -> Image.Image:
     s = 64
     small = Image.new("RGB", (s, s))
@@ -168,28 +207,6 @@ def _diag_gradient(w: int, h: int, c1, c2) -> Image.Image:
             t = (x + y) / (2 * (s - 1))
             px[x, y] = tuple(int(c1[i] + (c2[i] - c1[i]) * t) for i in range(3))
     return small.resize((w, h), Image.BILINEAR)
-
-
-def _radial_glow(radius: int, color, strength: float = 0.5) -> Image.Image:
-    d = radius * 2
-    a = Image.new("L", (d, d), 0)
-    dr = ImageDraw.Draw(a)
-    for r in range(radius, 0, -1):
-        dr.ellipse(
-            (radius - r, radius - r, radius + r, radius + r),
-            fill=int(255 * strength * (1 - r / radius) ** 2),
-        )
-    glow = Image.new("RGBA", (d, d), (*color, 0))
-    glow.putalpha(a)
-    return glow
-
-
-def _circle(im: Image.Image, size: int) -> Image.Image:
-    im = im.convert("RGBA").resize((size, size), Image.LANCZOS)
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
-    im.putalpha(mask)
-    return im
 
 
 def _placeholder_avatar(size: int, initial: str) -> Image.Image:
@@ -223,7 +240,7 @@ def _draw_star(img: Image.Image, cx, cy, r, fill=GOLD):
 
 
 # --------------------------------------------------------------------------- #
-# Rich text (body font + color-emoji font)
+# Rich text: text + Unicode emoji font + custom Discord emoji images
 # --------------------------------------------------------------------------- #
 def _is_emoji(ch: str) -> bool:
     cp = ord(ch)
@@ -236,21 +253,6 @@ def _is_emoji(ch: str) -> bool:
         or cp in (0x200D, 0xFE0F, 0xFE0E)
         or 0x1F3FB <= cp <= 0x1F3FF
     )
-
-
-def _segments(text: str):
-    out, cur, cur_e = [], "", None
-    for ch in text:
-        e = _is_emoji(ch)
-        if cur and e == cur_e:
-            cur += ch
-        else:
-            if cur:
-                out.append((cur_e, cur))
-            cur, cur_e = ch, e
-    if cur:
-        out.append((cur_e, cur))
-    return out
 
 
 def _emoji_clusters(s: str):
@@ -274,54 +276,116 @@ def _emoji_clusters(s: str):
     return clusters
 
 
-def _rich_len(text, tf, px) -> float:
-    w = 0.0
-    for is_e, chunk in _segments(text):
-        if is_e:
-            for cl in _emoji_clusters(chunk):
-                g = _render_emoji(cl, px)
-                w += (g.width + 2) if g else px
+def _tokenize(text: str):
+    """Split text into rich tokens: ('txt', s) | ('uemoji', cluster) | ('cemoji', id).
+
+    Custom emoji tokens (``<:name:id>``) become ('cemoji', id); everything else
+    is sub-split into plain text and Unicode-emoji runs.
+    """
+    tokens: list[tuple[str, str]] = []
+
+    def _add_plain(seg: str):
+        for ch in seg:
+            if _is_emoji(ch):
+                if tokens and tokens[-1][0] == "uemoji":
+                    tokens[-1] = ("uemoji", tokens[-1][1] + ch)
+                else:
+                    tokens.append(("uemoji", ch))
+            else:
+                if tokens and tokens[-1][0] == "txt":
+                    tokens[-1] = ("txt", tokens[-1][1] + ch)
+                else:
+                    tokens.append(("txt", ch))
+
+    pos = 0
+    for m in _CUSTOM_EMOJI_RE.finditer(text):
+        if m.start() > pos:
+            _add_plain(text[pos : m.start()])
+        tokens.append(("cemoji", m.group(3)))
+        pos = m.end()
+    if pos < len(text):
+        _add_plain(text[pos:])
+    return tokens
+
+
+def _token_width(tok, tf, px, cemoji) -> float:
+    kind, val = tok
+    if kind == "txt":
+        return tf.getlength(val)
+    if kind == "uemoji":
+        w = 0.0
+        for cl in _emoji_clusters(val):
+            g = _render_emoji(cl, px)
+            w += (g.width + 2) if g else px
+        return w
+    # cemoji
+    img = cemoji.get(val)
+    return (img.width + 2) if img is not None else tf.getlength(":?:")
+
+
+def _wrap_tokens(tokens, tf, px, max_w, cemoji):
+    """Greedy word-wrap over rich tokens. Returns a list of lines (token lists)."""
+    lines, line, line_w = [], [], 0.0
+
+    def flush():
+        nonlocal line, line_w
+        lines.append(line)
+        line, line_w = [], 0.0
+
+    space_w = tf.getlength(" ")
+    for kind, val in tokens:
+        if kind == "txt":
+            parts = val.split(" ")
+            for i, word in enumerate(parts):
+                if i > 0 and line:  # re-insert the space that was the split point
+                    line.append(("txt", " "))
+                    line_w += space_w
+                if not word:
+                    continue
+                w = tf.getlength(word)
+                if line and line_w + w > max_w:
+                    flush()
+                line.append(("txt", word))
+                line_w += w
         else:
-            w += tf.getlength(chunk)
-    return w
+            w = _token_width((kind, val), tf, px, cemoji)
+            if line and line_w + w > max_w:
+                flush()
+            line.append((kind, val))
+            line_w += w
+    if line:
+        flush()
+    return lines
 
 
-def _draw_rich(img, xy, text, tf, px, fill, baseline_pad=0):
+def _line_width(line, tf, px, cemoji) -> float:
+    return sum(_token_width(t, tf, px, cemoji) for t in line)
+
+
+def _draw_line(img, xy, line, tf, px, fill, cemoji):
     d = ImageDraw.Draw(img)
     x, y = xy
-    for is_e, chunk in _segments(text):
-        if is_e:
-            for cl in _emoji_clusters(chunk):
+    for kind, val in line:
+        if kind == "txt":
+            d.text((x, y), val, font=tf, fill=fill)
+            x += tf.getlength(val)
+        elif kind == "uemoji":
+            for cl in _emoji_clusters(val):
                 g = _render_emoji(cl, px)
                 if g:
-                    img.alpha_composite(g, (int(x), int(y + baseline_pad)))
+                    img.alpha_composite(g, (int(x), int(y)))
                     x += g.width + 2
                 else:
                     x += px
-        else:
-            d.text((x, y), chunk, font=tf, fill=fill)
-            x += tf.getlength(chunk)
-    return x
-
-
-def _wrap_rich(text, tf, px, max_w):
-    lines = []
-    for para in (text or "").split("\n"):
-        if not para.strip():
-            lines.append("")
-            continue
-        line = ""
-        for word in para.split(" "):
-            cand = word if not line else line + " " + word
-            if _rich_len(cand, tf, px) <= max_w:
-                line = cand
+        else:  # cemoji
+            g = cemoji.get(val)
+            if g is not None:
+                img.alpha_composite(g, (int(x), int(y)))
+                x += g.width + 2
             else:
-                if line:
-                    lines.append(line)
-                line = word
-        if line:
-            lines.append(line)
-    return lines
+                d.text((x, y), ":?:", font=tf, fill=fill)
+                x += tf.getlength(":?:")
+    return x
 
 
 def _reaction_label(reaction: discord.Reaction) -> tuple[str, str | None]:
@@ -337,7 +401,7 @@ def _reaction_label(reaction: discord.Reaction) -> tuple[str, str | None]:
 # Public API
 # --------------------------------------------------------------------------- #
 async def render_message_card(message: discord.Message, *, stars: int | None = None) -> bytes:
-    """Render the awarded message as a Golden-Trophy Hall of Fame card (PNG bytes).
+    """Render the awarded message as a Discord-faithful Hall of Fame card (PNG bytes).
 
     ``stars`` is the effective (deduplicated) reaction count computed by the cog;
     when omitted it falls back to the raw reaction sum on the message.
@@ -349,99 +413,90 @@ async def render_message_card(message: discord.Message, *, stars: int | None = N
         stars = sum(r.count for r in message.reactions) if message.reactions else 0
 
     W = 1000
-    pad = 40
+    left = 28
     body_px = 30
-    emoji_px = 30
-    tf = _font(False, body_px)
-    body = _wrap_rich(content, tf, emoji_px, W - 2 * pad - 44)[:14]
-
-    ring = 110
-    header_h = 150
-    bubble_pad = 16
     line_h = 42
-    bubble_h = max(line_h + 2 * bubble_pad, len(body) * line_h + 2 * bubble_pad) if body else 0
-    footer_h = 90
-    H = header_h + ring + 28 + (bubble_h + 22 if body else 0) + footer_h
+    tf = _font(False, body_px)
+    name_f = _font(True, 30)
+    small_f = _font(False, 23)
 
-    img = _diag_gradient(W, H, (28, 24, 16), (18, 16, 22)).convert("RGBA")
-    img.alpha_composite(_radial_glow(360, (255, 180, 60), 0.45), (W // 2 - 360, -150))
+    # Prefetch custom emoji used in the content, then tokenize + wrap.
+    cemoji = await _prefetch_custom_emoji(content, body_px)
+    avatar_x = left
+    text_x = left + 80 + 22  # avatar(80) + gap
+    body = _wrap_tokens(_tokenize(content), tf, body_px, W - text_x - 24, cemoji)[:14]
+
+    ribbon_h = 60
+    content_top = ribbon_h + 100  # below avatar's name + timestamp rows
+    content_block = len(body) * line_h
+    pills_h = 48 if message.reactions else 0
+    H = max(content_top + content_block, ribbon_h + 16 + 80) + pills_h + 28
+
+    img = Image.new("RGBA", (W, H), (*DISCORD_BG, 255))
     dr = ImageDraw.Draw(img)
 
-    # Gold frame
-    for i, col in enumerate([(120, 92, 30), (200, 158, 70), GOLD]):
-        dr.rounded_rectangle((10 + i, 10 + i, W - 11 - i, H - 11 - i), radius=28, outline=col, width=2)
+    # Top gold "HALL OF FAME" ribbon
+    dr.rectangle((0, 0, W, ribbon_h), fill=RIBBON_BG)
+    dr.line((0, ribbon_h, W, ribbon_h), fill=GOLD, width=2)
+    _draw_star(img, 34, ribbon_h // 2, 16, fill=GOLD)
+    dr.text((60, 15), "HALL OF FAME", font=_font(True, 26), fill=GOLD)
+    badge = f"{stars}"
+    bw = _font(True, 26).getlength(badge)
+    dr.text((W - 30 - 22 - bw, 15), badge, font=_font(True, 26), fill=GOLD_SOFT)
+    _draw_star(img, W - 28, ribbon_h // 2, 14, fill=GOLD)
 
-    # Title
-    _draw_star(img, W // 2, 64, 30, fill=GOLD)
-    title = "SÍŇ SLÁVY"
-    tfu = _font(True, 40)
-    dr.text(((W - tfu.getlength(title)) / 2, 92), title, font=tfu, fill=GOLD)
-
-    # Avatar with gold ring
-    ax, ay = pad + 8, header_h
-    dr.ellipse((ax - 4, ay - 4, ax + ring + 4, ay + ring + 4), outline=GOLD, width=4)
+    # Avatar (round, gold ring)
+    ay = ribbon_h + 26
+    dr.ellipse((avatar_x - 3, ay - 3, avatar_x + 80 + 3, ay + 80 + 3), outline=GOLD, width=3)
     avatar_img = _safe_open(await _fetch_bytes(str(author.display_avatar.url)))
-    av = (
-        _circle(avatar_img, ring)
-        if avatar_img
-        else _placeholder_avatar(ring, (name[:1] or "?").upper())
-    )
-    img.alpha_composite(av, (ax, ay))
+    av = _circle(avatar_img, 80) if avatar_img else _placeholder_avatar(80, (name[:1] or "?").upper())
+    img.alpha_composite(av, (avatar_x, ay))
 
-    # Name + meta
-    nx = ax + ring + 28
-    dr.text((nx, ay + 10), name, font=_font(True, 34), fill=(255, 255, 255))
+    # Name + timestamp/channel
+    dr.text((text_x, ay), name, font=name_f, fill=(255, 255, 255))
     chan = getattr(message.channel, "name", None)
     meta = message.created_at.strftime("%d.%m.%Y %H:%M") + (f"  ·  #{chan}" if chan else "")
-    dr.text((nx, ay + 54), meta, font=_font(False, 22), fill=(190, 175, 140))
+    dr.text((text_x, ay + 40), meta, font=small_f, fill=(150, 152, 157))
 
-    # Content bubble
-    by = ay + ring + 28
-    if body:
-        dr.rounded_rectangle((pad, by, W - pad, by + bubble_h), radius=18, fill=(34, 30, 24, 235))
-        y = by + bubble_pad
-        for ln in body:
-            _draw_rich(img, (pad + 22, y), ln, tf, emoji_px, (235, 228, 214))
-            y += line_h
-        by = by + bubble_h + 22
+    # Content
+    y = content_top
+    for line in body:
+        _draw_line(img, (text_x, y), line, tf, body_px, (219, 222, 225), cemoji)
+        y += line_h
 
-    # Footer: star + count + a few reaction pills
-    sy = by + 18
-    _draw_star(img, pad + 26, sy, 22, fill=GOLD)
-    _draw_rich(
-        img,
-        (pad + 60, sy - 16),
-        f"{stars} reakcí v síni slávy",
-        _font(True, 30),
-        30,
-        GOLD_SOFT,
-    )
-
-    # reaction pills (top 4 by count) on the right
-    px = W - pad
-    pill_f = _font(False, 22)
-    for reaction in sorted(message.reactions, key=lambda r: r.count, reverse=True)[:4]:
-        uni, url = _reaction_label(reaction)
-        count = str(reaction.count)
-        cw = pill_f.getlength(count)
-        if uni:
-            clusters = _emoji_clusters(uni)
-            g = _render_emoji(clusters[0] if clusters else uni, 24)
-        else:
-            cim = _safe_open(await _fetch_bytes(url)) if url else None
-            g = _circle(cim, 24) if cim else None
-        ew = (g.width if g else 0)
-        w = 12 + ew + (8 if g else 0) + cw + 12
-        x0 = px - w
-        h = 40
-        dr.rounded_rectangle((x0, sy - 20, x0 + w, sy - 20 + h), radius=h // 2,
-                             fill=(45, 41, 30), outline=(90, 78, 48), width=2)
-        cx = x0 + 12
-        if g:
-            img.alpha_composite(g, (int(cx), int(sy - 20 + (h - 24) / 2)))
-            cx += ew + 8
-        dr.text((cx, sy - 20 + (h - pill_f.size) / 2 - 2), count, font=pill_f, fill=(220, 221, 222))
-        px = x0 - 10
+    # Reaction pills
+    if message.reactions:
+        py = max(y + 6, ay + 92)
+        px = text_x
+        pill_f = _font(False, 22)
+        for i, reaction in enumerate(
+            sorted(message.reactions, key=lambda r: r.count, reverse=True)[:6]
+        ):
+            uni, url = _reaction_label(reaction)
+            count = str(reaction.count)
+            if uni:
+                cl = _emoji_clusters(uni)
+                g = _render_emoji(cl[0] if cl else uni, 24)
+            else:
+                cim = _safe_open(await _fetch_bytes(url)) if url else None
+                g = _circle(cim, 24) if cim else None
+            ew = g.width if g else 0
+            cw = pill_f.getlength(count)
+            w = 12 + ew + (8 if g else 0) + cw + 12
+            highlight = i == 0
+            dr.rounded_rectangle(
+                (px, py, px + w, py + 40),
+                radius=20,
+                fill=(60, 52, 28) if highlight else PILL_BG,
+                outline=GOLD if highlight else PILL_BD,
+                width=2,
+            )
+            cx = px + 12
+            if g:
+                img.alpha_composite(g, (int(cx), int(py + 8)))
+                cx += ew + 8
+            dr.text((cx, py + (40 - pill_f.size) / 2 - 2), count, font=pill_f, fill=(220, 221, 222))
+            px += w + 10
 
     out = io.BytesIO()
     img.convert("RGB").save(out, format="PNG")
