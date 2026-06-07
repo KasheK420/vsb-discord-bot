@@ -260,6 +260,9 @@ class EmbedLogger:
         self._threads: dict[LogCategory, discord.Thread] = {}
         # Persisted thread ids loaded from DB on setup ({category_name: thread_id}).
         self._persisted_thread_ids: dict[str, int] = {}
+        # Whether persisted ids have been loaded yet. Logs can fire BEFORE
+        # setup()/_ensure_threads runs, so loading is also done lazily.
+        self._persisted_loaded: bool = False
         # Per-category locks to serialize lazy thread creation (avoid double-create
         # / 429 bursts when several logs for the same category race).
         self._thread_locks: dict[LogCategory, asyncio.Lock] = {}
@@ -473,24 +476,39 @@ class EmbedLogger:
             )
             return
 
-        # Load persisted thread ids (reuse-by-id is far more reliable than
-        # matching by name across cache misses). Best-effort / graceful.
-        pool = self._get_pool()
-        if pool is not None:
-            try:
-                from bot.database.queries.log_threads_queries import LogThreadsQueries
+        # Load persisted thread ids so existing threads are reused after a
+        # restart. Startup logs can fire before this runs, so _get_thread_for
+        # also lazy-loads via _ensure_persisted_loaded().
+        await self._ensure_persisted_loaded()
 
-                await LogThreadsQueries.ensure_schema(pool)
-                stored = await LogThreadsQueries.get_all(pool)
-                self._persisted_thread_ids = {
-                    cat: int(info["thread_id"]) for cat, info in stored.items()
-                }
-                logger.info(
-                    "EmbedLogger: loaded %d persisted log thread id(s) for reuse.",
-                    len(self._persisted_thread_ids),
-                )
-            except Exception as e:
-                logger.warning(f"EmbedLogger: could not load persisted log threads: {e}")
+    async def _ensure_persisted_loaded(self) -> None:
+        """Load persisted thread ids from the DB exactly once (idempotent).
+
+        Critical: the startup status embeds are emitted from init_core_services
+        BEFORE EmbedLogger.setup()/_ensure_threads() runs. Without lazy-loading
+        here, _persisted_thread_ids would be empty for those early logs and the
+        bot would create duplicate threads instead of reusing the persisted ones.
+        """
+        if getattr(self, "_persisted_loaded", False):
+            return
+        pool = self._get_pool()
+        if pool is None:
+            return  # DB not ready yet — retry on the next call
+        try:
+            from bot.database.queries.log_threads_queries import LogThreadsQueries
+
+            await LogThreadsQueries.ensure_schema(pool)
+            stored = await LogThreadsQueries.get_all(pool)
+            self._persisted_thread_ids = {
+                cat: int(info["thread_id"]) for cat, info in stored.items()
+            }
+            self._persisted_loaded = True
+            logger.info(
+                "EmbedLogger: loaded %d persisted log thread id(s) for reuse.",
+                len(self._persisted_thread_ids),
+            )
+        except Exception as e:
+            logger.warning(f"EmbedLogger: could not load persisted log threads: {e}")
 
     @staticmethod
     def _thread_name(category: LogCategory) -> str:
@@ -628,14 +646,26 @@ class EmbedLogger:
         Best-effort / graceful: any API error falls through to ``None`` so the
         caller creates a fresh thread instead.
         """
-        # Active threads currently attached to the parent channel.
+        cid = getattr(channel, "id", None)
+        # 1) Active threads via the guild API. The gateway cache (channel.threads)
+        #    is empty before READY and may be incomplete after — which previously
+        #    caused duplicate-thread creation. The API call is authoritative.
+        try:
+            guild = getattr(channel, "guild", None)
+            if guild is not None and hasattr(guild, "active_threads"):
+                for th in await guild.active_threads():
+                    if getattr(th, "parent_id", None) == cid and getattr(th, "name", None) == name:
+                        return th
+        except Exception as e:
+            logger.debug(f"EmbedLogger: active_threads() scan failed: {e}")
+        # 2) Gateway cache (cheap fallback).
         try:
             for th in (getattr(channel, "threads", None) or []):
                 if getattr(th, "name", None) == name:
                     return th
         except Exception as e:
-            logger.debug(f"EmbedLogger: active-thread scan failed: {e}")
-        # Archived public threads (paginated async iterator in discord.py).
+            logger.debug(f"EmbedLogger: active-thread cache scan failed: {e}")
+        # 3) Archived public threads (paginated async iterator in discord.py).
         try:
             async for th in channel.archived_threads(limit=100):
                 if getattr(th, "name", None) == name:
@@ -697,10 +727,14 @@ class EmbedLogger:
             if cached is not None:
                 return cached
 
+            # Logs can fire before setup() ran _ensure_threads, so make sure the
+            # persisted ids are loaded before we try to reuse by id.
+            await self._ensure_persisted_loaded()
+
             # 1) Reuse a thread we already know: persisted id first (survives
-            #    restarts, no 429), then re-bind by NAME (recovers threads after
-            #    a lost/empty persistence store instead of spawning duplicates
-            #    and abandoning the threads the user is still watching).
+            #    restarts, no 429), then re-bind by NAME via the guild API
+            #    (recovers threads after a lost/empty persistence store instead
+            #    of spawning duplicates and abandoning the user's threads).
             th = await self._resolve_persisted_thread(category)
             if th is None:
                 th = await self._find_thread_by_name(channel, self._thread_name(category))
@@ -716,6 +750,12 @@ class EmbedLogger:
             if th is None:
                 th = await self._create_thread(channel, self._thread_name(category))
                 if th is not None:
+                    logger.info(
+                        "EmbedLogger: created NEW thread for %s (no persisted/by-name "
+                        "match): %s",
+                        category.name,
+                        th.id,
+                    )
                     await self._persist_thread(category, th.id)
 
             if th is not None:
