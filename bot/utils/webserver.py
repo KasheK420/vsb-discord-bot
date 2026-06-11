@@ -17,6 +17,8 @@ tested in tests/test_webserver.py.
 """
 
 import asyncio
+import html
+import ipaddress
 import logging
 import os
 import time
@@ -71,6 +73,11 @@ SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
     "X-Robots-Tag": "noindex, nofollow",
+    # Success/error pages use only inline <style> (no scripts, images, fonts);
+    # lock everything else down.
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
+    ),
 }
 
 
@@ -83,6 +90,28 @@ def build_security_headers(extra: dict | None = None) -> dict:
     if extra:
         headers.update(extra)
     return headers
+
+
+def resolve_client_ip(remote: str | None, headers) -> str | None:
+    """Resolve the client IP for abuse accounting. Pure.
+
+    Forwarded headers (CF-Connecting-IP, then first X-Forwarded-For hop) are
+    only trusted when the direct socket peer is a private/docker address —
+    i.e. our reverse proxy (NPM/Cloudflared). A public peer connecting
+    directly can trivially spoof these headers to dodge rate accounting or
+    frame another IP, so for public peers the socket address wins.
+    """
+    try:
+        remote_is_private = remote is not None and ipaddress.ip_address(
+            remote
+        ).is_private
+    except ValueError:
+        remote_is_private = False
+    if remote_is_private:
+        fwd = headers.get("CF-Connecting-IP") or headers.get("X-Forwarded-For")
+        if fwd:
+            return fwd.split(",")[0].strip()
+    return remote
 
 
 def valid_callback_params(ticket, state) -> bool:
@@ -245,14 +274,10 @@ class OAuthWebServer:
         return resp
 
     def _client_ip(self, request: web.Request) -> str | None:
-        # Behind Cloudflare/NPM: trust forwarded header for abuse accounting,
-        # fall back to socket peer. (Informational only — never trusted for auth.)
-        fwd = request.headers.get("CF-Connecting-IP") or request.headers.get(
-            "X-Forwarded-For"
-        )
-        if fwd:
-            return fwd.split(",")[0].strip()
-        return request.remote
+        # Behind Cloudflare/NPM: forwarded headers are only trusted when the
+        # socket peer is the (private) reverse proxy — see resolve_client_ip.
+        # (Informational only — never trusted for auth.)
+        return resolve_client_ip(request.remote, request.headers)
 
     def _note_request(self, request: web.Request, status: int) -> None:
         """Record a hit and fire a one-shot abuse alert if threshold crossed."""
@@ -385,7 +410,11 @@ class OAuthWebServer:
     async def handle_health(self, request: web.Request) -> web.Response:
         """Lightweight health check — always 200, never logged to Discord."""
         # Count but keep it cheap; health probes are the noisiest routine hit.
+        # Record in stats so /health traffic shows in the daily summary and
+        # abuse accounting, but deliberately ignore the alert signal: health
+        # probes must never produce Discord embeds.
         self.request_count += 1
+        self.stats.record(self._client_ip(request), status=200)
         return web.json_response(
             {"status": "ok"},
             headers=build_security_headers(),
@@ -462,6 +491,11 @@ class OAuthWebServer:
     # ----------------------------------------------------------------- #
     def generate_success_page(self, user_info: dict) -> str:
         """Generate beautiful success page"""
+        # CAS-derived values are attacker-influenced — escape everything that
+        # is interpolated into the HTML to prevent XSS.
+        display_name = html.escape(str(user_info.get("display_name", "Not provided")))
+        login = html.escape(str(user_info.get("login", "Not provided")))
+        linked_at = html.escape(str(user_info.get("linked_at", "Just now")))
         return f"""
 <!DOCTYPE html>
 <html lang="en">
@@ -564,10 +598,10 @@ class OAuthWebServer:
         </div>
 
         <div class="user-info">
-            <div class="user-detail"><strong>Name:</strong> {user_info.get('display_name', 'Not provided')}</div>
-            <div class="user-detail"><strong>Login:</strong> {user_info.get('login', 'Not provided')}</div>
+            <div class="user-detail"><strong>Name:</strong> {display_name}</div>
+            <div class="user-detail"><strong>Login:</strong> {login}</div>
             <div class="user-detail"><strong>Status:</strong> Verified ✅</div>
-            <div class="user-detail"><strong>Linked:</strong> {user_info.get('linked_at', 'Just now')}</div>
+            <div class="user-detail"><strong>Linked:</strong> {linked_at}</div>
         </div>
 
         <p class="close-instruction">
@@ -584,6 +618,9 @@ class OAuthWebServer:
 
     def generate_error_page(self, error_message: str) -> str:
         """Generate beautiful error page"""
+        # Defense-in-depth: callers currently pass static strings, but escape
+        # anyway so a future str(e) message can never inject markup.
+        error_message = html.escape(str(error_message))
         return f"""
 <!DOCTYPE html>
 <html lang="en">

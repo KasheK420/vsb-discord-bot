@@ -25,10 +25,12 @@ if ROOT not in sys.path:
 
 from bot.utils.webserver import (  # noqa: E402
     SECURITY_HEADERS,
+    OAuthWebServer,
     WebserverStats,
     build_security_headers,
     format_abuse_alert,
     format_daily_summary,
+    resolve_client_ip,
     valid_callback_params,
 )
 
@@ -41,6 +43,12 @@ def test_security_headers_contains_required_keys():
     assert h["X-Content-Type-Options"] == "nosniff"
     assert h["X-Frame-Options"] == "DENY"
     assert "Referrer-Policy" in h
+
+
+def test_security_headers_contains_csp():
+    csp = build_security_headers()["Content-Security-Policy"]
+    assert "default-src 'none'" in csp
+    assert "style-src 'unsafe-inline'" in csp  # pages use only inline <style>
 
 
 def test_security_headers_returns_fresh_copy():
@@ -215,3 +223,88 @@ def test_format_abuse_alert_fields():
 def test_format_abuse_alert_handles_none_ip():
     fields = format_abuse_alert(None, 10, 30)
     assert fields["Client IP"] == "unknown"
+
+
+# --------------------------------------------------------------------------- #
+# resolve_client_ip — forwarded-header trust logic
+# --------------------------------------------------------------------------- #
+def test_private_peer_trusts_cf_connecting_ip():
+    # Direct peer is the docker/NPM proxy -> forwarded header wins.
+    ip = resolve_client_ip(
+        "172.18.0.2",
+        {"CF-Connecting-IP": "203.0.113.7", "X-Forwarded-For": "198.51.100.9"},
+    )
+    assert ip == "203.0.113.7"
+
+
+def test_private_peer_falls_back_to_first_xff_hop():
+    ip = resolve_client_ip(
+        "10.0.0.5", {"X-Forwarded-For": "203.0.113.7, 172.18.0.2"}
+    )
+    assert ip == "203.0.113.7"
+
+
+def test_public_peer_ignores_spoofed_headers():
+    # A public client talking to us directly can set any headers it wants —
+    # the socket peer must win. (NB: 203.0.113.x TEST-NET ranges count as
+    # is_private in Python, so use a genuinely public address here.)
+    ip = resolve_client_ip(
+        "8.8.8.8",
+        {"CF-Connecting-IP": "1.2.3.4", "X-Forwarded-For": "5.6.7.8"},
+    )
+    assert ip == "8.8.8.8"
+
+
+def test_private_peer_without_headers_returns_peer():
+    assert resolve_client_ip("192.168.1.10", {}) == "192.168.1.10"
+
+
+def test_none_remote_returns_none():
+    assert resolve_client_ip(None, {"X-Forwarded-For": "5.6.7.8"}) is None
+
+
+def test_unparseable_remote_is_not_trusted_as_private():
+    # Garbage peer address -> headers are NOT trusted, peer returned as-is.
+    ip = resolve_client_ip("not-an-ip", {"X-Forwarded-For": "5.6.7.8"})
+    assert ip == "not-an-ip"
+
+
+# --------------------------------------------------------------------------- #
+# HTML page generators — XSS escaping
+# --------------------------------------------------------------------------- #
+def _server() -> OAuthWebServer:
+    # auth_service is only touched at runtime, not by the page generators.
+    return OAuthWebServer(auth_service=None, host="127.0.0.1", port=0)
+
+
+def test_success_page_escapes_cas_derived_values():
+    page = _server().generate_success_page(
+        {
+            "display_name": "<script>alert(1)</script>",
+            "login": '"><img src=x onerror=alert(1)>',
+            "linked_at": "<b>now</b>",
+        }
+    )
+    assert "<script>" not in page
+    assert "<img" not in page
+    assert "<b>now</b>" not in page
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+
+
+def test_success_page_renders_benign_values():
+    page = _server().generate_success_page(
+        {"display_name": "Jan Novák", "login": "nov0001", "linked_at": "today"}
+    )
+    assert "Jan Novák" in page
+    assert "nov0001" in page
+
+
+def test_error_page_escapes_message():
+    page = _server().generate_error_page("<script>alert('x')</script>")
+    assert "<script>alert" not in page
+    assert "&lt;script&gt;" in page
+
+
+def test_error_page_renders_benign_message():
+    page = _server().generate_error_page("Please try again from Discord.")
+    assert "Please try again from Discord." in page

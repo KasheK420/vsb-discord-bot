@@ -28,12 +28,17 @@ if ROOT not in sys.path:
 
 from bot.services.auth_service import (  # noqa: E402
     CAS_STATE_TTL_MINUTES,
+    MAX_PENDING_AUTHS,
+    MAX_USED_TICKETS,
+    USED_TICKET_TTL_S,
     USER_TYPE_STUDENT,
     USER_TYPE_TEACHER,
     classify_user_type,
     hash_state,
     is_state_expired,
+    prune_pending_auths,
     state_is_usable,
+    trim_used_tickets,
 )
 
 
@@ -213,3 +218,84 @@ def test_classify_substring_match_affiliation():
 def test_user_type_constants():
     assert USER_TYPE_STUDENT == 0
     assert USER_TYPE_TEACHER == 2
+
+
+# --------------------------------------------------------------------------- #
+# trim_used_tickets (anti-replay bookkeeping)
+# --------------------------------------------------------------------------- #
+
+def test_trim_noop_under_cap():
+    used = {f"ST-{i}": float(i) for i in range(10)}
+    assert trim_used_tickets(used, now=1000.0, max_size=100) is used
+
+
+def test_trim_drops_only_stale_entries():
+    now = 10_000.0
+    used = {"old": now - USED_TICKET_TTL_S - 1, "fresh": now - 1}
+    trimmed = trim_used_tickets(used, now=now, max_size=1)
+    assert "fresh" in trimmed
+    assert "old" not in trimmed
+
+
+def test_trim_recent_tickets_survive_unlike_old_set_trim():
+    # The old list(set)[-500:] trim could drop ANY ticket. Recent (still
+    # replayable) tickets must always survive a trim now.
+    now = 5_000.0
+    used = {f"stale-{i}": now - 500.0 for i in range(20)}
+    used["just-used"] = now
+    trimmed = trim_used_tickets(used, now=now, max_size=5)
+    assert "just-used" in trimmed
+
+
+def test_trim_evicts_oldest_first_when_all_fresh():
+    now = 1_000.0
+    used = {f"ST-{i}": now - i for i in range(10)}  # ST-9 oldest, all in TTL
+    trimmed = trim_used_tickets(used, now=now, ttl_s=3600, max_size=4)
+    assert len(trimmed) == 4
+    assert set(trimmed) == {"ST-0", "ST-1", "ST-2", "ST-3"}  # newest kept
+
+
+def test_trim_default_constants_sane():
+    assert USED_TICKET_TTL_S == 120
+    assert MAX_USED_TICKETS == 1000
+
+
+# --------------------------------------------------------------------------- #
+# prune_pending_auths (anti-DoS for the in-memory state dict)
+# --------------------------------------------------------------------------- #
+
+def _pending(ts, used=False):
+    return {"discord_user_id": "123", "timestamp": ts, "used": used}
+
+
+def test_prune_drops_expired_and_used():
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(minutes=CAS_STATE_TTL_MINUTES + 1)
+    pending = {
+        "expired": _pending(old),
+        "used": _pending(now, used=True),
+        "fresh": _pending(now),
+    }
+    prune_pending_auths(pending, now=now)
+    assert set(pending) == {"fresh"}
+
+
+def test_prune_caps_size_oldest_first():
+    now = datetime.now(timezone.utc)
+    pending = {
+        f"s{i}": _pending(now - timedelta(seconds=i)) for i in range(10)
+    }  # s9 oldest, all fresh
+    prune_pending_auths(pending, now=now, max_size=4)
+    assert len(pending) == 4
+    assert set(pending) == {"s0", "s1", "s2", "s3"}  # newest kept
+
+
+def test_prune_noop_when_all_fresh_and_under_cap():
+    now = datetime.now(timezone.utc)
+    pending = {"a": _pending(now), "b": _pending(now)}
+    prune_pending_auths(pending, now=now)
+    assert set(pending) == {"a", "b"}
+
+
+def test_prune_default_cap_constant():
+    assert MAX_PENDING_AUTHS == 5000

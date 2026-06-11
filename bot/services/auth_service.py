@@ -11,10 +11,11 @@ import json
 import logging
 import os
 import secrets
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional
 
 import aiohttp
 import discord
@@ -123,6 +124,69 @@ def state_is_usable(record: Optional[Dict[str, Any]], now: Optional[datetime] = 
     return not is_state_expired(created_at, now=now)
 
 
+# Anti-replay bookkeeping for redeemed CAS tickets. CAS tickets are
+# single-use and expire server-side within seconds, so an entry older than
+# USED_TICKET_TTL_S can no longer be replayed against CAS anyway.
+USED_TICKET_TTL_S = 120
+MAX_USED_TICKETS = 1000
+
+# Hard cap for the in-memory pending_auths dict (anti-DoS).
+MAX_PENDING_AUTHS = 5000
+
+
+def trim_used_tickets(
+    used: Dict[str, float],
+    now: Optional[float] = None,
+    ttl_s: int = USED_TICKET_TTL_S,
+    max_size: int = MAX_USED_TICKETS,
+) -> Dict[str, float]:
+    """Return ``used`` (ticket -> used-at epoch) trimmed to recent entries.
+
+    Drops entries older than ``ttl_s`` once the dict exceeds ``max_size``; if
+    still over the cap, evicts oldest-first. Never drops arbitrary entries
+    (the previous ``list(set)[-500:]`` trim discarded random tickets — sets
+    are unordered — opening replay-protection holes). Pure + testable.
+    """
+    if len(used) <= max_size:
+        return used
+    if now is None:
+        now = time.time()
+    cutoff = now - ttl_s
+    trimmed = {t: ts for t, ts in used.items() if ts >= cutoff}
+    if len(trimmed) > max_size:
+        oldest_first = sorted(trimmed.items(), key=lambda kv: kv[1])
+        trimmed = dict(oldest_first[len(trimmed) - max_size:])
+    return trimmed
+
+
+def prune_pending_auths(
+    pending: Dict[str, Dict[str, Any]],
+    now: Optional[datetime] = None,
+    max_size: int = MAX_PENDING_AUTHS,
+) -> None:
+    """Opportunistically prune the in-memory pending-auth dict, in place.
+
+    Drops expired/used/invalid entries (via ``state_is_usable``); if the dict
+    is still above ``max_size``, evicts oldest-first so an attacker hammering
+    the auth entry point cannot grow memory unbounded. Pure + testable.
+    """
+    stale = [s for s, info in pending.items() if not state_is_usable(info, now=now)]
+    for s in stale:
+        del pending[s]
+    overflow = len(pending) - max_size
+    if overflow > 0:
+        def _created(item):
+            ts = item[1].get("timestamp") or item[1].get("created_at")
+            if isinstance(ts, datetime):
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                return ts
+            return datetime.min.replace(tzinfo=timezone.utc)
+
+        for s, _ in sorted(pending.items(), key=_created)[:overflow]:
+            del pending[s]
+
+
 # Affiliation/group markers that classify a CAS principal as teaching staff.
 _TEACHER_AFFILIATIONS = ("employee", "faculty", "staff", "teacher")
 _TEACHER_GROUPS = ("employees", "staff", "faculty", "teachers")
@@ -177,12 +241,23 @@ class AuthService:
 
         # Secret used to derive persisted state hashes. Falls back to the bot
         # token so existing deployments need no new env var; CAS_STATE_SECRET
-        # can be set to rotate independently.
-        self.state_secret = (
-            os.getenv("CAS_STATE_SECRET")
-            or getattr(self.config, "bot_token", None)
-            or "vsb-cas-state-secret-fallback"
-        )
+        # can be set to rotate independently. No hardcoded public fallback —
+        # worst case (no token either) we use an ephemeral per-process secret
+        # so persisted states just won't survive a restart.
+        self.state_secret = os.getenv("CAS_STATE_SECRET")
+        if not self.state_secret:
+            logger.warning(
+                "CAS_STATE_SECRET is not set — deriving the CAS state secret "
+                "from the bot token. Set CAS_STATE_SECRET to allow rotation "
+                "independent of the token."
+            )
+            self.state_secret = getattr(self.config, "bot_token", None)
+        if not self.state_secret:
+            logger.warning(
+                "No bot token available either — using an ephemeral CAS state "
+                "secret; persisted states will not survive a restart."
+            )
+            self.state_secret = secrets.token_hex(32)
 
         # In-memory fallback state storage (used when DB pool is None, and as a
         # warm cache so the plaintext->hash mapping is available without a scan).
@@ -190,11 +265,12 @@ class AuthService:
         # until successful.
         self.pending_auths: Dict[str, Dict[str, Any]] = {}
 
-        # Anti-replay for tickets. Kept in-memory: CAS tickets are single-use and
-        # short-lived server-side, so a bounded in-process set is sufficient and
-        # avoids per-callback DB writes. (Persisting these is a possible future
-        # hardening if the bot is ever horizontally scaled.)
-        self.used_tickets: Set[str] = set()
+        # Anti-replay for tickets (ticket -> used-at epoch). Kept in-memory:
+        # CAS tickets are single-use and short-lived server-side, so a bounded
+        # in-process dict is sufficient and avoids per-callback DB writes.
+        # (Persisting these is a possible future hardening if the bot is ever
+        # horizontally scaled.) Trimmed age-aware via trim_used_tickets.
+        self.used_tickets: Dict[str, float] = {}
 
         # Lazily ensure the cas_auth_state table exists (best-effort).
         self._schema_ready = False
@@ -364,6 +440,11 @@ class AuthService:
         Only the SHA-256 hash of the state is persisted; the plaintext lives only
         in the CAS service URL handed to the user.
         """
+        # Opportunistic housekeeping: cleanup_expired_auths is not scheduled
+        # anywhere, so prune expired entries (and cap the dict) here to keep
+        # pending_auths bounded.
+        prune_pending_auths(self.pending_auths)
+
         state = secrets.token_urlsafe(32)
         now = datetime.now(timezone.utc)
 
@@ -403,7 +484,11 @@ class AuthService:
                 )
             )
 
-        service_url_with_state = f"{self.service_url}?state={state}"
+        # quote() is a no-op for token_urlsafe states but keeps the service
+        # string byte-identical with validate_cas_ticket, which must quote.
+        service_url_with_state = (
+            f"{self.service_url}?state={urllib.parse.quote(state, safe='')}"
+        )
         params = {"service": service_url_with_state}
         return f"{self.cas_login_url}?{urllib.parse.urlencode(params)}"
 
@@ -453,6 +538,11 @@ class AuthService:
         Reconstructs the hash per candidate row (we don't know discord_id until
         we match), mirroring the gatekeeper pattern. Returns an auth_info dict
         shaped like the in-memory record, or None.
+
+        # TODO(perf): this is an O(n) scan over unexpired states. The state
+        # token should embed discord_id so the hash can be reconstructed and
+        # looked up O(1) by primary key. Follow-up only — changing the token
+        # format requires migrating/draining in-flight states.
         """
         if self.db_pool is None:
             return None
@@ -608,10 +698,10 @@ class AuthService:
             # 4) Success path: now it's safe to consume the state (single-use,
             #    in memory AND in the durable store) and burn the ticket.
             await self._consume_state(state, auth_info)
-            self.used_tickets.add(ticket)
-            if len(self.used_tickets) > 1000:
-                # keep a trimmed recent set
-                self.used_tickets = set(list(self.used_tickets)[-500:])
+            self.used_tickets[ticket] = time.time()
+            # Age-aware trim: drops only stale (un-replayable) tickets, then
+            # oldest-first — never arbitrary entries.
+            self.used_tickets = trim_used_tickets(self.used_tickets)
 
             # 5) Audit: success
             try:
@@ -679,7 +769,12 @@ class AuthService:
 
     async def validate_cas_ticket(self, ticket: str, state: str) -> dict:
         """Validate CAS ticket and parse user info."""
-        service_url_with_state = f"{self.service_url}?state={state}"
+        # ``state`` is user-supplied here (callback query param) — quote it so
+        # crafted values (&, =, #, …) cannot inject extra parameters into the
+        # service string sent to CAS.
+        service_url_with_state = (
+            f"{self.service_url}?state={urllib.parse.quote(state, safe='')}"
+        )
         params = {"ticket": ticket, "service": service_url_with_state}
         validate_url = f"{self.cas_validate_url}?{urllib.parse.urlencode(params)}"
 
@@ -931,9 +1026,8 @@ class AuthService:
         except Exception as e:
             logger.warning(f"Failed to initialize economy stats: {e}")
 
-        # Log successful authentication
-        if self.embed_logger:
-            await self.embed_logger.log_auth_success(str(discord_user_id_int), user_info)
+        # NOTE: success embed (log_auth_success) is emitted by the sole caller,
+        # process_cas_callback — logging here too produced duplicate embeds.
 
         return {
             "discord_user_id": str(discord_user_id_int),
