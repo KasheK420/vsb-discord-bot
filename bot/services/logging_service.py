@@ -74,6 +74,9 @@ class LogCategory(Enum):
     SECURITY = "Security"
     ERROR = "Error"
     SYSTEM = "System"
+    # Server events (message delete/edit, member join/leave/update, voice)
+    # emitted by ServerLogCog — one dedicated thread instead of the root channel.
+    SERVER = "Server Events"
 
     # --- legacy members kept for backwards compatibility ---
     DATABASE = "Database"
@@ -263,6 +266,9 @@ class EmbedLogger:
         # Whether persisted ids have been loaded yet. Logs can fire BEFORE
         # setup()/_ensure_threads runs, so loading is also done lazily.
         self._persisted_loaded: bool = False
+        # Lock guarding the one-time persisted-id load (concurrent early logs
+        # must not all enter the DB load path at once).
+        self._persisted_load_lock: asyncio.Lock | None = None
         # Per-category locks to serialize lazy thread creation (avoid double-create
         # / 429 bursts when several logs for the same category race).
         self._thread_locks: dict[LogCategory, asyncio.Lock] = {}
@@ -374,6 +380,14 @@ class EmbedLogger:
             for msg_time in self.rate_limit["messages"]
             if (now - msg_time).total_seconds() < 60
         ]
+
+        # Prune stale similar-message entries (older than the dedup window) —
+        # the cache would otherwise grow without bound.
+        self.rate_limit["similar_message_cache"] = {
+            msg_hash: sent_at
+            for msg_hash, sent_at in self.rate_limit["similar_message_cache"].items()
+            if (now - sent_at).total_seconds() < 10
+        }
 
         # Check rate limit
         if len(self.rate_limit["messages"]) >= self.rate_limit["max_per_minute"]:
@@ -491,24 +505,33 @@ class EmbedLogger:
         """
         if getattr(self, "_persisted_loaded", False):
             return
-        pool = self._get_pool()
-        if pool is None:
-            return  # DB not ready yet — retry on the next call
-        try:
-            from bot.database.queries.log_threads_queries import LogThreadsQueries
+        # Serialize the load: concurrent early logs would otherwise all enter
+        # the DB load path at once. Lock is created lazily (test-friendly).
+        lock = getattr(self, "_persisted_load_lock", None)
+        if lock is None:
+            lock = self._persisted_load_lock = asyncio.Lock()
+        async with lock:
+            # Re-check after acquiring the lock (another coroutine may have won).
+            if getattr(self, "_persisted_loaded", False):
+                return
+            pool = self._get_pool()
+            if pool is None:
+                return  # DB not ready yet — retry on the next call
+            try:
+                from bot.database.queries.log_threads_queries import LogThreadsQueries
 
-            await LogThreadsQueries.ensure_schema(pool)
-            stored = await LogThreadsQueries.get_all(pool)
-            self._persisted_thread_ids = {
-                cat: int(info["thread_id"]) for cat, info in stored.items()
-            }
-            self._persisted_loaded = True
-            logger.info(
-                "EmbedLogger: loaded %d persisted log thread id(s) for reuse.",
-                len(self._persisted_thread_ids),
-            )
-        except Exception as e:
-            logger.warning(f"EmbedLogger: could not load persisted log threads: {e}")
+                await LogThreadsQueries.ensure_schema(pool)
+                stored = await LogThreadsQueries.get_all(pool)
+                self._persisted_thread_ids = {
+                    cat: int(info["thread_id"]) for cat, info in stored.items()
+                }
+                self._persisted_loaded = True
+                logger.info(
+                    "EmbedLogger: loaded %d persisted log thread id(s) for reuse.",
+                    len(self._persisted_thread_ids),
+                )
+            except Exception as e:
+                logger.warning(f"EmbedLogger: could not load persisted log threads: {e}")
 
     @staticmethod
     def _thread_name(category: LogCategory) -> str:
@@ -647,29 +670,59 @@ class EmbedLogger:
         caller creates a fresh thread instead.
         """
         cid = getattr(channel, "id", None)
+        bot_user_id = getattr(getattr(self.bot, "user", None), "id", None)
+
+        def _pick(matches):
+            """Prefer the bot's own thread when several share the same name
+            (avoids binding to a manually-created look-alike thread)."""
+            if not matches:
+                return None
+            if bot_user_id is not None:
+                for th in matches:
+                    if getattr(th, "owner_id", None) == bot_user_id:
+                        return th
+            return matches[0]
+
         # 1) Active threads via the guild API. The gateway cache (channel.threads)
         #    is empty before READY and may be incomplete after — which previously
         #    caused duplicate-thread creation. The API call is authoritative.
         try:
             guild = getattr(channel, "guild", None)
             if guild is not None and hasattr(guild, "active_threads"):
-                for th in await guild.active_threads():
-                    if getattr(th, "parent_id", None) == cid and getattr(th, "name", None) == name:
-                        return th
+                matches = [
+                    th
+                    for th in await guild.active_threads()
+                    if getattr(th, "parent_id", None) == cid
+                    and getattr(th, "name", None) == name
+                ]
+                found = _pick(matches)
+                if found is not None:
+                    return found
         except Exception as e:
             logger.debug(f"EmbedLogger: active_threads() scan failed: {e}")
         # 2) Gateway cache (cheap fallback).
         try:
-            for th in (getattr(channel, "threads", None) or []):
-                if getattr(th, "name", None) == name:
-                    return th
+            matches = [
+                th
+                for th in (getattr(channel, "threads", None) or [])
+                if getattr(th, "name", None) == name
+            ]
+            found = _pick(matches)
+            if found is not None:
+                return found
         except Exception as e:
             logger.debug(f"EmbedLogger: active-thread cache scan failed: {e}")
         # 3) Archived public threads (paginated async iterator in discord.py).
+        #    Bounded scan — modestly above the old 100 so the bot's own archived
+        #    thread is found even on busier channels.
         try:
-            async for th in channel.archived_threads(limit=100):
+            matches = []
+            async for th in channel.archived_threads(limit=200):
                 if getattr(th, "name", None) == name:
-                    return th
+                    matches.append(th)
+            found = _pick(matches)
+            if found is not None:
+                return found
         except Exception as e:
             logger.debug(f"EmbedLogger: archived-thread scan failed: {e}")
         return None
@@ -688,7 +741,10 @@ class EmbedLogger:
             logger.debug("EmbedLogger: reused thread is locked; will create a new one.")
             return None
         try:
-            return await thread.edit(archived=False)
+            # Re-apply the 7-day auto-archive (same as _create_thread): plain
+            # unarchiving would reset the timer to the guild default (often
+            # 60 min) and the thread would re-archive after an hour of silence.
+            return await thread.edit(archived=False, auto_archive_duration=10080)
         except Exception as e:
             logger.debug(f"EmbedLogger: could not unarchive reused thread: {e}")
             return None
@@ -808,12 +864,27 @@ class EmbedLogger:
             if target is not self.admin_channel and self.admin_channel is not None:
                 # Drop the dead thread from cache (and forget its persisted id)
                 # so we don't keep retrying it; a fresh one is created lazily
-                # on the next log of that category.
+                # on the next log of that category. Compare by thread id, not
+                # object identity — references may differ (fetch vs cache) and
+                # an unevicted dead thread would fail every future log.
+                target_id = getattr(target, "id", None)
                 for cat, th in list(self._threads.items()):
-                    if th is target:
+                    if th is target or (
+                        target_id is not None and getattr(th, "id", None) == target_id
+                    ):
                         self._threads.pop(cat, None)
                         await self._forget_persisted_thread(cat)
                 try:
+                    # Rate-limit/dedup the root fallback too — a dead thread
+                    # must not turn every log into an uncontrolled burst on the
+                    # root channel (Discord 429 source).
+                    fallback_hash = hashlib.sha256(
+                        repr((embed.title, embed.description)).encode("utf-8")
+                    ).hexdigest()[:16]
+                    if self._should_rate_limit(f"fallback:{fallback_hash}"):
+                        logger.debug("EmbedLogger: rate limited fallback to root channel")
+                        self.stats["logs_failed"] += 1
+                        return None
                     message = await self.admin_channel.send(embed=embed)
                     self.stats["logs_sent"] += 1
                     return message
@@ -876,24 +947,22 @@ class EmbedLogger:
         v2 primary entrypoint: post an embed into the thread for ``category``
         (graceful fallback to the main channel), with TTL deduplication.
 
+        Delegates to :meth:`_route` so dedup + channel resolution + thread
+        routing stay consistent with every other ``log_*`` method.
+
         Returns the sent message, or None if it was deduped/dropped.
         """
-        key = compute_dedup_key(category, title, fields, dedup_key)
-        if self._dedup.is_duplicate(key):
-            logger.debug(f"EmbedLogger: deduped event {key}")
-            return None
-
-        # Lazily resolve channel if setup raced ahead of ready.
-        if not self.admin_channel:
-            self.admin_channel = await self._resolve_channel()
-            if self.admin_channel:
-                self._setup_done = True
-
         embed = self._create_base_embed(title, description, level)
         self._add_fields_to_embed(embed, fields)
         embed.set_footer(text=f"{category.value} • Category Log")
 
-        return await self._safe_send_to(await self._target_for_async(category), embed)
+        return await self._route(
+            category,
+            embed,
+            dedup_title=title,
+            dedup_fields=fields,
+            dedup_key=dedup_key,
+        )
 
     async def update_status(
         self,
@@ -1073,6 +1142,36 @@ class EmbedLogger:
 
     # --------------- Authentication Logging Methods ---------------
 
+    async def _finalize_pending_auth_embed(self, user_id: str, embed: Embed) -> None:
+        """Resolve a pending auth embed (log_auth_start) to its final state.
+
+        The pending message may live in the ROOT channel (posted before the
+        AUTH thread existed) — editing it there would update the wrong place.
+        When the current AUTH target differs from the message's channel, the
+        old message is deleted (best effort) and the final embed is posted to
+        the proper target instead. Never raises into the caller.
+        """
+        message = self.pending_embeds.get(user_id)
+        if not message:
+            await self._route(LogCategory.AUTH, embed, dedup=False)
+            return
+        try:
+            target = await self._target_for_async(LogCategory.AUTH)
+            msg_channel_id = getattr(getattr(message, "channel", None), "id", None)
+            if target is not None and msg_channel_id != getattr(target, "id", None):
+                # Pending embed landed elsewhere -> repost in the right place.
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+                await self._safe_send_to(target, embed)
+            else:
+                await message.edit(embed=embed)
+        except Exception:
+            await self._route(LogCategory.AUTH, embed, dedup=False)
+        finally:
+            self.pending_embeds.pop(user_id, None)
+
     async def log_auth_start(self, user_id: str, username: str) -> int | None:
         """Log authentication start with pending status"""
         embed = self._create_base_embed(
@@ -1110,8 +1209,6 @@ class EmbedLogger:
 
     async def log_auth_success(self, user_id: str, user_info: dict[str, Any]):
         """Log successful authentication with user details"""
-        message = self.pending_embeds.get(user_id)
-
         login = user_info.get("uid", "unknown")
         email = user_info.get("mail", "not provided")
         first_name = user_info.get("givenName", "")
@@ -1160,20 +1257,10 @@ class EmbedLogger:
         )
         embed.set_thumbnail(url="https://cdn.discordapp.com/attachments/1/1/success.png")
 
-        if message:
-            try:
-                await message.edit(embed=embed)
-            except Exception:
-                await self._route(LogCategory.AUTH, embed, dedup=False)
-            finally:
-                self.pending_embeds.pop(user_id, None)
-        else:
-            await self._route(LogCategory.AUTH, embed, dedup=False)
+        await self._finalize_pending_auth_embed(user_id, embed)
 
     async def log_auth_failure(self, user_id: str, reason: str, error_details: str | None = None):
         """Log authentication failure with detailed error information"""
-        message = self.pending_embeds.get(user_id)
-
         embed = self._create_base_embed(
             title="❌ Authentication Failed",
             description="VSB SSO authentication process failed",
@@ -1208,15 +1295,7 @@ class EmbedLogger:
 
         embed.set_footer(text=f"VSB SSO • Failed at {datetime.utcnow().strftime('%H:%M:%S UTC')}")
 
-        if message:
-            try:
-                await message.edit(embed=embed)
-            except Exception:
-                await self._route(LogCategory.AUTH, embed, dedup=False)
-            finally:
-                self.pending_embeds.pop(user_id, None)
-        else:
-            await self._route(LogCategory.AUTH, embed, dedup=False)
+        await self._finalize_pending_auth_embed(user_id, embed)
 
     # --------------- System & Service Logging Methods ---------------
 

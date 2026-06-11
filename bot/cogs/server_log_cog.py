@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 import discord
 from discord.ext import commands
 
-from ..services.logging_service import LogLevel
+from ..services.logging_service import LogCategory, LogLevel
 
 logger = logging.getLogger(__name__)
 
@@ -136,15 +136,26 @@ class ServerLogCog(commands.Cog):
         return None
 
     async def _send(self, embed: discord.Embed) -> None:
-        """Pošle embed do log kanálu. Preferuje EmbedLogger (statistiky +
-        sdílený rate-limit), jinak přímý channel.send. Nikdy nevyhazuje."""
+        """Pošle embed do log kanálu. Preferuje EmbedLogger a jeho kategorii
+        SERVER (vlákno „Server Events" + dedup + sdílený rate-limit), jinak
+        přímý channel.send. Nikdy nevyhazuje."""
         try:
             if not self._rate_ok():
                 logger.debug("[ServerLog] rate-limited, embed dropped")
                 return
             logger_obj = getattr(self.bot, "embed_logger", None) or self.embed_logger
+            if logger_obj is not None and hasattr(logger_obj, "_route"):
+                # Routuj přes kategorii SERVER do jejího vlákna (s dedup TTL),
+                # ne přes _safe_send, který posílá vždy do root kanálu.
+                await logger_obj._route(
+                    LogCategory.SERVER,
+                    embed,
+                    dedup_title=embed.title or "",
+                    dedup_fields=[(f.name, f.value) for f in embed.fields],
+                )
+                return
             if logger_obj is not None:
-                # EmbedLogger má vlastní bezpečný odesílatel.
+                # Starší logger bez _route — bezpečný fallback.
                 await logger_obj._safe_send(embed)
                 return
             chan = await self._resolve_channel()

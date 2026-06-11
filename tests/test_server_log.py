@@ -155,3 +155,67 @@ def test_env_flag_unset_uses_default(monkeypatch):
 def test_env_flag_empty_string_uses_default(monkeypatch):
     monkeypatch.setenv("SERVER_LOG_TEST_FLAG", "   ")
     assert _env_flag("SERVER_LOG_TEST_FLAG", default=True) is True
+
+
+# --------------------------------------------------------------------------- #
+# _send routing — server events must go through the SERVER category thread
+# (regression: _safe_send bypassed routing and spammed the root channel).
+# --------------------------------------------------------------------------- #
+
+import asyncio  # noqa: E402
+from collections import deque  # noqa: E402
+
+import discord  # noqa: E402
+
+from bot.cogs.server_log_cog import ServerLogCog  # noqa: E402
+from bot.services.logging_service import LogCategory  # noqa: E402
+
+
+def _make_cog(embed_logger):
+    """Build a ServerLogCog without touching a real bot/Discord."""
+    cog = ServerLogCog.__new__(ServerLogCog)
+    cog.bot = type("B", (), {"embed_logger": None})()
+    cog.embed_logger = embed_logger
+    cog.log_channel_id = 0
+    cog._recent_sends = deque()
+    return cog
+
+
+def test_send_routes_via_embed_logger_route_with_server_category():
+    class RoutingLogger:
+        def __init__(self):
+            self.routed = []
+
+        async def _route(self, category, embed, **kwargs):
+            self.routed.append((category, embed, kwargs))
+            return None
+
+        async def _safe_send(self, embed, content_hash=None):  # must NOT be used
+            raise AssertionError("_safe_send must not be called when _route exists")
+
+    fl = RoutingLogger()
+    cog = _make_cog(fl)
+    embed = discord.Embed(title="Zpráva smazána")
+    embed.add_field(name="Autor", value="x")
+    asyncio.run(cog._send(embed))
+    assert len(fl.routed) == 1
+    category, routed_embed, kwargs = fl.routed[0]
+    assert category is LogCategory.SERVER
+    assert routed_embed is embed
+    assert kwargs["dedup_title"] == "Zpráva smazána"
+    assert kwargs["dedup_fields"] == [("Autor", "x")]
+
+
+def test_send_falls_back_to_safe_send_for_legacy_logger():
+    class LegacyLogger:
+        def __init__(self):
+            self.sent = []
+
+        async def _safe_send(self, embed, content_hash=None):
+            self.sent.append(embed)
+            return None
+
+    fl = LegacyLogger()
+    cog = _make_cog(fl)
+    asyncio.run(cog._send(discord.Embed(title="t")))
+    assert len(fl.sent) == 1

@@ -763,6 +763,182 @@ def test_reuse_persisted_thread_id_without_recreating(monkeypatch):
     assert len(existing_thread.sent) == 1
 
 
+# --------------------------------------------------------------------------- #
+# Bugfix regressions: eviction by id, fallback rate-limit, cache prune,
+# log_event delegation, unarchive keeps 7d, owner-preferred re-bind,
+# concurrency-safe persisted load, auth pending-embed repost.
+# --------------------------------------------------------------------------- #
+
+
+class DeadThread:
+    """A thread whose send always fails (deleted/archived on Discord's side)."""
+
+    def __init__(self, id):
+        self.id = id
+
+    async def send(self, embed=None):
+        raise discord.HTTPException(_FakeResp(404), "unknown channel")
+
+
+def test_dead_thread_evicted_by_id_not_identity():
+    """Eviction must compare thread IDs — the failing target may be a different
+    object than the cached one (fetch vs cache) and `is` would never match."""
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=True)
+    el._threads[LogCategory.AI] = DeadThread(555)      # cached reference
+    target = DeadThread(555)                            # same id, different object
+    embed = discord.Embed(title="t", description="d")
+    msg = asyncio.run(el._safe_send_to(target, embed))
+    assert LogCategory.AI not in el._threads            # evicted by id
+    assert msg is not None                              # fell back to main channel
+    assert len(chan.sent) == 1
+
+
+def test_fallback_to_root_is_rate_limited_for_identical_embeds():
+    """A dead thread must not turn repeated identical logs into a burst on the
+    root channel — the fallback path applies the similar-message rate limit."""
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=True)
+    dead = DeadThread(777)
+    embed = discord.Embed(title="same", description="same")
+    asyncio.run(el._safe_send_to(dead, embed))
+    asyncio.run(el._safe_send_to(dead, embed))
+    assert len(chan.sent) == 1  # second identical fallback was suppressed
+
+
+def test_similar_message_cache_pruned():
+    """similar_message_cache must not grow without bound."""
+    from datetime import datetime, timedelta
+
+    el = _make_logger(FakeTextChannel())
+    el.rate_limit["similar_message_cache"]["stale"] = datetime.utcnow() - timedelta(
+        seconds=120
+    )
+    el._should_rate_limit("fresh")
+    assert "stale" not in el.rate_limit["similar_message_cache"]
+    assert "fresh" in el.rate_limit["similar_message_cache"]
+
+
+def test_log_event_delegates_to_route():
+    """log_event must go through _route (consistent dedup + routing)."""
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=True)
+    calls = {}
+
+    async def fake_route(category, embed, *, dedup_title="", dedup_fields=None,
+                         dedup_key=None, dedup=True):
+        calls["category"] = category
+        calls["dedup_title"] = dedup_title
+        calls["dedup_key"] = dedup_key
+        calls["dedup"] = dedup
+        return None
+
+    el._route = fake_route
+    asyncio.run(el.log_event(LogCategory.ECONOMY, "Buy", "desc", dedup_key="k"))
+    assert calls["category"] is LogCategory.ECONOMY
+    assert calls["dedup_title"] == "Buy"
+    assert calls["dedup_key"] == "k"
+    assert calls["dedup"] is True
+
+
+class ArchivedFakeThread(FakeThread):
+    def __init__(self, name):
+        super().__init__(name)
+        self.archived = True
+        self.locked = False
+        self.edit_kwargs = None
+
+    async def edit(self, **kwargs):
+        self.edit_kwargs = kwargs
+        self.archived = False
+        return self
+
+
+def test_reactivate_thread_keeps_7day_auto_archive():
+    """Unarchiving must re-apply auto_archive_duration=10080, otherwise Discord
+    resets the timer to the guild default and the thread re-archives hourly."""
+    el = _make_logger(FakeTextChannel())
+    th = ArchivedFakeThread("x")
+    out = asyncio.run(el._reactivate_thread(th))
+    assert out is th
+    assert th.edit_kwargs == {"archived": False, "auto_archive_duration": 10080}
+
+
+def test_find_thread_by_name_prefers_bot_owned():
+    """When several threads share the name, the bot's own thread wins (don't
+    bind to a manually-created look-alike)."""
+    chan = FakeTextChannel()
+    name = EmbedLogger._thread_name(LogCategory.AI)
+    foreign = FakeThread(name)
+    foreign.owner_id = 111
+    own = FakeThread(name)
+    own.owner_id = 999
+    chan.threads = [foreign, own]
+
+    el = _make_logger(chan)
+    el.bot = type("B", (), {"user": type("U", (), {"id": 999})()})()
+    found = asyncio.run(el._find_thread_by_name(chan, name))
+    assert found is own
+
+
+def test_ensure_persisted_loaded_single_db_load(monkeypatch):
+    """Concurrent early logs must result in exactly ONE DB load."""
+    pool = FakePool()
+    _patch_persistence(monkeypatch, pool)
+    calls = {"n": 0}
+
+    async def slow_get_all(pool):
+        calls["n"] += 1
+        await asyncio.sleep(0.01)
+        return {}
+
+    monkeypatch.setattr(_MemLogThreadsQueries, "get_all", staticmethod(slow_get_all))
+
+    el = _make_logger(FakeTextChannel())
+
+    async def main():
+        await asyncio.gather(*(el._ensure_persisted_loaded() for _ in range(5)))
+
+    asyncio.run(main())
+    assert calls["n"] == 1
+    assert el._persisted_loaded is True
+
+
+def test_auth_finalize_reposts_when_pending_message_in_wrong_channel():
+    """A pending auth embed that landed in the ROOT channel (before the AUTH
+    thread existed) must be reposted into the thread, not edited in place."""
+    chan = FakeTextChannel()
+    chan.id = 123
+    el = _make_logger(chan, use_threads=True)
+    auth_thread = FakeThread(EmbedLogger._thread_name(LogCategory.AUTH))
+    el._threads[LogCategory.AUTH] = auth_thread
+
+    pending = asyncio.run(chan.send(embed=discord.Embed(title="pending")))
+    el.pending_embeds["42"] = pending
+
+    asyncio.run(el.log_auth_success("42", {"uid": "abc"}))
+    assert pending.deleted is True            # old root message removed
+    assert len(auth_thread.sent) == 1         # final embed in the AUTH thread
+    assert "42" not in el.pending_embeds
+
+
+def test_auth_finalize_edits_in_place_when_same_channel():
+    """When the pending message already lives in the AUTH target, edit it."""
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=True)
+    auth_thread = FakeThread(EmbedLogger._thread_name(LogCategory.AUTH))
+    el._threads[LogCategory.AUTH] = auth_thread
+
+    pending = asyncio.run(auth_thread.send(embed=discord.Embed(title="pending")))
+    el.pending_embeds["7"] = pending
+
+    asyncio.run(el.log_auth_failure("7", "bad credentials"))
+    assert pending.deleted is False
+    assert pending.edits == 1
+    assert len(auth_thread.sent) == 1         # no extra message posted
+    assert "7" not in el.pending_embeds
+
+
 def test_stale_persisted_thread_id_recreated_once(monkeypatch):
     pool = FakePool()
     mem = _patch_persistence(monkeypatch, pool)
