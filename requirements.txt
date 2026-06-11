@@ -6,5 +6,5 @@ alembic>=1.13.0
 sqlalchemy>=2.0.0
 sqlalchemy[asyncio]>=2.0.0
 psycopg2-binary>=2.9.0
-Pillow>=10.3
+Pillow>=12.2  # GHSA: multiple high-severity CVEs fixed in 12.1.1/12.2.0
 tzdata>=2024.1
