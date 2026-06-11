@@ -39,6 +39,11 @@ from bot.database.queries.ticket_queries import (
 
 logger = logging.getLogger(__name__)
 
+# Jednotná paleta embedů (sdílená konvence napříč cogy).
+CLR_INFO = 0x3498DB
+CLR_BRAND = 0x1ABC9C
+CLR_NEUTRAL = 0x95A5A6
+
 OPEN_BUTTON_ID = "ticket:open"
 CLAIM_BUTTON_ID = "ticket:claim"
 CLOSE_BUTTON_ID = "ticket:close"
@@ -288,9 +293,11 @@ class TicketCog(commands.Cog):
                 f"Ticket můžeš kdykoliv zavřít tlačítkem **Zavřít** nebo příkazem "
                 f"`/ticket close`."
             ),
-            color=discord.Color.blurple(),
+            color=CLR_INFO,
+            timestamp=discord.utils.utcnow(),
         )
-        embed.set_footer(text=f"Ticket #{row['id']}")
+        embed.set_thumbnail(url=interaction.user.display_avatar.url)
+        embed.set_footer(text=f"VŠB Discord • Ticket #{row['id']}")
         try:
             await thread.send(
                 content=staff_mentions or None,
@@ -479,8 +486,11 @@ class TicketCog(commands.Cog):
                 "vidíš jen ty a tým. Popiš svůj problém a my se ti ozveme.\n\n"
                 "Naráz můžeš mít otevřený jen jeden ticket."
             ),
-            color=discord.Color.blurple(),
+            color=CLR_BRAND,
         )
+        if interaction.guild and interaction.guild.icon:
+            embed.set_thumbnail(url=interaction.guild.icon.url)
+        embed.set_footer(text="VŠB Discord • Tickety")
         await channel.send(embed=embed, view=OpenTicketView(self))
         await interaction.response.send_message(
             f"Panel pro tickety byl odeslán do {channel.mention}. ✅", ephemeral=True
@@ -518,10 +528,12 @@ class TicketCog(commands.Cog):
             state = "převzatý" if t["state"] == "claimed" else "otevřený"
             lines.append(f"• <#{t['thread_id']}> — <@{t['opener_id']}> ({state})")
         embed = discord.Embed(
-            title=f"Otevřené tickety ({len(tickets)})",
+            title=f"🎫 Otevřené tickety ({len(tickets)})",
             description="\n".join(lines),
-            color=discord.Color.blurple(),
+            color=CLR_INFO,
+            timestamp=discord.utils.utcnow(),
         )
+        embed.set_footer(text="VŠB Discord • Tickety")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     # ----------------------------------------------------------------- #
@@ -546,12 +558,14 @@ class TicketCog(commands.Cog):
             return
         embed = discord.Embed(
             title=f"🔒 Ticket #{ticket['id']} zavřen",
-            color=discord.Color.dark_grey(),
+            color=CLR_NEUTRAL,
+            timestamp=discord.utils.utcnow(),
         )
         embed.add_field(name="Zakladatel", value=f"<@{ticket['opener_id']}>", inline=True)
         if ticket.get("claimed_by"):
             embed.add_field(name="Převzal", value=f"<@{ticket['claimed_by']}>", inline=True)
         embed.add_field(name="Zavřel", value=closed_by.mention, inline=True)
+        embed.set_footer(text="VŠB Discord • Tickety")
         try:
             await channel.send(embed=embed)
         except discord.HTTPException as e:

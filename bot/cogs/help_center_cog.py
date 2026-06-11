@@ -14,6 +14,9 @@ from bot.utils.ai_helper import get_ai_service
 
 logger = logging.getLogger(__name__)
 
+# Jednotná paleta embedů (sdílená konvence napříč cogy).
+CLR_INFO = 0x3498DB
+
 
 def _ellipsis(s: str, n: int = 350) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
@@ -176,7 +179,7 @@ class HelpCenterCog(commands.Cog):
             def __init__(self, parent: "HelpCenterCog", helpful: bool):
                 super().__init__(
                     style=discord.ButtonStyle.success if helpful else discord.ButtonStyle.secondary,
-                    label="Helpful ✅" if helpful else "Not Helpful ❌",
+                    label="Pomohlo ✅" if helpful else "Nepomohlo ❌",
                     row=0,
                 )
                 self.parent = parent
@@ -190,9 +193,9 @@ class HelpCenterCog(commands.Cog):
                     )
                 await interaction.response.send_message(
                     (
-                        "Thanks for the feedback!"
+                        "Díky za zpětnou vazbu! 🙏"
                         if self.helpful
-                        else "Thanks — we will improve this."
+                        else "Díky — pokusíme se odpověď zlepšit."
                     ),
                     ephemeral=True,
                 )
@@ -315,7 +318,7 @@ class HelpCenterCog(commands.Cog):
                     "URL": url or "n/a",
                 },
             )
-        await interaction.followup.send(f"✅ KB saved (id `{art_id}`)", ephemeral=True)
+        await interaction.followup.send(f"✅ KB článek uložen (id `{art_id}`).", ephemeral=True)
 
     @group.command(name="search", description="Search KB manually (test what the bot would find)")
     @app_commands.checks.has_permissions(administrator=True)
@@ -359,13 +362,15 @@ class HelpCenterCog(commands.Cog):
             )
         emb = discord.Embed(
             title="📚 Co jsem našel v databázi",
-            color=discord.Color.blurple(),
+            color=CLR_INFO,
+            timestamp=discord.utils.utcnow(),
         )
         for h in hits:
             value = _ellipsis(h.get("snippet") or "", 220)
             if h.get("url"):
                 value += f"\n🔗 {h['url']}"
-            emb.add_field(name=h["title"], value=value or "—", inline=False)
+            emb.add_field(name=f"📄 {h['title']}", value=value or "—", inline=False)
+        emb.set_footer(text="VŠB Discord • Help Center")
         await interaction.followup.send(
             embed=emb, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
@@ -377,8 +382,8 @@ class HelpCenterCog(commands.Cog):
         await self._ensure_services()
         ch = self.bot.get_channel(self.forum_channel_id) if self.forum_channel_id else None
         await interaction.followup.send(
-            f"Forum: {ch.mention if ch else self.forum_channel_id}\n"
-            f"KB ready: {'yes' if self.kb else 'no'}",
+            f"Fórum: {ch.mention if ch else self.forum_channel_id}\n"
+            f"KB připravena: {'ano' if self.kb else 'ne'}",
             ephemeral=True,
         )
 

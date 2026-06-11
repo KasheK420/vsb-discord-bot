@@ -42,6 +42,11 @@ POLL_CUSTOM_PREFIX = "poll:vote:"  # custom_id = poll:vote:<option_idx>
 # Never let user-supplied poll/tag content ping anyone.
 NO_MENTIONS = discord.AllowedMentions.none()
 
+# Jednotná paleta embedů (sdílená konvence napříč cogy).
+CLR_INFO = 0x3498DB
+CLR_BRAND = 0x1ABC9C
+CLR_NEUTRAL = 0x95A5A6
+
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
@@ -61,11 +66,12 @@ def build_poll_embed(
     """
     total = sum(counts.values())
     title = "📊 Anketa (uzavřená)" if closed else "📊 Anketa"
-    color = discord.Color.dark_grey() if closed else discord.Color.blurple()
+    color = CLR_NEUTRAL if closed else CLR_INFO
     emb = discord.Embed(
         title=title,
         description=f"**{sanitize_mentions(question)}**",
         color=color,
+        timestamp=_utcnow(),
     )
     for idx, opt in enumerate(options[: len(NUMBER_EMOJIS)]):
         c = counts.get(idx, 0)
@@ -78,9 +84,9 @@ def build_poll_embed(
             inline=False,
         )
     footer = (
-        f"Celkem hlasů: {total} • anketa uzavřena"
+        f"VŠB Discord • Celkem hlasů: {total} • anketa uzavřena"
         if closed
-        else f"Celkem hlasů: {total} • jeden hlas na osobu (lze přepnout)"
+        else f"VŠB Discord • Celkem hlasů: {total} • jeden hlas na osobu (lze přepnout)"
     )
     emb.set_footer(text=footer)
     return emb
@@ -328,7 +334,7 @@ class UtilityCog(commands.Cog):
         rows = await ReminderQueries.list_for_user(database_service.pool, itx.user.id)
         if not rows:
             return await itx.response.send_message("Nemáš žádné připomínky.", ephemeral=True)
-        lines = [f"**Tvoje připomínky ({len(rows)}):**"]
+        lines = []
         for r in rows:
             due = r["due_at"]
             # asyncpg returns tz-aware datetimes; treat any naive value as UTC.
@@ -337,9 +343,15 @@ class UtilityCog(commands.Cog):
             ts = int(due.timestamp())
             preview = sanitize_mentions(r["text"])[:80]
             lines.append(f"`#{r['id']}` — <t:{ts}:R> — {preview}")
-        await itx.response.send_message(
-            "\n".join(lines)[:1950], ephemeral=True, allowed_mentions=NO_MENTIONS
+        emb = discord.Embed(
+            title=f"⏰ Tvoje připomínky ({len(rows)})",
+            description="\n".join(lines)[:4000],
+            color=CLR_INFO,
+            timestamp=_utcnow(),
         )
+        emb.set_thumbnail(url=itx.user.display_avatar.url)
+        emb.set_footer(text="VŠB Discord • Připomínky")
+        await itx.response.send_message(embed=emb, ephemeral=True, allowed_mentions=NO_MENTIONS)
 
     @reminder_group.command(name="cancel", description="Zruší připomínku podle ID.")
     @app_commands.describe(reminder_id="ID připomínky (viz /remind list)")
@@ -513,9 +525,9 @@ class UtilityCog(commands.Cog):
         emb = discord.Embed(
             title=f"🏷️ Tagy ({len(rows)})",
             description=body[:4000],
-            color=discord.Color.blurple(),
+            color=CLR_BRAND,
         )
-        emb.set_footer(text=f"Stránka {page}/{total_pages}")
+        emb.set_footer(text=f"VŠB Discord • Tagy • Stránka {page}/{total_pages}")
         await itx.response.send_message(embed=emb, ephemeral=True)
 
 

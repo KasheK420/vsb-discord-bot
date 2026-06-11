@@ -15,6 +15,11 @@ from bot.utils.ai_helper import get_ai_service  # uses your shared AIService acc
 
 logger = logging.getLogger(__name__)
 
+# Jednotná paleta embedů (sdílená konvence napříč cogy).
+CLR_SUCCESS = 0x2ECC71
+CLR_WARNING = 0xF1C40F
+CLR_ERROR = 0xE74C3C
+
 # Hard wall-clock cap on the AI poem call so a hung Groq connection can never
 # stall the on_member_join flow (the underlying aiohttp POST has no timeout).
 _AI_POEM_TIMEOUT_S = 12.0
@@ -273,22 +278,26 @@ class WelcomeCog(commands.Cog):
 
         safe_name = _defang_mentions(member.display_name)
         embed = discord.Embed(
-            title=f"Vítej, {safe_name}! 🎉",
+            title=f"🎉 Vítej, {safe_name}!",
             description=poem,
-            color=discord.Color.green(),
+            color=CLR_SUCCESS,
+            timestamp=discord.utils.utcnow(),
         )
         embed.set_author(name=str(member), icon_url=member.display_avatar.url)
+        embed.set_thumbnail(url=member.display_avatar.url)
         if gif_url:
             embed.set_image(url=gif_url)
         embed.add_field(
-            name="Začni klidně pozdravem 👋",
+            name="👋 Začni klidně pozdravem",
             value=f"Vítej na **{member.guild.name}**!",
-            inline=False,
+            inline=True,
         )
         embed.add_field(
-            name="Tipy pro nováčky", value="Mrkni na připnuté zprávy a FAQ kanály.", inline=False
+            name="💡 Tipy pro nováčky",
+            value="Mrkni na připnuté zprávy a FAQ kanály.",
+            inline=True,
         )
-        embed.set_footer(text=f"Uživatel ID: {member.id}")
+        embed.set_footer(text=f"VŠB Discord • Vítání • ID: {member.id}")
 
         try:
             await channel.send(
@@ -376,17 +385,17 @@ class WelcomeCog(commands.Cog):
             gif_url = await self._fetch_tenor_gif("rozloučení")
 
         embed = discord.Embed(
-            title=f"Na rozloučenou, {_defang_mentions(user.name)} 👋",
+            title=f"👋 Na rozloučenou, {_defang_mentions(user.name)}",
             description=poem,
-            color=(
-                discord.Color.orange() if reason_label != "zabanován" else discord.Color.dark_red()
-            ),
+            color=(CLR_WARNING if reason_label != "zabanován" else CLR_ERROR),
+            timestamp=discord.utils.utcnow(),
         )
         if isinstance(user, (discord.Member, discord.User)):
             embed.set_author(name=str(user), icon_url=user.display_avatar.url)
+            embed.set_thumbnail(url=user.display_avatar.url)
         if gif_url:
             embed.set_image(url=gif_url)
-        embed.set_footer(text=f"Uživatel ID: {user.id}")
+        embed.set_footer(text=f"VŠB Discord • Rozloučení • ID: {user.id}")
 
         try:
             await channel.send(embed=embed)

@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 
 JOIN_CUSTOM_ID = "giveaway:join"
 
+# Jednotná paleta embedů (sdílená konvence napříč cogy).
+CLR_WARNING = 0xF1C40F  # aktivní giveaway (zlatavá)
+CLR_NEUTRAL = 0x95A5A6  # ukončený giveaway
+
 # Upper bound on winners so a typo (e.g. 1000000) can't ask to draw absurd counts.
 MAX_WINNERS = 50
 
@@ -153,18 +157,20 @@ class GiveawayCog(commands.Cog):
 
         end_at = _utcnow() + timedelta(seconds=seconds)
         emb = discord.Embed(
-            title="🎉 GIVEAWAY 🎉",
+            title="🎉 Giveaway",
             description=f"**Výhra:** {vyhra}\n\nKlikni na **🎉 Zúčastnit se** níže!",
-            color=discord.Color.gold(),
+            color=CLR_WARNING,
+            timestamp=end_at,
         )
         emb.add_field(name="Účastníků", value="0", inline=True)
-        emb.add_field(name="Výherců", value=str(pocet_vyhercu), inline=True)
+        emb.add_field(name="🏅 Výherců", value=str(pocet_vyhercu), inline=True)
         emb.add_field(
-            name="Konec",
+            name="⏰ Konec",
             value=f"<t:{int(end_at.timestamp())}:R>",
             inline=True,
         )
-        emb.set_footer(text=f"Pořádá: {itx.user.display_name}")
+        emb.set_thumbnail(url=itx.user.display_avatar.url)
+        emb.set_footer(text=f"VŠB Discord • Giveaway • Pořádá: {itx.user.display_name}")
 
         await itx.response.send_message(embed=emb, view=self._view)
         msg = await itx.original_response()
@@ -286,8 +292,8 @@ class GiveawayCog(commands.Cog):
                 orig = await channel.fetch_message(message_id)
                 if orig.embeds:
                     emb = orig.embeds[0]
-                    emb.color = discord.Color.dark_grey()
-                    emb.title = "🎉 GIVEAWAY (skončil) 🎉"
+                    emb.color = discord.Color(CLR_NEUTRAL)
+                    emb.title = "🏁 Giveaway (skončil)"
                     await orig.edit(embed=emb, view=None)
             except Exception:
                 pass

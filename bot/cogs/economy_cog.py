@@ -21,6 +21,27 @@ from bot.database.queries.economy_queries import EconomyQueries
 
 logger = logging.getLogger(__name__)
 
+# Jednotná paleta embedů (sdílená konvence napříč cogy).
+CLR_SUCCESS = 0x2ECC71
+CLR_INFO = 0x3498DB
+CLR_WARNING = 0xF1C40F
+CLR_BRAND = 0x1ABC9C
+
+
+def _user_embed(
+    title: str,
+    *,
+    color: int,
+    user: discord.abc.User | None = None,
+    footer: str = "VŠB Discord • XP a body",
+) -> discord.Embed:
+    """Malý helper: jednotný uživatelský embed (barva, timestamp, footer, avatar)."""
+    emb = discord.Embed(title=title, color=color, timestamp=discord.utils.utcnow())
+    emb.set_footer(text=footer)
+    if user is not None:
+        emb.set_thumbnail(url=user.display_avatar.url)
+    return emb
+
 
 def _cooldown_ok(store: dict, key, cooldown: float, now: float) -> bool:
     """Pure cooldown check. Returns True (and records `now`) if `cooldown`
@@ -177,14 +198,22 @@ class EconomyCog(commands.Cog):
             if not st:
                 return await itx.followup.send("Zatím nemáš žádná data.", ephemeral=True)
 
-            msg = (
-                f"**{itx.user}**\n"
-                f"XP: **{st['xp']}**, Body: **{st['points']}**\n"
-                f"Úroveň: **{st['level']}**\n"
-                f"Zprávy: **{st['messages']}**, Reakce získané: **{st['reactions_received']}**\n"
-                f"Dnešní XP: **{st.get('daily_xp', 0)}** / {self.daily_cap}"
+            emb = _user_embed(
+                f"✨ XP a body — {itx.user.display_name}", color=CLR_INFO, user=itx.user
             )
-            await itx.followup.send(msg, ephemeral=True)
+            emb.add_field(name="⭐ Úroveň", value=f"**{st['level']}**", inline=True)
+            emb.add_field(name="✨ XP", value=f"**{st['xp']}**", inline=True)
+            emb.add_field(name="💰 Body", value=f"**{st['points']}**", inline=True)
+            emb.add_field(name="💬 Zprávy", value=f"**{st['messages']}**", inline=True)
+            emb.add_field(
+                name="👍 Reakce získané", value=f"**{st['reactions_received']}**", inline=True
+            )
+            emb.add_field(
+                name="📅 Dnešní XP",
+                value=f"**{st.get('daily_xp', 0)}** / {self.daily_cap}",
+                inline=True,
+            )
+            await itx.followup.send(embed=emb, ephemeral=True)
         except Exception as e:
             logger.error(f"Error getting stats: {e}")
             await itx.followup.send("Chyba při načítání dat.", ephemeral=True)
@@ -208,8 +237,8 @@ class EconomyCog(commands.Cog):
             if total == 0:
                 return await itx.followup.send("Žádná data zatím nejsou.", ephemeral=True)
             view = LeaderboardView(sort_by=sort_by, total=total)
-            content = await view.render()
-            await itx.followup.send(content, view=view, ephemeral=True)
+            emb = await view.render()
+            await itx.followup.send(embed=emb, view=view, ephemeral=True)
         except Exception as e:
             logger.error(f"Error getting leaderboard: {e}")
             await itx.followup.send("Chyba při načítání žebříčku.", ephemeral=True)
@@ -221,7 +250,9 @@ class EconomyCog(commands.Cog):
         try:
             st = await EconomyQueries.get_stats(database_service.pool, itx.user.id)
             pts = int(st["points"]) if st else 0
-            await itx.followup.send(f"💰 **Zůstatek:** {pts} bodů", ephemeral=True)
+            emb = _user_embed("💰 Zůstatek", color=CLR_BRAND, user=itx.user)
+            emb.description = f"Aktuálně máš **{pts}** bodů."
+            await itx.followup.send(embed=emb, ephemeral=True)
         except Exception as e:
             logger.error(f"Error getting balance: {e}")
             await itx.followup.send("Chyba při načítání zůstatku.", ephemeral=True)
@@ -247,17 +278,15 @@ class EconomyCog(commands.Cog):
             secs = int(res.get("retry_after", 0))
             h, rem = divmod(secs, 3600)
             m = rem // 60
-            return await itx.followup.send(
-                f"⏳ Denní odměnu sis už vybral. Zkus to znovu za **{h} h {m} min**.\n"
-                f"💰 Zůstatek: **{res.get('points', 0)}** bodů",
-                ephemeral=True,
-            )
-        await itx.followup.send(
-            f"🎁 Denní odměna: **+{res['reward']}** bodů "
-            f"(série **{res['streak']}** dní)\n"
-            f"💰 Nový zůstatek: **{res['points']}** bodů",
-            ephemeral=True,
-        )
+            emb = _user_embed("⏳ Denní odměna už vybraná", color=CLR_WARNING, user=itx.user)
+            emb.add_field(name="🔁 Zkus to znovu za", value=f"**{h} h {m} min**", inline=True)
+            emb.add_field(name="💰 Zůstatek", value=f"**{res.get('points', 0)}** bodů", inline=True)
+            return await itx.followup.send(embed=emb, ephemeral=True)
+        emb = _user_embed("🎁 Denní odměna vyzvednuta", color=CLR_SUCCESS, user=itx.user)
+        emb.add_field(name="🎉 Odměna", value=f"**+{res['reward']}** bodů", inline=True)
+        emb.add_field(name="🔥 Série", value=f"**{res['streak']}** dní", inline=True)
+        emb.add_field(name="💰 Nový zůstatek", value=f"**{res['points']}** bodů", inline=True)
+        await itx.followup.send(embed=emb, ephemeral=True)
 
     @group.command(name="pay", description="Převeď body jinému uživateli")
     @app_commands.describe(user="Komu", amount="Kolik bodů")
@@ -285,11 +314,11 @@ class EconomyCog(commands.Cog):
         except Exception as e:
             logger.error(f"Error transferring points: {e}")
             return await itx.followup.send("Převod se nezdařil (DB nedostupná?).", ephemeral=True)
-        await itx.followup.send(
-            f"✅ Posláno **{amount}** bodů uživateli {user.mention}.\n"
-            f"💰 Tvůj nový zůstatek: **{res['from']}** bodů",
-            ephemeral=True,
-        )
+        emb = _user_embed("✅ Body odeslány", color=CLR_SUCCESS, user=itx.user)
+        emb.add_field(name="📤 Posláno", value=f"**{amount}** bodů", inline=True)
+        emb.add_field(name="👤 Příjemce", value=user.mention, inline=True)
+        emb.add_field(name="💰 Tvůj nový zůstatek", value=f"**{res['from']}** bodů", inline=True)
+        await itx.followup.send(embed=emb, ephemeral=True)
 
 
 class LeaderboardView(discord.ui.View):
@@ -315,34 +344,43 @@ class LeaderboardView(discord.ui.View):
         self.prev_btn.disabled = self.page <= 0
         self.next_btn.disabled = self.page >= self.max_page
 
-    async def render(self) -> str:
+    async def render(self) -> discord.Embed:
         offset = self.page * self.PAGE_SIZE
         rows = await EconomyQueries.leaderboard(
             database_service.pool, by=self.sort_by, limit=self.PAGE_SIZE, offset=offset
         )
         self._sync_buttons()
+        emb = discord.Embed(
+            title=f"🏆 Žebříček — {self._LABELS[self.sort_by]}",
+            color=CLR_BRAND,
+            timestamp=discord.utils.utcnow(),
+        )
         if not rows:
-            return "Žádná data na této stránce."
-        header = f"🏆 **Žebříček — {self._LABELS[self.sort_by]}** (str. {self.page + 1}/{self.max_page + 1})"
-        lines = [header]
-        for i, r in enumerate(rows, start=offset + 1):
-            lines.append(
-                f"**{i}.** <@{r['user_id']}> — XP:{r['xp']} Body:{r['points']} "
-                f"Msg:{r['messages']} Rx:{r['reactions_received']}"
-            )
-        return "\n".join(lines)
+            emb.description = "Žádná data na této stránce."
+        else:
+            medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+            lines = []
+            for i, r in enumerate(rows, start=offset + 1):
+                prefix = medals.get(i, f"**{i}.**")
+                lines.append(
+                    f"{prefix} <@{r['user_id']}> — XP: **{r['xp']}** • Body: **{r['points']}** "
+                    f"• Zprávy: {r['messages']} • Reakce: {r['reactions_received']}"
+                )
+            emb.description = "\n".join(lines)
+        emb.set_footer(text=f"VŠB Discord • Stránka {self.page + 1}/{self.max_page + 1}")
+        return emb
 
     @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary)
     async def prev_btn(self, itx: Interaction, _: discord.ui.Button):
         if self.page > 0:
             self.page -= 1
-        await itx.response.edit_message(content=await self.render(), view=self)
+        await itx.response.edit_message(embed=await self.render(), view=self)
 
     @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary)
     async def next_btn(self, itx: Interaction, _: discord.ui.Button):
         if self.page < self.max_page:
             self.page += 1
-        await itx.response.edit_message(content=await self.render(), view=self)
+        await itx.response.edit_message(embed=await self.render(), view=self)
 
 
 async def setup(bot: commands.Bot):

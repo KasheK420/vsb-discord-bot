@@ -27,6 +27,9 @@ from bot.database.queries.leveling_queries import LevelingQueries, progress_pct,
 
 logger = logging.getLogger(__name__)
 
+# Jednotná paleta embedů (sdílená konvence napříč cogy).
+CLR_BRAND = 0x1ABC9C
+
 try:
     from PIL import Image, ImageDraw, ImageFont
 
@@ -285,7 +288,7 @@ class LevelingCog(commands.Cog):
         """
         by = "points" if by == "points" else "xp"
         title = "🏆 Žebříček — body" if by == "points" else "🏆 Žebříček — XP"
-        embed = discord.Embed(title=title, color=discord.Color.blurple())
+        embed = discord.Embed(title=title, color=CLR_BRAND, timestamp=discord.utils.utcnow())
 
         if database_service.pool is None:
             embed.description = "Databáze není dostupná, zkus to prosím později."
@@ -320,7 +323,7 @@ class LevelingCog(commands.Cog):
             lines.append(line)
         embed.description = "\n".join(lines)
 
-        footer = f"Stránka {page + 1}/{page_count} • {total} uživatelů"
+        footer = f"VŠB Discord • Stránka {page + 1}/{page_count} • {total} uživatelů"
         # If the invoker isn't shown on this page, tell them where they stand.
         if highlight_user_id is not None:
             on_page = any(int(r["user_id"]) == highlight_user_id for r in rows)

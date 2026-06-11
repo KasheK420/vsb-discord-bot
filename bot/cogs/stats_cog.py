@@ -33,6 +33,10 @@ logger = logging.getLogger(__name__)
 
 FLUSH_INTERVAL_S = 60
 
+# Jednotná paleta embedů (sdílená konvence napříč cogy).
+CLR_INFO = 0x3498DB
+CLR_BRAND = 0x1ABC9C
+
 
 def _fmt_duration(seconds: int) -> str:
     """Human-readable Czech-ish duration (e.g. '3h 12m')."""
@@ -250,21 +254,23 @@ class StatsCog(commands.Cog):
 
             emb = discord.Embed(
                 title="📊 Statistiky serveru",
-                color=discord.Color.blue(),
+                color=CLR_INFO,
                 timestamp=datetime.now(UTC),
             )
+            if itx.guild and itx.guild.icon:
+                emb.set_thumbnail(url=itx.guild.icon.url)
             emb.add_field(
-                name="Zprávy",
+                name="💬 Zprávy",
                 value=f"Dnes: **{msgs_today}**\n7 dní: **{msgs_7d}**\n30 dní: **{msgs_30d}**",
                 inline=True,
             )
             emb.add_field(
-                name="Aktivní uživatelé (7d)",
+                name="👥 Aktivní uživatelé (7d)",
                 value=f"**{active_7d}**",
                 inline=True,
             )
             emb.add_field(
-                name="Růst členů",
+                name="📈 Růst členů",
                 value=(
                     f"7 dní: **{growth_7d['growth']:+d}** "
                     f"(+{growth_7d['joins']}/-{growth_7d['leaves']})\n"
@@ -275,7 +281,7 @@ class StatsCog(commands.Cog):
             )
             if top_chans:
                 emb.add_field(
-                    name="Top 5 kanálů (30d)",
+                    name="🏆 Top 5 kanálů (30d)",
                     value="\n".join(
                         f"**{i}.** <#{c['channel_id']}> — {c['messages']}"
                         for i, c in enumerate(top_chans, 1)
@@ -284,7 +290,7 @@ class StatsCog(commands.Cog):
                 )
             if top_users:
                 emb.add_field(
-                    name="Top 5 uživatelů (zprávy)",
+                    name="🥇 Top 5 uživatelů (zprávy)",
                     value="\n".join(
                         f"**{i}.** <@{u['user_id']}> — {u['messages']}"
                         for i, u in enumerate(top_users, 1)
@@ -293,14 +299,16 @@ class StatsCog(commands.Cog):
                 )
             if top_voice:
                 emb.add_field(
-                    name="Top 5 ve voice (30d)",
+                    name="🎙️ Top 5 ve voice (30d)",
                     value="\n".join(
                         f"**{i}.** <@{u['user_id']}> — {_fmt_duration(u['seconds'])}"
                         for i, u in enumerate(top_voice, 1)
                     ),
                     inline=False,
                 )
-            emb.set_footer(text="Aktivní uživatelé jsou přibližný signál (součet denních oken).")
+            emb.set_footer(
+                text="VŠB Discord • Statistiky • Aktivní uživatelé = součet denních oken"
+            )
             # V embedu mentiony nepingují, ale pro jistotu vypneme.
             await itx.followup.send(
                 embed=emb,
@@ -328,15 +336,15 @@ class StatsCog(commands.Cog):
 
         emb = discord.Embed(
             title=f"📈 Statistiky — {target.display_name}",
-            color=discord.Color.green(),
+            color=CLR_BRAND,
             timestamp=datetime.now(UTC),
         )
         if xp_row:
-            emb.add_field(name="Úroveň", value=f"**{xp_row['level']}**", inline=True)
-            emb.add_field(name="XP", value=f"**{xp_row['xp']}**", inline=True)
-            emb.add_field(name="Zprávy", value=f"**{xp_row['messages']}**", inline=True)
+            emb.add_field(name="⭐ Úroveň", value=f"**{xp_row['level']}**", inline=True)
+            emb.add_field(name="✨ XP", value=f"**{xp_row['xp']}**", inline=True)
+            emb.add_field(name="💬 Zprávy", value=f"**{xp_row['messages']}**", inline=True)
             emb.add_field(
-                name="Reakce získané",
+                name="👍 Reakce získané",
                 value=f"**{xp_row['reactions_received']}**",
                 inline=True,
             )
@@ -345,14 +353,15 @@ class StatsCog(commands.Cog):
         else:
             emb.add_field(name="Aktivita", value="Zatím žádná data.", inline=False)
         emb.add_field(
-            name="Hlasový čas (30d)",
+            name="🎙️ Hlasový čas (30d)",
             value=f"**{_fmt_duration(voice_30d)}**",
             inline=True,
         )
-        emb.add_field(name="Připojen", value=joined_str, inline=True)
+        emb.add_field(name="📅 Připojen", value=joined_str, inline=True)
         avatar = getattr(target, "display_avatar", None)
         if avatar is not None:
             emb.set_thumbnail(url=avatar.url)
+        emb.set_footer(text="VŠB Discord • Statistiky")
         return emb
 
     @group.command(name="userstats", description="Statistiky uživatele")
@@ -391,13 +400,14 @@ class StatsCog(commands.Cog):
                 )
             emb = discord.Embed(
                 title=f"🏆 Top kanály ({days} dní)",
-                color=discord.Color.gold(),
+                color=CLR_BRAND,
                 description="\n".join(
                     f"**{i}.** <#{r['channel_id']}> — {r['messages']} zpráv"
                     for i, r in enumerate(rows, 1)
                 ),
                 timestamp=datetime.now(UTC),
             )
+            emb.set_footer(text="VŠB Discord • Statistiky")
             await itx.followup.send(embed=emb, ephemeral=True)
         except Exception as e:
             logger.error(f"topchannels error: {e}")

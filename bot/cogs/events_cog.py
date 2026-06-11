@@ -53,6 +53,10 @@ _PING_MENTIONS = discord.AllowedMentions(everyone=False, roles=False, users=True
 
 _EMOJI = {RSVP_GOING: "✅", RSVP_NOT_GOING: "❌", RSVP_MAYBE: "❔"}
 
+# Jednotná paleta embedů (sdílená konvence napříč cogy).
+CLR_INFO = 0x3498DB
+CLR_NEUTRAL = 0x95A5A6
+
 
 def _now() -> datetime:
     """Aktuální tz-aware čas v Europe/Prague."""
@@ -82,19 +86,19 @@ def _build_event_embed(event: dict, counts: dict[str, int]) -> discord.Embed:
     past = event.get("past")
 
     if cancelled:
-        color = discord.Color.dark_grey()
+        color = CLR_NEUTRAL
         title = f"🗓️ {event['title']} (zrušeno)"
     elif past:
-        color = discord.Color.dark_grey()
+        color = CLR_NEUTRAL
         title = f"🗓️ {event['title']} (proběhlo)"
     else:
-        color = discord.Color.blue()
+        color = CLR_INFO
         title = f"🗓️ {event['title']}"
 
     desc = event.get("description") or "_Bez popisu._"
-    emb = discord.Embed(title=title, description=desc, color=color)
+    emb = discord.Embed(title=title, description=desc, color=color, timestamp=start_at)
     ts = int(start_at.timestamp())
-    emb.add_field(name="Kdy", value=f"<t:{ts}:F> (<t:{ts}:R>)", inline=False)
+    emb.add_field(name="📅 Kdy", value=f"<t:{ts}:F> (<t:{ts}:R>)", inline=False)
     emb.add_field(
         name=f"{_EMOJI[RSVP_GOING]} {RSVP_LABELS[RSVP_GOING]}",
         value=str(counts.get(RSVP_GOING, 0)),
@@ -110,7 +114,9 @@ def _build_event_embed(event: dict, counts: dict[str, int]) -> discord.Embed:
         value=str(counts.get(RSVP_MAYBE, 0)),
         inline=True,
     )
-    emb.set_footer(text=f"Event #{event['id']} • pořádá <@{event['author_id']}>")
+    # Pozn.: footer je čistý text — mention by se nevykreslila, proto jde do pole.
+    emb.add_field(name="🙋 Pořádá", value=f"<@{event['author_id']}>", inline=False)
+    emb.set_footer(text=f"VŠB Discord • Event #{event['id']}")
     return emb
 
 
@@ -295,7 +301,8 @@ class EventsCog(commands.Cog):
             return await itx.response.send_message("Žádné nadcházející eventy. 🙌", ephemeral=True)
         emb = discord.Embed(
             title="🗓️ Nadcházející eventy",
-            color=discord.Color.blue(),
+            color=CLR_INFO,
+            timestamp=discord.utils.utcnow(),
         )
         for ev in events:
             ts = int(ev["start_at"].timestamp())
@@ -304,6 +311,7 @@ class EventsCog(commands.Cog):
                 value=f"<t:{ts}:F> (<t:{ts}:R>)",
                 inline=False,
             )
+        emb.set_footer(text="VŠB Discord • Eventy")
         await itx.response.send_message(embed=emb, ephemeral=True)
 
     # ---- /event info ---------------------------------------------------- #
