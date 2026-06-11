@@ -24,7 +24,7 @@ import re
 import time
 import urllib.parse
 from collections import defaultdict, deque
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import discord
@@ -274,6 +274,10 @@ class SmartModerationService:
         self.user_message_history = defaultdict(deque)  # For spam detection
         self.user_join_times = deque()  # For anti-raid
         self.ai_calls_today = 0
+        # Date the AI-call counter belongs to; checked lazily so the budget
+        # resets automatically at midnight even though the process runs for
+        # weeks (no background task needed).
+        self._ai_calls_date = date.today()
         self.compiled_regex = {}  # Cache compiled regex patterns
         self.review_queue = []  # Manual review queue
         # Runtime dry-run override set via /dryrun. None = defer to config/env;
@@ -625,14 +629,15 @@ class SmartModerationService:
             return
 
         # 5) CANDIDATE -> the AI decides. Spend a bounded AI call to judge context.
+        self._check_ai_daily_rollover()
         daily_limit = self.config.get("limits", {}).get("daily_ai_limit", 500)
         budget_left = self.ai_calls_today < daily_limit
 
         ai_result = None
         ai_failed = False
         if budget_left:
+            self.ai_calls_today += 1
             try:
-                self.ai_calls_today += 1
                 ai_result = await moderate_message(message.content)
             except Exception as e:
                 ai_failed = True
@@ -643,8 +648,6 @@ class SmartModerationService:
                         error=e,
                         context=f"AI moderation failed for message {message.id} by {message.author.id}",
                     )
-            finally:
-                self.ai_calls_today = max(0, min(self.ai_calls_today, daily_limit))
         else:
             logger.info(
                 "[Moderation] ai-budget-exhausted: author=%s score=%s viol=%s",
@@ -2269,6 +2272,9 @@ class SmartModerationService:
                 if not self.user_warnings[user_id]:
                     del self.user_warnings[user_id]
 
+            # Prune the manual review queue (it holds full message content).
+            cleaned_items += self._prune_review_queue(cutoff_time)
+
             if cleaned_items > 0 and self.embed_logger:
                 await self.embed_logger.log_custom(
                     service="Smart Moderation",
@@ -2283,9 +2289,29 @@ class SmartModerationService:
                     },
                 )
 
+    def _prune_review_queue(self, cutoff_time: datetime) -> int:
+        """Prune the in-memory manual review queue.
+
+        Drops already-processed (non-pending) items older than ``cutoff_time``
+        and hard-caps the total size (newest entries kept) so the queue — which
+        stores message content — cannot grow unboundedly over a long uptime.
+        Returns the number of removed items.
+        """
+        before = len(self.review_queue)
+        self.review_queue = [
+            item
+            for item in self.review_queue
+            if item["status"] == "pending" or item["timestamp"] > cutoff_time
+        ]
+        max_queue = self.config.get("review_queues", {}).get("max_size", 500)
+        if len(self.review_queue) > max_queue:
+            self.review_queue = self.review_queue[-max_queue:]
+        return before - len(self.review_queue)
+
     # Management methods
     def get_moderation_stats(self) -> dict:
         """Get comprehensive moderation statistics"""
+        self._check_ai_daily_rollover()
         total_warnings = sum(len(warnings) for warnings in self.user_warnings.values())
         active_users_tracked = len(
             [
@@ -2311,10 +2337,28 @@ class SmartModerationService:
             "whitelisted_roles": len(self.config.get("whitelisted_roles", [])),
         }
 
+    def _check_ai_daily_rollover(self):
+        """Lazily reset the AI-call counter when the calendar day changes.
+
+        Called from the budget guard / stats instead of a background task so a
+        day that exhausts ``daily_ai_limit`` can never leave AI moderation
+        silently disabled for the rest of the (weeks-long) process lifetime.
+        """
+        today = date.today()
+        if today != self._ai_calls_date:
+            old_count = self.ai_calls_today
+            self._ai_calls_date = today
+            self.ai_calls_today = 0
+            if old_count:
+                logger.info(
+                    "Daily AI usage counter auto-reset on date rollover (was %s)", old_count
+                )
+
     def reset_daily_limits(self):
         """Reset daily counters"""
         old_count = self.ai_calls_today
         self.ai_calls_today = 0
+        self._ai_calls_date = date.today()
 
         if self.embed_logger:
             asyncio.create_task(

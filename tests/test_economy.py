@@ -649,3 +649,80 @@ def test_leaderboard_paging_offset():
     assert page0[0]["points"] == 250
     # second page continues without overlap
     assert page1[0]["user_id"] == 15
+
+
+# --------------------------------------------------------------------------- #
+# Cooldown store eviction (memory leak fix): _sweep_stale + _maybe_sweep_cooldowns
+# --------------------------------------------------------------------------- #
+
+def test_sweep_stale_removes_only_expired_entries():
+    from bot.cogs.economy_cog import _sweep_stale
+
+    now = 1000.0
+    store = {
+        1: now - 30.0,   # expired (>= 15s cooldown) -> evicted
+        2: now - 15.0,   # exactly at cooldown -> evicted (would grant anyway)
+        3: now - 5.0,    # still cooling down -> kept
+        4: now,          # fresh -> kept
+    }
+    removed = _sweep_stale(store, 15.0, now)
+    assert removed == 2
+    assert set(store) == {3, 4}
+
+
+def test_sweep_stale_empty_store_is_noop():
+    from bot.cogs.economy_cog import _sweep_stale
+
+    store: dict = {}
+    assert _sweep_stale(store, 15.0, 123.0) == 0
+    assert store == {}
+
+
+def test_sweep_never_changes_cooldown_semantics():
+    # An entry evicted by the sweep would have passed the cooldown check anyway,
+    # so eviction must never let someone bypass an *active* cooldown.
+    from bot.cogs.economy_cog import _cooldown_ok, _sweep_stale
+
+    now = 1000.0
+    store = {42: now - 10.0}        # active cooldown (15s window)
+    _sweep_stale(store, 15.0, now)
+    assert 42 in store              # not evicted
+    assert _cooldown_ok(store, 42, 15.0, now) is False  # still blocked
+
+
+def _bare_economy_cog():
+    """EconomyCog instance without a Discord bot (state attrs only)."""
+    from bot.cogs.economy_cog import EconomyCog
+
+    cog = EconomyCog.__new__(EconomyCog)
+    cog.cooldown = 15
+    cog.reaction_cooldown = 60
+    cog._last_msg_ts = {}
+    cog._last_rx_ts = {}
+    cog._sweep_every = 5
+    cog._sweep_counter = 0
+    return cog
+
+
+def test_maybe_sweep_cooldowns_evicts_after_n_checks(monkeypatch):
+    import time as _time
+
+    cog = _bare_economy_cog()
+    base = 1_000_000.0
+    # Seed entries far in the past (way beyond both cooldown windows).
+    cog._last_msg_ts = {i: base - 1000.0 for i in range(10)}
+    cog._last_rx_ts = {(i, i + 1): base - 1000.0 for i in range(10)}
+
+    monkeypatch.setattr(_time, "time", lambda: base)
+
+    # First N-1 checks: counter builds up, no sweep yet.
+    for uid in range(4):
+        cog._can_award_message(100 + uid)
+    assert len(cog._last_msg_ts) == 10 + 4
+
+    # N-th check triggers the sweep: all stale seeds evicted from both stores.
+    cog._can_award_message(999)
+    stale_left = [k for k, ts in cog._last_msg_ts.items() if base - ts >= cog.cooldown]
+    assert stale_left == []          # nothing past its cooldown survives
+    assert cog._last_rx_ts == {}     # reaction store swept too
+    assert cog._sweep_counter == 0   # counter reset for the next cycle

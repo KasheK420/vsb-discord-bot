@@ -156,3 +156,40 @@ def test_build_hof_caption_does_not_inject_raw_mentions():
 )
 def test_should_use_image(rendered, expected):
     assert should_use_image(rendered) is expected
+
+
+# --------------------------------------------------------------------------- #
+# Hall of Fame: _famed fast-path set stays bounded (memory leak fix)
+# --------------------------------------------------------------------------- #
+
+
+def _bare_hof_cog(max_entries: int = 4096):
+    """HallOfFameCog instance without a Discord bot (state attrs only)."""
+    from bot.cogs.hall_of_fame_cog import HallOfFameCog
+
+    cog = HallOfFameCog.__new__(HallOfFameCog)
+    cog._famed = set()
+    cog._famed_max = max_entries
+    return cog
+
+
+def test_mark_famed_keeps_fast_path():
+    cog = _bare_hof_cog()
+    cog._mark_famed(123)
+    assert 123 in cog._famed
+
+
+def test_mark_famed_is_bounded():
+    cog = _bare_hof_cog(max_entries=100)
+    for mid in range(1000):
+        cog._mark_famed(mid)
+    assert len(cog._famed) == 100
+    # everything kept is a real message id we marked
+    assert cog._famed <= set(range(1000))
+
+
+def test_mark_famed_idempotent_under_bound():
+    cog = _bare_hof_cog(max_entries=10)
+    for _ in range(50):
+        cog._mark_famed(7)   # same message repeatedly (reaction bursts)
+    assert cog._famed == {7}

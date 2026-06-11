@@ -31,6 +31,16 @@ def _cooldown_ok(store: dict, key, cooldown: float, now: float) -> bool:
     return False
 
 
+def _sweep_stale(store: dict, cooldown: float, now: float) -> int:
+    """Drop entries whose cooldown has already elapsed (they would grant
+    anyway), so the cooldown dicts don't grow O(users) / O(user pairs) forever.
+    Returns the number of evicted keys. Pure, so it is unit-testable."""
+    stale = [key for key, ts in store.items() if now - ts >= cooldown]
+    for key in stale:
+        del store[key]
+    return len(stale)
+
+
 class EconomyCog(commands.Cog):
     """XP/points system with proper type handling."""
 
@@ -56,6 +66,10 @@ class EconomyCog(commands.Cog):
         self._last_msg_ts: dict[int, float] = {}
         # key: (reactor_id, author_id) -> last awarded timestamp
         self._last_rx_ts: dict[tuple[int, int], float] = {}
+        # Opportunistic eviction: every N cooldown checks, sweep entries whose
+        # cooldown window has already elapsed so the dicts stay bounded.
+        self._sweep_every = 512
+        self._sweep_counter = 0
 
     async def cog_load(self):
         """Initialize schema and sync commands."""
@@ -68,13 +82,26 @@ class EconomyCog(commands.Cog):
         except Exception as e:
             logger.warning(f"Economy group sync: {e}")
 
+    def _maybe_sweep_cooldowns(self) -> None:
+        """Every ``_sweep_every`` cooldown checks, evict expired entries from
+        both cooldown stores so they don't accumulate stale users/pairs."""
+        self._sweep_counter += 1
+        if self._sweep_counter < self._sweep_every:
+            return
+        self._sweep_counter = 0
+        now = time.time()
+        _sweep_stale(self._last_msg_ts, self.cooldown, now)
+        _sweep_stale(self._last_rx_ts, self.reaction_cooldown, now)
+
     def _can_award_message(self, user_id: int) -> bool:
         """Check cooldown for message XP."""
+        self._maybe_sweep_cooldowns()
         return _cooldown_ok(self._last_msg_ts, user_id, self.cooldown, time.time())
 
     def _can_award_reaction(self, reactor_id: int, author_id: int) -> bool:
         """Check cooldown for reaction XP, per (reactor, author) pair, so two
         users cannot farm XP by repeatedly reacting to each other."""
+        self._maybe_sweep_cooldowns()
         return _cooldown_ok(
             self._last_rx_ts, (reactor_id, author_id), self.reaction_cooldown, time.time()
         )

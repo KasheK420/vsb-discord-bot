@@ -838,3 +838,119 @@ def test_behavioural_spam_stays_rule_based_no_ai(monkeypatch):
 
     assert "rule_spam" in s.executed
     assert called["ai"] is False, "behavioural spam must NOT spend an AI call"
+
+
+# --------------------------------------------------------------------------- #
+# Daily AI budget: lazy date rollover + review-queue pruning (memory/state)
+# --------------------------------------------------------------------------- #
+
+def test_ai_daily_counter_resets_on_date_rollover():
+    from datetime import date, timedelta as _td
+
+    s = SmartModerationService()
+    s.ai_calls_today = 500
+    s._ai_calls_date = date.today() - _td(days=1)
+
+    s._check_ai_daily_rollover()
+
+    assert s.ai_calls_today == 0
+    assert s._ai_calls_date == date.today()
+
+
+def test_ai_daily_counter_not_reset_same_day():
+    s = SmartModerationService()
+    s.ai_calls_today = 42
+
+    s._check_ai_daily_rollover()
+
+    assert s.ai_calls_today == 42
+
+
+def test_exhausted_budget_recovers_next_day(monkeypatch):
+    # The real bug: budget exhausted yesterday must NOT keep AI moderation off
+    # today. on_message's budget guard goes through the lazy rollover.
+    import asyncio
+    from datetime import date, timedelta as _td
+
+    called = {"ai": 0}
+    import bot.services.smart_moderation_service as mod
+
+    async def _fake(content):
+        called["ai"] += 1
+        return {"is_appropriate": True, "severity": "low", "confidence": 0.9,
+                "categories": [], "violations": [], "reason": "", "language": "cs"}
+
+    monkeypatch.setattr(mod, "moderate_message", _fake)
+
+    s = _fresh_service()
+    # Exhausted "yesterday"
+    s.ai_calls_today = s.config.get("limits", {}).get("daily_ai_limit", 500)
+    s._ai_calls_date = date.today() - _td(days=1)
+
+    msg = _FakeMessage("negr", mid=902)  # candidate -> wants an AI call
+    asyncio.run(s.on_message(msg))
+
+    assert called["ai"] == 1, "AI budget must roll over to the new day"
+    assert s.ai_calls_today == 1  # plain increment, no clamp weirdness
+
+
+def test_reset_daily_limits_also_resets_date():
+    from datetime import date, timedelta as _td
+
+    s = SmartModerationService()
+    s.ai_calls_today = 100
+    s._ai_calls_date = date.today() - _td(days=3)
+
+    s.reset_daily_limits()
+
+    assert s.ai_calls_today == 0
+    assert s._ai_calls_date == date.today()
+
+
+def _review_item(status, age_days, mid=1):
+    from datetime import UTC, datetime, timedelta as _td
+
+    return {
+        "message_id": mid,
+        "channel_id": 1,
+        "author_id": 2,
+        "content": "x" * 100,
+        "violations": ["test"],
+        "suspicion_score": 5,
+        "timestamp": datetime.now(UTC) - _td(days=age_days),
+        "status": status,
+    }
+
+
+def test_prune_review_queue_drops_old_processed_keeps_pending():
+    from datetime import UTC, datetime, timedelta as _td
+
+    s = SmartModerationService()
+    cutoff = datetime.now(UTC) - _td(days=90)
+    s.review_queue = [
+        _review_item("pending", 200, mid=1),    # old but pending -> kept
+        _review_item("approved", 200, mid=2),   # old + processed -> dropped
+        _review_item("removed", 91, mid=3),     # old + processed -> dropped
+        _review_item("approved", 1, mid=4),     # recent processed -> kept
+        _review_item("pending", 0, mid=5),      # recent pending -> kept
+    ]
+
+    removed = s._prune_review_queue(cutoff)
+
+    assert removed == 2
+    kept_ids = [i["message_id"] for i in s.review_queue]
+    assert kept_ids == [1, 4, 5]
+
+
+def test_prune_review_queue_caps_size_keeps_newest():
+    from datetime import UTC, datetime, timedelta as _td
+
+    s = SmartModerationService()
+    s.config.setdefault("review_queues", {})["max_size"] = 3
+    cutoff = datetime.now(UTC) - _td(days=90)
+    s.review_queue = [_review_item("pending", 0, mid=i) for i in range(10)]
+
+    removed = s._prune_review_queue(cutoff)
+
+    assert removed == 7
+    assert [i["message_id"] for i in s.review_queue] == [7, 8, 9]

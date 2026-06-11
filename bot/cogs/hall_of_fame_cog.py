@@ -60,6 +60,10 @@ class HallOfFameCog(commands.Cog):
         #   * a per-message cooldown so a burst of reactions can't trigger an
         #     enumeration each.
         self._famed: set[int] = set()
+        # Cap for the fast-path set above; the DB ``was_posted`` check is the
+        # real authority, so dropping arbitrary overflow entries is harmless
+        # (worst case: one extra DB lookup for an old message).
+        self._famed_max = 4096
         self._last_enum: dict[int, float] = {}
         self._enum_cooldown_sec = 60.0
 
@@ -201,13 +205,22 @@ class HallOfFameCog(commands.Cog):
         self._prune_enum_cache(now)
         # 4) Skip enumeration entirely if it's already in the Hall of Fame (DB).
         if await HOFQueries.was_posted(database_service.pool, message.id):
-            self._famed.add(message.id)
+            self._mark_famed(message.id)
             return
         # 5) Only now (rarely) do the expensive unique-reactor count.
         total = await self._effective_reaction_count(message)
         if qualifies_for_fame(total, self.threshold):
-            self._famed.add(message.id)
+            self._mark_famed(message.id)
             await self._post_to_hof(message, total)
+
+    def _mark_famed(self, message_id: int) -> None:
+        """Record a message as famed in the fast-path set, keeping it bounded.
+
+        When the set exceeds ``_famed_max`` arbitrary entries are dropped —
+        evicted messages just fall back to the DB ``was_posted`` check."""
+        self._famed.add(message_id)
+        while len(self._famed) > self._famed_max:
+            self._famed.pop()
 
     def _prune_enum_cache(self, now: float) -> None:
         """Cap memory: drop reaction-enumeration cooldown entries older than 10
