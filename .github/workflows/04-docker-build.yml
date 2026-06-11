@@ -69,20 +69,6 @@ jobs:
           cache-from: type=registry,ref=${{ steps.image.outputs.cache_ref }}
           cache-to: type=registry,ref=${{ steps.image.outputs.cache_ref }},mode=max
 
-      # 🔔 Trigger Portainer redeploy after a successful push
-      - name: Trigger Portainer webhook (redeploy)
-        if: ${{ success() }}
-        env:
-          PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
-        run: |
-          echo "Calling Portainer webhook..."
-          for i in 1 2 3; do
-            if curl -fsS -X POST "$PORTAINER_WEBHOOK_URL"; then
-              echo "Webhook triggered."
-              exit 0
-            fi
-            echo "Webhook attempt $i failed; retrying in 3s..."
-            sleep 3
-          done
-          echo "Failed to trigger Portainer webhook after 3 attempts." >&2
-          exit 1
+      # Deploy is handled by Watchtower on the server (label opt-in, polls
+      # every 5 min). The old Portainer-webhook step always failed on a
+      # missing secret and only produced misleading red runs.
