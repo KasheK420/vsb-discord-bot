@@ -9,7 +9,7 @@ import logging
 import random
 import re
 from collections import defaultdict, deque  # <-- added
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 import aiohttp
@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 
 class BudgetExceededError(Exception):
     """Raised when the Groq monthly budget is exhausted (user-visible message)."""
+
+
+class RateLimitError(Exception):
+    """Raised when the service-level RPM rate limit is hit (user-visible message)."""
 
 
 def __service__():
@@ -172,11 +176,13 @@ class AIService:
         )
 
         # ---- Per-user conversational memory (in-memory, NO DB persistence) ----
-        # dict[user_id, deque[(ts_epoch, role, content)]] with a soft cap and TTL.
+        # dict[(user_id, channel_id), deque[(ts_epoch, role, content)]] with a
+        # soft cap and TTL. Keyed per channel so a conversation in one channel
+        # never leaks into another (channel_id=None = channel-less callers).
         # Analogous to user_events: ephemeral, pruned on access. YAGNI on DB.
         self.chat_memory_maxlen = 10  # last N turns (user+assistant) kept per user
         self.chat_memory_ttl_seconds = 30 * 60  # 30 minutes
-        self.chat_memory: dict[str, deque] = defaultdict(
+        self.chat_memory: dict[tuple[str, int | None], deque] = defaultdict(
             lambda: deque(maxlen=self.chat_memory_maxlen)
         )
 
@@ -186,7 +192,12 @@ class AIService:
 
         # ---- Per-user explicit language preference (overrides detection) ----
         # Set via /ai_lang; None/absent => fall back to config/detection.
+        # In-memory mirror of the ai_user_prefs table (write-through; lazily
+        # loaded per user so the pref survives redeploys). Memory-only when
+        # the DB pool is unavailable.
         self.user_language_pref: dict[str, str] = {}
+        self._lang_pref_loaded: set[str] = set()
+        self._lang_pref_schema_ready = False
 
         # ---- Lightweight in-memory response cache (token savings) ----
         # Keyed by a normalized hash of (model, system_prompt, message tail).
@@ -286,6 +297,72 @@ class AIService:
             return
         if c in ("cs", "sk", "pl", "en"):
             self.user_language_pref[uid] = c
+
+    # ---- Language preference persistence (survives redeploys) ----
+    @staticmethod
+    def _db_pool():
+        """Best-effort asyncpg pool; None when the DB is down/unavailable."""
+        try:
+            from bot.database.database_service import database_service
+
+            return getattr(database_service, "pool", None)
+        except Exception:
+            return None
+
+    async def _ensure_lang_pref_schema(self, pool) -> None:
+        if self._lang_pref_schema_ready:
+            return
+        from bot.database.queries.ai_prefs_queries import AIPrefsQueries
+
+        await AIPrefsQueries.ensure_schema(pool)
+        self._lang_pref_schema_ready = True
+
+    async def load_user_language(self, user_id: str) -> str | None:
+        """
+        Return the user's explicit language preference, loading it from the DB
+        on first access (lazy, once per user per process). Falls back to the
+        in-memory dict when the DB pool is unavailable — never raises.
+        """
+        uid = str(user_id)
+        if uid in self._lang_pref_loaded:
+            return self.user_language_pref.get(uid)
+        self._lang_pref_loaded.add(uid)
+        pool = self._db_pool()
+        if pool is None:
+            return self.user_language_pref.get(uid)
+        try:
+            from bot.database.queries.ai_prefs_queries import AIPrefsQueries
+
+            await self._ensure_lang_pref_schema(pool)
+            code = await AIPrefsQueries.get_language(pool, uid)
+            if code in ("cs", "sk", "pl", "en"):
+                self.user_language_pref[uid] = code
+        except Exception as e:
+            logger.debug("load_user_language failed (non-fatal): %s", e)
+        return self.user_language_pref.get(uid)
+
+    async def set_user_language_persistent(self, user_id: str, code: str | None) -> None:
+        """
+        Set/clear a user's language preference in memory AND write it through
+        to the DB so it survives redeploys. Graceful without a pool (memory-only).
+        """
+        uid = str(user_id)
+        self.set_user_language(uid, code)
+        self._lang_pref_loaded.add(uid)  # memory is now authoritative for this user
+        pool = self._db_pool()
+        if pool is None:
+            return
+        try:
+            from bot.database.queries.ai_prefs_queries import AIPrefsQueries
+
+            await self._ensure_lang_pref_schema(pool)
+            stored = self.user_language_pref.get(uid)
+            if stored:
+                await AIPrefsQueries.upsert_language(pool, uid, stored)
+            else:
+                await AIPrefsQueries.delete_language(pool, uid)
+        except Exception as e:
+            logger.debug("set_user_language_persistent DB write failed (non-fatal): %s", e)
 
     def _resolve_reply_language(self, user_message: str, user_id: str | None = None) -> str:
         """
@@ -479,7 +556,7 @@ class AIService:
 
     # ---------- NEW: per-user rolling counters ----------
     def _prune_old(self, q: deque, window_seconds: int):
-        now = datetime.utcnow().timestamp()
+        now = datetime.now(timezone.utc).timestamp()
         while q and now - q[0] > window_seconds:
             q.popleft()
 
@@ -488,7 +565,7 @@ class AIService:
         Returns (allowed, counters_after_increment)
         Sliding windows: 1h / 1d / 7d
         """
-        now = datetime.utcnow().timestamp()
+        now = datetime.now(timezone.utc).timestamp()
         ev = self.user_events[user_id]
 
         # prune old entries
@@ -510,38 +587,86 @@ class AIService:
         ev["week"].append(now)
         return True, {"hour": len(ev["hour"]), "day": len(ev["day"]), "week": len(ev["week"])}
 
+    def rollback_user_count(self, user_id: str) -> None:
+        """
+        Undo the slot consumed by check_and_count_user — used when the AI call
+        failed afterwards and the user got no reply (never burn a slot for
+        nothing). Pops the most recent timestamp from each rolling window and
+        evicts the whole entry when it becomes empty.
+        """
+        ev = self.user_events.get(user_id)
+        if not ev:
+            return
+        for window in ("hour", "day", "week"):
+            if ev[window]:
+                ev[window].pop()
+        if not (ev["hour"] or ev["day"] or ev["week"]):
+            self.user_events.pop(user_id, None)
+
     async def get_user_limit_snapshot(self, user_id: str) -> dict:
-        ev = self.user_events.get(user_id, {"hour": deque(), "day": deque(), "week": deque()})
-        return {"hour": len(ev["hour"]), "day": len(ev["day"]), "week": len(ev["week"])}
+        ev = self.user_events.get(user_id)
+        if not ev:
+            return {"hour": 0, "day": 0, "week": 0}
+        self._prune_old(ev["hour"], 3600)
+        self._prune_old(ev["day"], 86400)
+        self._prune_old(ev["week"], 7 * 86400)
+        snapshot = {"hour": len(ev["hour"]), "day": len(ev["day"]), "week": len(ev["week"])}
+        # Evict fully-empty entries so user_events doesn't grow unboundedly.
+        if not (ev["hour"] or ev["day"] or ev["week"]):
+            self.user_events.pop(user_id, None)
+        return snapshot
 
     # ---------- Per-user conversational memory (in-memory + TTL) ----------
-    def _prune_chat_memory(self, user_id: str) -> deque:
-        """Drop turns older than the TTL and return the live deque for this user."""
-        now = datetime.utcnow().timestamp()
-        dq = self.chat_memory[user_id]
+    @staticmethod
+    def _memory_key(user_id: str, channel_id: int | None) -> tuple[str, int | None]:
+        """Memory bucket key: (user, channel) so channels never cross-pollute."""
+        return (str(user_id), int(channel_id) if channel_id is not None else None)
+
+    def _prune_chat_memory(self, key: tuple[str, int | None]) -> deque:
+        """Drop turns older than the TTL and return the live deque for this key."""
+        now = datetime.now(timezone.utc).timestamp()
+        dq = self.chat_memory[key]
         ttl = self.chat_memory_ttl_seconds
         while dq and (now - dq[0][0]) > ttl:
             dq.popleft()
+        if not dq:
+            # Evict empty entries so chat_memory doesn't grow unboundedly.
+            self.chat_memory.pop(key, None)
         return dq
 
-    def get_chat_history(self, user_id: str) -> list[dict[str, str]]:
+    def get_chat_history(
+        self, user_id: str, channel_id: int | None = None
+    ) -> list[dict[str, str]]:
         """
-        Return the user's recent conversation as OpenAI-style messages
-        ([{role, content}, ...]), TTL-pruned. Excludes timestamps.
+        Return the user's recent conversation IN THIS CHANNEL as OpenAI-style
+        messages ([{role, content}, ...]), TTL-pruned. Excludes timestamps.
         """
-        dq = self._prune_chat_memory(user_id)
+        dq = self._prune_chat_memory(self._memory_key(user_id, channel_id))
         return [{"role": role, "content": content} for (_ts, role, content) in dq]
 
-    def remember_turn(self, user_id: str, role: str, content: str) -> None:
-        """Append a single (role, content) turn to the user's rolling memory."""
+    def remember_turn(
+        self, user_id: str, role: str, content: str, channel_id: int | None = None
+    ) -> None:
+        """Append a single (role, content) turn to the user's per-channel memory."""
         if not content:
             return
-        dq = self._prune_chat_memory(user_id)
-        dq.append((datetime.utcnow().timestamp(), role, content))
+        key = self._memory_key(user_id, channel_id)
+        self._prune_chat_memory(key)
+        # Re-index via the defaultdict: _prune_chat_memory may have evicted the key.
+        self.chat_memory[key].append((datetime.now(timezone.utc).timestamp(), role, content))
 
-    def clear_chat_history(self, user_id: str) -> None:
-        """Forget a user's conversation (e.g. admin/self reset)."""
-        self.chat_memory.pop(user_id, None)
+    def clear_chat_history(self, user_id: str, channel_id: int | None = None) -> None:
+        """
+        Forget a user's conversation (e.g. admin/self reset). With a channel_id
+        only that channel is cleared; without one (e.g. /ai reset) ALL channels
+        of the user are forgotten.
+        """
+        uid = str(user_id)
+        if channel_id is not None:
+            self.chat_memory.pop(self._memory_key(uid, channel_id), None)
+            return
+        for key in [k for k in self.chat_memory if k[0] == uid]:
+            self.chat_memory.pop(key, None)
 
     # ---------- Lightweight response cache (token savings) ----------
     @staticmethod
@@ -567,7 +692,7 @@ class AIService:
             self._cache_misses += 1
             return None
         ts, value = entry
-        if (datetime.utcnow().timestamp() - ts) > self.cache_ttl_seconds:
+        if (datetime.now(timezone.utc).timestamp() - ts) > self.cache_ttl_seconds:
             self._response_cache.pop(key, None)
             self._cache_misses += 1
             return None
@@ -581,7 +706,7 @@ class AIService:
         if len(self._response_cache) >= self.cache_maxlen:
             oldest = min(self._response_cache.items(), key=lambda kv: kv[1][0])[0]
             self._response_cache.pop(oldest, None)
-        self._response_cache[key] = (datetime.utcnow().timestamp(), value)
+        self._response_cache[key] = (datetime.now(timezone.utc).timestamp(), value)
 
     def cache_stats(self) -> dict[str, int | float]:
         total = self._cache_hits + self._cache_misses
@@ -734,7 +859,6 @@ class AIService:
 
         # Rate limiting check
         if not await self._check_rate_limit():
-            error = Exception("Rate limit exceeded, please wait")
             if self.embed_logger:
                 await self.embed_logger.log_warning(
                     title="AI Rate Limit Hit",
@@ -745,7 +869,9 @@ class AIService:
                         "Action": "Request blocked",
                     },
                 )
-            raise error
+            raise RateLimitError(
+                "Mám teď moc požadavků najednou, zkus to prosím za chvilku."
+            )
 
         # Build messages
         api_messages: list[dict[str, str]] = []
@@ -787,7 +913,7 @@ class AIService:
             "stream": False,
         }
 
-        start_time = datetime.utcnow()
+        start_time = datetime.now(timezone.utc)
 
         try:
             async with aiohttp.ClientSession() as session:
@@ -813,7 +939,7 @@ class AIService:
                         raise error
 
                     result = await response.json()
-                    self.requests_made.append(datetime.utcnow())
+                    self.requests_made.append(datetime.now(timezone.utc))
 
                     if "choices" not in result or not result["choices"]:
                         error = Exception("No response from Groq API")
@@ -826,7 +952,7 @@ class AIService:
                         raise error
 
                     content = result["choices"][0]["message"]["content"] or ""
-                    end_time = datetime.utcnow()
+                    end_time = datetime.now(timezone.utc)
                     response_time = (end_time - start_time).total_seconds()
 
                     usage = result.get("usage", {})
@@ -1170,7 +1296,9 @@ Provide 3-5 actionable suggestions."""
         max_tokens = max_tokens or self.CHAT_MAX_TOKENS
         user_message = (user_message or "")[: self.max_input_chars]
 
-        # Decide language: per-user pref > config default > detection.
+        # Decide language: per-user pref (DB-backed) > config default > detection.
+        if user_id:
+            await self.load_user_language(str(user_id))
         language_code = self._resolve_reply_language(user_message, user_id=user_id)
 
         # Personas off in serious channels (and respect the funny flag).
@@ -1183,14 +1311,15 @@ Provide 3-5 actionable suggestions."""
             kb_facts=kb_facts,
         )
 
-        # Build message list: per-user memory first, then ad-hoc channel context,
-        # then the new user message.
+        # Build message list: ad-hoc channel context FIRST (right after the main
+        # system prompt — never a system message mid-conversation), then the
+        # per-user/per-channel memory, then the new user message.
         msgs: list[dict[str, str]] = []
-        if user_id:
-            msgs.extend(self.get_chat_history(str(user_id)))
         if conversation_context:
             ctx = "Nedávný kontext kanálu:\n" + "\n".join(conversation_context[-6:])
             msgs.append({"role": "system", "content": ctx})
+        if user_id:
+            msgs.extend(self.get_chat_history(str(user_id), channel_id))
         msgs.append({"role": "user", "content": user_message})
 
         # respect_input_language=False because the unified prompt already encodes
@@ -1206,10 +1335,10 @@ Provide 3-5 actionable suggestions."""
         )
         reply = result["content"]
 
-        # Persist the turn into per-user memory.
+        # Persist the turn into per-user/per-channel memory.
         if user_id:
-            self.remember_turn(str(user_id), "user", user_message)
-            self.remember_turn(str(user_id), "assistant", reply)
+            self.remember_turn(str(user_id), "user", user_message, channel_id)
+            self.remember_turn(str(user_id), "assistant", reply, channel_id)
 
         # IMPORTANT: no persona label or prefix added here
         return reply
@@ -1235,6 +1364,8 @@ Provide 3-5 actionable suggestions."""
         """
         max_tokens = max_tokens or self.CHAT_MAX_TOKENS
         user_message = (user_message or "")[: self.max_input_chars]
+        if user_id:
+            await self.load_user_language(str(user_id))
         language_code = self._resolve_reply_language(user_message, user_id=user_id)
         system_prompt = self.build_vsb_chat_system_prompt(language_code=language_code)
         if instruction:
@@ -1386,14 +1517,14 @@ Provide 3-5 actionable suggestions."""
 
     async def _check_rate_limit(self) -> bool:
         """Check if we're within rate limits"""
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         self.requests_made = [t for t in self.requests_made if (now - t).total_seconds() < 60]
         return len(self.requests_made) < self.requests_per_minute
 
     async def get_usage_stats(self) -> dict[str, Any]:
         """Get service usage statistics"""
         recent_requests = len(
-            [t for t in self.requests_made if (datetime.utcnow() - t).total_seconds() < 3600]
+            [t for t in self.requests_made if (datetime.now(timezone.utc) - t).total_seconds() < 3600]
         )
         return {
             "requests_last_hour": recent_requests,

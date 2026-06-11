@@ -6,7 +6,7 @@ import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
 
-from bot.services.ai_service import BudgetExceededError
+from bot.services.ai_service import BudgetExceededError, RateLimitError
 from bot.services.search_service import search_web
 from bot.services.tenor_service import TenorClient
 from bot.utils.ai_helper import (
@@ -97,6 +97,67 @@ def _has_intent_trigger(text: str) -> bool:
     """True if the message contains a search/gif trigger word (cheap pre-gate)."""
     t = (text or "").lower()
     return any(kw in t for kw in _INTENT_TRIGGERS)
+
+
+# Words a real question typically starts with (CZ/SK + EN). Used to keep the
+# random-GIF easter egg away from substantive questions — those always deserve
+# a real AI answer, the GIF fun stays for casual chatter.
+_QUESTION_STARTERS = (
+    "jak",
+    "co",
+    "kdo",
+    "kde",
+    "kdy",
+    "proč",
+    "proc",
+    "jaký",
+    "jaky",
+    "jaká",
+    "jaka",
+    "jaké",
+    "jake",
+    "který",
+    "ktery",
+    "která",
+    "ktera",
+    "které",
+    "ktere",
+    "kolik",
+    "můžeš",
+    "muzes",
+    "umíš",
+    "umis",
+    "víš",
+    "vis",
+    "ako",
+    "prečo",
+    "preco",
+    "what",
+    "how",
+    "why",
+    "where",
+    "when",
+    "who",
+    "which",
+    "can",
+    "could",
+    "is",
+    "are",
+    "do",
+    "does",
+)
+
+
+def _looks_like_question(text: str) -> bool:
+    """True if the message looks like a real question ('?', or starts with an
+    interrogative) — such messages must get a real answer, never a random GIF."""
+    t = (text or "").strip().lower()
+    if not t:
+        return False
+    if "?" in t:
+        return True
+    first = t.split(None, 1)[0]
+    return first in _QUESTION_STARTERS
 
 
 class AICog(commands.Cog):
@@ -481,6 +542,8 @@ class AICog(commands.Cog):
                 )
 
         except Exception as e:
+            # Failed call must not burn the user's usage slot.
+            ai_service.rollback_user_count(str(interaction.user.id))
             if self.embed_logger:
                 await self.embed_logger.log_error(
                     service="AI Commands",
@@ -612,6 +675,7 @@ class AICog(commands.Cog):
             # (bump + periodic flush_summary). Errors are still logged below.
             await interaction.followup.send(answer[:1900], ephemeral=not public)
         except Exception as e:
+            ai_service.rollback_user_count(str(interaction.user.id))
             logger.exception("ai_ask failed")
             if self.embed_logger:
                 await self.embed_logger.log_error(
@@ -676,6 +740,7 @@ class AICog(commands.Cog):
 
             await interaction.followup.send(result[:1900], ephemeral=not public)
         except Exception as e:
+            ai_service.rollback_user_count(str(interaction.user.id))
             logger.exception("ai_translate failed")
             if self.embed_logger:
                 await self.embed_logger.log_error(
@@ -744,6 +809,7 @@ class AICog(commands.Cog):
 
             await interaction.followup.send(result[:1900], ephemeral=not public)
         except Exception as e:
+            ai_service.rollback_user_count(str(interaction.user.id))
             logger.exception("ai_explain failed")
             if self.embed_logger:
                 await self.embed_logger.log_error(
@@ -814,6 +880,7 @@ class AICog(commands.Cog):
 
             await interaction.followup.send(result[:1900], ephemeral=not public)
         except Exception as e:
+            ai_service.rollback_user_count(str(interaction.user.id))
             logger.exception("ai_improve failed")
             if self.embed_logger:
                 await self.embed_logger.log_error(
@@ -870,7 +937,8 @@ class AICog(commands.Cog):
                 "❌ AI služba není dostupná.", ephemeral=True
             )
         try:
-            ai_service.set_user_language(str(interaction.user.id), language)
+            # Write-through: memory + DB so the preference survives redeploys.
+            await ai_service.set_user_language_persistent(str(interaction.user.id), language)
         except Exception as e:
             return await interaction.response.send_message(
                 f"❌ Nepodařilo se nastavit jazyk: {e}", ephemeral=True
@@ -983,6 +1051,7 @@ class AICog(commands.Cog):
                 f"**AI reply draft (ephemeral):**\n{reply}", view=view, ephemeral=True
             )
         except Exception as e:
+            ai_service.rollback_user_count(str(interaction.user.id))
             logger.exception("ctx_ai_reply failed")
             if self.embed_logger:
                 await self.embed_logger.log_error(
@@ -1048,6 +1117,7 @@ class AICog(commands.Cog):
 
             await interaction.followup.send(f"**Summary:** {summary}", ephemeral=True)
         except Exception as e:
+            ai_service.rollback_user_count(str(interaction.user.id))
             logger.exception("ctx_ai_summarize failed")
             if self.embed_logger:
                 await self.embed_logger.log_error(
@@ -1201,9 +1271,14 @@ class AICog(commands.Cog):
             # On normal (non-serious) chat, occasionally reply with a random
             # GIF from the admin pool instead of calling the model. This is the
             # cheapest possible "reply" (no AI tokens). Serious messages/channels
-            # always get a real answer. Fully graceful: empty pool / DB down /
-            # failed roll → fall through to the normal AI reply below.
-            if not is_serious and not channel_is_serious:
+            # AND real questions always get a real answer. Fully graceful:
+            # empty pool / DB down / failed roll → fall through to the normal
+            # AI reply below.
+            if (
+                not is_serious
+                and not channel_is_serious
+                and not _looks_like_question(effective_query)
+            ):
                 if await self._maybe_random_gif(message):
                     return
 
@@ -1243,6 +1318,8 @@ class AICog(commands.Cog):
                     )
             except BudgetExceededError as e:
                 # NEVER silent: tell the user the budget is exhausted.
+                # No reply was produced → give the burned usage slot back.
+                ai_service.rollback_user_count(str(message.author.id))
                 try:
                     await message.reply(
                         content=f"⚠️ {e}",
@@ -1258,7 +1335,27 @@ class AICog(commands.Cog):
                         fields={"Channel": f"{message.channel.id}", "User": f"{message.author.id}"},
                     )
                 return
+            except RateLimitError as e:
+                # NEVER silent: short "zkus to za chvilku" instead of nothing.
+                ai_service.rollback_user_count(str(message.author.id))
+                try:
+                    await message.reply(
+                        content=f"⏳ {e}",
+                        mention_author=False,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except Exception:
+                    pass
+                if self.embed_logger:
+                    await self.embed_logger.log_warning(
+                        title="AI Rate Limited (mention)",
+                        description="Mention reply blocked by service-level rate limit.",
+                        fields={"Channel": f"{message.channel.id}", "User": f"{message.author.id}"},
+                    )
+                return
             except Exception as e:
+                # Failed call must not burn the user's usage slot.
+                ai_service.rollback_user_count(str(message.author.id))
                 if self.embed_logger:
                     await self.embed_logger.log_error(
                         service="AI Commands",

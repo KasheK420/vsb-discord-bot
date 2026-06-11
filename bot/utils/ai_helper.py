@@ -12,8 +12,7 @@ from ..services.logging_service import LogLevel
 logger = logging.getLogger(__name__)
 
 # Global AI service instance
-_ai_service: AIService | None = None
-_ai_service_instance: AIService | None = globals().get("_ai_service_instance")  # type: ignore
+_ai_service_instance: AIService | None = None
 
 
 async def init_ai_service(embed_logger=None) -> AIService:
@@ -304,7 +303,9 @@ async def explain_concept(text: str, context: str = "Discord server") -> str:
                 error=e,
                 context=f"explain_concept failed - concept: {text[:50]}..., context: {context}",
             )
-        return f"Explanation failed: {e}"
+        # Re-raise so the caller's exception handling (e.g. /ai explain) sends
+        # an ephemeral error instead of posting "Explanation failed: ..." publicly.
+        raise
 
 
 async def get_suggestions(topic: str, context: str = "") -> str:
@@ -560,7 +561,10 @@ async def improve_text(
 
     try:
         result = await service.quick_prompt(
-            prompt=text, system_prompt=system_prompt, max_tokens=len(text) * 2, temperature=0.5
+            prompt=text,
+            system_prompt=system_prompt,
+            max_tokens=min(len(text) * 2, 1500),  # capped: pasted walls of text can't blow tokens
+            temperature=0.5,
         )
 
         # Log text improvement
