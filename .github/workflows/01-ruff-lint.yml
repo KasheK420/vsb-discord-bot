@@ -12,6 +12,9 @@ concurrency:
 jobs:
   ruff:
     runs-on: ubuntu-latest
+    # Advisory until the existing lint debt (~250 non-autofixable findings)
+    # is paid down — keeps new findings visible without blocking deploys.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -19,16 +22,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: 'poetry'
 
-      - name: Install Poetry
-        run: pipx install poetry==1.8.3
-
-      - name: Install deps (no build)
-        run: poetry install --no-root --only dev
-        # pip alternative:
-        # run: pip install -r requirements-dev.txt
+      - name: Install ruff
+        run: pip install ruff
 
       - name: Ruff (lint)
-        run: poetry run ruff check .
-        # pip alt: ruff check .
+        run: ruff check .

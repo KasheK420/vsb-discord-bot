@@ -19,14 +19,8 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install Poetry
-        run: pipx install poetry==1.8.3
-
       - name: Install pre-commit
         run: pipx install pre-commit
-
-      - name: Install deps (fast, no-build)
-        run: poetry install --no-root --only dev
 
       - name: Run pre-commit on all files
         run: pre-commit run --all-files

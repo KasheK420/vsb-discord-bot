@@ -1,0 +1,22 @@
+# Minimal pre-commit policy: formatting only (black + isort), matching the
+# settings in pyproject.toml. Ruff/mypy run in CI as advisory jobs until the
+# existing lint/typing debt is paid down — see 01-ruff-lint.yml / 03-mypy.yml.
+repos:
+  - repo: https://github.com/psf/black
+    rev: 26.3.1
+    hooks:
+      - id: black
+
+  - repo: https://github.com/PyCQA/isort
+    rev: 5.13.2
+    hooks:
+      - id: isort
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: check-yaml
+      - id: end-of-file-fixer
+        exclude: '\.md$'
+      - id: detect-private-key
