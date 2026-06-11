@@ -1313,7 +1313,9 @@ class AICog(commands.Cog):
                         temperature=0.65 if use_persona else 0.45,
                         model=None,  # use current default chat model
                         funny=use_persona,
-                        persona=None,  # let AI service pick randomly
+                        # Topic match (e.g. drug talk -> Smažka) wins; otherwise
+                        # None lets the AI service pick a random fun persona.
+                        persona=ai_service.match_topic_persona(effective_query),
                         kb_facts=kb_facts,
                     )
             except BudgetExceededError as e:

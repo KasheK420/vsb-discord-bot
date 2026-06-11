@@ -233,6 +233,12 @@ async def test_serious_message_never_sends_random_gif(cog, monkeypatch):
         def check_and_count_user(self, uid):
             return True, {"hour": 0, "day": 0, "week": 0}
 
+        def rollback_user_count(self, uid):
+            pass
+
+        def match_topic_persona(self, text):
+            return None
+
         async def generate_chat_reply(self, **kwargs):
             ai_called["n"] += 1
             return "odpoved"

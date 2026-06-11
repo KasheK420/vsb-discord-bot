@@ -530,6 +530,81 @@ class AIService:
                     return p
         return random.choice(personas)
 
+    # ---- Topic-triggered personas (NOT in the random rotation) ----
+    # Picked only when the user's message matches the persona's trigger words;
+    # the usual serious-message/serious-channel gating in the cog still applies.
+    def get_topic_personas(self) -> list[dict[str, Any]]:
+        """Personas bound to a message topic via trigger word forms.
+
+        Triggers are explicit word forms (matched with word boundaries), NOT
+        stems — stems caused false positives (drogerie, trávník, fetch...).
+        """
+        return [
+            {
+                "key": "smazka",
+                "name": "Vysmátá Smažka",
+                "triggers": [
+                    "droga", "drogy", "drogu", "drogách", "drogama", "drogami",
+                    "piko", "piku", "pika", "pervitin", "perník",
+                    "tráva", "trávu", "trávy", "hulení", "hulit", "hulíme",
+                    "zahulit", "joint", "weed", "ganja", "marihuana", "marihuanu",
+                    "kokain", "heroin", "lsd", "extáze", "mdma", "houbičky",
+                    "fet", "fetka", "feťák", "smažka",
+                ],
+                "style": (
+                    "Odpověz jako přehnaně vysmátá komická karikatura 'smažky': "
+                    "pohodový chill, pomalejší chápání, občas se ztratíš v půlce "
+                    "myšlenky a máš neodolatelnou chuť na brambůrky. Jemná parodie, "
+                    "1-3 věty, odpověď musí být pořád věcně správná a užitečná. "
+                    "PŘÍSNÉ HRANICE: NIKDY neschvaluj, nedoporučuj ani nenaváděj "
+                    "k užívání či shánění drog, žádné návody, dávkování ani "
+                    "romantizace. Pokud je dotaz vážný (závislost, zdraví, prosba "
+                    "o pomoc), personu úplně vypni a odpověz normálně, věcně "
+                    "a doporuč odbornou pomoc."
+                ),
+                "prefix": "Smažka",
+            },
+            {
+                "key": "roadman",
+                "name": "UK Roadman",
+                "triggers": [
+                    "roadman", "grime", "drill", "innit", "bruv",
+                    "mandem", "wagwan", "peng", "skeng", "london",
+                ],
+                "style": (
+                    "Answer like a friendly Gen Z London roadman — light slang "
+                    "('bruv', 'innit', 'peak', 'mandem', 'wagwan'), playful energy. "
+                    "Pokud uživatel píše česky, odpověz česky a slang jen lehce "
+                    "přimíchej. 1-3 věty, vždy užitečné a správné. Je to parodie "
+                    "SUBKULTURY (UK drill/grime scéna), nikdy parodie etnika — "
+                    "žádné slury, žádné rasové stereotypy."
+                ),
+                "prefix": "Roadman",
+            },
+        ]
+
+    def match_topic_persona(self, text: str) -> dict[str, Any] | None:
+        """Return the first topic persona whose trigger words appear in ``text``
+        (word-boundary match, case-insensitive), or None."""
+        if not text:
+            return None
+        regexes = getattr(self, "_topic_persona_regexes", None)
+        if regexes is None:
+            regexes = self._topic_persona_regexes = [
+                (
+                    re.compile(
+                        r"\b(?:" + "|".join(map(re.escape, p["triggers"])) + r")\b",
+                        re.IGNORECASE,
+                    ),
+                    p,
+                )
+                for p in self.get_topic_personas()
+            ]
+        for rx, persona in regexes:
+            if rx.search(text):
+                return persona
+        return None
+
     # Registry helpers
     def get_model_registry(self) -> dict[str, dict[str, Any]]:
         return self.MODEL_REGISTRY
