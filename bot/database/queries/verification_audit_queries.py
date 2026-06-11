@@ -2,9 +2,12 @@
 """
 Queries for verification_audit
 """
+
 import hashlib
+
 import asyncpg
-from ..models.verification_audit import VerificationAudit, ResultType
+
+from ..models.verification_audit import ResultType, VerificationAudit
 
 
 def _sha256_hex(value: str) -> str:

@@ -6,9 +6,8 @@ Comprehensive authentication management system with yearly re-verification
 import asyncio
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional, Set
 
 import discord
 from discord import app_commands
@@ -19,7 +18,7 @@ from bot.services.logging_service import LogLevel
 logger = logging.getLogger(__name__)
 
 
-def _clean_role_id_set(*role_ids) -> Set[int]:
+def _clean_role_id_set(*role_ids) -> set[int]:
     """Build a set of valid role IDs, dropping ``None`` and ``0``.
 
     ``0`` is the "unset" sentinel for optional roles (moderator/vip default to
@@ -27,7 +26,7 @@ def _clean_role_id_set(*role_ids) -> Set[int]:
     protected/admin sets is at best dead weight and at worst masks bugs. Pure +
     testable.
     """
-    out: Set[int] = set()
+    out: set[int] = set()
     for rid in role_ids:
         if rid is None:
             continue
@@ -54,7 +53,9 @@ def user_is_active(row) -> bool:
         return False
 
 
-def estimate_purge_minutes(queue_len: int, batch_size: int = 100, interval_minutes: int = 5) -> float:
+def estimate_purge_minutes(
+    queue_len: int, batch_size: int = 100, interval_minutes: int = 5
+) -> float:
     """Pure helper: estimate purge ETA in minutes for ``queue_len`` users."""
     if queue_len <= 0 or batch_size <= 0:
         return 0.0
@@ -82,33 +83,33 @@ class AuthManagementCog(commands.Cog):
         self.db_pool = db_pool
         self.config = config
         self.embed_logger = embed_logger
-        
+
         # Paths for persistent storage
         self.role_backup_file = Path("data/role_backups.json")
         self.purge_state_file = Path("data/purge_state.json")
-        
+
         # Create data directory
         self.role_backup_file.parent.mkdir(exist_ok=True)
-        
+
         # In-memory caches
-        self.role_backups: Dict[str, List[int]] = {}  # user_id -> [role_ids]
+        self.role_backups: dict[str, list[int]] = {}  # user_id -> [role_ids]
         self.purge_in_progress = False
-        self.purge_queue: List[str] = []
-        self.protected_roles: Set[int] = set()  # Roles that prevent de-verification
-        
+        self.purge_queue: list[str] = []
+        self.protected_roles: set[int] = set()  # Roles that prevent de-verification
+
         # Load state
         self.load_state()
-        
+
         # Start background tasks
         self.daily_check.start()
         self.purge_processor.start()
-        
+
     def cog_unload(self):
         """Clean up when cog unloads"""
         self.daily_check.cancel()
         self.purge_processor.cancel()
         self.save_state()
-        
+
     def load_state(self):
         """Load persistent state from files.
 
@@ -119,7 +120,7 @@ class AuthManagementCog(commands.Cog):
         # Load role backups
         if self.role_backup_file.exists():
             try:
-                with open(self.role_backup_file, 'r', encoding='utf-8') as f:
+                with open(self.role_backup_file, encoding="utf-8") as f:
                     data = json.load(f)
                 self.role_backups = data if isinstance(data, dict) else {}
             except (json.JSONDecodeError, OSError) as e:
@@ -129,7 +130,7 @@ class AuthManagementCog(commands.Cog):
         # Load purge state
         if self.purge_state_file.exists():
             try:
-                with open(self.purge_state_file, 'r', encoding='utf-8') as f:
+                with open(self.purge_state_file, encoding="utf-8") as f:
                     state = json.load(f)
                 self.purge_in_progress = bool(state.get("in_progress", False))
                 queue = state.get("queue", [])
@@ -142,36 +143,33 @@ class AuthManagementCog(commands.Cog):
         # Set protected roles from config (drops None and the 0 "unset" sentinel)
         self.protected_roles = _clean_role_id_set(
             self.config.admin_role_id,
-            getattr(self.config, 'moderator_role_id', None),
-            getattr(self.config, 'host_role_id', None),
-            getattr(self.config, 'absolvent_role_id', None),
-            getattr(self.config, 'vip_role_id', None),
+            getattr(self.config, "moderator_role_id", None),
+            getattr(self.config, "host_role_id", None),
+            getattr(self.config, "absolvent_role_id", None),
+            getattr(self.config, "vip_role_id", None),
         )
-        
+
     def save_state(self):
         """Save persistent state to files (best-effort; never raises)."""
         try:
-            with open(self.role_backup_file, 'w', encoding='utf-8') as f:
+            with open(self.role_backup_file, "w", encoding="utf-8") as f:
                 json.dump(self.role_backups, f)
         except OSError as e:
             logger.warning(f"Failed to save role backups: {e}")
 
         try:
-            with open(self.purge_state_file, 'w', encoding='utf-8') as f:
-                json.dump({
-                    "in_progress": self.purge_in_progress,
-                    "queue": self.purge_queue
-                }, f)
+            with open(self.purge_state_file, "w", encoding="utf-8") as f:
+                json.dump({"in_progress": self.purge_in_progress, "queue": self.purge_queue}, f)
         except OSError as e:
             logger.warning(f"Failed to save purge state: {e}")
-            
+
     def backup_user_roles(self, member: discord.Member):
         """Backup user's current roles before removal"""
         role_ids = [r.id for r in member.roles if r.id != member.guild.default_role.id]
         self.role_backups[str(member.id)] = role_ids
         self.save_state()
-        
-    async def restore_user_roles(self, member: discord.Member) -> List[str]:
+
+    async def restore_user_roles(self, member: discord.Member) -> list[str]:
         """Restore user's backed up roles after re-verification.
 
         Returns the list of role names that were actually re-applied (empty if
@@ -182,7 +180,7 @@ class AuthManagementCog(commands.Cog):
             return []
 
         guild = member.guild
-        restored: List[str] = []
+        restored: list[str] = []
 
         for role_id in self.role_backups[user_id]:
             role = guild.get_role(role_id)
@@ -202,8 +200,8 @@ class AuthManagementCog(commands.Cog):
         del self.role_backups[user_id]
         self.save_state()
         return restored
-        
-    async def notify_user(self, user_id: str, message: str, embed: Optional[discord.Embed] = None):
+
+    async def notify_user(self, user_id: str, message: str, embed: discord.Embed | None = None):
         """Notify user via DM, fallback to channel ping"""
         try:
             user = await self.bot.fetch_user(int(user_id))
@@ -215,7 +213,7 @@ class AuthManagementCog(commands.Cog):
             try:
                 guild = self.bot.get_guild(int(self.config.guild_id))
                 channel = guild.get_channel(int(self.config.verification_channel_id))
-                
+
                 if channel:
                     msg = await channel.send(f"<@{user_id}> {message}", embed=embed)
                     # Delete after 5 seconds (they see ping but message disappears)
@@ -225,19 +223,19 @@ class AuthManagementCog(commands.Cog):
                     return True
             except:
                 pass
-                
+
         logger.warning(f"Failed to notify user {user_id}")
         return False
-        
+
     def is_protected(self, member: discord.Member) -> bool:
         """Check if member has protected roles"""
         return any(role.id in self.protected_roles for role in member.roles)
 
-    def _admin_role_ids(self) -> Set[int]:
+    def _admin_role_ids(self) -> set[int]:
         """Role IDs that grant management access (admin + moderator), 0 dropped."""
         return _clean_role_id_set(
             self.config.admin_role_id,
-            getattr(self.config, 'moderator_role_id', None),
+            getattr(self.config, "moderator_role_id", None),
         )
 
     def is_admin(self, member: discord.Member) -> bool:
@@ -252,32 +250,34 @@ class AuthManagementCog(commands.Cog):
             return True
         perms = getattr(member, "guild_permissions", None)
         return bool(perms and perms.administrator)
-        
+
     async def remove_verification(self, member: discord.Member, backup_roles: bool = True):
         """Remove verification from a member"""
         if backup_roles:
             self.backup_user_roles(member)
-            
+
         # Remove student/teacher roles
         roles_to_remove = []
-        if hasattr(self.config, 'student_role_id'):
+        if hasattr(self.config, "student_role_id"):
             role = member.guild.get_role(self.config.student_role_id)
             if role in member.roles:
                 roles_to_remove.append(role)
-                
-        if hasattr(self.config, 'teacher_role_id'):
+
+        if hasattr(self.config, "teacher_role_id"):
             role = member.guild.get_role(self.config.teacher_role_id)
             if role in member.roles:
                 roles_to_remove.append(role)
-                
+
         # Remove all other roles except @everyone and protected
         for role in member.roles:
             if role != member.guild.default_role and role.id not in self.protected_roles:
                 roles_to_remove.append(role)
-                
+
         if roles_to_remove:
             try:
-                await member.remove_roles(*roles_to_remove, reason="Yearly re-verification required")
+                await member.remove_roles(
+                    *roles_to_remove, reason="Yearly re-verification required"
+                )
             except discord.Forbidden:
                 logger.error(f"Missing permission to remove roles from {member.id}")
             except Exception as e:
@@ -285,46 +285,45 @@ class AuthManagementCog(commands.Cog):
 
         # Update database (users.id is BIGINT — pass an int, not a str)
         if self.db_pool is None:
-            logger.warning(f"remove_verification: db_pool is None, skipped DB update for {member.id}")
+            logger.warning(
+                f"remove_verification: db_pool is None, skipped DB update for {member.id}"
+            )
             return
         try:
             async with self.db_pool.acquire() as conn:
-                await conn.execute(
-                    "UPDATE users SET activity = 0 WHERE id = $1",
-                    member.id
-                )
+                await conn.execute("UPDATE users SET activity = 0 WHERE id = $1", member.id)
         except Exception as e:
             logger.error(f"remove_verification: DB update failed for {member.id}: {e}")
-            
+
     @tasks.loop(hours=24)
     async def daily_check(self):
         """Daily check for August purge and pre-purge notifications"""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if self.db_pool is None:
             return
-        
+
         # Check if it's August 1st - start yearly purge
         if now.month == 8 and now.day == 1 and not self.purge_in_progress:
             await self.start_yearly_purge()
-            
+
         # Check if it's July 1st - start 30-day warning
         if now.month == 7 and now.day == 1:
             await self.send_reverification_warnings()
-            
+
     @tasks.loop(minutes=5)
     async def purge_processor(self):
         """Process purge queue gradually (100 users per 5 minutes)"""
         if not self.purge_in_progress or not self.purge_queue:
             return
-            
+
         guild = self.bot.get_guild(int(self.config.guild_id))
         if not guild:
             return
-            
+
         batch_size = 100
         batch = self.purge_queue[:batch_size]
         self.purge_queue = self.purge_queue[batch_size:]
-        
+
         for user_id in batch:
             try:
                 member = guild.get_member(int(user_id))
@@ -334,26 +333,26 @@ class AuthManagementCog(commands.Cog):
                         user_id,
                         "**Yearly Re-verification Required**\n\n"
                         "Your verification has expired. Please re-verify your VSB account to regain access.\n"
-                        "Use the verification channel to authenticate again."
+                        "Use the verification channel to authenticate again.",
                     )
                     await asyncio.sleep(0.5)  # Rate limit
             except Exception as e:
                 logger.error(f"Error processing purge for {user_id}: {e}")
-                
+
         # Save progress
         self.save_state()
-        
+
         # Check if done
         if not self.purge_queue:
             self.purge_in_progress = False
             self.save_state()
             logger.info("Yearly purge completed")
-            
+
             if self.embed_logger:
                 await self.embed_logger.log_system_event(
                     title="Yearly Purge Completed",
                     description="All non-protected users have been de-verified",
-                    level=LogLevel.SUCCESS
+                    level=LogLevel.SUCCESS,
                 )
 
     @daily_check.before_loop
@@ -381,9 +380,7 @@ class AuthManagementCog(commands.Cog):
         # Get all verified users from database
         try:
             async with self.db_pool.acquire() as conn:
-                rows = await conn.fetch(
-                    "SELECT id FROM users WHERE activity = 1"
-                )
+                rows = await conn.fetch("SELECT id FROM users WHERE activity = 1")
         except Exception as e:
             logger.error(f"start_yearly_purge: failed to fetch verified users: {e}")
             return
@@ -391,7 +388,7 @@ class AuthManagementCog(commands.Cog):
         # Build purge queue
         self.purge_queue = []
         for row in rows:
-            user_id = row['id']
+            user_id = row["id"]
             member = guild.get_member(int(user_id))
             if member and not self.is_protected(member):
                 self.purge_queue.append(user_id)
@@ -409,10 +406,14 @@ class AuthManagementCog(commands.Cog):
                 fields=[
                     ("Total Users", str(len(self.purge_queue)), True),
                     ("Batch Size", "100 per 5 minutes", True),
-                    ("Estimated Time", f"{estimate_purge_minutes(len(self.purge_queue))} minutes", True)
-                ]
+                    (
+                        "Estimated Time",
+                        f"{estimate_purge_minutes(len(self.purge_queue))} minutes",
+                        True,
+                    ),
+                ],
             )
-            
+
     async def send_reverification_warnings(self):
         """Send 30-day warning before purge"""
         if self.db_pool is None:
@@ -424,23 +425,23 @@ class AuthManagementCog(commands.Cog):
             return
 
         # Get users who haven't verified recently
-        cutoff = datetime.now(timezone.utc) - timedelta(days=335)  # ~11 months
+        cutoff = datetime.now(UTC) - timedelta(days=335)  # ~11 months
 
         try:
             async with self.db_pool.acquire() as conn:
                 rows = await conn.fetch(
                     "SELECT id FROM users WHERE activity = 1 AND (verified_at IS NULL OR verified_at < $1)",
-                    cutoff
+                    cutoff,
                 )
         except Exception as e:
             logger.error(f"send_reverification_warnings: query failed: {e}")
             return
-            
+
         notified = 0
         for row in rows:
-            user_id = row['id']
+            user_id = row["id"]
             member = guild.get_member(int(user_id))
-            
+
             if member and not self.is_protected(member):
                 embed = discord.Embed(
                     title="⚠️ Verification Expiring Soon",
@@ -450,26 +451,29 @@ class AuthManagementCog(commands.Cog):
                         "You can verify now using the verification channel."
                     ),
                     color=discord.Color.yellow(),
-                    timestamp=datetime.now(timezone.utc)
+                    timestamp=datetime.now(UTC),
                 )
-                
+
                 if await self.notify_user(user_id, "", embed=embed):
                     notified += 1
-                    
+
                 await asyncio.sleep(1)  # Rate limit
-                
+
         logger.info(f"Sent {notified} re-verification warnings")
-        
+
     # === SLASH COMMANDS ===
-    
+
     @auth.command(name="force_reverify", description="Force user(s) to re-verify")
     @app_commands.describe(
         user="Specific user to force re-verify",
-        all_users="Force ALL users to re-verify (dangerous!)"
+        all_users="Force ALL users to re-verify (dangerous!)",
     )
-    async def force_reverify(self, interaction: discord.Interaction, 
-                           user: Optional[discord.Member] = None,
-                           all_users: bool = False):
+    async def force_reverify(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member | None = None,
+        all_users: bool = False,
+    ):
         """Force re-verification for user(s)"""
         # Admin/Mod only
         if not self.is_admin(interaction.user):
@@ -490,8 +494,7 @@ class AuthManagementCog(commands.Cog):
         if all_users:
             # Confirm dangerous action
             await interaction.followup.send(
-                "⚠️ This will force ALL users to re-verify. Starting purge...",
-                ephemeral=True
+                "⚠️ This will force ALL users to re-verify. Starting purge...", ephemeral=True
             )
             await self.start_yearly_purge()
 
@@ -501,13 +504,17 @@ class AuthManagementCog(commands.Cog):
                 str(user.id),
                 "**Re-verification Required**\n\n"
                 "An administrator has requested you to re-verify your VSB account.\n"
-                "Please use the verification channel to authenticate."
+                "Please use the verification channel to authenticate.",
             )
-            await interaction.followup.send(f"Forced re-verification for {user.mention}", ephemeral=True)
+            await interaction.followup.send(
+                f"Forced re-verification for {user.mention}", ephemeral=True
+            )
 
         else:
-            await interaction.followup.send("Please specify a user or use all_users=True", ephemeral=True)
-            
+            await interaction.followup.send(
+                "Please specify a user or use all_users=True", ephemeral=True
+            )
+
     @auth.command(name="user_cas_info", description="View user's CAS attributes")
     @app_commands.describe(user="User to check")
     async def user_cas_info(self, interaction: discord.Interaction, user: discord.Member):
@@ -530,10 +537,7 @@ class AuthManagementCog(commands.Cog):
 
         try:
             async with self.db_pool.acquire() as conn:
-                record = await conn.fetchrow(
-                    "SELECT * FROM users WHERE id = $1",
-                    user.id
-                )
+                record = await conn.fetchrow("SELECT * FROM users WHERE id = $1", user.id)
         except Exception as e:
             logger.error(f"user_cas_info: query failed for {user.id}: {e}")
             await interaction.followup.send(
@@ -554,27 +558,29 @@ class AuthManagementCog(commands.Cog):
 
         # Build info embed
         embed = discord.Embed(
-            title=f"CAS Info: {user.name}",
-            color=discord.Color.blue(),
-            timestamp=datetime.now(timezone.utc)
+            title=f"CAS Info: {user.name}", color=discord.Color.blue(), timestamp=datetime.now(UTC)
         )
 
-        embed.add_field(name="Discord ID", value=str(row.get('id')), inline=True)
-        embed.add_field(name="VSB Login", value=row.get('login') or "N/A", inline=True)
+        embed.add_field(name="Discord ID", value=str(row.get("id")), inline=True)
+        embed.add_field(name="VSB Login", value=row.get("login") or "N/A", inline=True)
         embed.add_field(
             name="Activity",
-            value="✅ Active" if row.get('activity') == 1 else "❌ Inactive",
+            value="✅ Active" if row.get("activity") == 1 else "❌ Inactive",
             inline=True,
         )
-        embed.add_field(name="Type", value="Teacher" if row.get('type') == 2 else "Student", inline=True)
-        embed.add_field(name="Real Name", value=row.get('real_name') or "N/A", inline=False)
+        embed.add_field(
+            name="Type", value="Teacher" if row.get("type") == 2 else "Student", inline=True
+        )
+        embed.add_field(name="Real Name", value=row.get("real_name") or "N/A", inline=False)
 
-        verified_at = row.get('verified_at')
+        verified_at = row.get("verified_at")
         if verified_at and hasattr(verified_at, "strftime"):
-            embed.add_field(name="Verified At", value=verified_at.strftime("%Y-%m-%d %H:%M UTC"), inline=True)
+            embed.add_field(
+                name="Verified At", value=verified_at.strftime("%Y-%m-%d %H:%M UTC"), inline=True
+            )
 
         # Parse attributes
-        attrs = row.get('attributes')
+        attrs = row.get("attributes")
         if attrs:
             if isinstance(attrs, str):
                 try:
@@ -582,17 +588,17 @@ class AuthManagementCog(commands.Cog):
                 except (json.JSONDecodeError, TypeError):
                     attrs = None
             if isinstance(attrs, dict):
-                cas_fields = ['mail', 'eduPersonAffiliation', 'groups', 'cn']
+                cas_fields = ["mail", "eduPersonAffiliation", "groups", "cn"]
                 for field in cas_fields:
                     if field in attrs:
                         value = attrs[field]
                         if isinstance(value, list):
-                            value = ', '.join(str(v) for v in value)
+                            value = ", ".join(str(v) for v in value)
                         if value:
                             embed.add_field(name=field, value=str(value)[:1024], inline=False)
 
         await interaction.followup.send(embed=embed, ephemeral=True)
-        
+
     @auth.command(name="restore_roles", description="Restore backed up roles for a user")
     @app_commands.describe(user="User to restore roles for")
     async def restore_roles(self, interaction: discord.Interaction, user: discord.Member):
@@ -608,7 +614,9 @@ class AuthManagementCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
 
         if str(user.id) not in self.role_backups:
-            await interaction.followup.send(f"No role backup found for {user.mention}", ephemeral=True)
+            await interaction.followup.send(
+                f"No role backup found for {user.mention}", ephemeral=True
+            )
             return
 
         restored = await self.restore_user_roles(user)
@@ -623,25 +631,29 @@ class AuthManagementCog(commands.Cog):
                 "(they may already have them or the roles no longer exist).",
                 ephemeral=True,
             )
-        
+
     @auth.command(name="purge_status", description="Check yearly purge status")
     async def purge_status(self, interaction: discord.Interaction):
         """Check status of yearly purge"""
         embed = discord.Embed(
             title="Yearly Purge Status",
-            color=discord.Color.orange() if self.purge_in_progress else discord.Color.green()
+            color=discord.Color.orange() if self.purge_in_progress else discord.Color.green(),
         )
-        
-        embed.add_field(name="Status", value="🔄 In Progress" if self.purge_in_progress else "✅ Idle", inline=True)
+
+        embed.add_field(
+            name="Status",
+            value="🔄 In Progress" if self.purge_in_progress else "✅ Idle",
+            inline=True,
+        )
         embed.add_field(name="Queue Size", value=str(len(self.purge_queue)), inline=True)
         embed.add_field(name="Role Backups", value=str(len(self.role_backups)), inline=True)
-        
+
         if self.purge_in_progress and self.purge_queue:
             eta = estimate_purge_minutes(len(self.purge_queue))
             embed.add_field(name="Estimated Time", value=f"{eta} minutes", inline=True)
-            
+
         await interaction.response.send_message(embed=embed, ephemeral=True)
-        
+
     @auth.command(
         name="setup",
         description="Post the verification message with VSB SSO button in the configured welcome channel",

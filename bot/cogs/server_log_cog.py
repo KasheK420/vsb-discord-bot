@@ -18,7 +18,7 @@ import os
 import re
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import discord
 from discord.ext import commands
@@ -33,7 +33,7 @@ _INVITE_RE = re.compile(r"(discord\.gg/\S+|discord(?:app)?\.com/invite/\S+)", re
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def redact_links(text: str | None) -> str:
@@ -68,13 +68,11 @@ def account_age_days(created_at: datetime, now: datetime | None = None) -> int:
     """Stáří účtu ve dnech (tz-aware). Pomocná čistá funkce pro logy/testy."""
     now = now or _utcnow()
     if created_at.tzinfo is None:
-        created_at = created_at.replace(tzinfo=timezone.utc)
+        created_at = created_at.replace(tzinfo=UTC)
     return max(0, (now - created_at).days)
 
 
-def diff_roles(
-    before: list[int], after: list[int]
-) -> tuple[list[int], list[int]]:
+def diff_roles(before: list[int], after: list[int]) -> tuple[list[int], list[int]]:
     """Vrátí (přidané_role_ids, odebrané_role_ids) jako čistá funkce."""
     bset, aset = set(before), set(after)
     added = sorted(aset - bset)
@@ -165,7 +163,7 @@ class ServerLogCog(commands.Cog):
                     embed=embed,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[ServerLog] send failed: {e}")
 
     @staticmethod
@@ -192,15 +190,21 @@ class ServerLogCog(commands.Cog):
             if not message.content and not message.attachments:
                 return
             embed = self._base_embed("Zpráva smazána", LogLevel.WARNING)
-            embed.add_field(name="Autor", value=f"{message.author.mention} (`{message.author.id}`)", inline=True)
-            embed.add_field(name="Kanál", value=getattr(message.channel, "mention", "—"), inline=True)
-            embed.add_field(name="Obsah", value=truncate(redact_links(message.content)), inline=False)
+            embed.add_field(
+                name="Autor", value=f"{message.author.mention} (`{message.author.id}`)", inline=True
+            )
+            embed.add_field(
+                name="Kanál", value=getattr(message.channel, "mention", "—"), inline=True
+            )
+            embed.add_field(
+                name="Obsah", value=truncate(redact_links(message.content)), inline=False
+            )
             if message.attachments:
                 names = ", ".join(a.filename for a in message.attachments[:5])
                 embed.add_field(name="Přílohy", value=truncate(names, 256), inline=False)
             embed.set_footer(text="Server Log • message_delete")
             await self._send(embed)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[ServerLog] on_message_delete failed: {e}")
 
     @commands.Cog.listener()
@@ -212,15 +216,19 @@ class ServerLogCog(commands.Cog):
             if before.content == after.content:
                 return
             embed = self._base_embed("Zpráva upravena", LogLevel.INFO)
-            embed.add_field(name="Autor", value=f"{after.author.mention} (`{after.author.id}`)", inline=True)
+            embed.add_field(
+                name="Autor", value=f"{after.author.mention} (`{after.author.id}`)", inline=True
+            )
             embed.add_field(name="Kanál", value=getattr(after.channel, "mention", "—"), inline=True)
             if getattr(after, "jump_url", None):
-                embed.add_field(name="Odkaz", value=f"[skok na zprávu]({after.jump_url})", inline=True)
+                embed.add_field(
+                    name="Odkaz", value=f"[skok na zprávu]({after.jump_url})", inline=True
+                )
             embed.add_field(name="Před", value=truncate(redact_links(before.content)), inline=False)
             embed.add_field(name="Po", value=truncate(redact_links(after.content)), inline=False)
             embed.set_footer(text="Server Log • message_edit")
             await self._send(embed)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[ServerLog] on_message_edit failed: {e}")
 
     @commands.Cog.listener()
@@ -253,7 +261,7 @@ class ServerLogCog(commands.Cog):
                 )
             embed.set_footer(text="Server Log • bulk_message_delete")
             await self._send(embed)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[ServerLog] on_bulk_message_delete failed: {e}")
 
     # -------------------------------------------------------------- members #
@@ -273,11 +281,13 @@ class ServerLogCog(commands.Cog):
                 value=f"{age} dní" + (" ⚠️ nový účet" if age < 7 else ""),
                 inline=True,
             )
-            embed.add_field(name="Vytvořen", value=f"<t:{int(member.created_at.timestamp())}:R>", inline=True)
+            embed.add_field(
+                name="Vytvořen", value=f"<t:{int(member.created_at.timestamp())}:R>", inline=True
+            )
             embed.add_field(name="Členů celkem", value=str(count), inline=True)
             embed.set_footer(text="Server Log • member_join")
             await self._send(embed)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[ServerLog] on_member_join failed: {e}")
 
     @commands.Cog.listener()
@@ -292,10 +302,12 @@ class ServerLogCog(commands.Cog):
             embed.add_field(name="Účet", value=f"{member.name}", inline=True)
             embed.add_field(name="Členů celkem", value=str(count), inline=True)
             if roles:
-                embed.add_field(name="Měl role", value=truncate(", ".join(roles), 1024), inline=False)
+                embed.add_field(
+                    name="Měl role", value=truncate(", ".join(roles), 1024), inline=False
+                )
             embed.set_footer(text="Server Log • member_remove")
             await self._send(embed)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[ServerLog] on_member_remove failed: {e}")
 
     @commands.Cog.listener()
@@ -317,9 +329,11 @@ class ServerLogCog(commands.Cog):
                 )
 
             # Role
-            added, removed = diff_roles(
-                [r.id for r in before.roles], [r.id for r in after.roles]
-            ) if self._log_roles else ([], [])
+            added, removed = (
+                diff_roles([r.id for r in before.roles], [r.id for r in after.roles])
+                if self._log_roles
+                else ([], [])
+            )
             if added:
                 changes = True
                 embed.add_field(
@@ -339,7 +353,7 @@ class ServerLogCog(commands.Cog):
                 return  # nic zajímavého (např. status/aktivita) — nelogujeme
             embed.set_footer(text="Server Log • member_update")
             await self._send(embed)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[ServerLog] on_member_update failed: {e}")
 
     # ---------------------------------------------------------------- voice #
@@ -374,7 +388,7 @@ class ServerLogCog(commands.Cog):
             embed.add_field(name="Kanál", value=detail, inline=True)
             embed.set_footer(text="Server Log • voice_state_update")
             await self._send(embed)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[ServerLog] on_voice_state_update failed: {e}")
 
 

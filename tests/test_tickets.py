@@ -33,10 +33,10 @@ from bot.database.queries.ticket_queries import (  # noqa: E402
     is_valid_state,
 )
 
-
 # --------------------------------------------------------------------------- #
 # is_valid_state
 # --------------------------------------------------------------------------- #
+
 
 @pytest.mark.parametrize("state", [STATE_OPEN, STATE_CLAIMED, STATE_CLOSED])
 def test_is_valid_state_accepts_known(state):
@@ -52,13 +52,14 @@ def test_is_valid_state_rejects_unknown(state):
 # can_transition (state machine)
 # --------------------------------------------------------------------------- #
 
+
 @pytest.mark.parametrize(
     "current,target",
     [
         (STATE_OPEN, STATE_CLAIMED),
         (STATE_OPEN, STATE_CLOSED),
         (STATE_CLAIMED, STATE_CLOSED),
-        (STATE_CLOSED, STATE_OPEN),     # staff may REOPEN a closed ticket
+        (STATE_CLOSED, STATE_OPEN),  # staff may REOPEN a closed ticket
     ],
 )
 def test_can_transition_allowed(current, target):
@@ -69,8 +70,8 @@ def test_can_transition_allowed(current, target):
     "current,target",
     [
         (STATE_CLOSED, STATE_CLAIMED),  # reopen goes to 'open', not straight to claimed
-        (STATE_CLAIMED, STATE_OPEN),    # cannot un-claim back to open
-        (STATE_OPEN, STATE_OPEN),       # no-op is not a transition
+        (STATE_CLAIMED, STATE_OPEN),  # cannot un-claim back to open
+        (STATE_OPEN, STATE_OPEN),  # no-op is not a transition
         (STATE_CLAIMED, STATE_CLAIMED),
         (STATE_CLOSED, STATE_CLOSED),
     ],
@@ -103,6 +104,7 @@ def test_can_transition_invalid_states(current, target):
 # is_active_state
 # --------------------------------------------------------------------------- #
 
+
 def test_is_active_state():
     assert is_active_state(STATE_OPEN) is True
     assert is_active_state(STATE_CLAIMED) is True
@@ -114,6 +116,7 @@ def test_is_active_state():
 # --------------------------------------------------------------------------- #
 # is_staff
 # --------------------------------------------------------------------------- #
+
 
 def test_is_staff_true_when_role_overlaps():
     assert is_staff([100, 200, 300], [300, 999]) is True
@@ -147,6 +150,7 @@ def test_is_staff_accepts_string_ids():
 # can_open_new_ticket (one-open-ticket-per-user limit)
 # --------------------------------------------------------------------------- #
 
+
 def test_can_open_new_ticket_under_limit():
     assert can_open_new_ticket(0) is True
 
@@ -167,7 +171,7 @@ def test_can_open_new_ticket_custom_limit():
 
 def test_can_open_new_ticket_bad_input_is_safe():
     assert can_open_new_ticket(None) is False  # type: ignore[arg-type]
-    assert can_open_new_ticket("x") is False   # type: ignore[arg-type]
+    assert can_open_new_ticket("x") is False  # type: ignore[arg-type]
 
 
 def test_default_limit_is_one():

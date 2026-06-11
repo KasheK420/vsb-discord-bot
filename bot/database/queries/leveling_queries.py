@@ -79,14 +79,10 @@ class LevelingQueries:
             return None
         col = sort_key(by)
         async with pool.acquire() as conn:
-            mine = await conn.fetchval(
-                f"SELECT {col} FROM xp_stats WHERE user_id=$1", user_id
-            )
+            mine = await conn.fetchval(f"SELECT {col} FROM xp_stats WHERE user_id=$1", user_id)
             if mine is None:
                 return None
-            higher = await conn.fetchval(
-                f"SELECT count(*) FROM xp_stats WHERE {col} > $1", mine
-            )
+            higher = await conn.fetchval(f"SELECT count(*) FROM xp_stats WHERE {col} > $1", mine)
         return int(higher) + 1
 
     @staticmethod

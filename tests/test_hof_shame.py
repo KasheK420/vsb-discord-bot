@@ -23,15 +23,12 @@ if ROOT not in sys.path:
 
 from bot.cogs.hall_of_fame_cog import build_hof_caption, should_use_image  # noqa: E402
 from bot.database.queries.hof_queries import qualifies_for_fame  # noqa: E402
-from bot.database.queries.shame_queries import (  # noqa: E402
-    clamp_limit,
-    normalize_metric,
-)
-
+from bot.database.queries.shame_queries import clamp_limit, normalize_metric  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # Hall of Shame: normalize_metric
 # --------------------------------------------------------------------------- #
+
 
 @pytest.mark.parametrize(
     "raw,expected",
@@ -45,7 +42,7 @@ from bot.database.queries.shame_queries import (  # noqa: E402
         ("ban", "bans"),
         ("timeouts", "timeouts"),
         ("timeout", "timeouts"),
-        ("  Warnings  ", "warnings"),   # trimmed + lowercased
+        ("  Warnings  ", "warnings"),  # trimmed + lowercased
         ("KICK", "kicks"),
     ],
 )
@@ -62,17 +59,18 @@ def test_normalize_metric_unknown_falls_back_to_warnings(raw):
 # Hall of Shame: clamp_limit
 # --------------------------------------------------------------------------- #
 
+
 @pytest.mark.parametrize(
     "raw,expected",
     [
         (10, 10),
         (1, 1),
         (20, 20),
-        (0, 1),       # below lo -> clamped up
+        (0, 1),  # below lo -> clamped up
         (-5, 1),
-        (1000, 20),   # above hi -> clamped down
-        ("7", 7),     # numeric string
-        (14.9, 14),   # float truncated by int()
+        (1000, 20),  # above hi -> clamped down
+        ("7", 7),  # numeric string
+        (14.9, 14),  # float truncated by int()
     ],
 )
 def test_clamp_limit_values(raw, expected):
@@ -94,6 +92,7 @@ def test_clamp_limit_custom_bounds():
 # --------------------------------------------------------------------------- #
 # Hall of Fame: qualifies_for_fame
 # --------------------------------------------------------------------------- #
+
 
 def test_qualifies_at_and_above_threshold():
     assert qualifies_for_fame(5, 5) is True
@@ -118,6 +117,7 @@ def test_non_positive_threshold_is_treated_as_one():
 # Hall of Fame: build_hof_caption (companion text around the screenshot)
 # --------------------------------------------------------------------------- #
 
+
 def test_build_hof_caption_contains_author_stars_and_link():
     cap = build_hof_caption("KasheK", 7, "https://discord.com/x/y/z")
     assert "KasheK" in cap
@@ -129,8 +129,8 @@ def test_build_hof_caption_contains_author_stars_and_link():
 
 def test_build_hof_caption_handles_blank_author_and_negative_total():
     cap = build_hof_caption("   ", -4, "https://example.com/m")
-    assert "Někdo" in cap          # blank name falls back
-    assert "⭐ 0" in cap            # negative total clamped to 0
+    assert "Někdo" in cap  # blank name falls back
+    assert "⭐ 0" in cap  # negative total clamped to 0
     assert "https://example.com/m" in cap
 
 
@@ -145,13 +145,14 @@ def test_build_hof_caption_does_not_inject_raw_mentions():
 # Hall of Fame: should_use_image (render success vs. fallback decision)
 # --------------------------------------------------------------------------- #
 
+
 @pytest.mark.parametrize(
     "rendered,expected",
     [
-        (b"\x89PNG\r\n\x1a\n....", True),   # real-ish PNG bytes
-        (bytearray(b"abc"), True),          # bytearray also accepted
-        (None, False),                      # render failed -> fallback
-        (b"", False),                       # empty payload -> fallback
+        (b"\x89PNG\r\n\x1a\n....", True),  # real-ish PNG bytes
+        (bytearray(b"abc"), True),  # bytearray also accepted
+        (None, False),  # render failed -> fallback
+        (b"", False),  # empty payload -> fallback
     ],
 )
 def test_should_use_image(rendered, expected):
@@ -191,5 +192,5 @@ def test_mark_famed_is_bounded():
 def test_mark_famed_idempotent_under_bound():
     cog = _bare_hof_cog(max_entries=10)
     for _ in range(50):
-        cog._mark_famed(7)   # same message repeatedly (reaction bursts)
+        cog._mark_famed(7)  # same message repeatedly (reaction bursts)
     assert cog._famed == {7}

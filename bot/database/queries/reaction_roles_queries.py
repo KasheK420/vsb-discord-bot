@@ -45,8 +45,7 @@ class ReactionRolesQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS reaction_role_panels(
               message_id BIGINT PRIMARY KEY,
               guild_id   BIGINT NOT NULL,
@@ -55,8 +54,7 @@ class ReactionRolesQueries:
               roles      JSONB NOT NULL DEFAULT '{}'::jsonb,
               created_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
+            """)
 
     @staticmethod
     async def create_panel(

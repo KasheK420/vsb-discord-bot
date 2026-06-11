@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 
 import discord
 from discord import Interaction, app_commands
@@ -94,7 +94,11 @@ class StatsCog(commands.Cog):
         if message.guild is None or message.author.bot:
             return
         # Ignoruj systémové zprávy (join oznámení, pin, boost…) — nejsou "aktivita".
-        if getattr(message, "type", None) not in (None, discord.MessageType.default, discord.MessageType.reply):
+        if getattr(message, "type", None) not in (
+            None,
+            discord.MessageType.default,
+            discord.MessageType.reply,
+        ):
             return
         key_iso = utc_today_iso()
         merge_message_buffer(self._guild_msg_buf, (key_iso, message.guild.id), 1)
@@ -188,16 +192,11 @@ class StatsCog(commands.Cog):
             if (d, gid) not in guild_buf:
                 guild_rows.append((date.fromisoformat(d), gid, 0, len(users)))
 
-        chan_rows = [
-            (date.fromisoformat(d), cid, msgs) for (d, cid), msgs in chan_buf.items()
-        ]
+        chan_rows = [(date.fromisoformat(d), cid, msgs) for (d, cid), msgs in chan_buf.items()]
         member_rows = [
-            (date.fromisoformat(d), gid, jl[0], jl[1])
-            for (d, gid), jl in member_buf.items()
+            (date.fromisoformat(d), gid, jl[0], jl[1]) for (d, gid), jl in member_buf.items()
         ]
-        voice_rows = [
-            (date.fromisoformat(d), uid, secs) for (d, uid), secs in voice_buf.items()
-        ]
+        voice_rows = [(date.fromisoformat(d), uid, secs) for (d, uid), secs in voice_buf.items()]
 
         try:
             await StatsQueries.flush_daily(database_service.pool, guild_rows, chan_rows)
@@ -252,7 +251,7 @@ class StatsCog(commands.Cog):
             emb = discord.Embed(
                 title="📊 Statistiky serveru",
                 color=discord.Color.blue(),
-                timestamp=datetime.now(timezone.utc),
+                timestamp=datetime.now(UTC),
             )
             emb.add_field(
                 name="Zprávy",
@@ -304,7 +303,8 @@ class StatsCog(commands.Cog):
             emb.set_footer(text="Aktivní uživatelé jsou přibližný signál (součet denních oken).")
             # V embedu mentiony nepingují, ale pro jistotu vypneme.
             await itx.followup.send(
-                embed=emb, ephemeral=True,
+                embed=emb,
+                ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except Exception as e:
@@ -329,7 +329,7 @@ class StatsCog(commands.Cog):
         emb = discord.Embed(
             title=f"📈 Statistiky — {target.display_name}",
             color=discord.Color.green(),
-            timestamp=datetime.now(timezone.utc),
+            timestamp=datetime.now(UTC),
         )
         if xp_row:
             emb.add_field(name="Úroveň", value=f"**{xp_row['level']}**", inline=True)
@@ -396,7 +396,7 @@ class StatsCog(commands.Cog):
                     f"**{i}.** <#{r['channel_id']}> — {r['messages']} zpráv"
                     for i, r in enumerate(rows, 1)
                 ),
-                timestamp=datetime.now(timezone.utc),
+                timestamp=datetime.now(UTC),
             )
             await itx.followup.send(embed=emb, ephemeral=True)
         except Exception as e:

@@ -29,8 +29,7 @@ class EventQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS events(
               id           BIGSERIAL PRIMARY KEY,
               guild_id     BIGINT NOT NULL,
@@ -46,10 +45,8 @@ class EventQueries:
               past         BOOLEAN NOT NULL DEFAULT FALSE,
               created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS event_rsvps(
               event_id   BIGINT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
               user_id    BIGINT NOT NULL,
@@ -57,8 +54,7 @@ class EventQueries:
               updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
               PRIMARY KEY (event_id, user_id)
             );
-            """
-            )
+            """)
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_start "
                 "ON events(start_at) WHERE cancelled = FALSE AND past = FALSE;"
@@ -97,15 +93,11 @@ class EventQueries:
             )
 
     @staticmethod
-    async def set_message_id(
-        pool: asyncpg.Pool | None, event_id: int, message_id: int
-    ) -> None:
+    async def set_message_id(pool: asyncpg.Pool | None, event_id: int, message_id: int) -> None:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                "UPDATE events SET message_id=$2 WHERE id=$1", event_id, message_id
-            )
+            await conn.execute("UPDATE events SET message_id=$2 WHERE id=$1", event_id, message_id)
 
     @staticmethod
     def _row_to_dict(row: asyncpg.Record | None) -> dict[str, Any] | None:
@@ -126,15 +118,11 @@ class EventQueries:
         return EventQueries._row_to_dict(row)
 
     @staticmethod
-    async def get_by_message(
-        pool: asyncpg.Pool | None, message_id: int
-    ) -> dict[str, Any] | None:
+    async def get_by_message(pool: asyncpg.Pool | None, message_id: int) -> dict[str, Any] | None:
         if pool is None:
             return None
         async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT * FROM events WHERE message_id=$1", message_id
-            )
+            row = await conn.fetchrow("SELECT * FROM events WHERE message_id=$1", message_id)
         return EventQueries._row_to_dict(row)
 
     @staticmethod
@@ -163,34 +151,29 @@ class EventQueries:
         if pool is None:
             return []
         async with pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT * FROM events WHERE cancelled = FALSE AND past = FALSE"
-            )
+            rows = await conn.fetch("SELECT * FROM events WHERE cancelled = FALSE AND past = FALSE")
         return [EventQueries._row_to_dict(r) for r in rows]  # type: ignore[misc]
 
     @staticmethod
-    async def mark_fired(
-        pool: asyncpg.Pool | None, event_id: int, offset_hours: int
-    ) -> None:
+    async def mark_fired(pool: asyncpg.Pool | None, event_id: int, offset_hours: int) -> None:
         """Record that the reminder at ``offset_hours`` has been sent (idempotent)."""
         if pool is None:
             return
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                row = await conn.fetchrow(
-                    "SELECT fired_offsets FROM events WHERE id=$1 FOR UPDATE", event_id
-                )
-                if not row:
-                    return
-                fired = row["fired_offsets"]
-                fired = json.loads(fired) if isinstance(fired, str) else (fired or [])
-                if offset_hours not in fired:
-                    fired.append(offset_hours)
-                await conn.execute(
-                    "UPDATE events SET fired_offsets=$2 WHERE id=$1",
-                    event_id,
-                    json.dumps(fired),
-                )
+        async with pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT fired_offsets FROM events WHERE id=$1 FOR UPDATE", event_id
+            )
+            if not row:
+                return
+            fired = row["fired_offsets"]
+            fired = json.loads(fired) if isinstance(fired, str) else (fired or [])
+            if offset_hours not in fired:
+                fired.append(offset_hours)
+            await conn.execute(
+                "UPDATE events SET fired_offsets=$2 WHERE id=$1",
+                event_id,
+                json.dumps(fired),
+            )
 
     @staticmethod
     async def mark_past(pool: asyncpg.Pool | None, event_id: int) -> None:
@@ -210,61 +193,55 @@ class EventQueries:
         """
         if pool is None:
             return "not_found"
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                row = await conn.fetchrow(
-                    "SELECT author_id, cancelled FROM events WHERE id=$1 FOR UPDATE",
-                    event_id,
-                )
-                if not row:
-                    return "not_found"
-                if row["cancelled"]:
-                    return "already"
-                if not is_admin and int(row["author_id"]) != requester_id:
-                    return "forbidden"
-                await conn.execute(
-                    "UPDATE events SET cancelled=TRUE WHERE id=$1", event_id
-                )
-                return "cancelled"
+        async with pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT author_id, cancelled FROM events WHERE id=$1 FOR UPDATE",
+                event_id,
+            )
+            if not row:
+                return "not_found"
+            if row["cancelled"]:
+                return "already"
+            if not is_admin and int(row["author_id"]) != requester_id:
+                return "forbidden"
+            await conn.execute("UPDATE events SET cancelled=TRUE WHERE id=$1", event_id)
+            return "cancelled"
 
     # ---- RSVPs ---------------------------------------------------------- #
 
     @staticmethod
-    async def set_rsvp(
-        pool: asyncpg.Pool | None, event_id: int, user_id: int, status: str
-    ) -> str:
+    async def set_rsvp(pool: asyncpg.Pool | None, event_id: int, user_id: int, status: str) -> str:
         """Upsert a user's RSVP. Returns 'set' (new/changed) or 'cleared'.
 
         Clicking the same status again clears the RSVP (toggle off).
         """
         if pool is None:
             return "set"
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                existing = await conn.fetchval(
-                    "SELECT status FROM event_rsvps WHERE event_id=$1 AND user_id=$2",
+        async with pool.acquire() as conn, conn.transaction():
+            existing = await conn.fetchval(
+                "SELECT status FROM event_rsvps WHERE event_id=$1 AND user_id=$2",
+                event_id,
+                user_id,
+            )
+            if existing == status:
+                await conn.execute(
+                    "DELETE FROM event_rsvps WHERE event_id=$1 AND user_id=$2",
                     event_id,
                     user_id,
                 )
-                if existing == status:
-                    await conn.execute(
-                        "DELETE FROM event_rsvps WHERE event_id=$1 AND user_id=$2",
-                        event_id,
-                        user_id,
-                    )
-                    return "cleared"
-                await conn.execute(
-                    """
+                return "cleared"
+            await conn.execute(
+                """
                 INSERT INTO event_rsvps(event_id, user_id, status)
                 VALUES ($1,$2,$3)
                 ON CONFLICT (event_id, user_id)
                 DO UPDATE SET status = EXCLUDED.status, updated_at = now()
                 """,
-                    event_id,
-                    user_id,
-                    status,
-                )
-                return "set"
+                event_id,
+                user_id,
+                status,
+            )
+            return "set"
 
     @staticmethod
     async def rsvps(pool: asyncpg.Pool | None, event_id: int) -> list[dict[str, Any]]:

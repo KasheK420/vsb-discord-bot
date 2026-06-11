@@ -138,9 +138,7 @@ class ReactionRoleView(discord.ui.View):
                 role_id = int(role_id_str)
             except (TypeError, ValueError):
                 continue
-            self.add_item(
-                _RoleToggleButton(message_id=message_id, role_id=role_id, label=label)
-            )
+            self.add_item(_RoleToggleButton(message_id=message_id, role_id=role_id, label=label))
 
 
 # --------------------------------------------------------------------------- #
@@ -151,7 +149,7 @@ class ReactionRoleView(discord.ui.View):
 class _PanelBuilderView(discord.ui.View):
     """Ephemeral builder: admin picks roles via a select, then hits Publish."""
 
-    def __init__(self, cog: "ReactionRolesCog", author_id: int, title: str):
+    def __init__(self, cog: ReactionRolesCog, author_id: int, title: str):
         super().__init__(timeout=300)
         self.cog = cog
         self.author_id = author_id
@@ -168,9 +166,7 @@ class _PanelBuilderView(discord.ui.View):
 
     async def interaction_check(self, interaction: Interaction) -> bool:
         if interaction.user.id != self.author_id:
-            await interaction.response.send_message(
-                "Tohle není tvoje session.", ephemeral=True
-            )
+            await interaction.response.send_message("Tohle není tvoje session.", ephemeral=True)
             return False
         return True
 
@@ -211,9 +207,7 @@ class _PanelBuilderView(discord.ui.View):
             return await interaction.response.send_message(
                 "Nejdřív vyber alespoň jednu roli.", ephemeral=True
             )
-        await self.cog.publish_panel(
-            interaction, title=self.title, roles=dict(self.selected)
-        )
+        await self.cog.publish_panel(interaction, title=self.title, roles=dict(self.selected))
         self.stop()
 
 
@@ -271,15 +265,11 @@ class ReactionRolesCog(commands.Cog):
         admin_ids.discard(0)
         return any(r.id in admin_ids for r in member.roles)
 
-    async def publish_panel(
-        self, interaction: Interaction, *, title: str, roles: dict[str, str]
-    ):
+    async def publish_panel(self, interaction: Interaction, *, title: str, roles: dict[str, str]):
         """Post the panel message, attach a persistent view, and persist it."""
         channel = interaction.channel
         if channel is None or interaction.guild is None:
-            return await interaction.response.send_message(
-                "Nelze publikovat zde.", ephemeral=True
-            )
+            return await interaction.response.send_message("Nelze publikovat zde.", ephemeral=True)
 
         embed = discord.Embed(
             title=title or "Vyber si role",
@@ -305,9 +295,7 @@ class ReactionRolesCog(commands.Cog):
             title=title or "Vyber si role",
             roles=roles,
         )
-        await interaction.followup.send(
-            f"Panel vytvořen v {channel.mention}. ✅", ephemeral=True
-        )
+        await interaction.followup.send(f"Panel vytvořen v {channel.mention}. ✅", ephemeral=True)
 
     @app_commands.command(
         name="reactionrole_create",
@@ -317,9 +305,7 @@ class ReactionRolesCog(commands.Cog):
     @app_commands.default_permissions(manage_roles=True)
     @app_commands.describe(title="Nadpis panelu")
     async def reactionrole_create(self, interaction: Interaction, title: str = "Vyber si role"):
-        if not isinstance(interaction.user, discord.Member) or not self._is_admin(
-            interaction.user
-        ):
+        if not isinstance(interaction.user, discord.Member) or not self._is_admin(interaction.user):
             return await interaction.response.send_message(
                 "Na tohle potřebuješ oprávnění Spravovat role.", ephemeral=True
             )
@@ -337,17 +323,13 @@ class ReactionRolesCog(commands.Cog):
     @app_commands.guild_only()
     @app_commands.default_permissions(manage_roles=True)
     async def reactionrole_list(self, interaction: Interaction):
-        if not isinstance(interaction.user, discord.Member) or not self._is_admin(
-            interaction.user
-        ):
+        if not isinstance(interaction.user, discord.Member) or not self._is_admin(interaction.user):
             return await interaction.response.send_message(
                 "Na tohle potřebuješ oprávnění Spravovat role.", ephemeral=True
             )
         if interaction.guild is None:
             return await interaction.response.send_message("Jen na serveru.", ephemeral=True)
-        panels = await ReactionRolesQueries.list_panels(
-            database_service.pool, interaction.guild.id
-        )
+        panels = await ReactionRolesQueries.list_panels(database_service.pool, interaction.guild.id)
         if not panels:
             return await interaction.response.send_message(
                 "Žádné reaction-role panely zatím nejsou.", ephemeral=True
@@ -355,9 +337,7 @@ class ReactionRolesCog(commands.Cog):
         lines = []
         for p in panels:
             roles = p.get("roles") or {}
-            lines.append(
-                f"• `{p['message_id']}` — **{p.get('title') or '—'}** ({len(roles)} rolí)"
-            )
+            lines.append(f"• `{p['message_id']}` — **{p.get('title') or '—'}** ({len(roles)} rolí)")
         await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
 
     @app_commands.command(
@@ -368,18 +348,14 @@ class ReactionRolesCog(commands.Cog):
     @app_commands.default_permissions(manage_roles=True)
     @app_commands.describe(message_id="ID zprávy s panelem")
     async def reactionrole_delete(self, interaction: Interaction, message_id: str):
-        if not isinstance(interaction.user, discord.Member) or not self._is_admin(
-            interaction.user
-        ):
+        if not isinstance(interaction.user, discord.Member) or not self._is_admin(interaction.user):
             return await interaction.response.send_message(
                 "Na tohle potřebuješ oprávnění Spravovat role.", ephemeral=True
             )
         try:
             mid = int(message_id)
         except ValueError:
-            return await interaction.response.send_message(
-                "Neplatné message_id.", ephemeral=True
-            )
+            return await interaction.response.send_message("Neplatné message_id.", ephemeral=True)
         await interaction.response.defer(ephemeral=True)
         # Look up the panel first so we can delete the original message precisely
         # (by stored channel_id) instead of scanning every channel.

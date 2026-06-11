@@ -13,15 +13,18 @@
 # (no-op / empty) so the bot keeps running when the DB is unavailable.
 from __future__ import annotations
 
-from datetime import date as _date, datetime, timezone
-from typing import Any, Iterable
+from collections.abc import Iterable
+from datetime import UTC
+from datetime import date as _date
+from datetime import datetime
+from typing import Any
 
 import asyncpg
-
 
 # --------------------------------------------------------------------------- #
 # Pure helpers (no DB, no Discord) — unit-tested in tests/test_stats.py
 # --------------------------------------------------------------------------- #
+
 
 def utc_today_iso() -> str:
     """Dnešní datum v UTC jako ISO string (``YYYY-MM-DD``).
@@ -30,7 +33,8 @@ def utc_today_iso() -> str:
     běží v UTC), jinak se kolem půlnoci zprávy započítají do jiného dne, než
     v jakém je pak agregace čte. Proto všude používáme UTC, ne lokální čas.
     """
-    return datetime.now(timezone.utc).date().isoformat()
+    return datetime.now(UTC).date().isoformat()
+
 
 def merge_message_buffer(
     buf: dict[tuple[str, int], int],
@@ -83,14 +87,14 @@ def clamp_days(days: Any, *, default: int = 7, lo: int = 1, hi: int = 90) -> int
 # DB layer
 # --------------------------------------------------------------------------- #
 
+
 class StatsQueries:
     @staticmethod
     async def ensure_schema(pool: asyncpg.Pool | None) -> None:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS stats_daily(
               stat_date DATE NOT NULL,
               guild_id BIGINT NOT NULL,
@@ -98,20 +102,16 @@ class StatsQueries:
               active_users BIGINT NOT NULL DEFAULT 0,
               PRIMARY KEY (stat_date, guild_id)
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS stats_channel_daily(
               stat_date DATE NOT NULL,
               channel_id BIGINT NOT NULL,
               messages BIGINT NOT NULL DEFAULT 0,
               PRIMARY KEY (stat_date, channel_id)
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS stats_membership(
               stat_date DATE NOT NULL,
               guild_id BIGINT NOT NULL,
@@ -119,18 +119,15 @@ class StatsQueries:
               leaves BIGINT NOT NULL DEFAULT 0,
               PRIMARY KEY (stat_date, guild_id)
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS stats_voice(
               stat_date DATE NOT NULL,
               user_id BIGINT NOT NULL,
               seconds BIGINT NOT NULL DEFAULT 0,
               PRIMARY KEY (stat_date, user_id)
             );
-            """
-            )
+            """)
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_stats_channel_daily_date ON stats_channel_daily(stat_date);"
             )
@@ -153,29 +150,28 @@ class StatsQueries:
         """
         if pool is None or (not guild_rows and not channel_rows):
             return
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                if guild_rows:
-                    await conn.executemany(
-                        """
+        async with pool.acquire() as conn, conn.transaction():
+            if guild_rows:
+                await conn.executemany(
+                    """
                     INSERT INTO stats_daily(stat_date, guild_id, messages, active_users)
                     VALUES ($1, $2, $3, $4)
                     ON CONFLICT (stat_date, guild_id) DO UPDATE
                       SET messages = stats_daily.messages + EXCLUDED.messages,
                           active_users = stats_daily.active_users + EXCLUDED.active_users
                     """,
-                        guild_rows,
-                    )
-                if channel_rows:
-                    await conn.executemany(
-                        """
+                    guild_rows,
+                )
+            if channel_rows:
+                await conn.executemany(
+                    """
                     INSERT INTO stats_channel_daily(stat_date, channel_id, messages)
                     VALUES ($1, $2, $3)
                     ON CONFLICT (stat_date, channel_id) DO UPDATE
                       SET messages = stats_channel_daily.messages + EXCLUDED.messages
                     """,
-                        channel_rows,
-                    )
+                    channel_rows,
+                )
 
     @staticmethod
     async def flush_membership(
@@ -318,9 +314,7 @@ class StatsQueries:
         return [{"user_id": int(r["user_id"]), "messages": int(r["messages"])} for r in rows]
 
     @staticmethod
-    async def voice_seconds_for_user(
-        pool: asyncpg.Pool | None, user_id: int, days: int
-    ) -> int:
+    async def voice_seconds_for_user(pool: asyncpg.Pool | None, user_id: int, days: int) -> int:
         """Accumulated voice seconds for a user over the last ``days`` days."""
         if pool is None:
             return 0
@@ -358,9 +352,7 @@ class StatsQueries:
         return [{"user_id": int(r["user_id"]), "seconds": int(r["seconds"])} for r in rows]
 
     @staticmethod
-    async def messages_for_user_in_range(
-        pool: asyncpg.Pool | None, user_id: int, days: int
-    ) -> int:
+    async def messages_for_user_in_range(pool: asyncpg.Pool | None, user_id: int, days: int) -> int:
         """Per-user message count over the last ``days`` days.
 
         Reads from per-channel aggregates is not possible (no user dimension),

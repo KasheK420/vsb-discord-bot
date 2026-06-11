@@ -11,18 +11,14 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import discord
 from discord import Interaction, app_commands
 from discord.ext import commands, tasks
 
 from bot.database.database_service import database_service
-from bot.database.queries.utility_queries import (
-    PollVoteQueries,
-    ReminderQueries,
-    TagQueries,
-)
+from bot.database.queries.utility_queries import PollVoteQueries, ReminderQueries, TagQueries
 from bot.utils.utility_logic import (
     MAX_REMINDERS_PER_USER,
     MAX_TAG_CONTENT_LEN,
@@ -48,7 +44,7 @@ NO_MENTIONS = discord.AllowedMentions.none()
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def build_poll_embed(
@@ -94,7 +90,7 @@ class PollView(discord.ui.View):
     """Persistent voting view. One button per option; custom_id encodes the
     option index so the view can be rebuilt from DB after a restart."""
 
-    def __init__(self, options: list[str], cog: "UtilityCog") -> None:
+    def __init__(self, options: list[str], cog: UtilityCog) -> None:
         super().__init__(timeout=None)
         self.cog = cog
         for idx, opt in enumerate(options[: len(NUMBER_EMOJIS)]):
@@ -134,7 +130,7 @@ class UtilityCog(commands.Cog):
                 self.bot.add_view(
                     PollView(poll["options"], self), message_id=int(poll["message_id"])
                 )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[Utility] poll view re-register failed: {e}")
 
         if not self.check_reminders.is_running():
@@ -145,7 +141,7 @@ class UtilityCog(commands.Cog):
             for grp in (self.poll_group, self.tag_group, self.reminder_group):
                 self.bot.tree.add_command(grp, guild=guild_obj)
             # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[Utility] command sync: {e}")
 
     async def cog_unload(self) -> None:
@@ -218,7 +214,7 @@ class UtilityCog(commands.Cog):
         if channel is None:
             try:
                 channel = await self.bot.fetch_channel(int(poll["channel_id"]))
-            except Exception:  # noqa: BLE001
+            except Exception:
                 channel = None
         if channel is not None:
             try:
@@ -227,7 +223,7 @@ class UtilityCog(commands.Cog):
                 await orig.edit(embed=emb, view=None, allowed_mentions=NO_MENTIONS)
                 summary = poll_results(poll["question"], poll["options"], counts)
                 await channel.send(sanitize_mentions(summary), allowed_mentions=NO_MENTIONS)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.warning(f"[Utility] poll end edit failed mid={mid}: {e}")
 
         await itx.followup.send("✅ Anketa ukončena.", ephemeral=True)
@@ -260,9 +256,9 @@ class UtilityCog(commands.Cog):
             await itx.response.edit_message(embed=emb, allowed_mentions=NO_MENTIONS)
             try:
                 await itx.followup.send(ack, ephemeral=True)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
-        except Exception:  # noqa: BLE001
+        except Exception:
             # Couldn't edit (expired token etc.) — at least acknowledge once.
             if not itx.response.is_done():
                 await itx.response.send_message(ack, ephemeral=True)
@@ -277,7 +273,7 @@ class UtilityCog(commands.Cog):
         if not cid.startswith(POLL_CUSTOM_PREFIX):
             return
         try:
-            option_idx = int(cid[len(POLL_CUSTOM_PREFIX):])
+            option_idx = int(cid[len(POLL_CUSTOM_PREFIX) :])
         except ValueError:
             return
         await self._handle_poll_vote(itx, option_idx)
@@ -295,7 +291,9 @@ class UtilityCog(commands.Cog):
 
         text = text.strip()
         if not text:
-            return await itx.response.send_message("Text připomínky nesmí být prázdný.", ephemeral=True)
+            return await itx.response.send_message(
+                "Text připomínky nesmí být prázdný.", ephemeral=True
+            )
         if len(text) > 1000:
             return await itx.response.send_message(
                 "Text připomínky je příliš dlouhý (max 1000 znaků).", ephemeral=True
@@ -321,8 +319,7 @@ class UtilityCog(commands.Cog):
         )
         await itx.response.send_message(
             f"⏰ Připomenu ti to za **{format_duration(seconds)}** "
-            f"(<t:{int(due_at.timestamp())}:R>)."
-            + (f" ID: `{rid}`" if rid else ""),
+            f"(<t:{int(due_at.timestamp())}:R>)." + (f" ID: `{rid}`" if rid else ""),
             ephemeral=True,
         )
 
@@ -336,7 +333,7 @@ class UtilityCog(commands.Cog):
             due = r["due_at"]
             # asyncpg returns tz-aware datetimes; treat any naive value as UTC.
             if due.tzinfo is None:
-                due = due.replace(tzinfo=timezone.utc)
+                due = due.replace(tzinfo=UTC)
             ts = int(due.timestamp())
             preview = sanitize_mentions(r["text"])[:80]
             lines.append(f"`#{r['id']}` — <t:{ts}:R> — {preview}")
@@ -349,7 +346,9 @@ class UtilityCog(commands.Cog):
     async def remind_cancel(self, itx: Interaction, reminder_id: int) -> None:
         ok = await ReminderQueries.cancel(database_service.pool, reminder_id, itx.user.id)
         if ok:
-            await itx.response.send_message(f"🗑️ Připomínka `#{reminder_id}` zrušena.", ephemeral=True)
+            await itx.response.send_message(
+                f"🗑️ Připomínka `#{reminder_id}` zrušena.", ephemeral=True
+            )
         else:
             await itx.response.send_message(
                 "Připomínka nenalezena (nebo není tvoje).", ephemeral=True
@@ -359,7 +358,7 @@ class UtilityCog(commands.Cog):
     async def check_reminders(self) -> None:
         try:
             due = await ReminderQueries.due(database_service.pool)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[Utility] reminder due query failed: {e}")
             return
         for r in due:
@@ -369,7 +368,7 @@ class UtilityCog(commands.Cog):
                     logger.warning(
                         f"[Utility] reminder id={r.get('id')} undeliverable (DM closed + no channel)"
                     )
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.warning(f"[Utility] reminder deliver failed id={r.get('id')}: {e}")
             finally:
                 # Always mark delivered to avoid an infinite redelivery loop.
@@ -381,7 +380,7 @@ class UtilityCog(commands.Cog):
         if user is None:
             try:
                 user = await self.bot.fetch_user(int(r["user_id"]))
-            except Exception:  # noqa: BLE001
+            except Exception:
                 user = None
         safe_text = sanitize_mentions(r["text"])
         content = f"⏰ **Připomínka:** {safe_text}"
@@ -390,7 +389,7 @@ class UtilityCog(commands.Cog):
             try:
                 await user.send(content, allowed_mentions=NO_MENTIONS)
                 return True
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         channel = self.bot.get_channel(int(r["channel_id"])) if r.get("channel_id") else None
         if channel is not None:
@@ -403,7 +402,7 @@ class UtilityCog(commands.Cog):
                     ),
                 )
                 return True
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         return False
 
@@ -470,7 +469,9 @@ class UtilityCog(commands.Cog):
             return await itx.response.send_message(
                 f"Název `{name}` je rezervovaný, zvol jiný.", ephemeral=True
             )
-        existed = await TagQueries.get_tag(database_service.pool, itx.guild_id or 0, name) is not None
+        existed = (
+            await TagQueries.get_tag(database_service.pool, itx.guild_id or 0, name) is not None
+        )
         await TagQueries.set_tag(
             database_service.pool,
             guild_id=itx.guild_id or 0,

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import io
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import discord
 from discord import Interaction, app_commands
@@ -106,7 +106,7 @@ class OnboardingExtrasCog(commands.Cog):
         if database_service.pool is not None:
             try:
                 await OnboardingExtrasQueries.ensure_schema(database_service.pool)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.warning(f"[OnboardingExtras] ensure_schema failed: {e}")
 
         if not self.reap_temp_roles.is_running():
@@ -118,7 +118,7 @@ class OnboardingExtrasCog(commands.Cog):
             self.bot.tree.add_command(self.welcomecard_group, guild=guild_obj)
             self.bot.tree.add_command(self.temprole_group, guild=guild_obj)
             # central sync handled once in main._sync_app_commands
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[OnboardingExtras] command register: {e}")
 
     async def cog_unload(self) -> None:
@@ -230,9 +230,7 @@ class OnboardingExtrasCog(commands.Cog):
     async def autorole_list(self, itx: Interaction) -> None:
         if itx.guild is None:
             return await itx.response.send_message("Jen na serveru.", ephemeral=True)
-        human_ids = await OnboardingExtrasQueries.get_autoroles(
-            database_service.pool, itx.guild.id
-        )
+        human_ids = await OnboardingExtrasQueries.get_autoroles(database_service.pool, itx.guild.id)
         bot_ids = await OnboardingExtrasQueries.get_autoroles(
             database_service.pool, itx.guild.id, for_bots=True
         )
@@ -268,9 +266,7 @@ class OnboardingExtrasCog(commands.Cog):
         default_permissions=discord.Permissions(manage_guild=True),
     )
 
-    @welcomecard_group.command(
-        name="toggle", description="Zapne/vypne uvítací obrázek"
-    )
+    @welcomecard_group.command(name="toggle", description="Zapne/vypne uvítací obrázek")
     async def welcomecard_toggle(self, itx: Interaction) -> None:
         if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):
             return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
@@ -313,9 +309,7 @@ class OnboardingExtrasCog(commands.Cog):
         member_number = itx.guild.member_count or len(itx.guild.members) or 1
         buf = await self._render_welcome_card(itx.user, member_number)
         if buf is None:
-            return await itx.followup.send(
-                "Náhled se nepodařilo vygenerovat.", ephemeral=True
-            )
+            return await itx.followup.send("Náhled se nepodařilo vygenerovat.", ephemeral=True)
         file = discord.File(buf, filename="welcome-preview.png")
         await itx.followup.send(
             content="Náhled uvítacího obrázku (tvůj profil):",
@@ -323,9 +317,7 @@ class OnboardingExtrasCog(commands.Cog):
             ephemeral=True,
         )
 
-    def _resolve_welcome_channel(
-        self, guild: discord.Guild
-    ) -> discord.TextChannel | None:
+    def _resolve_welcome_channel(self, guild: discord.Guild) -> discord.TextChannel | None:
         if not self.welcome_channel_id:
             return None
         ch = guild.get_channel(int(self.welcome_channel_id))
@@ -354,18 +346,16 @@ class OnboardingExtrasCog(commands.Cog):
                 avatar = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA")
                 avatar = avatar.resize((avatar_size, avatar_size))
                 mask = Image.new("L", (avatar_size, avatar_size), 0)
-                ImageDraw.Draw(mask).ellipse(
-                    [(0, 0), (avatar_size, avatar_size)], fill=255
-                )
+                ImageDraw.Draw(mask).ellipse([(0, 0), (avatar_size, avatar_size)], fill=255)
                 img.paste(avatar, (40, 50), mask)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.debug(f"[OnboardingExtras] avatar render skipped: {e}")
 
             # Fonts: fall back to PIL's default bitmap font when TTF is missing.
             try:
                 title_font = ImageFont.truetype("arial.ttf", 44)
                 sub_font = ImageFont.truetype("arial.ttf", 28)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 title_font = ImageFont.load_default()
                 sub_font = ImageFont.load_default()
 
@@ -393,7 +383,7 @@ class OnboardingExtrasCog(commands.Cog):
             img.save(buf, format="PNG")
             buf.seek(0)
             return buf
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[OnboardingExtras] welcome card render failed: {e}")
             return None
 
@@ -402,7 +392,7 @@ class OnboardingExtrasCog(commands.Cog):
             enabled = await OnboardingExtrasQueries.get_card_enabled(
                 database_service.pool, member.guild.id
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[OnboardingExtras] card flag read failed: {e}")
             return
         if not enabled:
@@ -423,15 +413,13 @@ class OnboardingExtrasCog(commands.Cog):
             await channel.send(
                 content=f"Vítej <@{member.id}>! 🎉",
                 file=file,
-                allowed_mentions=discord.AllowedMentions(
-                    users=True, roles=False, everyone=False
-                ),
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
             )
         except discord.Forbidden:
             logger.warning(
                 f"[OnboardingExtras] missing permission to post welcome card in {channel.id}"
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[OnboardingExtras] welcome card send failed: {e}")
 
     # ================================================================== #
@@ -464,7 +452,7 @@ class OnboardingExtrasCog(commands.Cog):
             logger.warning(
                 f"[OnboardingExtras] missing permission to assign autoroles in {member.guild.id}"
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[OnboardingExtras] autorole failed: {e}")
 
         # --- welcome card (humans only) ---
@@ -481,9 +469,7 @@ class OnboardingExtrasCog(commands.Cog):
         default_permissions=discord.Permissions(manage_roles=True),
     )
 
-    @temprole_group.command(
-        name="assign", description="Přidělí roli dočasně (např. 1h / 1d / 7d)"
-    )
+    @temprole_group.command(name="assign", description="Přidělí roli dočasně (např. 1h / 1d / 7d)")
     @app_commands.describe(
         user="Komu roli přidělit",
         role="Která role",
@@ -528,7 +514,7 @@ class OnboardingExtrasCog(commands.Cog):
             return await itx.response.send_message(
                 "Nemám oprávnění přidělit tuto roli.", ephemeral=True
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[OnboardingExtras] temprole add failed: {e}")
             return await itx.response.send_message(
                 "Něco se pokazilo při přidělování role.", ephemeral=True
@@ -552,13 +538,9 @@ class OnboardingExtrasCog(commands.Cog):
     async def temprole_list(self, itx: Interaction) -> None:
         if itx.guild is None:
             return await itx.response.send_message("Jen na serveru.", ephemeral=True)
-        rows = await OnboardingExtrasQueries.list_temp_roles(
-            database_service.pool, itx.guild.id
-        )
+        rows = await OnboardingExtrasQueries.list_temp_roles(database_service.pool, itx.guild.id)
         if not rows:
-            return await itx.response.send_message(
-                "Žádné aktivní dočasné role.", ephemeral=True
-            )
+            return await itx.response.send_message("Žádné aktivní dočasné role.", ephemeral=True)
         lines = []
         for r in rows:
             rid = int(r["role_id"])
@@ -566,16 +548,13 @@ class OnboardingExtrasCog(commands.Cog):
             role_label = role.mention if role else f"`{rid}`"
             exp: datetime = r["expires_at"]
             lines.append(
-                f"• <@{r['user_id']}> — {role_label} "
-                f"(vyprší <t:{int(exp.timestamp())}:R>)"
+                f"• <@{r['user_id']}> — {role_label} " f"(vyprší <t:{int(exp.timestamp())}:R>)"
             )
         await itx.response.send_message(
             "**Dočasné role:**\n" + "\n".join(lines[:25]), ephemeral=True
         )
 
-    @temprole_group.command(
-        name="cancel", description="Zruší dočasnou roli a hned ji odebere"
-    )
+    @temprole_group.command(name="cancel", description="Zruší dočasnou roli a hned ji odebere")
     @app_commands.describe(user="Komu", role="Která role")
     async def temprole_cancel(
         self, itx: Interaction, user: discord.Member, role: discord.Role
@@ -596,7 +575,7 @@ class OnboardingExtrasCog(commands.Cog):
                 await user.remove_roles(role, reason="Zrušení dočasné role")
         except discord.Forbidden:
             pass
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[OnboardingExtras] temprole cancel remove failed: {e}")
 
         if removed == 0:
@@ -618,7 +597,7 @@ class OnboardingExtrasCog(commands.Cog):
             return
         try:
             expired = await OnboardingExtrasQueries.get_expired(pool, _utcnow())
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[OnboardingExtras] reap query failed: {e}")
             return
         for row in expired:
@@ -628,22 +607,18 @@ class OnboardingExtrasCog(commands.Cog):
                 role = guild.get_role(int(row["role_id"]))
                 if member is not None and role is not None and role in member.roles:
                     try:
-                        await member.remove_roles(
-                            role, reason="Vypršela dočasná role"
-                        )
+                        await member.remove_roles(role, reason="Vypršela dočasná role")
                     except discord.Forbidden:
                         logger.warning(
                             "[OnboardingExtras] no permission to remove expired role "
                             f"{role.id} from {member.id}"
                         )
-                    except Exception as e:  # noqa: BLE001
-                        logger.warning(
-                            f"[OnboardingExtras] expired role removal failed: {e}"
-                        )
+                    except Exception as e:
+                        logger.warning(f"[OnboardingExtras] expired role removal failed: {e}")
             # Always clear the row so we don't loop forever on a stale entry.
             try:
                 await OnboardingExtrasQueries.delete_temp_role(pool, int(row["id"]))
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.warning(f"[OnboardingExtras] reap delete failed: {e}")
 
     @reap_temp_roles.before_loop
@@ -652,7 +627,7 @@ class OnboardingExtrasCog(commands.Cog):
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 async def setup(bot: commands.Bot):

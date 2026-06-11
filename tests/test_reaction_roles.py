@@ -30,7 +30,6 @@ from bot.cogs.reaction_roles_cog import (  # noqa: E402
 )
 from bot.database.queries.reaction_roles_queries import parse_roles  # noqa: E402
 
-
 # --------------------------------------------------------------------------- #
 # custom_id round-trip
 # --------------------------------------------------------------------------- #
@@ -47,11 +46,11 @@ def test_custom_id_roundtrip(message_id, role_id):
 @pytest.mark.parametrize(
     "bad",
     [
-        "srm:123",          # self-role namespace, must NOT match
+        "srm:123",  # self-role namespace, must NOT match
         "rr:notanint:5",
         "rr:5:notanint",
-        "rr:5",             # too few parts
-        "rr:5:6:7",         # too many parts
+        "rr:5",  # too few parts
+        "rr:5:6:7",  # too many parts
         "",
         "xyz:1:2",
     ],
@@ -78,12 +77,12 @@ def test_max_roles_within_discord_button_ceiling():
 @pytest.mark.parametrize(
     "managed,is_default,pos,bot_top,ok",
     [
-        (False, False, 1, 5, True),    # normal role below bot
-        (False, False, 4, 5, True),    # just below
-        (False, False, 5, 5, False),   # same height -> Discord forbids
-        (False, False, 9, 5, False),   # above bot
-        (True, False, 1, 5, False),    # integration/booster managed role
-        (False, True, 0, 5, False),    # @everyone default role
+        (False, False, 1, 5, True),  # normal role below bot
+        (False, False, 4, 5, True),  # just below
+        (False, False, 5, 5, False),  # same height -> Discord forbids
+        (False, False, 9, 5, False),  # above bot
+        (True, False, 1, 5, False),  # integration/booster managed role
+        (False, True, 0, 5, False),  # @everyone default role
     ],
 )
 def test_is_role_assignable(managed, is_default, pos, bot_top, ok):
@@ -108,11 +107,11 @@ def test_is_role_assignable(managed, is_default, pos, bot_top, ok):
     [
         ('{"10": "Python"}', {"10": "Python"}),
         ({"10": "Python", 20: "Java"}, {"10": "Python", "20": "Java"}),
-        ({10: 5}, {"10": "5"}),           # keys+values coerced to str
+        ({10: 5}, {"10": "5"}),  # keys+values coerced to str
         (None, {}),
         ("bad json", {}),
-        ([1, 2], {}),                     # list is not a mapping
-        (b'{"3": "C"}', {"3": "C"}),      # bytes payload
+        ([1, 2], {}),  # list is not a mapping
+        (b'{"3": "C"}', {"3": "C"}),  # bytes payload
     ],
 )
 def test_parse_roles(raw, expected):

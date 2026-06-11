@@ -48,14 +48,12 @@ async def check_database():
             print(f"âœ… Connected to database: {current_db}")
 
             # Check if tables exist
-            tables = await conn.fetch(
-                """
+            tables = await conn.fetch("""
                 SELECT table_name 
                 FROM information_schema.tables 
                 WHERE table_schema = 'public'
                 ORDER BY table_name
-            """
-            )
+            """)
 
             print(f"âœ… Tables found: {len(tables)}")
             for table in tables:

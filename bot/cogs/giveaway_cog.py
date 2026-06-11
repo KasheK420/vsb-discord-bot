@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import discord
 from discord import Interaction, app_commands
@@ -33,7 +33,7 @@ _WINNER_MENTIONS = discord.AllowedMentions(everyone=False, roles=False, users=Tr
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class GiveawayJoinView(discord.ui.View):
@@ -61,9 +61,7 @@ class GiveawayJoinView(discord.ui.View):
 
         gw = await GiveawayQueries.get(pool, message_id)
         if not gw or gw.get("ended"):
-            return await itx.response.send_message(
-                "Tento giveaway už skončil.", ephemeral=True
-            )
+            return await itx.response.send_message("Tento giveaway už skončil.", ephemeral=True)
 
         joined = await GiveawayQueries.toggle_entry(pool, message_id, itx.user.id)
         count = await GiveawayQueries.entry_count(pool, message_id)
@@ -82,14 +80,10 @@ class GiveawayJoinView(discord.ui.View):
                 else:
                     emb.add_field(name="Účastníků", value=str(count), inline=True)
                 await itx.message.edit(embed=emb, view=self)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[Giveaway] embed refresh failed: {e}")
 
-        msg = (
-            "✅ Jsi v giveaway! Hodně štěstí 🍀"
-            if joined
-            else "➖ Opustil(a) jsi giveaway."
-        )
+        msg = "✅ Jsi v giveaway! Hodně štěstí 🍀" if joined else "➖ Opustil(a) jsi giveaway."
         await itx.response.send_message(msg, ephemeral=True)
 
 
@@ -112,7 +106,7 @@ class GiveawayCog(commands.Cog):
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             self.bot.tree.add_command(self.group, guild=guild_obj)
             # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[Giveaway] group sync: {e}")
 
     async def cog_unload(self) -> None:
@@ -198,7 +192,9 @@ class GiveawayCog(commands.Cog):
             return await itx.response.send_message("Neplatné ID zprávy.", ephemeral=True)
         gw = await GiveawayQueries.get(database_service.pool, mid)
         if not gw or gw.get("ended"):
-            return await itx.response.send_message("Giveaway nenalezen nebo už skončil.", ephemeral=True)
+            return await itx.response.send_message(
+                "Giveaway nenalezen nebo už skončil.", ephemeral=True
+            )
         await itx.response.defer(ephemeral=True)
         await self._finalize(gw)
         await itx.followup.send("✅ Giveaway ukončen.", ephemeral=True)
@@ -243,7 +239,7 @@ class GiveawayCog(commands.Cog):
         if channel is None:
             try:
                 channel = await self.bot.fetch_channel(int(gw["channel_id"]))
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return await itx.response.send_message(
                     "Kanál giveaway je nedostupný.", ephemeral=True
                 )
@@ -256,7 +252,7 @@ class GiveawayCog(commands.Cog):
                 f"🔁 **Reroll** giveaway **{gw['prize']}**!\n{label}: {mention} 🥳",
                 allowed_mentions=_WINNER_MENTIONS,
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[Giveaway] reroll announce failed: {e}")
 
     async def _finalize(self, gw: dict) -> None:
@@ -272,7 +268,7 @@ class GiveawayCog(commands.Cog):
         if channel is None:
             try:
                 channel = await self.bot.fetch_channel(int(gw["channel_id"]))
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.warning(f"[Giveaway] channel {gw['channel_id']} unavailable")
                 return
 
@@ -293,22 +289,22 @@ class GiveawayCog(commands.Cog):
                     emb.color = discord.Color.dark_grey()
                     emb.title = "🎉 GIVEAWAY (skončil) 🎉"
                     await orig.edit(embed=emb, view=None)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[Giveaway] announce failed: {e}")
 
     @tasks.loop(seconds=30)
     async def check_giveaways(self) -> None:
         try:
             due = await GiveawayQueries.due(database_service.pool)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[Giveaway] due query failed: {e}")
             return
         for gw in due:
             try:
                 await self._finalize(gw)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.warning(f"[Giveaway] finalize failed for {gw.get('message_id')}: {e}")
 
     @check_giveaways.before_loop

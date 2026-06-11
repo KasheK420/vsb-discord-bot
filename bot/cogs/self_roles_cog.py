@@ -282,7 +282,7 @@ class _MenuBuilderView(discord.ui.View):
     MODE_MULTI = "multi"
     MODE_EXACTLY_ONE = "exactly_one"
 
-    def __init__(self, cog: "SelfRolesCog", author_id: int, title: str):
+    def __init__(self, cog: SelfRolesCog, author_id: int, title: str):
         super().__init__(timeout=300)
         self.cog = cog
         self.author_id = author_id
@@ -305,15 +305,19 @@ class _MenuBuilderView(discord.ui.View):
             max_values=1,
             options=[
                 discord.SelectOption(
-                    label="Max jedna role (0–1)", value=self.MODE_SINGLE, default=True,
+                    label="Max jedna role (0–1)",
+                    value=self.MODE_SINGLE,
+                    default=True,
                     description="Člen může mít z menu nejvýš jednu roli.",
                 ),
                 discord.SelectOption(
-                    label="Více rolí (0–N)", value=self.MODE_MULTI,
+                    label="Více rolí (0–N)",
+                    value=self.MODE_MULTI,
                     description="Člen si může vybrat libovolnou podmnožinu.",
                 ),
                 discord.SelectOption(
-                    label="Právě jedna role (1–1)", value=self.MODE_EXACTLY_ONE,
+                    label="Právě jedna role (1–1)",
+                    value=self.MODE_EXACTLY_ONE,
                     description="Člen musí mít vždy přesně jednu roli.",
                 ),
             ],
@@ -323,9 +327,7 @@ class _MenuBuilderView(discord.ui.View):
 
     async def interaction_check(self, interaction: Interaction) -> bool:
         if interaction.user.id != self.author_id:
-            await interaction.response.send_message(
-                "Tohle není tvoje session.", ephemeral=True
-            )
+            await interaction.response.send_message("Tohle není tvoje session.", ephemeral=True)
             return False
         return True
 
@@ -453,9 +455,7 @@ class SelfRolesCog(commands.Cog):
         """Post the menu message, attach a persistent view, and persist it."""
         channel = interaction.channel
         if channel is None or interaction.guild is None:
-            return await interaction.response.send_message(
-                "Nelze publikovat zde.", ephemeral=True
-            )
+            return await interaction.response.send_message("Nelze publikovat zde.", ephemeral=True)
 
         embed = discord.Embed(
             title=title or "Vyber si role",
@@ -496,9 +496,7 @@ class SelfRolesCog(commands.Cog):
     @group.command(name="create", description="Vytvoří self-role dropdown menu (admin)")
     @app_commands.describe(title="Nadpis menu")
     async def create(self, interaction: Interaction, title: str = "Vyber si role"):
-        if not isinstance(interaction.user, discord.Member) or not self._is_admin(
-            interaction.user
-        ):
+        if not isinstance(interaction.user, discord.Member) or not self._is_admin(interaction.user):
             return await interaction.response.send_message(
                 "Na tohle potřebuješ oprávnění Spravovat role.", ephemeral=True
             )
@@ -511,16 +509,12 @@ class SelfRolesCog(commands.Cog):
 
     @group.command(name="list", description="Vypíše self-role menu na serveru (admin)")
     async def list_cmd(self, interaction: Interaction):
-        if not isinstance(interaction.user, discord.Member) or not self._is_admin(
-            interaction.user
-        ):
+        if not isinstance(interaction.user, discord.Member) or not self._is_admin(interaction.user):
             return await interaction.response.send_message(
                 "Na tohle potřebuješ oprávnění Spravovat role.", ephemeral=True
             )
         if interaction.guild is None:
-            return await interaction.response.send_message(
-                "Jen na serveru.", ephemeral=True
-            )
+            return await interaction.response.send_message("Jen na serveru.", ephemeral=True)
         menus = await SelfRolesQueries.list_menus(database_service.pool, interaction.guild.id)
         if not menus:
             return await interaction.response.send_message(
@@ -537,18 +531,14 @@ class SelfRolesCog(commands.Cog):
     @group.command(name="delete", description="Smaže self-role menu podle message_id (admin)")
     @app_commands.describe(message_id="ID zprávy s menu")
     async def delete_cmd(self, interaction: Interaction, message_id: str):
-        if not isinstance(interaction.user, discord.Member) or not self._is_admin(
-            interaction.user
-        ):
+        if not isinstance(interaction.user, discord.Member) or not self._is_admin(interaction.user):
             return await interaction.response.send_message(
                 "Na tohle potřebuješ oprávnění Spravovat role.", ephemeral=True
             )
         try:
             mid = int(message_id)
         except ValueError:
-            return await interaction.response.send_message(
-                "Neplatné message_id.", ephemeral=True
-            )
+            return await interaction.response.send_message("Neplatné message_id.", ephemeral=True)
         await interaction.response.defer(ephemeral=True)
         # Fetch the row first so we know the exact channel and avoid scanning
         # every text channel (and the risk of deleting the wrong message).
@@ -574,9 +564,7 @@ class SelfRolesCog(commands.Cog):
     @app_commands.guild_only()
     @app_commands.default_permissions(manage_roles=True)
     async def selfrole_classes(self, interaction: Interaction):
-        if not isinstance(interaction.user, discord.Member) or not self._is_admin(
-            interaction.user
-        ):
+        if not isinstance(interaction.user, discord.Member) or not self._is_admin(interaction.user):
             return await interaction.response.send_message(
                 "Na tohle potřebuješ oprávnění Spravovat role.", ephemeral=True
             )

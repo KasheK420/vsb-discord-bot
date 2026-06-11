@@ -41,6 +41,7 @@ def svc():
 # PII false-positive protection (the main root cause of innocent bans)
 # --------------------------------------------------------------------------- #
 
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -112,6 +113,7 @@ def test_real_phone_is_pii(text):
 # PII never escalates to a punitive action
 # --------------------------------------------------------------------------- #
 
+
 def test_pii_violation_is_not_high_severity(svc):
     sev = svc._determine_severity(["personal_data_leak"], ai_severity="low")
     assert sev != "high"
@@ -138,6 +140,7 @@ def test_pii_with_many_warnings_still_not_punitive(svc):
 # Violation name normalization / severity mapping mismatch fix
 # --------------------------------------------------------------------------- #
 
+
 def test_normalize_violation_strips_detected_suffix():
     assert normalize_violation("hate_speech_detected") == "hate_speech"
     assert normalize_violation("toxic_detected") == "toxic"
@@ -153,9 +156,7 @@ def test_hate_slur_maps_to_high_severity(svc):
 
 def test_hate_slur_high_severity_triggers_action(svc):
     # MUTE-FIRST: a single high-severity slur is a LONG mute, never ban/kick.
-    action = svc._determine_action(
-        severity="high", warning_count=1, violations=["hate_detected"]
-    )
+    action = svc._determine_action(severity="high", warning_count=1, violations=["hate_detected"])
     assert action.startswith("timeout:")
     assert action not in ("kick", "ban")
     # MUTE-FIRST: high severity 1st offence starts at step 1 (10 min), then escalates.
@@ -166,12 +167,11 @@ def test_hate_slur_high_severity_triggers_action(svc):
 # Warning-count-only escalation must NOT punish benign messages
 # --------------------------------------------------------------------------- #
 
+
 def test_low_severity_high_warning_count_does_not_timeout(svc):
     # Historical bug: warning_count >= 2 escalated regardless of severity.
     # Low severity (non-spam) must NEVER escalate to a mute, only a DM warning.
-    action = svc._determine_action(
-        severity="low", warning_count=9, violations=["excessive_caps"]
-    )
+    action = svc._determine_action(severity="low", warning_count=9, violations=["excessive_caps"])
     assert action == "dm_warning"
     assert not action.startswith("timeout:")
     assert action not in ("kick", "ban")
@@ -180,9 +180,7 @@ def test_low_severity_high_warning_count_does_not_timeout(svc):
 def test_medium_severity_repeat_offender_escalates(svc):
     # warning_count=5 on a medium offence climbs the mute ladder but stays
     # below kick_threshold (6) -> still a (longer) mute, not a kick.
-    action = svc._determine_action(
-        severity="medium", warning_count=5, violations=["invite_link"]
-    )
+    action = svc._determine_action(severity="medium", warning_count=5, violations=["invite_link"])
     assert action.startswith("timeout:")
     assert action not in ("kick", "ban")
     # medium starts at step 0, +4 prior warnings -> step 4 (3h on the new ladder).
@@ -191,15 +189,14 @@ def test_medium_severity_repeat_offender_escalates(svc):
 
 def test_medium_severity_first_offence_is_short_timeout(svc):
     # First medium offence -> shortest mute (5 min by default).
-    action = svc._determine_action(
-        severity="medium", warning_count=1, violations=["invite_link"]
-    )
+    action = svc._determine_action(severity="medium", warning_count=1, violations=["invite_link"])
     assert action == "timeout:300"
 
 
 # --------------------------------------------------------------------------- #
 # AI confidence gating
 # --------------------------------------------------------------------------- #
+
 
 def test_ai_low_confidence_no_action():
     result = {
@@ -245,6 +242,7 @@ def test_ai_no_categories_no_action():
 # AI schema validation / safe fallback
 # --------------------------------------------------------------------------- #
 
+
 def test_ai_schema_validation_rejects_garbage():
     from bot.services.ai_service import AIService
 
@@ -276,6 +274,7 @@ def test_ai_safe_fallback_is_appropriate():
 # Dry-run safety
 # --------------------------------------------------------------------------- #
 
+
 def test_dry_run_default_true_via_env(monkeypatch, svc):
     # No env override + config dry_run True (default) -> dry-run on.
     monkeypatch.delenv("MOD_DRY_RUN", raising=False)
@@ -290,10 +289,13 @@ def test_dry_run_blocks_real_action(monkeypatch, svc):
 
     class FakeAuthor:
         id = 12345
+
         async def timeout(self, *a, **k):
             raise AssertionError("timeout must NOT be called in dry-run")
+
         async def ban(self, *a, **k):
             raise AssertionError("ban must NOT be called in dry-run")
+
         async def kick(self, *a, **k):
             raise AssertionError("kick must NOT be called in dry-run")
 
@@ -306,6 +308,7 @@ def test_dry_run_blocks_real_action(monkeypatch, svc):
         author = FakeAuthor()
         channel = FakeChannel()
         content = "test"
+
         async def delete(self):
             raise AssertionError("delete must NOT be called in dry-run")
 
@@ -326,15 +329,14 @@ def test_dry_run_blocks_real_action(monkeypatch, svc):
 # MUTE-FIRST escalating timeout ladder
 # --------------------------------------------------------------------------- #
 
+
 def test_high_severity_single_offence_is_long_mute_not_ban_kick(svc):
     """A one-off high-severity offence (e.g. a slur) -> short escalating mute, NOT ban/kick.
 
     Per owner policy the FIRST mute is only a few minutes and then escalates on
     repeat offences; it must never be a ban/kick on the first hit.
     """
-    action = svc._determine_action(
-        severity="high", warning_count=1, violations=["hate_detected"]
-    )
+    action = svc._determine_action(severity="high", warning_count=1, violations=["hate_detected"])
     assert action.startswith("timeout:")
     assert action not in ("kick", "ban")
     seconds = int(action.split(":", 1)[1])
@@ -358,12 +360,8 @@ def test_timeout_length_escalates_with_warning_count(svc):
 
 def test_high_severity_starts_higher_than_medium(svc):
     """High severity must begin further up the ladder than medium severity."""
-    high = int(
-        svc._determine_action("high", 1, ["hate_detected"]).split(":", 1)[1]
-    )
-    medium = int(
-        svc._determine_action("medium", 1, ["invite_link"]).split(":", 1)[1]
-    )
+    high = int(svc._determine_action("high", 1, ["hate_detected"]).split(":", 1)[1])
+    medium = int(svc._determine_action("medium", 1, ["invite_link"]).split(":", 1)[1])
     assert high > medium
 
 
@@ -374,12 +372,13 @@ def test_escalation_timeout_ladder_clamps(svc):
     assert svc.escalation_timeout_seconds(99, ladder) == 21600
     assert svc.escalation_timeout_seconds(-5, ladder) == 600
     # Always clamped to Discord's 28-day max.
-    assert svc.escalation_timeout_seconds(0, [10 ** 9]) == 28 * 24 * 3600
+    assert svc.escalation_timeout_seconds(0, [10**9]) == 28 * 24 * 3600
 
 
 # --------------------------------------------------------------------------- #
 # Kick / Ban thresholds (human-in-loop only)
 # --------------------------------------------------------------------------- #
+
 
 def test_kick_only_at_kick_threshold(svc):
     # Below threshold (6) -> mute; at/above -> kick recommendation.
@@ -391,9 +390,7 @@ def test_kick_only_at_kick_threshold(svc):
 
 def test_ban_only_on_extreme_or_ban_threshold(svc):
     # Extreme condition present -> ban recommendation regardless of count.
-    assert (
-        svc._determine_action("high", 1, ["weapons_violence"]) == "ban"
-    )
+    assert svc._determine_action("high", 1, ["weapons_violence"]) == "ban"
     # No extreme condition, count at ban_threshold (10) -> ban.
     assert svc._determine_action("high", 10, ["hate_detected"]) == "ban"
     # A single slur is NOT an extreme condition -> must be a mute, never ban.
@@ -409,6 +406,7 @@ def test_ban_threshold_takes_precedence_over_kick(svc):
 # Cross-channel spam detection
 # --------------------------------------------------------------------------- #
 
+
 def test_normalize_spam_content_collapses_cosmetic_variants():
     assert normalize_spam_content("Free  NITRO!!!") == normalize_spam_content("free nitro")
 
@@ -419,14 +417,17 @@ def test_cross_channel_identical_message_is_spam():
         (222, normalize_spam_content("join my server free nitro"), 101.0),
         (333, normalize_spam_content("join my server free nitro"), 102.0),
     ]
-    assert detect_cross_channel_spam(
-        events,
-        content="join my server free nitro",
-        now=103.0,
-        window_seconds=20,
-        channels_threshold=3,
-        min_length=0,
-    ) is True
+    assert (
+        detect_cross_channel_spam(
+            events,
+            content="join my server free nitro",
+            now=103.0,
+            window_seconds=20,
+            channels_threshold=3,
+            min_length=0,
+        )
+        is True
+    )
 
 
 def test_cross_channel_same_channel_repeat_is_not_cross_channel_spam():
@@ -436,14 +437,17 @@ def test_cross_channel_same_channel_repeat_is_not_cross_channel_spam():
         (111, normalize_spam_content("hello there"), 101.0),
         (111, normalize_spam_content("hello there"), 102.0),
     ]
-    assert detect_cross_channel_spam(
-        events,
-        content="hello there",
-        now=103.0,
-        window_seconds=20,
-        channels_threshold=3,
-        min_length=0,
-    ) is False
+    assert (
+        detect_cross_channel_spam(
+            events,
+            content="hello there",
+            now=103.0,
+            window_seconds=20,
+            channels_threshold=3,
+            min_length=0,
+        )
+        is False
+    )
 
 
 def test_cross_channel_outside_window_is_not_spam():
@@ -453,14 +457,17 @@ def test_cross_channel_outside_window_is_not_spam():
         (333, normalize_spam_content("buy now"), 2.0),
     ]
     # Current time far past the window -> stale events ignored.
-    assert detect_cross_channel_spam(
-        events,
-        content="buy now",
-        now=1000.0,
-        window_seconds=20,
-        channels_threshold=3,
-        min_length=0,
-    ) is False
+    assert (
+        detect_cross_channel_spam(
+            events,
+            content="buy now",
+            now=1000.0,
+            window_seconds=20,
+            channels_threshold=3,
+            min_length=0,
+        )
+        is False
+    )
 
 
 def test_cross_channel_spam_action_is_mute_not_ban(svc):
@@ -477,23 +484,20 @@ def test_cross_channel_spam_escalates_faster_than_normal_medium(svc):
     spam = int(
         svc._determine_action("medium", 1, ["cross_channel_spam"], is_spam=True).split(":", 1)[1]
     )
-    normal = int(
-        svc._determine_action("medium", 1, ["invite_link"]).split(":", 1)[1]
-    )
+    normal = int(svc._determine_action("medium", 1, ["invite_link"]).split(":", 1)[1])
     assert spam > normal
 
 
 def test_pii_never_escalates_even_with_spam_flag(svc):
     # Safety invariant: PII alone is review_only regardless of the spam flag.
-    action = svc._determine_action(
-        "low", 50, ["personal_data_leak"], is_spam=True
-    )
+    action = svc._determine_action("low", 50, ["personal_data_leak"], is_spam=True)
     assert action == "review_only"
 
 
 # --------------------------------------------------------------------------- #
 # Whitelist narrowing (regular/veteran must no longer be exempt)
 # --------------------------------------------------------------------------- #
+
 
 def test_whitelisted_roles_no_longer_contain_regular_or_veteran(svc):
     wl = [r.lower() for r in svc.config.get("whitelisted_roles", [])]
@@ -507,13 +511,16 @@ def test_whitelisted_roles_no_longer_contain_regular_or_veteran(svc):
 # Rich violation logging + log-on-skip (exempt/admin)
 # --------------------------------------------------------------------------- #
 
+
 class _CapturingLogger:
     """Minimal stand-in for EmbedLogger that records log_custom() calls."""
 
     def __init__(self):
         self.calls = []
 
-    async def log_custom(self, *, service, title, description, level=None, fields=None, footer=None):
+    async def log_custom(
+        self, *, service, title, description, level=None, fields=None, footer=None
+    ):
         self.calls.append(
             {
                 "service": service,
@@ -591,8 +598,16 @@ class _FakeMessage:
         self.deleted = True
 
 
-def _set_ai_verdict(monkeypatch, *, is_appropriate, severity="high", confidence=0.95,
-                    categories=None, reason="test", raise_exc=None):
+def _set_ai_verdict(
+    monkeypatch,
+    *,
+    is_appropriate,
+    severity="high",
+    confidence=0.95,
+    categories=None,
+    reason="test",
+    raise_exc=None,
+):
     """
     Patch the AI moderation call used by on_message
     (bot.services.smart_moderation_service.moderate_message) with a deterministic
@@ -637,8 +652,14 @@ def test_slur_confirmed_by_ai_acts_and_logs_rich(monkeypatch):
     # NEW FLOW: regex is only a pre-filter; the AI CONFIRMS the slur -> action.
     import asyncio
 
-    _set_ai_verdict(monkeypatch, is_appropriate=False, severity="high",
-                    confidence=0.95, categories=["hate"], reason="real insult")
+    _set_ai_verdict(
+        monkeypatch,
+        is_appropriate=False,
+        severity="high",
+        confidence=0.95,
+        categories=["hate"],
+        reason="real insult",
+    )
     s = _fresh_service()
     author = _FakeAuthor(uid=286560250578862080, admin=False, top_pos=1, name="Pepa#1234")
     channel = _FakeChannel(cid=123456, name="kurna")
@@ -668,8 +689,13 @@ def test_slur_cleared_by_ai_context_takes_no_action(monkeypatch):
     # AI judges the CONTEXT as OK (quote / discussion / other language) -> NO action.
     import asyncio
 
-    _set_ai_verdict(monkeypatch, is_appropriate=True, severity="low",
-                    confidence=0.2, reason="quoting a song lyric")
+    _set_ai_verdict(
+        monkeypatch,
+        is_appropriate=True,
+        severity="low",
+        confidence=0.2,
+        reason="quoting a song lyric",
+    )
     s = _fresh_service()
     msg = _FakeMessage("ten song má ve refrénu 'negr', divný", mid=801)
 
@@ -771,8 +797,15 @@ def test_hard_slur_from_admin_is_audited_no_ai_no_action(monkeypatch):
 
     async def _fake(content):
         called["ai"] = True
-        return {"is_appropriate": False, "severity": "high", "confidence": 0.99,
-                "categories": ["hate"], "violations": ["hate"], "reason": "x", "language": "cs"}
+        return {
+            "is_appropriate": False,
+            "severity": "high",
+            "confidence": 0.99,
+            "categories": ["hate"],
+            "violations": ["hate"],
+            "reason": "x",
+            "language": "cs",
+        }
 
     monkeypatch.setattr(mod, "moderate_message", _fake)
 
@@ -821,16 +854,25 @@ def test_behavioural_spam_stays_rule_based_no_ai(monkeypatch):
 
     async def _fake(content):
         called["ai"] = True
-        return {"is_appropriate": True, "severity": "low", "confidence": 0.0,
-                "categories": [], "violations": [], "reason": "", "language": "cs"}
+        return {
+            "is_appropriate": True,
+            "severity": "low",
+            "confidence": 0.0,
+            "categories": [],
+            "violations": [],
+            "reason": "",
+            "language": "cs",
+        }
 
     monkeypatch.setattr(mod, "moderate_message", _fake)
 
     s = _fresh_service()
+
     # Force the behavioural fast-path to trip immediately (objective rule signal).
     async def _always_spam(message):
         s.executed.append("rule_spam")
         return True
+
     s._check_rate_limiting = _always_spam  # type: ignore[assignment]
 
     msg = _FakeMessage("naprosto neškodná zpráva o ničem", mid=901)
@@ -844,8 +886,10 @@ def test_behavioural_spam_stays_rule_based_no_ai(monkeypatch):
 # Daily AI budget: lazy date rollover + review-queue pruning (memory/state)
 # --------------------------------------------------------------------------- #
 
+
 def test_ai_daily_counter_resets_on_date_rollover():
-    from datetime import date, timedelta as _td
+    from datetime import date
+    from datetime import timedelta as _td
 
     s = SmartModerationService()
     s.ai_calls_today = 500
@@ -870,15 +914,23 @@ def test_exhausted_budget_recovers_next_day(monkeypatch):
     # The real bug: budget exhausted yesterday must NOT keep AI moderation off
     # today. on_message's budget guard goes through the lazy rollover.
     import asyncio
-    from datetime import date, timedelta as _td
+    from datetime import date
+    from datetime import timedelta as _td
 
     called = {"ai": 0}
     import bot.services.smart_moderation_service as mod
 
     async def _fake(content):
         called["ai"] += 1
-        return {"is_appropriate": True, "severity": "low", "confidence": 0.9,
-                "categories": [], "violations": [], "reason": "", "language": "cs"}
+        return {
+            "is_appropriate": True,
+            "severity": "low",
+            "confidence": 0.9,
+            "categories": [],
+            "violations": [],
+            "reason": "",
+            "language": "cs",
+        }
 
     monkeypatch.setattr(mod, "moderate_message", _fake)
 
@@ -895,7 +947,8 @@ def test_exhausted_budget_recovers_next_day(monkeypatch):
 
 
 def test_reset_daily_limits_also_resets_date():
-    from datetime import date, timedelta as _td
+    from datetime import date
+    from datetime import timedelta as _td
 
     s = SmartModerationService()
     s.ai_calls_today = 100
@@ -908,7 +961,8 @@ def test_reset_daily_limits_also_resets_date():
 
 
 def _review_item(status, age_days, mid=1):
-    from datetime import UTC, datetime, timedelta as _td
+    from datetime import UTC, datetime
+    from datetime import timedelta as _td
 
     return {
         "message_id": mid,
@@ -923,16 +977,17 @@ def _review_item(status, age_days, mid=1):
 
 
 def test_prune_review_queue_drops_old_processed_keeps_pending():
-    from datetime import UTC, datetime, timedelta as _td
+    from datetime import UTC, datetime
+    from datetime import timedelta as _td
 
     s = SmartModerationService()
     cutoff = datetime.now(UTC) - _td(days=90)
     s.review_queue = [
-        _review_item("pending", 200, mid=1),    # old but pending -> kept
-        _review_item("approved", 200, mid=2),   # old + processed -> dropped
-        _review_item("removed", 91, mid=3),     # old + processed -> dropped
-        _review_item("approved", 1, mid=4),     # recent processed -> kept
-        _review_item("pending", 0, mid=5),      # recent pending -> kept
+        _review_item("pending", 200, mid=1),  # old but pending -> kept
+        _review_item("approved", 200, mid=2),  # old + processed -> dropped
+        _review_item("removed", 91, mid=3),  # old + processed -> dropped
+        _review_item("approved", 1, mid=4),  # recent processed -> kept
+        _review_item("pending", 0, mid=5),  # recent pending -> kept
     ]
 
     removed = s._prune_review_queue(cutoff)
@@ -943,7 +998,8 @@ def test_prune_review_queue_drops_old_processed_keeps_pending():
 
 
 def test_prune_review_queue_caps_size_keeps_newest():
-    from datetime import UTC, datetime, timedelta as _td
+    from datetime import UTC, datetime
+    from datetime import timedelta as _td
 
     s = SmartModerationService()
     s.config.setdefault("review_queues", {})["max_size"] = 3

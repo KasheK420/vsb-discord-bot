@@ -9,17 +9,17 @@ same code uses DejaVu + Noto Color Emoji.
 Run:  python scripts/hof_render_test.py
 Out:  ./_hof_previews/hof_PROD_golden.png
 """
+
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bot.services.message_render_service import render_message_card  # noqa: E402
+from bot.services.message_render_service import render_message_card
 
 
 class _Avatar:
@@ -49,7 +49,7 @@ class _Message:
         "přihlašte mě do síně slávy hned teď ⭐🔥"
     )
     reactions = [_Reaction("⭐", 23), _Reaction("😂", 15), _Reaction("🔥", 8)]
-    created_at = datetime(2026, 6, 7, 14, 32, tzinfo=timezone.utc)
+    created_at = datetime(2026, 6, 7, 14, 32, tzinfo=UTC)
     channel = _Channel()
 
 

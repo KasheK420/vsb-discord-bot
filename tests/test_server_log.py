@@ -14,7 +14,7 @@ Run from repo root:
 
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -30,10 +30,10 @@ from bot.cogs.server_log_cog import (  # noqa: E402
     truncate,
 )
 
-
 # --------------------------------------------------------------------------- #
 # redact_links
 # --------------------------------------------------------------------------- #
+
 
 def test_redact_links_wraps_http_url():
     out = redact_links("podívej http://example.com/x sem")
@@ -59,6 +59,7 @@ def test_redact_links_plain_text_unchanged():
 # truncate
 # --------------------------------------------------------------------------- #
 
+
 def test_truncate_short_text_passthrough():
     assert truncate("ahoj", 1024) == "ahoj"
 
@@ -83,20 +84,21 @@ def test_truncate_exact_limit_not_truncated():
 # account_age_days
 # --------------------------------------------------------------------------- #
 
+
 def test_account_age_days_basic():
-    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, tzinfo=UTC)
     created = now - timedelta(days=10)
     assert account_age_days(created, now) == 10
 
 
 def test_account_age_days_naive_created_assumed_utc():
-    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, tzinfo=UTC)
     created_naive = (now - timedelta(days=3)).replace(tzinfo=None)
     assert account_age_days(created_naive, now) == 3
 
 
 def test_account_age_days_future_clamped_to_zero():
-    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, tzinfo=UTC)
     created = now + timedelta(days=5)
     assert account_age_days(created, now) == 0
 
@@ -104,6 +106,7 @@ def test_account_age_days_future_clamped_to_zero():
 # --------------------------------------------------------------------------- #
 # diff_roles
 # --------------------------------------------------------------------------- #
+
 
 def test_diff_roles_added_and_removed():
     added, removed = diff_roles([1, 2, 3], [2, 3, 4])
@@ -126,6 +129,7 @@ def test_diff_roles_sorted_deterministic():
 # --------------------------------------------------------------------------- #
 # _env_flag
 # --------------------------------------------------------------------------- #
+
 
 @pytest.mark.parametrize(
     "raw,expected",

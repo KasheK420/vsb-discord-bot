@@ -30,15 +30,13 @@ class LogThreadsQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS log_threads(
               category   TEXT   PRIMARY KEY,
               thread_id  BIGINT NOT NULL,
               channel_id BIGINT NOT NULL
             );
-            """
-            )
+            """)
 
     @staticmethod
     async def get_all(pool: asyncpg.Pool | None) -> dict[str, dict[str, int]]:
@@ -49,9 +47,7 @@ class LogThreadsQueries:
         if pool is None:
             return {}
         async with pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT category, thread_id, channel_id FROM log_threads"
-            )
+            rows = await conn.fetch("SELECT category, thread_id, channel_id FROM log_threads")
         out: dict[str, dict[str, int]] = {}
         for r in rows:
             out[str(r["category"])] = {
@@ -91,6 +87,4 @@ class LogThreadsQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                "DELETE FROM log_threads WHERE category=$1", str(category)
-            )
+            await conn.execute("DELETE FROM log_threads WHERE category=$1", str(category))

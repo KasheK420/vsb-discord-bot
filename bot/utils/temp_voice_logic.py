@@ -4,7 +4,7 @@
 # Kept separate so they are trivially unit-testable (see tests/test_temp_voice.py).
 from __future__ import annotations
 
-from typing import Sequence
+from collections.abc import Sequence
 
 # Discord channel names are limited to 100 chars; we keep a comfortable margin
 # because the prefix emoji + space already consume a few code points.
@@ -93,9 +93,7 @@ def can_claim_ownership(
     return owner not in present
 
 
-def pick_new_owner(
-    leaving_owner_id: int, remaining_member_ids: Sequence[int]
-) -> int | None:
+def pick_new_owner(leaving_owner_id: int, remaining_member_ids: Sequence[int]) -> int | None:
     """Pure: when the owner leaves, choose the next owner from those who stay.
 
     Returns the first remaining human member id (deterministic for tests), or

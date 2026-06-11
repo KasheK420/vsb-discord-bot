@@ -15,14 +15,14 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import asyncpg
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class PollVoteQueries:
@@ -33,8 +33,7 @@ class PollVoteQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS util_polls(
               message_id BIGINT PRIMARY KEY,
               channel_id BIGINT NOT NULL,
@@ -45,10 +44,8 @@ class PollVoteQueries:
               closed     BOOLEAN NOT NULL DEFAULT FALSE,
               created_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS poll_votes(
               message_id BIGINT NOT NULL,
               user_id    BIGINT NOT NULL,
@@ -56,8 +53,7 @@ class PollVoteQueries:
               voted_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
               PRIMARY KEY (message_id, user_id)
             );
-            """
-            )
+            """)
 
     @staticmethod
     async def create_poll(
@@ -181,8 +177,7 @@ class ReminderQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS reminders(
               id BIGSERIAL PRIMARY KEY,
               user_id    BIGINT NOT NULL,
@@ -193,8 +188,7 @@ class ReminderQueries:
               created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
               delivered  BOOLEAN NOT NULL DEFAULT FALSE
             );
-            """
-            )
+            """)
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(due_at) WHERE delivered = FALSE;"
             )
@@ -286,8 +280,7 @@ class GiveawayQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS giveaways(
               message_id BIGINT PRIMARY KEY,
               channel_id BIGINT NOT NULL,
@@ -299,18 +292,15 @@ class GiveawayQueries:
               ended      BOOLEAN NOT NULL DEFAULT FALSE,
               created_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS giveaway_entries(
               message_id BIGINT NOT NULL,
               user_id    BIGINT NOT NULL,
               entered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
               PRIMARY KEY (message_id, user_id)
             );
-            """
-            )
+            """)
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_giveaways_end ON giveaways(end_at) WHERE ended = FALSE;"
             )
@@ -350,26 +340,25 @@ class GiveawayQueries:
         """Toggle a giveaway entry. Returns True if now entered, False if left."""
         if pool is None:
             return True
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                exists = await conn.fetchval(
-                    "SELECT 1 FROM giveaway_entries WHERE message_id=$1 AND user_id=$2",
-                    message_id,
-                    user_id,
-                )
-                if exists:
-                    await conn.execute(
-                        "DELETE FROM giveaway_entries WHERE message_id=$1 AND user_id=$2",
-                        message_id,
-                        user_id,
-                    )
-                    return False
+        async with pool.acquire() as conn, conn.transaction():
+            exists = await conn.fetchval(
+                "SELECT 1 FROM giveaway_entries WHERE message_id=$1 AND user_id=$2",
+                message_id,
+                user_id,
+            )
+            if exists:
                 await conn.execute(
-                    "INSERT INTO giveaway_entries(message_id, user_id) VALUES ($1,$2)",
+                    "DELETE FROM giveaway_entries WHERE message_id=$1 AND user_id=$2",
                     message_id,
                     user_id,
                 )
-                return True
+                return False
+            await conn.execute(
+                "INSERT INTO giveaway_entries(message_id, user_id) VALUES ($1,$2)",
+                message_id,
+                user_id,
+            )
+            return True
 
     @staticmethod
     async def entry_count(pool: asyncpg.Pool | None, message_id: int) -> int:
@@ -432,8 +421,7 @@ class TagQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS tags(
               guild_id   BIGINT NOT NULL,
               name       TEXT NOT NULL,
@@ -444,8 +432,7 @@ class TagQueries:
               updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
               PRIMARY KEY (guild_id, name)
             );
-            """
-            )
+            """)
 
     @staticmethod
     async def set_tag(

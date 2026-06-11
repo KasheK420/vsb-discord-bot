@@ -240,8 +240,7 @@ class DevRunner:
 
     def run(self):
         """Start the development runner"""
-        print(
-            """
+        print("""
 ╔══════════════════════════════════════════════╗
 ║     VSB Discord Bot - Development Mode       ║
 ║                                               ║
@@ -249,8 +248,7 @@ class DevRunner:
 ║  Auto-reload enabled (Polling mode)          ║
 ║  Press Ctrl+C to stop                        ║
 ╚══════════════════════════════════════════════╝
-        """
-        )
+        """)
 
         # Setup signal handlers
         signal.signal(signal.SIGINT, self.signal_handler)

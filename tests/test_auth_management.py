@@ -21,9 +21,8 @@ Run from repo root:
 
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-import pytest
 from discord import Permissions, app_commands
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -38,10 +37,10 @@ from bot.cogs.auth_management_cog import (  # noqa: E402
 )
 from bot.cogs.verification import VerificationCog, format_verify_status  # noqa: E402
 
-
 # --------------------------------------------------------------------------- #
 # _clean_role_id_set
 # --------------------------------------------------------------------------- #
+
 
 def test_clean_role_id_set_drops_none():
     assert _clean_role_id_set(None, None) == set()
@@ -77,6 +76,7 @@ def test_clean_role_id_set_drops_negative():
 # user_is_active
 # --------------------------------------------------------------------------- #
 
+
 def test_user_is_active_true():
     assert user_is_active({"activity": 1}) is True
 
@@ -106,6 +106,7 @@ def test_user_is_active_non_one_truthy_value():
 # --------------------------------------------------------------------------- #
 # estimate_purge_minutes
 # --------------------------------------------------------------------------- #
+
 
 def test_estimate_zero_queue():
     assert estimate_purge_minutes(0) == 0.0
@@ -142,6 +143,7 @@ def test_estimate_zero_batch_size_safe():
 # format_verify_status
 # --------------------------------------------------------------------------- #
 
+
 def test_format_status_none_row_unverified():
     info = format_verify_status(None)
     assert info["verified"] is False
@@ -170,7 +172,7 @@ def test_format_status_inactive_user():
 
 
 def test_format_status_formats_verified_at():
-    dt = datetime(2026, 5, 31, 14, 30, tzinfo=timezone.utc)
+    dt = datetime(2026, 5, 31, 14, 30, tzinfo=UTC)
     info = format_verify_status({"activity": 1, "type": 0, "login": "x", "verified_at": dt})
     assert info["verified_at"] == "2026-05-31 14:30 UTC"
 
@@ -251,9 +253,7 @@ def test_auth_cog_has_no_flat_app_commands():
         if isinstance(m, app_commands.Command) and m.parent is None
     ]
     assert flat == []
-    in_group = [
-        m for m in vars(AuthManagementCog).values() if isinstance(m, app_commands.Command)
-    ]
+    in_group = [m for m in vars(AuthManagementCog).values() if isinstance(m, app_commands.Command)]
     assert in_group, "očekávané slash subkomandy v namespace"
     assert all(m.parent is AuthManagementCog.auth for m in in_group)
 
@@ -265,8 +265,6 @@ def test_verification_cog_has_no_flat_app_commands():
         if isinstance(m, app_commands.Command) and m.parent is None
     ]
     assert flat == []
-    in_group = [
-        m for m in vars(VerificationCog).values() if isinstance(m, app_commands.Command)
-    ]
+    in_group = [m for m in vars(VerificationCog).values() if isinstance(m, app_commands.Command)]
     assert in_group, "očekávané slash subkomandy v namespace"
     assert all(m.parent is VerificationCog.verify for m in in_group)

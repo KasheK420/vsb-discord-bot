@@ -18,7 +18,7 @@ Run from repo root:
 
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -41,10 +41,10 @@ from bot.services.auth_service import (  # noqa: E402
     trim_used_tickets,
 )
 
-
 # --------------------------------------------------------------------------- #
 # hash_state
 # --------------------------------------------------------------------------- #
+
 
 def test_hash_state_is_deterministic():
     a = hash_state("abc123", 286560250578862080, "secret")
@@ -82,24 +82,25 @@ def test_hash_state_does_not_leak_plaintext():
 # is_state_expired
 # --------------------------------------------------------------------------- #
 
+
 def test_default_ttl_is_15_minutes():
     assert CAS_STATE_TTL_MINUTES == 15
 
 
 def test_fresh_state_not_expired():
-    now = datetime(2026, 5, 31, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 31, 12, 0, 0, tzinfo=UTC)
     created = now - timedelta(minutes=5)
     assert is_state_expired(created, now=now) is False
 
 
 def test_state_expired_after_ttl():
-    now = datetime(2026, 5, 31, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 31, 12, 0, 0, tzinfo=UTC)
     created = now - timedelta(minutes=CAS_STATE_TTL_MINUTES, seconds=1)
     assert is_state_expired(created, now=now) is True
 
 
 def test_state_expired_exactly_at_ttl_boundary():
-    now = datetime(2026, 5, 31, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 31, 12, 0, 0, tzinfo=UTC)
     created = now - timedelta(minutes=CAS_STATE_TTL_MINUTES)
     # boundary is inclusive (>=) => expired
     assert is_state_expired(created, now=now) is True
@@ -107,13 +108,13 @@ def test_state_expired_exactly_at_ttl_boundary():
 
 def test_is_state_expired_treats_naive_as_utc():
     # legacy in-memory records stored datetime.utcnow() (naive)
-    now = datetime(2026, 5, 31, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 31, 12, 0, 0, tzinfo=UTC)
     created_naive = datetime(2026, 5, 31, 11, 59, 0)  # 1 min ago, naive
     assert is_state_expired(created_naive, now=now) is False
 
 
 def test_is_state_expired_custom_ttl():
-    now = datetime(2026, 5, 31, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 31, 12, 0, 0, tzinfo=UTC)
     created = now - timedelta(minutes=3)
     assert is_state_expired(created, now=now, ttl_minutes=2) is True
     assert is_state_expired(created, now=now, ttl_minutes=10) is False
@@ -123,10 +124,11 @@ def test_is_state_expired_custom_ttl():
 # state_is_usable (single-use + TTL gate)
 # --------------------------------------------------------------------------- #
 
+
 def _fresh_record(**over):
     rec = {
         "discord_user_id": "123",
-        "timestamp": datetime.now(timezone.utc),
+        "timestamp": datetime.now(UTC),
         "used": False,
     }
     rec.update(over)
@@ -150,7 +152,7 @@ def test_unusable_when_used():
 
 
 def test_unusable_when_expired():
-    old = datetime.now(timezone.utc) - timedelta(minutes=CAS_STATE_TTL_MINUTES + 1)
+    old = datetime.now(UTC) - timedelta(minutes=CAS_STATE_TTL_MINUTES + 1)
     assert state_is_usable(_fresh_record(timestamp=old)) is False
 
 
@@ -161,8 +163,7 @@ def test_unusable_when_no_timestamp():
 
 def test_usable_accepts_created_at_key():
     # DB-shaped records use 'created_at' if 'timestamp' is missing
-    rec = {"discord_user_id": "123", "used": False,
-           "created_at": datetime.now(timezone.utc)}
+    rec = {"discord_user_id": "123", "used": False, "created_at": datetime.now(UTC)}
     assert state_is_usable(rec) is True
 
 
@@ -177,6 +178,7 @@ def test_single_use_once_marked_used_is_unusable():
 # classify_user_type
 # --------------------------------------------------------------------------- #
 
+
 def test_student_by_default():
     assert classify_user_type([], []) == USER_TYPE_STUDENT
 
@@ -185,8 +187,9 @@ def test_student_when_only_student_affiliation():
     assert classify_user_type([], ["student"]) == USER_TYPE_STUDENT
 
 
-@pytest.mark.parametrize("affiliation", ["employee", "faculty", "staff", "teacher",
-                                          "EMPLOYEE", "Faculty"])
+@pytest.mark.parametrize(
+    "affiliation", ["employee", "faculty", "staff", "teacher", "EMPLOYEE", "Faculty"]
+)
 def test_teacher_by_affiliation(affiliation):
     assert classify_user_type([], [affiliation]) == USER_TYPE_TEACHER
 
@@ -223,6 +226,7 @@ def test_user_type_constants():
 # --------------------------------------------------------------------------- #
 # trim_used_tickets (anti-replay bookkeeping)
 # --------------------------------------------------------------------------- #
+
 
 def test_trim_noop_under_cap():
     used = {f"ST-{i}": float(i) for i in range(10)}
@@ -264,12 +268,13 @@ def test_trim_default_constants_sane():
 # prune_pending_auths (anti-DoS for the in-memory state dict)
 # --------------------------------------------------------------------------- #
 
+
 def _pending(ts, used=False):
     return {"discord_user_id": "123", "timestamp": ts, "used": used}
 
 
 def test_prune_drops_expired_and_used():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     old = now - timedelta(minutes=CAS_STATE_TTL_MINUTES + 1)
     pending = {
         "expired": _pending(old),
@@ -281,7 +286,7 @@ def test_prune_drops_expired_and_used():
 
 
 def test_prune_caps_size_oldest_first():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     pending = {
         f"s{i}": _pending(now - timedelta(seconds=i)) for i in range(10)
     }  # s9 oldest, all fresh
@@ -291,7 +296,7 @@ def test_prune_caps_size_oldest_first():
 
 
 def test_prune_noop_when_all_fresh_and_under_cap():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     pending = {"a": _pending(now), "b": _pending(now)}
     prune_pending_auths(pending, now=now)
     assert set(pending) == {"a", "b"}

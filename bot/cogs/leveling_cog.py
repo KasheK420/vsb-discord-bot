@@ -23,11 +23,7 @@ from discord.ext import commands
 
 from bot.database.database_service import database_service
 from bot.database.queries.economy_queries import level_to_xp, xp_to_level
-from bot.database.queries.leveling_queries import (
-    LevelingQueries,
-    progress_pct,
-    render_bar,
-)
+from bot.database.queries.leveling_queries import LevelingQueries, progress_pct, render_bar
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +58,7 @@ def _font(size: int):
     return ImageFont.load_default()
 
 
-def _circle_avatar(avatar_bytes: bytes | None, size: int) -> "Image.Image | None":
+def _circle_avatar(avatar_bytes: bytes | None, size: int) -> Image.Image | None:
     if avatar_bytes is None:
         return None
     try:
@@ -141,9 +137,7 @@ def render_rank_card(
     into = max(0, xp - xp_floor)
     need = max(0, xp_next - xp_floor)
     remaining = max(0, xp_next - xp)
-    caption = (
-        f"{into} / {need} XP  ({pct}%)   •   do dalšího levelu zbývá {remaining} XP"
-    )
+    caption = f"{into} / {need} XP  ({pct}%)   •   do dalšího levelu zbývá {remaining} XP"
     draw.text((bar_x0, bar_y1 + 12), caption, font=f_small, fill=_MUTED)
 
     buf = io.BytesIO()
@@ -159,7 +153,7 @@ class LeaderboardView(discord.ui.View):
     times out after a few minutes.
     """
 
-    def __init__(self, cog: "LevelingCog", *, by: str, page: int, page_count: int, owner_id: int):
+    def __init__(self, cog: LevelingCog, *, by: str, page: int, page_count: int, owner_id: int):
         super().__init__(timeout=180)
         self.cog = cog
         self.by = by
@@ -219,9 +213,9 @@ class LevelingCog(commands.Cog):
 
     # ----------------------------- helpers --------------------------------- #
 
-    async def _build_rank_card(self, user: discord.abc.User | discord.Member) -> tuple[
-        discord.File | None, str
-    ]:
+    async def _build_rank_card(
+        self, user: discord.abc.User | discord.Member
+    ) -> tuple[discord.File | None, str]:
         """Return (file, fallback_text). file is None when DB/PIL unavailable —
         in which case fallback_text is a plain message describing the situation
         or the stats."""
@@ -320,10 +314,7 @@ class LevelingCog(commands.Cog):
         for i, r in enumerate(rows, start=offset + 1):
             prefix = medals.get(i, f"**{i}.**")
             value = r["points"] if by == "points" else r["xp"]
-            line = (
-                f"{prefix} <@{r['user_id']}> — **{value}** {label} "
-                f"(Lvl {r['level']})"
-            )
+            line = f"{prefix} <@{r['user_id']}> — **{value}** {label} " f"(Lvl {r['level']})"
             if highlight_user_id is not None and int(r["user_id"]) == highlight_user_id:
                 line = f"➤ {line}"
             lines.append(line)
@@ -373,8 +364,11 @@ class LevelingCog(commands.Cog):
         view = None
         if page_count > 1:
             view = LeaderboardView(
-                self, by=("points" if by == "points" else "xp"),
-                page=page, page_count=page_count, owner_id=itx.user.id,
+                self,
+                by=("points" if by == "points" else "xp"),
+                page=page,
+                page_count=page_count,
+                owner_id=itx.user.id,
             )
         await itx.followup.send(embed=embed, view=view)
 

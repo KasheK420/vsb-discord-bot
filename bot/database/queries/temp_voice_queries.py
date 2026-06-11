@@ -27,16 +27,14 @@ class VoiceHubQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS voice_hubs(
               guild_id        BIGINT PRIMARY KEY,
               hub_channel_id  BIGINT NOT NULL,
               category_id     BIGINT,
               updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
+            """)
 
     @staticmethod
     async def set_hub(
@@ -89,16 +87,14 @@ class TempVoiceQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS temp_voice_channels(
               channel_id  BIGINT PRIMARY KEY,
               owner_id    BIGINT NOT NULL,
               guild_id    BIGINT NOT NULL,
               created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
+            """)
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_temp_voice_guild ON temp_voice_channels(guild_id);"
             )
@@ -130,9 +126,7 @@ class TempVoiceQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                "DELETE FROM temp_voice_channels WHERE channel_id=$1", channel_id
-            )
+            await conn.execute("DELETE FROM temp_voice_channels WHERE channel_id=$1", channel_id)
 
     @staticmethod
     async def is_temp(pool: asyncpg.Pool | None, channel_id: int) -> bool:
@@ -156,9 +150,7 @@ class TempVoiceQueries:
         return int(row["owner_id"]) if row else None
 
     @staticmethod
-    async def set_owner(
-        pool: asyncpg.Pool | None, *, channel_id: int, owner_id: int
-    ) -> bool:
+    async def set_owner(pool: asyncpg.Pool | None, *, channel_id: int, owner_id: int) -> bool:
         """Transfer ownership of an existing temp channel. Returns True if a row
         was updated (the channel is tracked), False otherwise."""
         if pool is None:

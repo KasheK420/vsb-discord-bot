@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import re
 import secrets
-from typing import Sequence
+from collections.abc import Sequence
 
 # Supported duration units -> seconds. Order in the regex does not matter; we
 # scan all unit groups and sum them, so "1d2h30m" works as well as "10m".

@@ -1,6 +1,8 @@
 # bot/database/queries/shame_queries.py
 from __future__ import annotations
+
 from typing import Any
+
 import asyncpg
 
 # Mapping of user-facing metric names (and a few aliases) to the underlying
@@ -50,8 +52,7 @@ class ShameQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS shame_stats(
               user_id BIGINT PRIMARY KEY,
               warnings INT NOT NULL DEFAULT 0,
@@ -60,10 +61,8 @@ class ShameQueries:
               timeouts INT NOT NULL DEFAULT 0,
               last_event_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS shame_events(
               id BIGSERIAL PRIMARY KEY,
               user_id BIGINT NOT NULL,
@@ -72,8 +71,7 @@ class ShameQueries:
               at TIMESTAMPTZ NOT NULL DEFAULT now(),
               moderator_id BIGINT
             );
-            """
-            )
+            """)
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_shame_user_at ON shame_events(user_id, at desc);"
             )
@@ -82,24 +80,24 @@ class ShameQueries:
     async def _ensure_row(conn: asyncpg.Connection, user_id: int) -> None:
         """Ensure user exists in shame_stats. user_id must be int."""
         await conn.execute(
-            "INSERT INTO shame_stats(user_id) VALUES($1) ON CONFLICT (user_id) DO NOTHING", 
-            user_id
+            "INSERT INTO shame_stats(user_id) VALUES($1) ON CONFLICT (user_id) DO NOTHING", user_id
         )
 
     @staticmethod
     async def add_event(
-        pool: asyncpg.Pool, *, 
+        pool: asyncpg.Pool,
+        *,
         user_id: int,  # Must be int
-        kind: str, 
-        reason: str | None, 
-        moderator_id: int | None  # Must be int
+        kind: str,
+        reason: str | None,
+        moderator_id: int | None,  # Must be int
     ) -> None:
         """Add shame event. user_id and moderator_id must be int."""
         if pool is None:
             return
         kind = kind if kind in ("warn", "kick", "ban", "timeout") else "warn"
         col = {"warn": "warnings", "kick": "kicks", "ban": "bans", "timeout": "timeouts"}[kind]
-        
+
         async with pool.acquire() as conn:
             await ShameQueries._ensure_row(conn, user_id)
             await conn.execute(
@@ -193,16 +191,15 @@ class ShameQueries:
         """
         if pool is None:
             return 0
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                deleted = await conn.fetchval(
-                    "WITH d AS (DELETE FROM shame_events WHERE user_id=$1 RETURNING 1)"
-                    " SELECT count(*) FROM d",
-                    user_id,
-                )
-                await conn.execute(
-                    "UPDATE shame_stats SET warnings=0, kicks=0, bans=0, timeouts=0,"
-                    " last_event_at=now() WHERE user_id=$1",
-                    user_id,
-                )
+        async with pool.acquire() as conn, conn.transaction():
+            deleted = await conn.fetchval(
+                "WITH d AS (DELETE FROM shame_events WHERE user_id=$1 RETURNING 1)"
+                " SELECT count(*) FROM d",
+                user_id,
+            )
+            await conn.execute(
+                "UPDATE shame_stats SET warnings=0, kicks=0, bans=0, timeouts=0,"
+                " last_event_at=now() WHERE user_id=$1",
+                user_id,
+            )
         return int(deleted or 0)

@@ -56,32 +56,25 @@ class OnboardingExtrasQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS autorole_config(
               guild_id      BIGINT PRIMARY KEY,
               role_ids      JSONB NOT NULL DEFAULT '[]'::jsonb,
               bot_role_ids  JSONB NOT NULL DEFAULT '[]'::jsonb
             );
-            """
-            )
+            """)
             # Backfill for instances created before bot_role_ids existed.
-            await conn.execute(
-                """
+            await conn.execute("""
             ALTER TABLE autorole_config
               ADD COLUMN IF NOT EXISTS bot_role_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS welcome_config(
               guild_id  BIGINT PRIMARY KEY,
               card_enabled BOOLEAN NOT NULL DEFAULT FALSE
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS temp_roles(
               id         BIGSERIAL PRIMARY KEY,
               guild_id   BIGINT NOT NULL,
@@ -90,14 +83,11 @@ class OnboardingExtrasQueries:
               expires_at TIMESTAMPTZ NOT NULL,
               created_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_temp_roles_expires
               ON temp_roles (expires_at);
-            """
-            )
+            """)
 
     # --------------------------------------------------------------------- #
     # autorole
@@ -159,9 +149,7 @@ class OnboardingExtrasQueries:
         return bool(row["card_enabled"]) if row else False
 
     @staticmethod
-    async def set_card_enabled(
-        pool: asyncpg.Pool | None, guild_id: int, enabled: bool
-    ) -> None:
+    async def set_card_enabled(pool: asyncpg.Pool | None, guild_id: int, enabled: bool) -> None:
         if pool is None:
             return
         async with pool.acquire() as conn:
@@ -203,9 +191,7 @@ class OnboardingExtrasQueries:
             )
 
     @staticmethod
-    async def list_temp_roles(
-        pool: asyncpg.Pool | None, guild_id: int
-    ) -> list[dict[str, Any]]:
+    async def list_temp_roles(pool: asyncpg.Pool | None, guild_id: int) -> list[dict[str, Any]]:
         if pool is None:
             return []
         async with pool.acquire() as conn:
@@ -221,9 +207,7 @@ class OnboardingExtrasQueries:
         return [dict(r) for r in rows]
 
     @staticmethod
-    async def get_expired(
-        pool: asyncpg.Pool | None, now: datetime
-    ) -> list[dict[str, Any]]:
+    async def get_expired(pool: asyncpg.Pool | None, now: datetime) -> list[dict[str, Any]]:
         if pool is None:
             return []
         async with pool.acquire() as conn:

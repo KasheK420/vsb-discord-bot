@@ -5,8 +5,7 @@ import os
 import socket
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Dict, Optional, Tuple, List
+from datetime import UTC, datetime
 
 import aiohttp
 import discord
@@ -20,16 +19,17 @@ from ..database.database_service import database_service
 
 logger = logging.getLogger(__name__)
 
+
 @dataclass
 class ServiceStatus:
     name: str
     ok: bool
     details: str = ""
-    latency_ms: Optional[float] = None
-    last_update: Optional[datetime] = None
+    latency_ms: float | None = None
+    last_update: datetime | None = None
 
 
-def _status_emoji(ok: Optional[bool]) -> str:
+def _status_emoji(ok: bool | None) -> str:
     if ok is True:
         return "🟢"
     if ok is False:
@@ -37,7 +37,7 @@ def _status_emoji(ok: Optional[bool]) -> str:
     return "🟡"
 
 
-def _fmt_bool(ok: Optional[bool]) -> str:
+def _fmt_bool(ok: bool | None) -> str:
     if ok is True:
         return "OK"
     if ok is False:
@@ -55,19 +55,19 @@ class HealthMonitorService:
     def __init__(self, bot: discord.Client, config):
         self.bot = bot
         self.config = config
-        self.channel_id: Optional[int] = int(getattr(config, "health_channel_id", "0") or 0)
+        self.channel_id: int | None = int(getattr(config, "health_channel_id", "0") or 0)
         self.update_interval_s: int = int(getattr(config, "health_update_interval_s", "60") or 60)
         # If provided, we try to query Node Exporter (optional)
-        self.node_exporter_url: Optional[str] = getattr(config, "node_exporter_url", None)
+        self.node_exporter_url: str | None = getattr(config, "node_exporter_url", None)
         # If set, we reuse the same message (edited, not spammy)
         self._message_id_store_path = os.environ.get("HEALTH_MSG_ID_FILE", "/app/health_msg_id.txt")
 
-        self._message: Optional[discord.Message] = None
-        self._task: Optional[asyncio.Task] = None
-        self._session: Optional[aiohttp.ClientSession] = None
+        self._message: discord.Message | None = None
+        self._task: asyncio.Task | None = None
+        self._session: aiohttp.ClientSession | None = None
 
         # A lightweight in-memory registry for sub-services to publish their state
-        self._service_registry: Dict[str, ServiceStatus] = {}
+        self._service_registry: dict[str, ServiceStatus] = {}
 
         # process start for uptime (fallback when psutil not present)
         self._process_start = time.time()
@@ -82,14 +82,16 @@ class HealthMonitorService:
 
     # ---------- Public API ----------
 
-    def register_service(self, name: str, ok: bool, details: str = "", latency_ms: Optional[float] = None):
+    def register_service(
+        self, name: str, ok: bool, details: str = "", latency_ms: float | None = None
+    ):
         """Other services/cogs can call this to expose their health."""
         self._service_registry[name] = ServiceStatus(
             name=name,
             ok=ok,
             details=details[:200],
             latency_ms=latency_ms,
-            last_update=datetime.now(timezone.utc),
+            last_update=datetime.now(UTC),
         )
 
     async def start(self):
@@ -191,7 +193,9 @@ class HealthMonitorService:
                 pass
 
         # create a new message
-        embed = discord.Embed(title=self._title(), description="Inicializace…", color=discord.Color.blurple())
+        embed = discord.Embed(
+            title=self._title(), description="Inicializace…", color=discord.Color.blurple()
+        )
         try:
             self._message = await chan.send(embed=embed)
             self._store_message_id(self._message.id)
@@ -209,10 +213,10 @@ class HealthMonitorService:
         except Exception:
             pass
 
-    def _load_message_id(self) -> Optional[int]:
+    def _load_message_id(self) -> int | None:
         try:
             if os.path.exists(self._message_id_store_path):
-                with open(self._message_id_store_path, "r") as f:
+                with open(self._message_id_store_path) as f:
                     return int(f.read().strip())
         except Exception:
             return None
@@ -220,7 +224,7 @@ class HealthMonitorService:
 
     # ---------- Collectors ----------
 
-    async def _check_internet(self) -> Tuple[Optional[bool], Optional[float], str]:
+    async def _check_internet(self) -> tuple[bool | None, float | None, str]:
         """
         Try two endpoints: Cloudflare (1.1.1.1) and GitHub (as DNS + TLS).
         """
@@ -239,7 +243,7 @@ class HealthMonitorService:
                 last_err = str(e)
         return False, None, last_err or "unreachable"
 
-    async def _check_database(self) -> Tuple[Optional[bool], Optional[float], str]:
+    async def _check_database(self) -> tuple[bool | None, float | None, str]:
         try:
             if not database_service.pool:
                 return False, None, "no pool"
@@ -251,14 +255,16 @@ class HealthMonitorService:
         except Exception as e:
             return False, None, str(e)[:200]
 
-    def _collect_bot_info(self) -> Dict[str, str]:
+    def _collect_bot_info(self) -> dict[str, str]:
         _lat = getattr(self.bot, "latency", None)
         lat_ms = (
             int(_lat * 1000)
-            if isinstance(_lat, (int, float)) and _lat == _lat and _lat not in (float("inf"), float("-inf"))
+            if isinstance(_lat, (int, float))
+            and _lat == _lat
+            and _lat not in (float("inf"), float("-inf"))
             else None
         )
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         # uptime
         if psutil:
@@ -277,11 +283,19 @@ class HealthMonitorService:
             "uptime": _format_duration(uptime_s),
             "time": now.strftime("%Y-%m-%d %H:%M:%S %Z"),
             "hostname": socket.gethostname(),
-            "guilds": str(len(self.bot.guilds)) if getattr(self.bot, "guilds", None) is not None else "N/A",
-            "cogs": ", ".join(sorted(self.bot.cogs.keys()))[:1000] if hasattr(self.bot, "cogs") else "N/A",
+            "guilds": (
+                str(len(self.bot.guilds))
+                if getattr(self.bot, "guilds", None) is not None
+                else "N/A"
+            ),
+            "cogs": (
+                ", ".join(sorted(self.bot.cogs.keys()))[:1000]
+                if hasattr(self.bot, "cogs")
+                else "N/A"
+            ),
         }
 
-    def _collect_container_metrics(self) -> Dict[str, str]:
+    def _collect_container_metrics(self) -> dict[str, str]:
         if not psutil:
             return {"cpu": "N/A", "ram": "N/A", "disk": "N/A"}
         out = {}
@@ -301,7 +315,7 @@ class HealthMonitorService:
             out["disk"] = "N/A"
         return out
 
-    async def _collect_node_exporter(self) -> Dict[str, str]:
+    async def _collect_node_exporter(self) -> dict[str, str]:
         """
         OPTIONAL: Basic scrape of a Prometheus Node Exporter (if URL configured),
         e.g. http://host.docker.internal:9100/metrics or http://<host ip>:9100/metrics
@@ -317,7 +331,7 @@ class HealthMonitorService:
             return {}
 
         # Very small parser
-        def _get_metric(name: str) -> Optional[float]:
+        def _get_metric(name: str) -> float | None:
             for line in text.splitlines():
                 if line.startswith(name + " "):
                     try:
@@ -337,7 +351,9 @@ class HealthMonitorService:
             data["host_load1"] = f"{load1:.2f}"
         if mem_total and mem_avail:
             used = mem_total - mem_avail
-            data["host_mem"] = f"{(used / mem_total)*100:.1f}% ({_bytes_h(used)}/{_bytes_h(mem_total)})"
+            data["host_mem"] = (
+                f"{(used / mem_total)*100:.1f}% ({_bytes_h(used)}/{_bytes_h(mem_total)})"
+            )
         return data
 
     # ---------- Embed crafting ----------
@@ -362,17 +378,27 @@ class HealthMonitorService:
         services_lines = []
         # Registry first
         for name, st in sorted(self._service_registry.items(), key=lambda x: x[0].lower()):
-            age = f" · {int((datetime.now(timezone.utc) - st.last_update).total_seconds())}s" if st.last_update else ""
+            age = (
+                f" · {int((datetime.now(UTC) - st.last_update).total_seconds())}s"
+                if st.last_update
+                else ""
+            )
             lat = f" · {int(st.latency_ms)}ms" if st.latency_ms is not None else ""
-            services_lines.append(f"{_status_emoji(st.ok)} **{name}** {_fmt_bool(st.ok)}{lat}{age} — {st.details}".strip())
+            services_lines.append(
+                f"{_status_emoji(st.ok)} **{name}** {_fmt_bool(st.ok)}{lat}{age} — {st.details}".strip()
+            )
         # Add loaded cogs summary line (read-only)
         services_lines.append(f"📦 Nahrané cogs: {bot_info.get('cogs','N/A')}")
 
         embed = discord.Embed(
             title=self._title(),
             description="Automaticky se obnovuje. Pokud je něco červené, mrkněte do logu.",
-            color=discord.Color.green() if (internet_ok and db_ok) else discord.Color.orange() if (internet_ok or db_ok) else discord.Color.red(),
-            timestamp=datetime.now(timezone.utc),
+            color=(
+                discord.Color.green()
+                if (internet_ok and db_ok)
+                else discord.Color.orange() if (internet_ok or db_ok) else discord.Color.red()
+            ),
+            timestamp=datetime.now(UTC),
         )
 
         # BOT
@@ -394,7 +420,8 @@ class HealthMonitorService:
                 f"{_status_emoji(db_ok)} {_fmt_bool(db_ok)}"
                 + (f" · {int(db_lat_ms)} ms" if db_lat_ms is not None else "")
                 + (f"\n{db_msg}" if db_msg and db_ok is False else "")
-            ) or "N/A",
+            )
+            or "N/A",
             inline=True,
         )
 
@@ -405,7 +432,8 @@ class HealthMonitorService:
                 f"{_status_emoji(internet_ok)} {_fmt_bool(internet_ok)}"
                 + (f" · {int(internet_lat_ms)} ms" if internet_lat_ms is not None else "")
                 + (f"\n{internet_msg}" if internet_msg and internet_ok is False else "")
-            ) or "N/A",
+            )
+            or "N/A",
             inline=True,
         )
 
@@ -455,7 +483,9 @@ class HealthMonitorService:
         except Exception as e:
             logger.error("[Health] Failed to edit message: %s", e)
 
+
 # ---------- helpers ----------
+
 
 def _bytes_h(n: float) -> str:
     for unit in ["B", "KB", "MB", "GB", "TB"]:
@@ -469,9 +499,13 @@ def _format_duration(seconds: int) -> str:
     m, s = divmod(seconds, 60)
     h, m = divmod(m, 60)
     d, h = divmod(h, 24)
-    parts: List[str] = []
-    if d: parts.append(f"{d}d")
-    if h: parts.append(f"{h}h")
-    if m: parts.append(f"{m}m")
-    if s or not parts: parts.append(f"{s}s")
+    parts: list[str] = []
+    if d:
+        parts.append(f"{d}d")
+    if h:
+        parts.append(f"{h}h")
+    if m:
+        parts.append(f"{m}m")
+    if s or not parts:
+        parts.append(f"{s}s")
     return " ".join(parts)

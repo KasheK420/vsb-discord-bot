@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -139,8 +139,7 @@ class GroqUsageService:
             return
         try:
             async with pool.acquire() as conn:
-                await conn.execute(
-                    """
+                await conn.execute("""
                     CREATE TABLE IF NOT EXISTS ai_usage(
                       id BIGSERIAL PRIMARY KEY,
                       ts TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -150,11 +149,8 @@ class GroqUsageService:
                       est_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
                       purpose TEXT NOT NULL DEFAULT 'chat'
                     );
-                    """
-                )
-                await conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_ai_usage_ts ON ai_usage(ts);"
-                )
+                    """)
+                await conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_usage_ts ON ai_usage(ts);")
             self._schema_ready = True
         except Exception as e:
             logger.warning("GroqUsageService: ensure_schema failed: %s", e)
@@ -225,7 +221,7 @@ class GroqUsageService:
 
     @staticmethod
     def _month_start(now: datetime | None = None) -> datetime:
-        now = now or datetime.now(timezone.utc)
+        now = now or datetime.now(UTC)
         return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
     async def month_spend_usd(self) -> float:
@@ -367,9 +363,7 @@ class GroqUsageService:
                     await self.embed_logger.log_custom(
                         service="AI Cost",
                         title="Groq Budget Warning",
-                        description=(
-                            f"AI spend reached {frac * 100:.0f}% of the monthly budget."
-                        ),
+                        description=(f"AI spend reached {frac * 100:.0f}% of the monthly budget."),
                         level=LogLevel.WARNING,
                         fields={
                             "Spent": f"${spend:.2f}",

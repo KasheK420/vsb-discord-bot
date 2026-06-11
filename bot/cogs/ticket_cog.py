@@ -67,9 +67,7 @@ def _member_is_staff(member: discord.Member, config) -> bool:
 
 
 def _log_channel_id(config) -> int:
-    return getattr(config, "admin_log_channel_id", 0) or getattr(
-        config, "mod_log_channel_id", 0
-    )
+    return getattr(config, "admin_log_channel_id", 0) or getattr(config, "mod_log_channel_id", 0)
 
 
 # --------------------------------------------------------------------------- #
@@ -80,7 +78,7 @@ def _log_channel_id(config) -> int:
 class OpenTicketView(discord.ui.View):
     """Persistent panel view with a single 'Otevřít ticket' button."""
 
-    def __init__(self, cog: "TicketCog"):
+    def __init__(self, cog: TicketCog):
         super().__init__(timeout=None)
         self.cog = cog
 
@@ -97,7 +95,7 @@ class OpenTicketView(discord.ui.View):
 class TicketControlView(discord.ui.View):
     """Persistent in-ticket control panel: claim + close (staff only)."""
 
-    def __init__(self, cog: "TicketCog"):
+    def __init__(self, cog: TicketCog):
         super().__init__(timeout=None)
         self.cog = cog
 
@@ -123,7 +121,7 @@ class TicketControlView(discord.ui.View):
 class TicketReopenView(discord.ui.View):
     """Persistent control shown after a ticket is closed: lets staff reopen it."""
 
-    def __init__(self, cog: "TicketCog"):
+    def __init__(self, cog: TicketCog):
         super().__init__(timeout=None)
         self.cog = cog
 
@@ -200,7 +198,7 @@ class TicketCog(commands.Cog):
                     content="thread deleted -> auto-closed",
                     kind="close",
                 )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"on_thread_delete ticket cleanup failed: {e}")
 
     # ----------------------------------------------------------------- #
@@ -333,9 +331,7 @@ class TicketCog(commands.Cog):
             return await interaction.response.send_message(
                 "Databáze je nedostupná.", ephemeral=True
             )
-        row = await TicketQueries.claim(
-            pool, thread_id=thread.id, staff_id=interaction.user.id
-        )
+        row = await TicketQueries.claim(pool, thread_id=thread.id, staff_id=interaction.user.id)
         if row is None:
             return await interaction.response.send_message(
                 "Tento ticket už je převzatý nebo zavřený.", ephemeral=True
@@ -380,9 +376,7 @@ class TicketCog(commands.Cog):
                 ephemeral=True,
             )
 
-        row = await TicketQueries.close(
-            pool, thread_id=thread.id, closed_by=member.id
-        )
+        row = await TicketQueries.close(pool, thread_id=thread.id, closed_by=member.id)
         if row is None:
             return await interaction.response.send_message(
                 "Tento ticket už je zavřený.", ephemeral=True
@@ -522,9 +516,7 @@ class TicketCog(commands.Cog):
         lines = []
         for t in tickets:
             state = "převzatý" if t["state"] == "claimed" else "otevřený"
-            lines.append(
-                f"• <#{t['thread_id']}> — <@{t['opener_id']}> ({state})"
-            )
+            lines.append(f"• <#{t['thread_id']}> — <@{t['opener_id']}> ({state})")
         embed = discord.Embed(
             title=f"Otevřené tickety ({len(tickets)})",
             description="\n".join(lines),
@@ -558,9 +550,7 @@ class TicketCog(commands.Cog):
         )
         embed.add_field(name="Zakladatel", value=f"<@{ticket['opener_id']}>", inline=True)
         if ticket.get("claimed_by"):
-            embed.add_field(
-                name="Převzal", value=f"<@{ticket['claimed_by']}>", inline=True
-            )
+            embed.add_field(name="Převzal", value=f"<@{ticket['claimed_by']}>", inline=True)
         embed.add_field(name="Zavřel", value=closed_by.mention, inline=True)
         try:
             await channel.send(embed=embed)

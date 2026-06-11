@@ -18,6 +18,7 @@ fetched from the Discord CDN and drawn inline. Unicode emoji are rendered
 glyph-by-glyph and resized, which works for both scalable (COLR, Segoe) and
 fixed-size bitmap (CBDT, Noto) emoji fonts. The HoF star is drawn as a vector.
 """
+
 from __future__ import annotations
 
 import io
@@ -134,9 +135,10 @@ async def _fetch_bytes(url: str) -> bytes | None:
     downloads on the shared host.
     """
     try:
-        async with aiohttp.ClientSession() as s, s.get(
-            url, timeout=aiohttp.ClientTimeout(total=8), allow_redirects=False
-        ) as r:
+        async with (
+            aiohttp.ClientSession() as s,
+            s.get(url, timeout=aiohttp.ClientTimeout(total=8), allow_redirects=False) as r,
+        ):
             if r.status != 200:
                 return None
             if (r.content_length or 0) > _MAX_FETCH_BYTES:
@@ -449,7 +451,11 @@ async def render_message_card(message: discord.Message, *, stars: int | None = N
     ay = ribbon_h + 26
     dr.ellipse((avatar_x - 3, ay - 3, avatar_x + 80 + 3, ay + 80 + 3), outline=GOLD, width=3)
     avatar_img = _safe_open(await _fetch_bytes(str(author.display_avatar.url)))
-    av = _circle(avatar_img, 80) if avatar_img else _placeholder_avatar(80, (name[:1] or "?").upper())
+    av = (
+        _circle(avatar_img, 80)
+        if avatar_img
+        else _placeholder_avatar(80, (name[:1] or "?").upper())
+    )
     img.alpha_composite(av, (avatar_x, ay))
 
     # Name + timestamp/channel

@@ -18,7 +18,8 @@
 # module level so they can be unit-tested without a database or Discord connection.
 from __future__ import annotations
 
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 import asyncpg
 
@@ -108,8 +109,7 @@ class TicketQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS support_tickets(
               id          BIGSERIAL PRIMARY KEY,
               guild_id    BIGINT NOT NULL,
@@ -123,10 +123,8 @@ class TicketQueries:
               closed_at   TIMESTAMPTZ,
               closed_by   BIGINT
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS support_ticket_messages(
               id         BIGSERIAL PRIMARY KEY,
               ticket_id  BIGINT NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
@@ -135,8 +133,7 @@ class TicketQueries:
               content    TEXT,
               at         TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
+            """)
             # Fast "does this user already have an open ticket?" lookups, and the
             # per-user single-open-ticket guarantee at the DB level (only one
             # non-closed ticket per opener per guild).
@@ -199,15 +196,11 @@ class TicketQueries:
         return dict(row) if row else None
 
     @staticmethod
-    async def get_by_thread(
-        pool: asyncpg.Pool | None, thread_id: int
-    ) -> dict[str, Any] | None:
+    async def get_by_thread(pool: asyncpg.Pool | None, thread_id: int) -> dict[str, Any] | None:
         if pool is None:
             return None
         async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT * FROM support_tickets WHERE thread_id=$1", thread_id
-            )
+            row = await conn.fetchrow("SELECT * FROM support_tickets WHERE thread_id=$1", thread_id)
         return dict(row) if row else None
 
     @staticmethod
@@ -252,9 +245,7 @@ class TicketQueries:
         return dict(row) if row else None
 
     @staticmethod
-    async def reopen(
-        pool: asyncpg.Pool | None, *, thread_id: int
-    ) -> dict[str, Any] | None:
+    async def reopen(pool: asyncpg.Pool | None, *, thread_id: int) -> dict[str, Any] | None:
         """Reopen a previously-closed ticket (closed -> open).
 
         Returns the row on success. Returns None if the ticket does not exist,

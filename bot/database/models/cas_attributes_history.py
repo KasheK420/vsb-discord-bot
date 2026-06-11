@@ -2,6 +2,7 @@
 """
 CASAttributesHistory model (matches table: cas_attributes_history)
 """
+
 import json
 from dataclasses import dataclass
 from datetime import datetime

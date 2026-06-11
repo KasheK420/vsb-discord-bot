@@ -8,11 +8,14 @@
 # This cog only *grants* xp (+ a little points) for activity. Spending/winning of
 # points happens exclusively in the casino/gambling/shop cogs.
 from __future__ import annotations
+
 import logging
 import time
+
 import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
+
 from bot.database.database_service import database_service
 from bot.database.queries.economy_queries import EconomyQueries
 
@@ -121,10 +124,10 @@ class EconomyCog(commands.Cog):
             # Get stats with proper int user_id
             st = await EconomyQueries.get_stats(database_service.pool, message.author.id)
             todays = st.get("daily_xp", 0) if st else 0
-            
+
             if todays >= self.daily_cap:
                 return
-                
+
             xp = min(self.xp_msg, self.daily_cap - todays)
             await EconomyQueries.add_message_xp(
                 database_service.pool, message.author.id, xp, self.pt_msg
@@ -150,10 +153,10 @@ class EconomyCog(commands.Cog):
         try:
             st = await EconomyQueries.get_stats(database_service.pool, author.id)
             todays = st.get("daily_xp", 0) if st else 0
-            
+
             if todays >= self.daily_cap:
                 return
-                
+
             xp = min(self.xp_rx, self.daily_cap - todays)
             meta = f"emoji={reaction.emoji}, by={user.id}"
             await EconomyQueries.add_reaction_received(
@@ -173,7 +176,7 @@ class EconomyCog(commands.Cog):
             st = await EconomyQueries.get_stats(database_service.pool, itx.user.id)
             if not st:
                 return await itx.followup.send("Zatím nemáš žádná data.", ephemeral=True)
-                
+
             msg = (
                 f"**{itx.user}**\n"
                 f"XP: **{st['xp']}**, Body: **{st['points']}**\n"
@@ -278,9 +281,7 @@ class EconomyCog(commands.Cog):
         except ValueError:
             st = await EconomyQueries.get_stats(database_service.pool, itx.user.id)
             bal = int(st["points"]) if st else 0
-            return await itx.followup.send(
-                f"Nedostatek bodů. Zůstatek: **{bal}**.", ephemeral=True
-            )
+            return await itx.followup.send(f"Nedostatek bodů. Zůstatek: **{bal}**.", ephemeral=True)
         except Exception as e:
             logger.error(f"Error transferring points: {e}")
             return await itx.followup.send("Převod se nezdařil (DB nedostupná?).", ephemeral=True)

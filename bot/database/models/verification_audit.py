@@ -2,25 +2,25 @@
 """
 VerificationAudit model (matches table: verification_audit)
 """
+
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional, Literal
-
+from typing import Literal
 
 ResultType = Literal["success", "failure"]
 
 
 @dataclass
 class VerificationAudit:
-    id: Optional[int]
+    id: int | None
     discord_id: int
     login: str
     cas_username: str
     state_sha256: str
     ticket_sha256: str
     result: ResultType
-    error_message: Optional[str] = None
-    created_at: Optional[datetime] = None
+    error_message: str | None = None
+    created_at: datetime | None = None
 
     @classmethod
     def from_row(cls, row: dict) -> "VerificationAudit":

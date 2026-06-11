@@ -63,7 +63,7 @@ class TempVoiceCog(commands.Cog):
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             for grp in (self.voicehub_group, self.voice_group):
                 self.bot.tree.add_command(grp, guild=guild_obj)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[TempVoice] command register: {e}")
 
     @commands.Cog.listener()
@@ -84,7 +84,7 @@ class TempVoiceCog(commands.Cog):
         pool = database_service.pool
         try:
             rows = await TempVoiceQueries.all_channels(pool)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[TempVoice] orphan list failed: {e}")
             return
         for row in rows:
@@ -109,7 +109,7 @@ class TempVoiceCog(commands.Cog):
             pass  # already gone (deleted manually / race) — fine
         except discord.Forbidden:
             logger.warning(f"[TempVoice] no permission to delete channel {channel.id}")
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[TempVoice] delete channel {channel.id} failed: {e}")
         finally:
             await TempVoiceQueries.remove(pool, channel.id)
@@ -166,7 +166,7 @@ class TempVoiceCog(commands.Cog):
         except discord.Forbidden:
             logger.warning("[TempVoice] missing permission to create voice channel")
             return
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[TempVoice] create voice channel failed: {e}")
             return
 
@@ -198,14 +198,10 @@ class TempVoiceCog(commands.Cog):
         if owner_id is not None and owner_id not in remaining:
             new_owner = pick_new_owner(owner_id, remaining)
             if new_owner is not None:
-                await TempVoiceQueries.set_owner(
-                    pool, channel_id=left.id, owner_id=new_owner
-                )
+                await TempVoiceQueries.set_owner(pool, channel_id=left.id, owner_id=new_owner)
 
     @commands.Cog.listener()
-    async def on_guild_channel_delete(
-        self, channel: discord.abc.GuildChannel
-    ) -> None:
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
         """Keep DB in sync when channels are deleted out-of-band.
 
         * A tracked temp channel deleted manually -> drop its stale row.
@@ -223,13 +219,11 @@ class TempVoiceCog(commands.Cog):
             hub = await VoiceHubQueries.get_hub(pool, guild.id)
             if hub and int(hub["hub_channel_id"]) == channel.id:
                 await VoiceHubQueries.clear_hub(pool, guild.id)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[TempVoice] channel delete sync failed: {e}")
 
     # -------------------------------------------------- owner-command helpers #
-    async def _resolve_owned_channel(
-        self, itx: Interaction
-    ) -> discord.VoiceChannel | None:
+    async def _resolve_owned_channel(self, itx: Interaction) -> discord.VoiceChannel | None:
         """Return the caller's current temp voice channel iff they own it.
 
         Sends an ephemeral error and returns None otherwise. The caller must be
@@ -246,14 +240,10 @@ class TempVoiceCog(commands.Cog):
             return None
         owner_id = await TempVoiceQueries.get_owner(pool, channel.id)
         if owner_id is None:
-            await itx.response.send_message(
-                "⛔ Tohle není dočasný hlasový kanál.", ephemeral=True
-            )
+            await itx.response.send_message("⛔ Tohle není dočasný hlasový kanál.", ephemeral=True)
             return None
         if not is_owner(owner_id, member.id):
-            await itx.response.send_message(
-                "⛔ Tento kanál nepatří tobě.", ephemeral=True
-            )
+            await itx.response.send_message("⛔ Tento kanál nepatří tobě.", ephemeral=True)
             return None
         return channel
 
@@ -280,8 +270,7 @@ class TempVoiceCog(commands.Cog):
             category_id=category_id,
         )
         await itx.response.send_message(
-            f"✅ Hub nastaven na {kanal.mention}. "
-            "Vstup do něj teď vytvoří dočasný kanál.",
+            f"✅ Hub nastaven na {kanal.mention}. " "Vstup do něj teď vytvoří dočasný kanál.",
             ephemeral=True,
         )
 
@@ -305,7 +294,9 @@ class TempVoiceCog(commands.Cog):
         except discord.NotFound:
             return await itx.response.send_message("Kanál už neexistuje.", ephemeral=True)
         except discord.HTTPException as e:
-            return await itx.response.send_message(f"Nepodařilo se přejmenovat: {e}", ephemeral=True)
+            return await itx.response.send_message(
+                f"Nepodařilo se přejmenovat: {e}", ephemeral=True
+            )
         await itx.response.send_message(f"✅ Kanál přejmenován na **{clean}**.", ephemeral=True)
 
     @voice_group.command(name="limit", description="Nastaví limit uživatelů (0 = bez limitu).")
@@ -320,7 +311,9 @@ class TempVoiceCog(commands.Cog):
         except discord.NotFound:
             return await itx.response.send_message("Kanál už neexistuje.", ephemeral=True)
         except discord.HTTPException as e:
-            return await itx.response.send_message(f"Nepodařilo se nastavit limit: {e}", ephemeral=True)
+            return await itx.response.send_message(
+                f"Nepodařilo se nastavit limit: {e}", ephemeral=True
+            )
         txt = "bez limitu" if limit == 0 else f"{limit} uživatelů"
         await itx.response.send_message(f"✅ Limit nastaven na **{txt}**.", ephemeral=True)
 
@@ -373,18 +366,14 @@ class TempVoiceCog(commands.Cog):
                 "⛔ Tohle není dočasný hlasový kanál.", ephemeral=True
             )
         if is_owner(owner_id, member.id):
-            return await itx.response.send_message(
-                "Tento kanál už je tvůj. 🙂", ephemeral=True
-            )
+            return await itx.response.send_message("Tento kanál už je tvůj. 🙂", ephemeral=True)
         present = _human_member_ids(channel)
         if not can_claim_ownership(owner_id, present, member.id):
             return await itx.response.send_message(
                 "⛔ Kanál nelze převzít – jeho vlastník je stále přítomen.",
                 ephemeral=True,
             )
-        ok = await TempVoiceQueries.set_owner(
-            pool, channel_id=channel.id, owner_id=member.id
-        )
+        ok = await TempVoiceQueries.set_owner(pool, channel_id=channel.id, owner_id=member.id)
         if not ok:
             return await itx.response.send_message(
                 "Nepodařilo se převzít kanál, zkus to prosím znovu.", ephemeral=True

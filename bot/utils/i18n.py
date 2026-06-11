@@ -20,7 +20,7 @@ def _normalize(loc: str | None) -> str | None:
     if not loc:
         return None
     loc = loc.strip()
-    return _LOCALE_MAP.get(loc) or _LOCALE_MAP.get(loc.split("-")[0], None)
+    return _LOCALE_MAP.get(loc) or _LOCALE_MAP.get(loc.split("-")[0])
 
 
 def negotiate_language(*, interaction=None, guild=None, config=None) -> str:

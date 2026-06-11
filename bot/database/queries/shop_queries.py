@@ -12,8 +12,7 @@ class ShopQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS shop_items(
               id BIGSERIAL PRIMARY KEY,
               name TEXT NOT NULL,
@@ -23,10 +22,8 @@ class ShopQueries:
               created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
               updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS shop_orders(
               id BIGSERIAL PRIMARY KEY,
               user_id BIGINT NOT NULL,
@@ -35,8 +32,7 @@ class ShopQueries:
               total_price INT NOT NULL,
               created_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
+            """)
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_shop_orders_user_at ON shop_orders(user_id, created_at desc);"
             )
@@ -90,32 +86,31 @@ class ShopQueries:
             raise ValueError("qty must be > 0")
         if pool is None:
             raise RuntimeError("Databáze není dostupná")
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                item = await conn.fetchrow(
-                    "SELECT id,name,price,stock FROM shop_items WHERE id=$1 FOR UPDATE", item_id
-                )
-                if not item:
-                    raise ValueError("Item not found")
-                if item["stock"] < qty:
-                    raise ValueError("Insufficient stock")
-                total = int(item["price"]) * qty
-                # reduce stock
-                await conn.execute(
-                    "UPDATE shop_items SET stock = stock - $2, updated_at=now() WHERE id=$1",
-                    item_id,
-                    qty,
-                )
-                # record order
-                row = await conn.fetchrow(
-                    """
+        async with pool.acquire() as conn, conn.transaction():
+            item = await conn.fetchrow(
+                "SELECT id,name,price,stock FROM shop_items WHERE id=$1 FOR UPDATE", item_id
+            )
+            if not item:
+                raise ValueError("Item not found")
+            if item["stock"] < qty:
+                raise ValueError("Insufficient stock")
+            total = int(item["price"]) * qty
+            # reduce stock
+            await conn.execute(
+                "UPDATE shop_items SET stock = stock - $2, updated_at=now() WHERE id=$1",
+                item_id,
+                qty,
+            )
+            # record order
+            row = await conn.fetchrow(
+                """
                 INSERT INTO shop_orders(user_id,item_id,qty,total_price)
                 VALUES ($1,$2,$3,$4) RETURNING id
                 """,
-                    user_id,
-                    item_id,
-                    qty,
-                    total,
-                )
-                order_id = int(row["id"])
-                return {"order_id": order_id, "item": dict(item), "qty": qty, "total": total}
+                user_id,
+                item_id,
+                qty,
+                total,
+            )
+            order_id = int(row["id"])
+            return {"order_id": order_id, "item": dict(item), "qty": qty, "total": total}

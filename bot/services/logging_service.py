@@ -276,9 +276,7 @@ class EmbedLogger:
         # only logged once instead of on every failed category.
         self._forbidden_warned: bool = False
         # TTL dedup cache.
-        self._dedup = _DedupCache(
-            ttl=float(os.getenv("LOG_DEDUP_TTL", DEFAULT_DEDUP_TTL))
-        )
+        self._dedup = _DedupCache(ttl=float(os.getenv("LOG_DEDUP_TTL", DEFAULT_DEDUP_TTL)))
         # Self-updating status messages keyed by an arbitrary string.
         # { key: (channel_or_thread, message_id) }
         self._status_messages: dict[str, tuple[Any, int]] = {}
@@ -286,9 +284,7 @@ class EmbedLogger:
         self._counters = _CounterStore()
         # Periodic flush loop task + its configuration.
         self._flush_task: asyncio.Task | None = None
-        self._flush_interval: float = float(
-            os.getenv("LOG_FLUSH_INTERVAL", DEFAULT_FLUSH_INTERVAL)
-        )
+        self._flush_interval: float = float(os.getenv("LOG_FLUSH_INTERVAL", DEFAULT_FLUSH_INTERVAL))
         # Registered periodic flush jobs: list of (category, key, title).
         self._flush_jobs: list[tuple[LogCategory, str, str]] = []
 
@@ -559,9 +555,7 @@ class EmbedLogger:
                 channel_id=int(self.admin_channel_id),
             )
         except Exception as e:
-            logger.warning(
-                f"EmbedLogger: failed to persist thread id for {category.name}: {e}"
-            )
+            logger.warning(f"EmbedLogger: failed to persist thread id for {category.name}: {e}")
 
     async def _forget_persisted_thread(self, category: LogCategory) -> None:
         """Drop a stale persisted thread id (e.g. the thread was deleted)."""
@@ -576,9 +570,7 @@ class EmbedLogger:
         except Exception as e:
             logger.debug(f"EmbedLogger: failed to delete persisted thread: {e}")
 
-    async def _resolve_persisted_thread(
-        self, category: LogCategory
-    ) -> discord.Thread | None:
+    async def _resolve_persisted_thread(self, category: LogCategory) -> discord.Thread | None:
         """
         Try to resolve a previously persisted thread id into a live Thread.
         Returns the thread on success, ``None`` if there is no persisted id or
@@ -632,9 +624,7 @@ class EmbedLogger:
                     e,
                 )
             else:
-                logger.warning(
-                    f"EmbedLogger: Forbidden creating thread '{name}': {e}"
-                )
+                logger.warning(f"EmbedLogger: Forbidden creating thread '{name}': {e}")
             return None
         except discord.HTTPException as e:
             status = getattr(e, "status", None)
@@ -644,14 +634,11 @@ class EmbedLogger:
                     f"will retry lazily on next log. ({e})"
                 )
             else:
-                logger.warning(
-                    f"EmbedLogger: HTTP error creating thread '{name}': {e}"
-                )
+                logger.warning(f"EmbedLogger: HTTP error creating thread '{name}': {e}")
             return None
         except Exception as e:
             logger.warning(
-                f"EmbedLogger: failed to create thread '{name}' "
-                f"({type(e).__name__}): {e}"
+                f"EmbedLogger: failed to create thread '{name}' " f"({type(e).__name__}): {e}"
             )
             return None
 
@@ -692,8 +679,7 @@ class EmbedLogger:
                 matches = [
                     th
                     for th in await guild.active_threads()
-                    if getattr(th, "parent_id", None) == cid
-                    and getattr(th, "name", None) == name
+                    if getattr(th, "parent_id", None) == cid and getattr(th, "name", None) == name
                 ]
                 found = _pick(matches)
                 if found is not None:
@@ -842,9 +828,7 @@ class EmbedLogger:
             return th
         return self.admin_channel
 
-    async def _safe_send_to(
-        self, target, embed: Embed
-    ) -> discord.Message | None:
+    async def _safe_send_to(self, target, embed: Embed) -> discord.Message | None:
         """
         Send an embed to a specific target (thread or channel) with graceful
         error handling. Falls back to the main admin channel if a thread was

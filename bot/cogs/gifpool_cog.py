@@ -227,6 +227,4 @@ class GifPoolCog(commands.Cog):
             return await interaction.response.send_message(
                 f"❌ Nepodařilo se spočítat pool: {e}", ephemeral=True
             )
-        await interaction.response.send_message(
-            f"🎞️ V poolu je **{n}** GIFů.", ephemeral=True
-        )
+        await interaction.response.send_message(f"🎞️ V poolu je **{n}** GIFů.", ephemeral=True)

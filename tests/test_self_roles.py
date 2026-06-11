@@ -30,11 +30,7 @@ from bot.cogs.self_roles_cog import (  # noqa: E402
     parse_custom_id,
     validate_selection,
 )
-from bot.database.queries.self_roles_queries import (  # noqa: E402
-    parse_labels,
-    parse_role_ids,
-)
-
+from bot.database.queries.self_roles_queries import parse_labels, parse_role_ids  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # custom_id round-trip
@@ -51,10 +47,10 @@ def test_custom_id_roundtrip(message_id):
 @pytest.mark.parametrize(
     "bad",
     [
-        "rr:123:456",       # reaction-role namespace, must NOT match
+        "rr:123:456",  # reaction-role namespace, must NOT match
         "srm:notanint",
-        "srm:1:2",          # too many parts
-        "srm",              # too few parts
+        "srm:1:2",  # too many parts
+        "srm",  # too few parts
         "",
         "xyz:1",
     ],
@@ -76,14 +72,14 @@ def test_parse_custom_id_does_not_collide_with_reaction_roles():
 @pytest.mark.parametrize(
     "min_v,max_v,count,expected",
     [
-        (0, 1, 5, (0, 1)),          # typical "pick one"
-        (0, 5, 5, (0, 5)),          # pick any subset
-        (2, 10, 3, (2, 3)),         # max clamped down to option count
-        (0, 0, 4, (0, 1)),          # max bumped to 1 when options exist
-        (5, 2, 4, (2, 2)),          # min clamped to (clamped) max
-        (0, 99, 30, (0, 25)),       # max clamped to Discord's 25 limit
-        (3, 3, 0, (0, 0)),          # no options -> everything zero
-        (-4, -1, 5, (0, 1)),        # negatives floored, max bumped to 1
+        (0, 1, 5, (0, 1)),  # typical "pick one"
+        (0, 5, 5, (0, 5)),  # pick any subset
+        (2, 10, 3, (2, 3)),  # max clamped down to option count
+        (0, 0, 4, (0, 1)),  # max bumped to 1 when options exist
+        (5, 2, 4, (2, 2)),  # min clamped to (clamped) max
+        (0, 99, 30, (0, 25)),  # max clamped to Discord's 25 limit
+        (3, 3, 0, (0, 0)),  # no options -> everything zero
+        (-4, -1, 5, (0, 1)),  # negatives floored, max bumped to 1
     ],
 )
 def test_clamp_bounds(min_v, max_v, count, expected):
@@ -106,8 +102,8 @@ def test_clamp_bounds_never_exceeds_discord_limit():
     [
         (0, 0, 1, True),
         (1, 0, 1, True),
-        (2, 0, 1, False),   # over max
-        (0, 1, 3, False),   # under min
+        (2, 0, 1, False),  # over max
+        (0, 1, 3, False),  # under min
         (2, 1, 3, True),
         (3, 1, 3, True),
         (4, 1, 3, False),
@@ -169,15 +165,15 @@ def test_toggle_diff_add_remove_disjoint():
 @pytest.mark.parametrize(
     "raw,expected",
     [
-        ("[1, 2, 3]", [1, 2, 3]),         # JSON string from JSONB
-        ([1, 2, 3], [1, 2, 3]),           # already decoded
-        (["1", "2"], [1, 2]),             # string ints coerced
-        ("[1, 1, 2]", [1, 2]),            # de-duplicated, order kept
+        ("[1, 2, 3]", [1, 2, 3]),  # JSON string from JSONB
+        ([1, 2, 3], [1, 2, 3]),  # already decoded
+        (["1", "2"], [1, 2]),  # string ints coerced
+        ("[1, 1, 2]", [1, 2]),  # de-duplicated, order kept
         (None, []),
         ("not json", []),
-        ({"a": 1}, []),                   # dict is not a list
-        ([1, "x", 3], [1, 3]),            # junk entries skipped
-        (b"[5, 6]", [5, 6]),              # bytes payload
+        ({"a": 1}, []),  # dict is not a list
+        ([1, "x", 3], [1, 3]),  # junk entries skipped
+        (b"[5, 6]", [5, 6]),  # bytes payload
     ],
 )
 def test_parse_role_ids(raw, expected):
@@ -196,8 +192,8 @@ def test_parse_role_ids(raw, expected):
         ({"10": "Python", 20: "Java"}, {"10": "Python", "20": "Java"}),
         (None, {}),
         ("bad json", {}),
-        ([1, 2], {}),                     # list is not a mapping
-        ({10: 5}, {"10": "5"}),           # keys+values coerced to str
+        ([1, 2], {}),  # list is not a mapping
+        ({10: 5}, {"10": "5"}),  # keys+values coerced to str
     ],
 )
 def test_parse_labels(raw, expected):
@@ -212,12 +208,12 @@ def test_parse_labels(raw, expected):
 @pytest.mark.parametrize(
     "managed,is_default,pos,bot_top,ok",
     [
-        (False, False, 1, 5, True),    # normal role below bot
-        (False, False, 5, 5, False),   # same height as bot -> not assignable
-        (False, False, 6, 5, False),   # above bot
-        (True, False, 1, 5, False),    # integration/booster managed role
-        (False, True, 0, 5, False),    # @everyone default role
-        (True, True, 0, 5, False),     # both flags
+        (False, False, 1, 5, True),  # normal role below bot
+        (False, False, 5, 5, False),  # same height as bot -> not assignable
+        (False, False, 6, 5, False),  # above bot
+        (True, False, 1, 5, False),  # integration/booster managed role
+        (False, True, 0, 5, False),  # @everyone default role
+        (True, True, 0, 5, False),  # both flags
     ],
 )
 def test_is_role_assignable(managed, is_default, pos, bot_top, ok):
@@ -245,7 +241,7 @@ def test_is_role_assignable(managed, is_default, pos, bot_top, ok):
         ("exactly_one", 5, (1, 1)),
         ("single", 0, (0, 1)),
         ("multi", 0, (0, 0)),
-        ("exactly_one", 0, (0, 0)),   # no roles -> no forced pick
+        ("exactly_one", 0, (0, 0)),  # no roles -> no forced pick
     ],
 )
 def test_builder_mode_bounds(mode, count, expected):

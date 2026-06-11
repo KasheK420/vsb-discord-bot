@@ -32,9 +32,7 @@ def prague_tz() -> timezone | ZoneInfo:
 
 
 # Accept "YYYY-MM-DD HH:MM" with one-or-more spaces (or a 'T') between date/time.
-_DT_RE = re.compile(
-    r"^\s*(\d{4})-(\d{2})-(\d{2})[ T]+(\d{2}):(\d{2})\s*$"
-)
+_DT_RE = re.compile(r"^\s*(\d{4})-(\d{2})-(\d{2})[ T]+(\d{2}):(\d{2})\s*$")
 
 
 class EventTimeError(ValueError):
@@ -183,7 +181,7 @@ def count_rsvps(rsvps: list[dict]) -> dict[str, int]:
     Unknown / missing statuses are ignored. Every known state is always present
     in the result (zero-filled), so the embed can render a stable layout.
     """
-    counts: dict[str, int] = {s: 0 for s in RSVP_STATES}
+    counts: dict[str, int] = dict.fromkeys(RSVP_STATES, 0)
     for row in rsvps:
         status = row.get("status") if isinstance(row, dict) else None
         if status in counts:

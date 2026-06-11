@@ -185,21 +185,23 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         await ShopQueries.ensure_schema(database_service.pool)
 
         from bot.database.queries.reaction_roles_queries import ReactionRolesQueries
+
         await ReactionRolesQueries.ensure_schema(database_service.pool)
 
         from bot.database.queries.gifpool_queries import GifPoolQueries
+
         await GifPoolQueries.ensure_schema(database_service.pool)
 
         # Import and add cogs
+        from bot.cogs.auth_management_cog import AuthManagementCog
         from bot.cogs.casino_cog import CasinoCog
         from bot.cogs.economy_cog import EconomyCog
         from bot.cogs.gambling_cog import GamblingCog
         from bot.cogs.hall_of_fame_cog import HallOfFameCog
         from bot.cogs.hall_of_shame_cog import HallOfShameCog
+        from bot.cogs.health_cog import HealthCog
         from bot.cogs.shop_cog import ShopCog
         from bot.cogs.welcome_cog import WelcomeCog
-        from bot.cogs.auth_management_cog import AuthManagementCog
-        from bot.cogs.health_cog import HealthCog
 
         await bot.add_cog(WelcomeCog(bot))
         await bot.add_cog(HallOfFameCog(bot))
@@ -209,12 +211,9 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         await bot.add_cog(ShopCog(bot))
         await bot.add_cog(CasinoCog(bot))
         await bot.add_cog(HealthCog(bot, bot.config))
-        
+
         auth_mgmt_cog = AuthManagementCog(
-            bot=bot,
-            db_pool=database_service.pool,
-            config=bot.config,
-            embed_logger=embed_logger
+            bot=bot, db_pool=database_service.pool, config=bot.config, embed_logger=embed_logger
         )
         await bot.add_cog(auth_mgmt_cog)
 
@@ -227,19 +226,19 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
             except Exception as exc:
                 logger.error(f"Failed to load cog {label}: {exc}")
 
-        from bot.cogs.leveling_cog import LevelingCog
-        from bot.cogs.reaction_roles_cog import ReactionRolesCog
-        from bot.cogs.utility_cog import UtilityCog
-        from bot.cogs.giveaway_cog import GiveawayCog
-        from bot.cogs.stats_cog import StatsCog
-        from bot.cogs.help_center_cog import HelpCenterCog
-        from bot.cogs.server_log_cog import ServerLogCog
         from bot.cogs.diagnostics_cog import DiagnosticsCog
-        from bot.cogs.onboarding_extras_cog import OnboardingExtrasCog
-        from bot.cogs.ticket_cog import TicketCog
-        from bot.cogs.self_roles_cog import SelfRolesCog
-        from bot.cogs.temp_voice_cog import TempVoiceCog
         from bot.cogs.events_cog import EventsCog
+        from bot.cogs.giveaway_cog import GiveawayCog
+        from bot.cogs.help_center_cog import HelpCenterCog
+        from bot.cogs.leveling_cog import LevelingCog
+        from bot.cogs.onboarding_extras_cog import OnboardingExtrasCog
+        from bot.cogs.reaction_roles_cog import ReactionRolesCog
+        from bot.cogs.self_roles_cog import SelfRolesCog
+        from bot.cogs.server_log_cog import ServerLogCog
+        from bot.cogs.stats_cog import StatsCog
+        from bot.cogs.temp_voice_cog import TempVoiceCog
+        from bot.cogs.ticket_cog import TicketCog
+        from bot.cogs.utility_cog import UtilityCog
 
         await _try_add("LevelingCog", lambda: LevelingCog(bot))
         await _try_add("ReactionRolesCog", lambda: ReactionRolesCog(bot))
@@ -255,6 +254,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         await _try_add("TempVoiceCog", lambda: TempVoiceCog(bot))
         await _try_add("EventsCog", lambda: EventsCog(bot))
         from bot.cogs.gifpool_cog import GifPoolCog
+
         await _try_add("GifPoolCog", lambda: GifPoolCog(bot))
 
         dt = (datetime.utcnow() - t0).total_seconds()
@@ -265,21 +265,35 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
             health = getattr(health_cog, "health", None)
             if health:
                 db_ok = database_service.pool is not None
-                health.register_service("Database", ok=db_ok, details="pool ready" if db_ok else "no pool")
+                health.register_service(
+                    "Database", ok=db_ok, details="pool ready" if db_ok else "no pool"
+                )
 
                 auth_ok = hasattr(bot, "auth_service") and bot.auth_service is not None
                 web_ok = hasattr(bot, "web_server") and bot.web_server is not None
                 onb_ok = get_onboarding() is not None
-                health.register_service("Authentication", ok=auth_ok, details="ready" if auth_ok else "not initialized")
-                health.register_service("Web Server", ok=web_ok, details="running" if web_ok else "not started")
-                health.register_service("Onboarding", ok=onb_ok, details="ready" if onb_ok else "not initialized")
+                health.register_service(
+                    "Authentication", ok=auth_ok, details="ready" if auth_ok else "not initialized"
+                )
+                health.register_service(
+                    "Web Server", ok=web_ok, details="running" if web_ok else "not started"
+                )
+                health.register_service(
+                    "Onboarding", ok=onb_ok, details="ready" if onb_ok else "not initialized"
+                )
 
                 ai_srv = get_ai_service()
                 ai_ok = bool(ai_srv and ai_srv.groq_api_key)
                 mod = get_moderation()
                 mod_ok = bool(mod and mod.config.get("enabled"))
-                health.register_service("AI Service", ok=ai_ok, details="configured" if ai_ok else "missing key")
-                health.register_service("Moderation", ok=mod_ok, details=f"v{mod.config.get('version','?')}" if mod else "not loaded")
+                health.register_service(
+                    "AI Service", ok=ai_ok, details="configured" if ai_ok else "missing key"
+                )
+                health.register_service(
+                    "Moderation",
+                    ok=mod_ok,
+                    details=f"v{mod.config.get('version','?')}" if mod else "not loaded",
+                )
         except Exception as e:
             logger.warning(f"Health registry preload failed: {e}")
 
@@ -331,7 +345,7 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
             if _ai:
                 _ai.attach_usage_service(_usage)
                 _ai.serious_channel_ids = set(_cfg.serious_channel_ids or [])
-            setattr(bot, "groq_usage_service", _usage)
+            bot.groq_usage_service = _usage
             logger.info(
                 "Groq cost governance wired (budget $%.2f/mo, %d serious channels)",
                 _cfg.groq_monthly_budget_usd,
@@ -355,13 +369,13 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
         logger.info("Initializing smart moderation service...")
         mod_start = datetime.utcnow()
         global _moderation
-        _moderation = SmartModerationService()          # vytvoř instanci
+        _moderation = SmartModerationService()  # vytvoř instanci
 
         # PŘEDEJ embed logger a bota -> setup přidá listenery
         await _moderation.setup(bot, embed_logger)
 
         # volitelně: ulož na bot pro další cogy
-        setattr(bot, "moderation_service", _moderation)
+        bot.moderation_service = _moderation
 
         mod_init_time = (datetime.utcnow() - mod_start).total_seconds()
         logger.info(f"Smart moderation service initialized in {mod_init_time:.2f}s")
@@ -377,7 +391,6 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
             except:
                 pass
         # Don't raise - moderation is not critical for basic bot operation
-
 
     # Load community cogs (Welcome + Help-Center)
     try:

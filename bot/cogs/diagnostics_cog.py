@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import discord
@@ -376,7 +376,7 @@ class DiagnosticsCog(commands.Cog):
                     val = await conn.fetchval("SELECT 1")
                 ms = (time.monotonic() - t0) * 1000
                 results["database"] = (val == 1, f"SELECT 1 → {val} ({ms:.0f} ms)")
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             results["database"] = (False, f"chyba: {e}")
 
         # 2) AI service
@@ -393,7 +393,7 @@ class DiagnosticsCog(commands.Cog):
                     has_key,
                     f"model `{model}`" + ("" if has_key else " (chybí API klíč)"),
                 )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             results["ai_service"] = (False, f"chyba: {e}")
 
         # 3) Moderace
@@ -408,7 +408,7 @@ class DiagnosticsCog(commands.Cog):
                     enabled,
                     f"{'aktivní' if enabled else 'vypnutá'}, kategorií: {cats}",
                 )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             results["moderation"] = (False, f"chyba: {e}")
 
         # 4) Webserver /health
@@ -419,7 +419,7 @@ class DiagnosticsCog(commands.Cog):
         try:
             n = len(self.bot.cogs)
             results["cogs"] = (n > 0, f"{n} načteno")
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             results["cogs"] = (False, f"chyba: {e}")
 
         # 6) Počet slash příkazů (guildu)
@@ -428,14 +428,14 @@ class DiagnosticsCog(commands.Cog):
             cmds = self.bot.tree.get_commands(guild=gobj)
             n = len(cmds)
             results["slash_commands"] = (True, f"{n} registrováno (guild)")
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             results["slash_commands"] = (None, f"nelze zjistit: {e}")
 
         # 7) Klíčové cogy (Health, Diagnostics, Admin, AI) jsou načtené?
         try:
             loaded = list(self.bot.cogs.keys())
             results["key_cogs"] = evaluate_required_cogs(loaded)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             results["key_cogs"] = (None, f"nelze zjistit: {e}")
 
         return build_selftest_report(results)
@@ -458,7 +458,7 @@ class DiagnosticsCog(commands.Cog):
                 async with session.get(url) as resp:
                     ok = resp.status == 200
                     return (ok, f"GET {url} → HTTP {resp.status}")
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             return (False, f"{url} nedostupný: {e}")
 
     def _selftest_embed(self, report: str, all_ok: bool) -> discord.Embed:
@@ -494,7 +494,7 @@ class DiagnosticsCog(commands.Cog):
             from bot.database.database_service import database_service
 
             return getattr(database_service, "pool", None)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
 
     async def _run_functest(self) -> tuple[str, dict[str, int], list[str]]:
@@ -519,7 +519,7 @@ class DiagnosticsCog(commands.Cog):
         try:
             web_ok, web_detail = await self._check_webserver_health()
             run.add("webserver", web_ok, web_detail)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             run.add("webserver", False, f"chyba: {e}")
 
         await self._check_groq_budget(run)
@@ -534,10 +534,7 @@ class DiagnosticsCog(commands.Cog):
             run.add("db_roundtrip", None, "DB pool není dostupný (skip)")
             return
         try:
-            from bot.database.queries.economy_queries import (
-                EconomyQueries,
-                xp_to_level,
-            )
+            from bot.database.queries.economy_queries import EconomyQueries, xp_to_level
 
             await EconomyQueries.ensure_schema(pool)
             # Write a known amount of xp/points, then read it back.
@@ -553,7 +550,7 @@ class DiagnosticsCog(commands.Cog):
                 ok,
                 f"xp={xp}, level={lvl} (očekáváno {expected_lvl})",
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             run.add("db_roundtrip", False, f"chyba: {e}")
         finally:
             await self._cleanup_economy_user(pool, FUNCTEST_USER_A)
@@ -579,8 +576,8 @@ class DiagnosticsCog(commands.Cog):
             # A normalized hate slur must register on the rule analyzer. We use a
             # leetspeak-obfuscated token so the literal slur never appears in
             # source; analyze_text folds it via the hard-term scan.
-            hard_terms = (getattr(mod, "config", {}) or {}).get("hard_terms", {}).get(
-                "hate_slurs", []
+            hard_terms = (
+                (getattr(mod, "config", {}) or {}).get("hard_terms", {}).get("hate_slurs", [])
             )
             slur_checked = bool(hard_terms)
             slur_flagged = True
@@ -589,11 +586,7 @@ class DiagnosticsCog(commands.Cog):
                 score, violations = mod.analyze_text(sample)
                 # analyze_text only scans regex categories; the hard-term path is in
                 # _matches_any_bad_word, so accept either signal as "flagged".
-                slur_flagged = (
-                    score > 0
-                    or bool(violations)
-                    or mod._matches_any_bad_word(sample)
-                )
+                slur_flagged = score > 0 or bool(violations) or mod._matches_any_bad_word(sample)
 
             ok = pii_safe and (slur_flagged if slur_checked else True)
             bad = [n for n, hit in pii_hits.items() if hit]
@@ -602,13 +595,11 @@ class DiagnosticsCog(commands.Cog):
                 "PII bezpečné" if pii_safe else f"PII FALSE-POSITIVE: {', '.join(bad)}"
             )
             if slur_checked:
-                detail_parts.append(
-                    "slur flagged" if slur_flagged else "slur NEzachycen"
-                )
+                detail_parts.append("slur flagged" if slur_flagged else "slur NEzachycen")
             else:
                 detail_parts.append("hard_terms prázdné (slur skip)")
             run.add("moderation", ok, "; ".join(detail_parts))
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             run.add("moderation", False, f"chyba: {e}")
 
     # ---- 3) AI chat (respect budget; safe skip if over) ----------------------- #
@@ -631,7 +622,7 @@ class DiagnosticsCog(commands.Cog):
                     if await usage_svc.is_over_budget():
                         run.add("ai_chat", None, "měsíční rozpočet vyčerpán (skip)")
                         return
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
 
             result = await svc.generate_response(
@@ -649,7 +640,7 @@ class DiagnosticsCog(commands.Cog):
                 ok,
                 f"odpověď {len(content.strip())} zn., {tokens} tokenů",
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             # BudgetExceededError and friends -> safe skip, not a hard failure.
             if "rozpočet" in str(e).lower() or "budget" in str(e).lower():
                 run.add("ai_chat", None, f"rozpočet/budget (skip): {e}")
@@ -703,7 +694,7 @@ class DiagnosticsCog(commands.Cog):
                 ok,
                 f"A={a_pts}, B={b_pts}, overspend {'odmítnut' if overspend_refused else 'PROŠEL'}",
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             run.add("economy_transfer", False, f"chyba: {e}")
         finally:
             await self._cleanup_economy_user(pool, FUNCTEST_USER_A)
@@ -753,14 +744,12 @@ class DiagnosticsCog(commands.Cog):
             tag = await TagQueries.get_tag(pool, guild_id, tag_name)
             deleted = await TagQueries.delete_tag(pool, guild_id, tag_name)
             tag_ok = (
-                tag is not None
-                and tag.get("content") == "functest-content"
-                and deleted is True
+                tag is not None and tag.get("content") == "functest-content" and deleted is True
             )
             ok_parts.append("tag ✓" if tag_ok else "tag ✗")
             crud_ok = crud_ok and tag_ok
             run.add("crud", crud_ok, ", ".join(ok_parts))
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             run.add("crud", False, f"chyba: {e}")
         finally:
             # Cleanup poll rows + (best effort) tag if delete above didn't run.
@@ -771,7 +760,7 @@ class DiagnosticsCog(commands.Cog):
                     await conn.execute(
                         "DELETE FROM tags WHERE guild_id=$1 AND name=$2", guild_id, tag_name
                     )
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
     # ---- 6) Reaction/self-role panel create/read/delete ----------------------- #
@@ -803,7 +792,7 @@ class DiagnosticsCog(commands.Cog):
                 ok,
                 f"načten={read_ok}, smazán={deleted}",
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             run.add("self_role_panel", False, f"chyba: {e}")
         finally:
             try:
@@ -811,7 +800,7 @@ class DiagnosticsCog(commands.Cog):
                     await conn.execute(
                         "DELETE FROM reaction_role_panels WHERE message_id=$1", test_msg_id
                     )
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
     # ---- 7) Temprole expiry / reaper logic ------------------------------------ #
@@ -822,13 +811,11 @@ class DiagnosticsCog(commands.Cog):
         guild_id = int(getattr(self.bot.config, "guild_id", 0) or 0)
         row_id: int | None = None
         try:
-            from bot.database.queries.onboarding_extras_queries import (
-                OnboardingExtrasQueries,
-            )
+            from bot.database.queries.onboarding_extras_queries import OnboardingExtrasQueries
 
             await OnboardingExtrasQueries.ensure_schema(pool)
             # Expiry in the past -> reaper must treat it as expired.
-            past = datetime.now(timezone.utc) - timedelta(minutes=5)
+            past = datetime.now(UTC) - timedelta(minutes=5)
             row_id = await OnboardingExtrasQueries.add_temp_role(
                 pool,
                 guild_id=guild_id,
@@ -838,7 +825,7 @@ class DiagnosticsCog(commands.Cog):
             )
             if row_id is not None:
                 run.track_cleanup(f"temp_roles id {row_id}")
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             expired = await OnboardingExtrasQueries.get_expired(pool, now)
             picked = any(int(r.get("id", 0)) == int(row_id or 0) for r in expired)
             run.add(
@@ -846,7 +833,7 @@ class DiagnosticsCog(commands.Cog):
                 picked,
                 f"reaper označil expiraci v minulosti: {'ano' if picked else 'NE'}",
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             run.add("temprole", False, f"chyba: {e}")
         finally:
             try:
@@ -856,7 +843,7 @@ class DiagnosticsCog(commands.Cog):
                     )
 
                     await OnboardingExtrasQueries.delete_temp_role(pool, row_id)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
     # ---- 9) Groq usage / budget read ------------------------------------------ #
@@ -874,7 +861,7 @@ class DiagnosticsCog(commands.Cog):
                 ok,
                 f"spend ${spend:.4f} / budget ${budget:.2f}",
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             run.add("groq_budget", False, f"chyba: {e}")
 
     # ---- 10) Cogs + app-commands inventory ------------------------------------ #
@@ -888,11 +875,13 @@ class DiagnosticsCog(commands.Cog):
             present = wanted & cmd_names
             missing = wanted - cmd_names
             ok = n_cogs > 0 and not missing
-            detail = f"{n_cogs} cogů, {len(cmds)} app-commandů, skupiny: {len(present)}/{len(wanted)}"
+            detail = (
+                f"{n_cogs} cogů, {len(cmds)} app-commandů, skupiny: {len(present)}/{len(wanted)}"
+            )
             if missing:
                 detail += f" (chybí: /{', /'.join(sorted(missing))})"
             run.add("cogs_commands", ok, detail)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             run.add("cogs_commands", False, f"chyba: {e}")
 
     async def _cleanup_economy_user(self, pool: Any | None, user_id: int) -> None:
@@ -903,7 +892,7 @@ class DiagnosticsCog(commands.Cog):
             async with pool.acquire() as conn:
                 await conn.execute("DELETE FROM xp_events WHERE user_id=$1", user_id)
                 await conn.execute("DELETE FROM xp_stats WHERE user_id=$1", user_id)
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
     def _functest_embed(self, report: str, summary: dict[str, int]) -> discord.Embed:
@@ -946,7 +935,7 @@ class DiagnosticsCog(commands.Cog):
             mod = getattr(self.bot, "moderation_service", None)
             if mod is not None and hasattr(mod, "analyze_text"):
                 suspicion, violations = mod.analyze_text(text)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[Diagnostics] rule analyze failed: {e}")
 
         # AI moderace (volitelná)
@@ -956,7 +945,7 @@ class DiagnosticsCog(commands.Cog):
 
             if get_ai_service() is not None:
                 ai_result = await moderate_message(text)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[Diagnostics] AI moderate failed: {e}")
 
         summary = summarize_moderation(
@@ -1005,9 +994,7 @@ class DiagnosticsCog(commands.Cog):
             return await ctx.send("Použití: `!modtest <text>`")
         await ctx.send(embed=await self._run_modtest(text))
 
-    @diag.command(
-        name="modtest", description="Náhled moderační klasifikace bez provedení akce."
-    )
+    @diag.command(name="modtest", description="Náhled moderační klasifikace bez provedení akce.")
     @app_commands.describe(text="Text k otestování")
     async def modtest_slash(self, itx: Interaction, text: str) -> None:
         if not self._is_authorized(itx.user):
@@ -1032,7 +1019,7 @@ class DiagnosticsCog(commands.Cog):
                     value=f"✅ vygenerováno\n`{url[:1000]}`",
                     inline=False,
                 )
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 embed.add_field(name="CAS URL", value=f"❌ chyba: {e}", inline=False)
 
         # Webserver /health
@@ -1051,7 +1038,9 @@ class DiagnosticsCog(commands.Cog):
             return await self._deny_ctx(ctx)
         await ctx.send(embed=await self._run_authtest(ctx.author.id))
 
-    @diag.command(name="authtest", description="Vygeneruje testovací CAS login URL a ověří /health.")
+    @diag.command(
+        name="authtest", description="Vygeneruje testovací CAS login URL a ověří /health."
+    )
     async def authtest_slash(self, itx: Interaction) -> None:
         if not self._is_authorized(itx.user):
             return await self._deny_itx(itx)
@@ -1102,11 +1091,11 @@ class DiagnosticsCog(commands.Cog):
                 try:
                     spend = await usage_svc.month_spend_usd()
                     embed.add_field(name="Měsíční spend", value=f"${spend:.4f}", inline=True)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
             embed.set_footer(text="Diagnostics • aitest")
             return embed
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             return discord.Embed(
                 title="❌ AI test selhal",
                 description=f"Chyba: {e}",

@@ -83,7 +83,7 @@ async def _fetch_json(
                 return None
             # Wikipedia/DDG sometimes set a non-JSON content type; force parse.
             return await resp.json(content_type=None)
-    except Exception as e:  # noqa: BLE001 - never propagate to the event loop
+    except Exception as e:
         logger.debug("search _fetch_json failed for %s: %s", url, e)
         return None
 
@@ -122,7 +122,7 @@ async def search_web(query: str) -> dict[str, str] | None:
                     hit = _parse_wiki(wiki)
                     if hit:
                         return hit
-    except Exception as e:  # noqa: BLE001 - graceful, never raise to caller
+    except Exception as e:
         logger.debug("search_web failed for %r: %s", q, e)
         return None
 

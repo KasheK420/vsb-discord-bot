@@ -13,7 +13,7 @@ Run from repo root:
 
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -32,10 +32,10 @@ from bot.database.queries.onboarding_extras_queries import (  # noqa: E402
 )
 from bot.utils.utility_logic import DurationError  # noqa: E402
 
-
 # --------------------------------------------------------------------------- #
 # compute_expiry
 # --------------------------------------------------------------------------- #
+
 
 @pytest.mark.parametrize(
     "duration,seconds",
@@ -48,24 +48,24 @@ from bot.utils.utility_logic import DurationError  # noqa: E402
     ],
 )
 def test_compute_expiry_adds_correct_offset(duration, seconds):
-    now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
     assert compute_expiry(now, duration) == now + timedelta(seconds=seconds)
 
 
 def test_compute_expiry_preserves_timezone():
-    now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
     out = compute_expiry(now, "1h")
-    assert out.tzinfo is timezone.utc
+    assert out.tzinfo is UTC
 
 
 def test_compute_expiry_is_in_the_future():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     assert compute_expiry(now, "1d") > now
 
 
 @pytest.mark.parametrize("bad", ["", "abc", "10", "10x", "0s", "400d"])
 def test_compute_expiry_invalid_raises(bad):
-    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
     with pytest.raises(DurationError):
         compute_expiry(now, bad)
 
@@ -74,14 +74,15 @@ def test_compute_expiry_invalid_raises(bad):
 # welcome card text helpers
 # --------------------------------------------------------------------------- #
 
+
 @pytest.mark.parametrize(
     "count,expected",
     [
         (1, "#1"),
         (42, "#42"),
         (1000, "#1000"),
-        (0, "#1"),       # clamp non-positive
-        (-5, "#1"),      # clamp negative
+        (0, "#1"),  # clamp non-positive
+        (-5, "#1"),  # clamp negative
     ],
 )
 def test_format_member_ordinal(count, expected):
@@ -108,6 +109,7 @@ def test_member_count_caption(count, expected):
 # --------------------------------------------------------------------------- #
 # parse_role_ids
 # --------------------------------------------------------------------------- #
+
 
 def test_parse_role_ids_from_list():
     assert parse_role_ids([1, 2, 3]) == [1, 2, 3]
@@ -201,9 +203,7 @@ async def test_get_autoroles_bot_targets_bot_role_ids_column():
 @pytest.mark.asyncio
 async def test_set_autoroles_bot_writes_bot_column_and_dedupes():
     pool = _FakePool()
-    await OnboardingExtrasQueries.set_autoroles(
-        pool, 123, [5, 5, 7], for_bots=True
-    )
+    await OnboardingExtrasQueries.set_autoroles(pool, 123, [5, 5, 7], for_bots=True)
     sql, args = pool.conn.executed[0]
     assert "bot_role_ids" in sql
     # payload is the JSON-encoded, de-duplicated list

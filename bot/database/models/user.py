@@ -11,7 +11,7 @@ from typing import Any
 
 @dataclass
 class User:
-    id: int   # Discord user ID
+    id: int  # Discord user ID
     login: str  # VSB login (e.g., 'abc0123')
     activity: int  # 0=inactive, 1=active
     type: int  # 0=student, 2=teacher

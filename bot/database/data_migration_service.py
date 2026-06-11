@@ -61,27 +61,23 @@ class DataMigrationService:
         try:
             async with self.pool.acquire() as conn:
                 # Check if migration tracking table exists
-                table_exists = await conn.fetchval(
-                    """
+                table_exists = await conn.fetchval("""
                     SELECT EXISTS (
                         SELECT 1 FROM information_schema.tables 
                         WHERE table_name = 'data_migration_log'
                     )
-                """
-                )
+                """)
 
                 if not table_exists:
                     return False
 
                 # Check if migration was completed
-                completed = await conn.fetchval(
-                    """
+                completed = await conn.fetchval("""
                     SELECT completed FROM data_migration_log 
                     WHERE migration_type = 'mariadb_import' 
                     AND completed = true
                     LIMIT 1
-                """
-                )
+                """)
 
                 return bool(completed)
 
@@ -325,8 +321,7 @@ class DataMigrationService:
         try:
             async with self.pool.acquire() as conn:
                 # Create migration log table if it doesn't exist
-                await conn.execute(
-                    """
+                await conn.execute("""
                     CREATE TABLE IF NOT EXISTS data_migration_log (
                         id SERIAL PRIMARY KEY,
                         migration_type VARCHAR(50) NOT NULL,
@@ -335,8 +330,7 @@ class DataMigrationService:
                         completed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         notes TEXT
                     )
-                """
-                )
+                """)
 
                 # Insert migration record
                 await conn.execute(
@@ -361,25 +355,21 @@ class DataMigrationService:
         try:
             async with self.pool.acquire() as conn:
                 # Check if log table exists
-                table_exists = await conn.fetchval(
-                    """
+                table_exists = await conn.fetchval("""
                     SELECT EXISTS (
                         SELECT 1 FROM information_schema.tables 
                         WHERE table_name = 'data_migration_log'
                     )
-                """
-                )
+                """)
 
                 if not table_exists:
                     return {"status": "not_started", "migrations": []}
 
                 # Get migration records
-                records = await conn.fetch(
-                    """
+                records = await conn.fetch("""
                     SELECT * FROM data_migration_log 
                     ORDER BY completed_at DESC
-                """
-                )
+                """)
 
                 migrations = []
                 for record in records:

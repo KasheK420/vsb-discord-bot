@@ -129,9 +129,7 @@ class CasinoCog(commands.Cog):
     # discord.py auto-registers it; the central guild-only sync in
     # main._sync_app_commands (copy_global_to) scopes it to the guild. No
     # per-cog tree.add_command / tree.sync here.
-    casino = app_commands.Group(
-        name="casino", description="Kasino hry", guild_only=True
-    )
+    casino = app_commands.Group(name="casino", description="Kasino hry", guild_only=True)
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -399,9 +397,7 @@ class CasinoCog(commands.Cog):
         await itx.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
     # -------------- Roulette --------------
-    @casino.command(
-        name="roulette", description="Roulette (evropská, 0–36) s tlačítkovým sázením."
-    )
+    @casino.command(name="roulette", description="Roulette (evropská, 0–36) s tlačítkovým sázením.")
     async def roulette(self, itx: Interaction):
         if not self._check_channel(itx):
             return await itx.response.send_message(
@@ -484,9 +480,7 @@ class CasinoCog(commands.Cog):
         view.start(itx)
 
     # -------------- Higher / Lower --------------
-    @casino.command(
-        name="hol", description="Higher or Lower — odhadni další kartu, cashout včas."
-    )
+    @casino.command(name="hol", description="Higher or Lower — odhadni další kartu, cashout včas.")
     @app_commands.describe(bet="Sázka v bodech")
     async def hol(self, itx: Interaction, bet: int):
         if not self._check_channel(itx):
@@ -520,9 +514,7 @@ class CasinoCog(commands.Cog):
         )
 
     # -------------- Lottery / Jackpot --------------
-    @casino.command(
-        name="lottery", description="Lottery/Jackpot — koupit losy nebo zobrazit pool."
-    )
+    @casino.command(name="lottery", description="Lottery/Jackpot — koupit losy nebo zobrazit pool.")
     @app_commands.describe(buy="Počet losů k nákupu (nech prázdné pro zobrazení stavu)")
     async def lottery(self, itx: Interaction, buy: int | None = None):
         if not self._check_channel(itx):

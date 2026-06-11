@@ -5,7 +5,9 @@ User-related database queries for PostgreSQL
 """
 
 import json
+
 import asyncpg
+
 from ..models.user import User
 
 

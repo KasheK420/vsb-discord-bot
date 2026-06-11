@@ -31,7 +31,9 @@ def build_hof_caption(author_name: str, total: int, jump_url: str) -> str:
     """
     name = (author_name or "Někdo").strip() or "Někdo"
     n = max(0, int(total))
-    return f"🏆 **{name}** se dostal/a do Síně slávy!\n⭐ {n} reakcí · [Přejít na zprávu]({jump_url})"
+    return (
+        f"🏆 **{name}** se dostal/a do Síně slávy!\n⭐ {n} reakcí · [Přejít na zprávu]({jump_url})"
+    )
 
 
 def should_use_image(rendered: bytes | None) -> bool:
@@ -118,7 +120,9 @@ class HallOfFameCog(commands.Cog):
             rendered = None
             if self.embed_logger:
                 await self.embed_logger.log_error(
-                    "HallOfFame", e, context="render_message_card failed; falling back to text embed"
+                    "HallOfFame",
+                    e,
+                    context="render_message_card failed; falling back to text embed",
                 )
 
         # Build a small accompaniment embed around the image. The screenshot is

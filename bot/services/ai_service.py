@@ -9,7 +9,7 @@ import logging
 import random
 import re
 from collections import defaultdict, deque  # <-- added
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import aiohttp
@@ -207,7 +207,7 @@ class AIService:
         self.cache_enabled = True
         self.cache_ttl_seconds = 10 * 60  # 10 minutes
         self.cache_maxlen = 256
-        self._response_cache: "dict[str, tuple[float, str]]" = {}
+        self._response_cache: dict[str, tuple[float, str]] = {}
         self._cache_hits = 0
         self._cache_misses = 0
 
@@ -259,14 +259,69 @@ class AIService:
 
         # 2) Diacritic-free: score by common stopwords per language.
         words = set(re.findall(r"[a-z0-9]+", t))
-        sk_words = {"ahoj", "dakujem", "prosim", "ako", "kde", "kedy", "co", "skola",
-                    "studium", "skuska", "ucitel", "som", "mas", "viem", "preco"}
-        cz_words = {"ahoj", "dekuji", "diky", "prosim", "jak", "kde", "kdy", "co",
-                    "skola", "studium", "zkouska", "ucitel", "jsem", "mas", "vim",
-                    "proc", "muzes", "muze", "delat", "neco"}
-        en_words = {"the", "what", "how", "where", "when", "please", "thanks", "thank",
-                    "hello", "hi", "school", "exam", "study", "help", "can", "you",
-                    "is", "are", "do", "does", "why", "who"}
+        sk_words = {
+            "ahoj",
+            "dakujem",
+            "prosim",
+            "ako",
+            "kde",
+            "kedy",
+            "co",
+            "skola",
+            "studium",
+            "skuska",
+            "ucitel",
+            "som",
+            "mas",
+            "viem",
+            "preco",
+        }
+        cz_words = {
+            "ahoj",
+            "dekuji",
+            "diky",
+            "prosim",
+            "jak",
+            "kde",
+            "kdy",
+            "co",
+            "skola",
+            "studium",
+            "zkouska",
+            "ucitel",
+            "jsem",
+            "mas",
+            "vim",
+            "proc",
+            "muzes",
+            "muze",
+            "delat",
+            "neco",
+        }
+        en_words = {
+            "the",
+            "what",
+            "how",
+            "where",
+            "when",
+            "please",
+            "thanks",
+            "thank",
+            "hello",
+            "hi",
+            "school",
+            "exam",
+            "study",
+            "help",
+            "can",
+            "you",
+            "is",
+            "are",
+            "do",
+            "does",
+            "why",
+            "who",
+        }
         scores = {
             "sk": len(words & sk_words),
             "cs": len(words & cz_words),
@@ -544,12 +599,39 @@ class AIService:
                 "key": "smazka",
                 "name": "Vysmátá Smažka",
                 "triggers": [
-                    "droga", "drogy", "drogu", "drogách", "drogama", "drogami",
-                    "piko", "piku", "pika", "pervitin", "perník",
-                    "tráva", "trávu", "trávy", "hulení", "hulit", "hulíme",
-                    "zahulit", "joint", "weed", "ganja", "marihuana", "marihuanu",
-                    "kokain", "heroin", "lsd", "extáze", "mdma", "houbičky",
-                    "fet", "fetka", "feťák", "smažka",
+                    "droga",
+                    "drogy",
+                    "drogu",
+                    "drogách",
+                    "drogama",
+                    "drogami",
+                    "piko",
+                    "piku",
+                    "pika",
+                    "pervitin",
+                    "perník",
+                    "tráva",
+                    "trávu",
+                    "trávy",
+                    "hulení",
+                    "hulit",
+                    "hulíme",
+                    "zahulit",
+                    "joint",
+                    "weed",
+                    "ganja",
+                    "marihuana",
+                    "marihuanu",
+                    "kokain",
+                    "heroin",
+                    "lsd",
+                    "extáze",
+                    "mdma",
+                    "houbičky",
+                    "fet",
+                    "fetka",
+                    "feťák",
+                    "smažka",
                 ],
                 "style": (
                     "Odpověz jako přehnaně vysmátá komická karikatura 'smažky': "
@@ -568,8 +650,16 @@ class AIService:
                 "key": "roadman",
                 "name": "UK Roadman",
                 "triggers": [
-                    "roadman", "grime", "drill", "innit", "bruv",
-                    "mandem", "wagwan", "peng", "skeng", "london",
+                    "roadman",
+                    "grime",
+                    "drill",
+                    "innit",
+                    "bruv",
+                    "mandem",
+                    "wagwan",
+                    "peng",
+                    "skeng",
+                    "london",
                 ],
                 "style": (
                     "Answer like a friendly Gen Z London roadman — light slang "
@@ -631,7 +721,7 @@ class AIService:
 
     # ---------- NEW: per-user rolling counters ----------
     def _prune_old(self, q: deque, window_seconds: int):
-        now = datetime.now(timezone.utc).timestamp()
+        now = datetime.now(UTC).timestamp()
         while q and now - q[0] > window_seconds:
             q.popleft()
 
@@ -640,7 +730,7 @@ class AIService:
         Returns (allowed, counters_after_increment)
         Sliding windows: 1h / 1d / 7d
         """
-        now = datetime.now(timezone.utc).timestamp()
+        now = datetime.now(UTC).timestamp()
         ev = self.user_events[user_id]
 
         # prune old entries
@@ -699,7 +789,7 @@ class AIService:
 
     def _prune_chat_memory(self, key: tuple[str, int | None]) -> deque:
         """Drop turns older than the TTL and return the live deque for this key."""
-        now = datetime.now(timezone.utc).timestamp()
+        now = datetime.now(UTC).timestamp()
         dq = self.chat_memory[key]
         ttl = self.chat_memory_ttl_seconds
         while dq and (now - dq[0][0]) > ttl:
@@ -709,9 +799,7 @@ class AIService:
             self.chat_memory.pop(key, None)
         return dq
 
-    def get_chat_history(
-        self, user_id: str, channel_id: int | None = None
-    ) -> list[dict[str, str]]:
+    def get_chat_history(self, user_id: str, channel_id: int | None = None) -> list[dict[str, str]]:
         """
         Return the user's recent conversation IN THIS CHANNEL as OpenAI-style
         messages ([{role, content}, ...]), TTL-pruned. Excludes timestamps.
@@ -728,7 +816,7 @@ class AIService:
         key = self._memory_key(user_id, channel_id)
         self._prune_chat_memory(key)
         # Re-index via the defaultdict: _prune_chat_memory may have evicted the key.
-        self.chat_memory[key].append((datetime.now(timezone.utc).timestamp(), role, content))
+        self.chat_memory[key].append((datetime.now(UTC).timestamp(), role, content))
 
     def clear_chat_history(self, user_id: str, channel_id: int | None = None) -> None:
         """
@@ -767,7 +855,7 @@ class AIService:
             self._cache_misses += 1
             return None
         ts, value = entry
-        if (datetime.now(timezone.utc).timestamp() - ts) > self.cache_ttl_seconds:
+        if (datetime.now(UTC).timestamp() - ts) > self.cache_ttl_seconds:
             self._response_cache.pop(key, None)
             self._cache_misses += 1
             return None
@@ -781,7 +869,7 @@ class AIService:
         if len(self._response_cache) >= self.cache_maxlen:
             oldest = min(self._response_cache.items(), key=lambda kv: kv[1][0])[0]
             self._response_cache.pop(oldest, None)
-        self._response_cache[key] = (datetime.now(timezone.utc).timestamp(), value)
+        self._response_cache[key] = (datetime.now(UTC).timestamp(), value)
 
     def cache_stats(self) -> dict[str, int | float]:
         total = self._cache_hits + self._cache_misses
@@ -798,32 +886,32 @@ class AIService:
 
     async def refresh_supported_models(self) -> None:
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
+            async with (
+                aiohttp.ClientSession() as session,
+                session.get(
                     f"{self.groq_base_url}/models",
                     headers={
                         "Authorization": f"Bearer {self.groq_api_key}",
                         "Content-Type": "application/json",
                     },
-                ) as r:
-                    data = await r.json()
-                    self.supported_api_models = {m["id"] for m in data.get("data", [])}
-                    logger.info(
-                        f"[AI] Groq account can use {len(self.supported_api_models)} models."
-                    )
+                ) as r,
+            ):
+                data = await r.json()
+                self.supported_api_models = {m["id"] for m in data.get("data", [])}
+                logger.info(f"[AI] Groq account can use {len(self.supported_api_models)} models.")
 
-                    if self.embed_logger:
-                        await self.embed_logger.log_custom(
-                            service="AI Service",
-                            title="Models Refreshed",
-                            description="Successfully refreshed supported models from Groq API",
-                            level=LogLevel.SUCCESS,
-                            fields={
-                                "Available Models": str(len(self.supported_api_models)),
-                                "API Endpoint": f"{self.groq_base_url}/models",
-                                "Status": "✅ Connected",
-                            },
-                        )
+                if self.embed_logger:
+                    await self.embed_logger.log_custom(
+                        service="AI Service",
+                        title="Models Refreshed",
+                        description="Successfully refreshed supported models from Groq API",
+                        level=LogLevel.SUCCESS,
+                        fields={
+                            "Available Models": str(len(self.supported_api_models)),
+                            "API Endpoint": f"{self.groq_base_url}/models",
+                            "Status": "✅ Connected",
+                        },
+                    )
 
         except Exception as e:
             logger.warning(f"[AI] Could not refresh supported models: {e}")
@@ -944,9 +1032,7 @@ class AIService:
                         "Action": "Request blocked",
                     },
                 )
-            raise RateLimitError(
-                "Mám teď moc požadavků najednou, zkus to prosím za chvilku."
-            )
+            raise RateLimitError("Mám teď moc požadavků najednou, zkus to prosím za chvilku.")
 
         # Build messages
         api_messages: list[dict[str, str]] = []
@@ -988,7 +1074,7 @@ class AIService:
             "stream": False,
         }
 
-        start_time = datetime.now(timezone.utc)
+        start_time = datetime.now(UTC)
 
         try:
             async with aiohttp.ClientSession() as session:
@@ -1014,7 +1100,7 @@ class AIService:
                         raise error
 
                     result = await response.json()
-                    self.requests_made.append(datetime.now(timezone.utc))
+                    self.requests_made.append(datetime.now(UTC))
 
                     if "choices" not in result or not result["choices"]:
                         error = Exception("No response from Groq API")
@@ -1027,7 +1113,7 @@ class AIService:
                         raise error
 
                     content = result["choices"][0]["message"]["content"] or ""
-                    end_time = datetime.now(timezone.utc)
+                    end_time = datetime.now(UTC)
                     response_time = (end_time - start_time).total_seconds()
 
                     usage = result.get("usage", {})
@@ -1098,9 +1184,8 @@ class AIService:
         prompt = (prompt or "")[: self.max_input_chars]
 
         cacheable = (
-            (use_cache if use_cache is not None else (temperature <= 0.3))
-            and purpose != "moderation"
-        )
+            use_cache if use_cache is not None else (temperature <= 0.3)
+        ) and purpose != "moderation"
         ckey = None
         if cacheable:
             ckey = self._cache_key(model=model, system_prompt=system_prompt, user_text=prompt)
@@ -1533,7 +1618,7 @@ Provide 3-5 actionable suggestions."""
             '- "chat": běžná konverzace nebo otázka, kterou zvládneš odpovědět sám.\n'
             'Do "query" dej JEN čisté klíčové slovo/fráze k vyhledání, bez instrukcí jako '
             '"najdi mi gif pro slovo" nebo "vyhledej". Pokud action je "chat", "query" může '
-            "být prázdný řetězec. Neodhaduj, když nevíš, zvol \"chat\"."
+            'být prázdný řetězec. Neodhaduj, když nevíš, zvol "chat".'
         )
 
         try:
@@ -1592,14 +1677,14 @@ Provide 3-5 actionable suggestions."""
 
     async def _check_rate_limit(self) -> bool:
         """Check if we're within rate limits"""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         self.requests_made = [t for t in self.requests_made if (now - t).total_seconds() < 60]
         return len(self.requests_made) < self.requests_per_minute
 
     async def get_usage_stats(self) -> dict[str, Any]:
         """Get service usage statistics"""
         recent_requests = len(
-            [t for t in self.requests_made if (datetime.now(timezone.utc) - t).total_seconds() < 3600]
+            [t for t in self.requests_made if (datetime.now(UTC) - t).total_seconds() < 3600]
         )
         return {
             "requests_last_hour": recent_requests,

@@ -28,6 +28,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from datetime import UTC
+
 from bot.cogs.economy_cog import _cooldown_ok  # noqa: E402
 from bot.database.queries.economy_queries import (  # noqa: E402
     XP_PER_LEVEL_UNIT,
@@ -36,27 +38,27 @@ from bot.database.queries.economy_queries import (  # noqa: E402
     xp_to_level,
 )
 
-
 # --------------------------------------------------------------------------- #
 # Leveling curve: level = max(1, floor(sqrt(xp / 50)))
 # --------------------------------------------------------------------------- #
 
+
 @pytest.mark.parametrize(
     "xp,level",
     [
-        (0, 1),          # fresh user / empty row -> level 1, not 0
-        (-100, 1),       # never negative
+        (0, 1),  # fresh user / empty row -> level 1, not 0
+        (-100, 1),  # never negative
         (1, 1),
         (49, 1),
-        (50, 1),         # floor(sqrt(1)) = 1
-        (199, 1),        # floor(sqrt(3.98)) = 1
-        (200, 2),        # floor(sqrt(4)) = 2  -> 50 * 2^2
+        (50, 1),  # floor(sqrt(1)) = 1
+        (199, 1),  # floor(sqrt(3.98)) = 1
+        (200, 2),  # floor(sqrt(4)) = 2  -> 50 * 2^2
         (449, 2),
-        (450, 3),        # 50 * 3^2
-        (800, 4),        # 50 * 4^2
-        (5000, 10),      # 50 * 10^2
+        (450, 3),  # 50 * 3^2
+        (800, 4),  # 50 * 4^2
+        (5000, 10),  # 50 * 10^2
         (5049, 10),
-        (5100, 10),      # still 10 until 50*11^2 = 6050
+        (5100, 10),  # still 10 until 50*11^2 = 6050
         (6050, 11),
     ],
 )
@@ -74,7 +76,7 @@ def test_xp_to_level_is_monotonic_non_decreasing():
 
 def test_xp_to_level_matches_reference_formula():
     for xp in range(0, 50_000, 13):
-        expected = max(1, int(math.isqrt(xp // XP_PER_LEVEL_UNIT)))
+        expected = max(1, math.isqrt(xp // XP_PER_LEVEL_UNIT))
         assert xp_to_level(xp) == expected
 
 
@@ -96,6 +98,7 @@ def test_level_to_xp_floor_levels():
 # --------------------------------------------------------------------------- #
 # Cooldown logic (shared by message + reaction XP)
 # --------------------------------------------------------------------------- #
+
 
 def test_cooldown_first_call_allowed():
     store: dict = {}
@@ -154,6 +157,7 @@ def test_reaction_cooldown_keyed_per_pair():
 # _processing double-click / double-spend guard behaviour
 # --------------------------------------------------------------------------- #
 
+
 class _GuardedView:
     """Minimal stand-in mirroring the guard pattern used by the casino/gambling
     views: a re-entrant call while ``_processing`` (or after ``_done``) is a
@@ -208,6 +212,7 @@ def test_processing_guard_blocks_second_click_after_done():
 # never-negative-points invariant without a real database.
 # --------------------------------------------------------------------------- #
 
+
 class _FakeConn:
     """Tiny fake implementing just enough of asyncpg.Connection for the
     EconomyQueries write paths. State is a single xp_stats row dict."""
@@ -232,9 +237,7 @@ class _FakeConn:
         if s.startswith("INSERT INTO xp_stats"):
             # _ensure_row: only set defaults if missing
             uid = args[0]
-            self.state.setdefault(
-                "user_id", uid
-            )
+            self.state.setdefault("user_id", uid)
             self.state.setdefault("xp", 0)
             self.state.setdefault("points", 0)
             self.state.setdefault("level", 1)
@@ -246,7 +249,7 @@ class _FakeConn:
             self.state["xp"] += xp
             self.state["points"] += points
             self.state["messages"] += 1
-            self.state["level"] = max(1, int(math.isqrt(self.state["xp"] // XP_PER_LEVEL_UNIT)))
+            self.state["level"] = max(1, math.isqrt(self.state["xp"] // XP_PER_LEVEL_UNIT))
         elif s.startswith(
             "UPDATE xp_stats SET xp = xp + $2, points = points + $3, reactions_received"
         ):
@@ -254,13 +257,13 @@ class _FakeConn:
             self.state["xp"] += xp
             self.state["points"] += points
             self.state["reactions_received"] += 1
-            self.state["level"] = max(1, int(math.isqrt(self.state["xp"] // XP_PER_LEVEL_UNIT)))
+            self.state["level"] = max(1, math.isqrt(self.state["xp"] // XP_PER_LEVEL_UNIT))
         elif s.startswith("UPDATE xp_stats SET points = points + $2, xp = xp + $3"):
             # adjust_points
             delta_points, delta_xp = args[1], args[2]
             self.state["points"] += delta_points
             self.state["xp"] += delta_xp
-            self.state["level"] = max(1, int(math.isqrt(self.state["xp"] // XP_PER_LEVEL_UNIT)))
+            self.state["level"] = max(1, math.isqrt(self.state["xp"] // XP_PER_LEVEL_UNIT))
         elif s.startswith("INSERT INTO xp_events"):
             pass
         else:
@@ -348,6 +351,7 @@ def test_spend_points_rejects_non_positive_amount():
 # pool-is-None graceful guards (read methods must not raise when DB is down)
 # --------------------------------------------------------------------------- #
 
+
 def test_read_methods_tolerate_none_pool():
     from bot.database.queries.shop_queries import ShopQueries
 
@@ -385,15 +389,16 @@ def test_spend_and_adjust_raise_on_none_pool():
 # Casino / gambling pure math: house edge & correctness
 # --------------------------------------------------------------------------- #
 
+
 def test_baccarat_total_ace_is_one_face_is_zero():
     from bot.cogs.casino_cog import _baccarat_total
 
     # A counts as 1, 10/J/Q/K as 0, mod 10
-    assert _baccarat_total(["A♠", "K♥"]) == 1          # 1 + 0
-    assert _baccarat_total(["10♦", "Q♣"]) == 0          # 0 + 0
-    assert _baccarat_total(["9♠", "7♥"]) == 6           # 16 mod 10
-    assert _baccarat_total(["5♠", "5♥"]) == 0           # 10 mod 10
-    assert _baccarat_total(["A♠", "2♥", "3♦"]) == 6     # 1+2+3
+    assert _baccarat_total(["A♠", "K♥"]) == 1  # 1 + 0
+    assert _baccarat_total(["10♦", "Q♣"]) == 0  # 0 + 0
+    assert _baccarat_total(["9♠", "7♥"]) == 6  # 16 mod 10
+    assert _baccarat_total(["5♠", "5♥"]) == 0  # 10 mod 10
+    assert _baccarat_total(["A♠", "2♥", "3♦"]) == 6  # 1+2+3
 
 
 def test_crash_point_has_house_edge_and_bounds():
@@ -461,6 +466,7 @@ def test_slots_rtp_is_below_one():
 # --------------------------------------------------------------------------- #
 # Multi-user fake pool for transfer / daily / leaderboard paging
 # --------------------------------------------------------------------------- #
+
 
 class _MultiConn:
     """Fake asyncpg connection backed by a {user_id: row} dict, implementing the
@@ -551,9 +557,9 @@ class _MultiConn:
 
 class _MultiPool:
     def __init__(self):
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        self.store: dict = {"__now__": datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        self.store: dict = {"__now__": datetime(2026, 1, 1, tzinfo=UTC)}
 
     def acquire(self):
         conn = _MultiConn(self.store)
@@ -570,10 +576,26 @@ class _MultiPool:
 
 def test_transfer_points_moves_balance():
     pool = _MultiPool()
-    pool.store[1] = {"user_id": 1, "points": 500, "xp": 0, "level": 1, "messages": 0,
-                     "reactions_received": 0, "daily_last_claim": None, "daily_streak": 0}
-    pool.store[2] = {"user_id": 2, "points": 0, "xp": 0, "level": 1, "messages": 0,
-                     "reactions_received": 0, "daily_last_claim": None, "daily_streak": 0}
+    pool.store[1] = {
+        "user_id": 1,
+        "points": 500,
+        "xp": 0,
+        "level": 1,
+        "messages": 0,
+        "reactions_received": 0,
+        "daily_last_claim": None,
+        "daily_streak": 0,
+    }
+    pool.store[2] = {
+        "user_id": 2,
+        "points": 0,
+        "xp": 0,
+        "level": 1,
+        "messages": 0,
+        "reactions_received": 0,
+        "daily_last_claim": None,
+        "daily_streak": 0,
+    }
 
     async def run():
         res = await EconomyQueries.transfer_points(pool, 1, 2, 200, meta="t")
@@ -586,8 +608,16 @@ def test_transfer_points_moves_balance():
 
 def test_transfer_points_rejects_insufficient_and_self():
     pool = _MultiPool()
-    pool.store[1] = {"user_id": 1, "points": 50, "xp": 0, "level": 1, "messages": 0,
-                     "reactions_received": 0, "daily_last_claim": None, "daily_streak": 0}
+    pool.store[1] = {
+        "user_id": 1,
+        "points": 50,
+        "xp": 0,
+        "level": 1,
+        "messages": 0,
+        "reactions_received": 0,
+        "daily_last_claim": None,
+        "daily_streak": 0,
+    }
 
     async def run():
         with pytest.raises(ValueError):
@@ -618,22 +648,29 @@ def test_claim_daily_grants_then_blocks_until_cooldown():
 
     first, second, third = asyncio.run(run())
     assert first["claimed"] is True
-    assert first["reward"] == 100      # streak 1 -> no bonus
+    assert first["reward"] == 100  # streak 1 -> no bonus
     assert first["streak"] == 1
     assert second["claimed"] is False
     assert second["retry_after"] > 0
     assert third["claimed"] is True
     assert third["streak"] == 2
-    assert third["reward"] == 125      # streak 2 -> +1 bonus day * 25
+    assert third["reward"] == 125  # streak 2 -> +1 bonus day * 25
 
 
 def test_leaderboard_paging_offset():
     pool = _MultiPool()
     # seed 25 users with descending points
     for i in range(1, 26):
-        pool.store[i] = {"user_id": i, "points": i * 10, "xp": i, "level": 1,
-                         "messages": 0, "reactions_received": 0,
-                         "daily_last_claim": None, "daily_streak": 0}
+        pool.store[i] = {
+            "user_id": i,
+            "points": i * 10,
+            "xp": i,
+            "level": 1,
+            "messages": 0,
+            "reactions_received": 0,
+            "daily_last_claim": None,
+            "daily_streak": 0,
+        }
 
     async def run():
         total = await EconomyQueries.count_users(pool)
@@ -655,15 +692,16 @@ def test_leaderboard_paging_offset():
 # Cooldown store eviction (memory leak fix): _sweep_stale + _maybe_sweep_cooldowns
 # --------------------------------------------------------------------------- #
 
+
 def test_sweep_stale_removes_only_expired_entries():
     from bot.cogs.economy_cog import _sweep_stale
 
     now = 1000.0
     store = {
-        1: now - 30.0,   # expired (>= 15s cooldown) -> evicted
-        2: now - 15.0,   # exactly at cooldown -> evicted (would grant anyway)
-        3: now - 5.0,    # still cooling down -> kept
-        4: now,          # fresh -> kept
+        1: now - 30.0,  # expired (>= 15s cooldown) -> evicted
+        2: now - 15.0,  # exactly at cooldown -> evicted (would grant anyway)
+        3: now - 5.0,  # still cooling down -> kept
+        4: now,  # fresh -> kept
     }
     removed = _sweep_stale(store, 15.0, now)
     assert removed == 2
@@ -684,9 +722,9 @@ def test_sweep_never_changes_cooldown_semantics():
     from bot.cogs.economy_cog import _cooldown_ok, _sweep_stale
 
     now = 1000.0
-    store = {42: now - 10.0}        # active cooldown (15s window)
+    store = {42: now - 10.0}  # active cooldown (15s window)
     _sweep_stale(store, 15.0, now)
-    assert 42 in store              # not evicted
+    assert 42 in store  # not evicted
     assert _cooldown_ok(store, 42, 15.0, now) is False  # still blocked
 
 
@@ -710,7 +748,7 @@ def test_maybe_sweep_cooldowns_evicts_after_n_checks(monkeypatch):
     cog = _bare_economy_cog()
     base = 1_000_000.0
     # Seed entries far in the past (way beyond both cooldown windows).
-    cog._last_msg_ts = {i: base - 1000.0 for i in range(10)}
+    cog._last_msg_ts = dict.fromkeys(range(10), base - 1000.0)
     cog._last_rx_ts = {(i, i + 1): base - 1000.0 for i in range(10)}
 
     monkeypatch.setattr(_time, "time", lambda: base)
@@ -723,6 +761,6 @@ def test_maybe_sweep_cooldowns_evicts_after_n_checks(monkeypatch):
     # N-th check triggers the sweep: all stale seeds evicted from both stores.
     cog._can_award_message(999)
     stale_left = [k for k, ts in cog._last_msg_ts.items() if base - ts >= cog.cooldown]
-    assert stale_left == []          # nothing past its cooldown survives
-    assert cog._last_rx_ts == {}     # reaction store swept too
-    assert cog._sweep_counter == 0   # counter reset for the next cycle
+    assert stale_left == []  # nothing past its cooldown survives
+    assert cog._last_rx_ts == {}  # reaction store swept too
+    assert cog._sweep_counter == 0  # counter reset for the next cycle

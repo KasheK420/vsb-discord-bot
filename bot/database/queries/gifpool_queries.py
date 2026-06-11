@@ -31,8 +31,7 @@ class GifPoolQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
                 CREATE TABLE IF NOT EXISTS gif_pool (
                   id        BIGSERIAL PRIMARY KEY,
                   guild_id  BIGINT NOT NULL,
@@ -40,8 +39,7 @@ class GifPoolQueries:
                   added_by  BIGINT,
                   added_at  TIMESTAMPTZ NOT NULL DEFAULT now()
                 );
-                """
-            )
+                """)
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_gif_pool_guild ON gif_pool (guild_id);"
             )

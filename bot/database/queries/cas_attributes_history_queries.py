@@ -2,8 +2,11 @@
 """
 Queries for cas_attributes_history
 """
+
 import json
+
 import asyncpg
+
 from ..models.cas_attributes_history import CASAttributesHistory
 
 

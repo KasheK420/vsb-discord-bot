@@ -133,9 +133,7 @@ class EventRSVPView(discord.ui.View):
 
         event = await EventQueries.get_by_message(pool, message_id)
         if not event or event.get("cancelled") or event.get("past"):
-            return await itx.response.send_message(
-                "Tento event už není aktivní.", ephemeral=True
-            )
+            return await itx.response.send_message("Tento event už není aktivní.", ephemeral=True)
 
         result = await EventQueries.set_rsvp(pool, int(event["id"]), itx.user.id, status)
         counts = count_rsvps(await EventQueries.rsvps(pool, int(event["id"])))
@@ -145,7 +143,7 @@ class EventRSVPView(discord.ui.View):
             if itx.message:
                 emb = _build_event_embed(event, counts)
                 await itx.message.edit(embed=emb, view=self)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[Events] embed refresh failed: {e}")
 
         if result == "cleared":
@@ -201,7 +199,7 @@ class EventsCog(commands.Cog):
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             self.bot.tree.add_command(self.group, guild=guild_obj)
             # centrální sync řeší main._sync_app_commands (žádný sync zde)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[Events] group register: {e}")
 
     async def cog_unload(self) -> None:
@@ -255,9 +253,7 @@ class EventsCog(commands.Cog):
 
         channel = kanal or itx.channel
         if not isinstance(channel, (discord.TextChannel, discord.Thread)):
-            return await itx.response.send_message(
-                "Nelze určit textový kanál.", ephemeral=True
-            )
+            return await itx.response.send_message("Nelze určit textový kanál.", ephemeral=True)
 
         pool = database_service.pool
         event_id = await EventQueries.create(
@@ -280,18 +276,14 @@ class EventsCog(commands.Cog):
             "cancelled": False,
             "past": False,
         }
-        emb = _build_event_embed(event_row, {s: 0 for s in RSVP_STATES})
+        emb = _build_event_embed(event_row, dict.fromkeys(RSVP_STATES, 0))
 
-        await itx.response.send_message(
-            f"✅ Event vytvořen v {channel.mention}.", ephemeral=True
-        )
+        await itx.response.send_message(f"✅ Event vytvořen v {channel.mention}.", ephemeral=True)
         msg = await channel.send(embed=emb, view=self._view)
 
         if event_id is not None:
             await EventQueries.set_message_id(pool, event_id, msg.id)
-        logger.info(
-            f"[Events] created id={event_id} title={nazev!r} start={start_at.isoformat()}"
-        )
+        logger.info(f"[Events] created id={event_id} title={nazev!r} start={start_at.isoformat()}")
 
     # ---- /event list ---------------------------------------------------- #
 
@@ -300,9 +292,7 @@ class EventsCog(commands.Cog):
         pool = database_service.pool
         events = await EventQueries.upcoming(pool, itx.guild_id or 0, limit=20)
         if not events:
-            return await itx.response.send_message(
-                "Žádné nadcházející eventy. 🙌", ephemeral=True
-            )
+            return await itx.response.send_message("Žádné nadcházející eventy. 🙌", ephemeral=True)
         emb = discord.Embed(
             title="🗓️ Nadcházející eventy",
             color=discord.Color.blue(),
@@ -324,9 +314,7 @@ class EventsCog(commands.Cog):
         pool = database_service.pool
         event = await EventQueries.get(pool, id)
         if not event:
-            return await itx.response.send_message(
-                "Event nenalezen.", ephemeral=True
-            )
+            return await itx.response.send_message("Event nenalezen.", ephemeral=True)
         counts = count_rsvps(await EventQueries.rsvps(pool, id))
         emb = _build_event_embed(event, counts)
         await itx.response.send_message(embed=emb, ephemeral=True)
@@ -338,15 +326,11 @@ class EventsCog(commands.Cog):
     async def cancel(self, itx: Interaction, id: int) -> None:
         pool = database_service.pool
         is_admin = isinstance(itx.user, discord.Member) and self._is_admin(itx.user)
-        result = await EventQueries.cancel(
-            pool, id, requester_id=itx.user.id, is_admin=is_admin
-        )
+        result = await EventQueries.cancel(pool, id, requester_id=itx.user.id, is_admin=is_admin)
         if result == "not_found":
             return await itx.response.send_message("Event nenalezen.", ephemeral=True)
         if result == "already":
-            return await itx.response.send_message(
-                "Event už je zrušený.", ephemeral=True
-            )
+            return await itx.response.send_message("Event už je zrušený.", ephemeral=True)
         if result == "forbidden":
             return await itx.response.send_message(
                 "⛔ Zrušit event může jen jeho autor nebo admin.", ephemeral=True
@@ -370,17 +354,15 @@ class EventsCog(commands.Cog):
         if channel is None:
             try:
                 channel = await self.bot.fetch_channel(int(event["channel_id"]))
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return
         try:
             msg = await channel.fetch_message(int(message_id))
-            counts = count_rsvps(
-                await EventQueries.rsvps(database_service.pool, int(event["id"]))
-            )
+            counts = count_rsvps(await EventQueries.rsvps(database_service.pool, int(event["id"])))
             emb = _build_event_embed(event, counts)
             view = None if (event.get("cancelled") or event.get("past")) else self._view
             await msg.edit(embed=emb, view=view)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[Events] refresh message failed: {e}")
 
     async def _send_reminder(self, event: dict, offset_hours: int) -> None:
@@ -390,7 +372,7 @@ class EventsCog(commands.Cog):
         if channel is None:
             try:
                 channel = await self.bot.fetch_channel(int(event["channel_id"]))
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.warning(f"[Events] channel {event['channel_id']} unavailable")
                 return
 
@@ -406,7 +388,7 @@ class EventsCog(commands.Cog):
             text += f"\n{mentions}"
         try:
             await channel.send(text, allowed_mentions=_PING_MENTIONS)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"[Events] reminder send failed: {e}")
 
     # ---- background loop ------------------------------------------------ #
@@ -416,7 +398,7 @@ class EventsCog(commands.Cog):
         pool = database_service.pool
         try:
             events = await EventQueries.all_active(pool)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug(f"[Events] active query failed: {e}")
             return
 
@@ -425,9 +407,10 @@ class EventsCog(commands.Cog):
             try:
                 start_at: datetime = event["start_at"]
                 fired = set(int(x) for x in (event.get("fired_offsets") or []))
-                offsets = tuple(
-                    int(x) for x in (event.get("reminder_offsets") or [])
-                ) or DEFAULT_REMINDER_OFFSETS_HOURS
+                offsets = (
+                    tuple(int(x) for x in (event.get("reminder_offsets") or []))
+                    or DEFAULT_REMINDER_OFFSETS_HOURS
+                )
 
                 # Due připomínky, které ještě neproběhly a event je v budoucnu.
                 if not is_event_past(start_at, now):
@@ -443,10 +426,8 @@ class EventsCog(commands.Cog):
                     fresh = await EventQueries.get(pool, int(event["id"]))
                     if fresh:
                         await self._refresh_message(fresh)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(
-                    f"[Events] processing failed for {event.get('id')}: {e}"
-                )
+            except Exception as e:
+                logger.warning(f"[Events] processing failed for {event.get('id')}: {e}")
 
     @check_events.before_loop
     async def _before(self) -> None:

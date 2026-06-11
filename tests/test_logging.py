@@ -47,10 +47,10 @@ from bot.services.logging_service import (  # noqa: E402
     infer_category,
 )
 
-
 # --------------------------------------------------------------------------- #
 # infer_category — service -> LogCategory mapping
 # --------------------------------------------------------------------------- #
+
 
 @pytest.mark.parametrize(
     "service,expected",
@@ -94,6 +94,7 @@ def test_infer_category_case_insensitive():
 # compute_dedup_key
 # --------------------------------------------------------------------------- #
 
+
 def test_dedup_key_explicit_is_prefixed_by_category():
     k = compute_dedup_key(LogCategory.AI, "title", None, dedup_key="my-key")
     assert k == "AI:my-key"
@@ -132,6 +133,7 @@ def test_dedup_key_list_and_dict_fields_equivalent():
 # --------------------------------------------------------------------------- #
 # _DedupCache
 # --------------------------------------------------------------------------- #
+
 
 class _Clock:
     def __init__(self, t=0.0):
@@ -185,6 +187,7 @@ def test_dedup_cache_prunes_expired_entries():
 # _CounterStore
 # --------------------------------------------------------------------------- #
 
+
 def test_counter_bump_accumulates():
     store = _CounterStore()
     assert store.bump(LogCategory.AI, "requests") == 1
@@ -220,6 +223,7 @@ def test_counter_is_empty_default():
 # --------------------------------------------------------------------------- #
 # _env_flag
 # --------------------------------------------------------------------------- #
+
 
 @pytest.mark.parametrize(
     "raw,expected",
@@ -524,6 +528,7 @@ def test_log_error_routes_to_error_thread():
 # (regression: they used the legacy _safe_send -> MAIN channel).
 # --------------------------------------------------------------------------- #
 
+
 def test_log_moderation_action_routes_to_moderation_thread():
     chan = FakeTextChannel()
     el = _make_logger(chan, use_threads=True)
@@ -582,8 +587,8 @@ def test_reuse_existing_thread_by_name_instead_of_creating():
     el = _make_logger(chan, use_threads=True)
     asyncio.run(el._ensure_threads())
     asyncio.run(el.log_event(LogCategory.AI, "Req", "desc"))
-    assert chan.created_thread_names == []           # no new thread created
-    assert el._threads[LogCategory.AI] is existing    # re-bound to the old one
+    assert chan.created_thread_names == []  # no new thread created
+    assert el._threads[LogCategory.AI] is existing  # re-bound to the old one
     assert len(existing.sent) == 1
 
 
@@ -785,12 +790,12 @@ def test_dead_thread_evicted_by_id_not_identity():
     object than the cached one (fetch vs cache) and `is` would never match."""
     chan = FakeTextChannel()
     el = _make_logger(chan, use_threads=True)
-    el._threads[LogCategory.AI] = DeadThread(555)      # cached reference
-    target = DeadThread(555)                            # same id, different object
+    el._threads[LogCategory.AI] = DeadThread(555)  # cached reference
+    target = DeadThread(555)  # same id, different object
     embed = discord.Embed(title="t", description="d")
     msg = asyncio.run(el._safe_send_to(target, embed))
-    assert LogCategory.AI not in el._threads            # evicted by id
-    assert msg is not None                              # fell back to main channel
+    assert LogCategory.AI not in el._threads  # evicted by id
+    assert msg is not None  # fell back to main channel
     assert len(chan.sent) == 1
 
 
@@ -811,9 +816,7 @@ def test_similar_message_cache_pruned():
     from datetime import datetime, timedelta
 
     el = _make_logger(FakeTextChannel())
-    el.rate_limit["similar_message_cache"]["stale"] = datetime.utcnow() - timedelta(
-        seconds=120
-    )
+    el.rate_limit["similar_message_cache"]["stale"] = datetime.utcnow() - timedelta(seconds=120)
     el._should_rate_limit("fresh")
     assert "stale" not in el.rate_limit["similar_message_cache"]
     assert "fresh" in el.rate_limit["similar_message_cache"]
@@ -825,8 +828,9 @@ def test_log_event_delegates_to_route():
     el = _make_logger(chan, use_threads=True)
     calls = {}
 
-    async def fake_route(category, embed, *, dedup_title="", dedup_fields=None,
-                         dedup_key=None, dedup=True):
+    async def fake_route(
+        category, embed, *, dedup_title="", dedup_fields=None, dedup_key=None, dedup=True
+    ):
         calls["category"] = category
         calls["dedup_title"] = dedup_title
         calls["dedup_key"] = dedup_key
@@ -917,8 +921,8 @@ def test_auth_finalize_reposts_when_pending_message_in_wrong_channel():
     el.pending_embeds["42"] = pending
 
     asyncio.run(el.log_auth_success("42", {"uid": "abc"}))
-    assert pending.deleted is True            # old root message removed
-    assert len(auth_thread.sent) == 1         # final embed in the AUTH thread
+    assert pending.deleted is True  # old root message removed
+    assert len(auth_thread.sent) == 1  # final embed in the AUTH thread
     assert "42" not in el.pending_embeds
 
 
@@ -935,7 +939,7 @@ def test_auth_finalize_edits_in_place_when_same_channel():
     asyncio.run(el.log_auth_failure("7", "bad credentials"))
     assert pending.deleted is False
     assert pending.edits == 1
-    assert len(auth_thread.sent) == 1         # no extra message posted
+    assert len(auth_thread.sent) == 1  # no extra message posted
     assert "7" not in el.pending_embeds
 
 

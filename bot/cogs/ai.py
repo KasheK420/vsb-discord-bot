@@ -257,9 +257,7 @@ class AICog(commands.Cog):
         ) or "medium"
         return TenorClient(api_key, locale=locale, content_filter=content_filter)
 
-    async def _handle_gif_intent(
-        self, message: discord.Message, query: str
-    ) -> bool:
+    async def _handle_gif_intent(self, message: discord.Message, query: str) -> bool:
         """
         Search Tenor for `query` and post the first GIF as a reply.
         Returns True if handled (GIF sent or graceful 'nothing found' message),
@@ -309,9 +307,7 @@ class AICog(commands.Cog):
             pass
         return True
 
-    async def _handle_web_intent(
-        self, message: discord.Message, query: str
-    ) -> bool:
+    async def _handle_web_intent(self, message: discord.Message, query: str) -> bool:
         """
         Run a keyless web/info search for `query` and post an embed with the
         result. Returns True (always handled — sends a result or a graceful
@@ -585,23 +581,29 @@ class AICog(commands.Cog):
     @app_commands.checks.has_permissions(administrator=True)
     @app_commands.describe(
         user="The user to reset limits for",
-        limit_type="Which limit to reset: hourly, daily, or weekly"
+        limit_type="Which limit to reset: hourly, daily, or weekly",
     )
-    @app_commands.choices(limit_type=[
-        app_commands.Choice(name="Hourly", value="hour"),
-        app_commands.Choice(name="Daily", value="day"),
-        app_commands.Choice(name="Weekly", value="week")
-    ])
-    async def ai_reset_user_limit(self, interaction: Interaction, user: discord.User, limit_type: str):
+    @app_commands.choices(
+        limit_type=[
+            app_commands.Choice(name="Hourly", value="hour"),
+            app_commands.Choice(name="Daily", value="day"),
+            app_commands.Choice(name="Weekly", value="week"),
+        ]
+    )
+    async def ai_reset_user_limit(
+        self, interaction: Interaction, user: discord.User, limit_type: str
+    ):
         await interaction.response.defer(ephemeral=True)
-        
+
         ai_service = get_ai_service()
         if not ai_service:
             return await interaction.followup.send("❌ AI service not initialized.", ephemeral=True)
 
         # Validate limit type
         if limit_type not in ["hour", "day", "week"]:
-            return await interaction.followup.send("❌ Invalid limit type. Choose 'hourly', 'daily', or 'weekly'.", ephemeral=True)
+            return await interaction.followup.send(
+                "❌ Invalid limit type. Choose 'hourly', 'daily', or 'weekly'.", ephemeral=True
+            )
 
         # Reset the specified limit
         try:
@@ -622,9 +624,13 @@ class AICog(commands.Cog):
                             "Status": "✅ Success",
                         },
                     )
-                await interaction.followup.send(f"✅ Cleared {limit_type} limit for <@{user_id}>.", ephemeral=True)
+                await interaction.followup.send(
+                    f"✅ Cleared {limit_type} limit for <@{user_id}>.", ephemeral=True
+                )
             else:
-                await interaction.followup.send(f"❌ No usage data found for <@{user_id}>.", ephemeral=True)
+                await interaction.followup.send(
+                    f"❌ No usage data found for <@{user_id}>.", ephemeral=True
+                )
         except Exception as e:
             logger.exception(f"ai_reset_user_limit failed for user {user.id}")
             if self.embed_logger:
@@ -890,9 +896,7 @@ class AICog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ Improve failed: {e}", ephemeral=True)
 
-    @ai.command(
-        name="reset", description="Vymaž svou konverzační paměť s AI (začni znovu)."
-    )
+    @ai.command(name="reset", description="Vymaž svou konverzační paměť s AI (začni znovu).")
     async def ai_reset(self, interaction: Interaction):
         """Let a user wipe their own per-user AI conversation memory."""
         ai_service = get_ai_service()
@@ -917,9 +921,7 @@ class AICog(commands.Cog):
             ephemeral=True,
         )
 
-    @ai.command(
-        name="lang", description="Nastav, jakým jazykem ti má AI odpovídat."
-    )
+    @ai.command(name="lang", description="Nastav, jakým jazykem ti má AI odpovídat.")
     @app_commands.describe(language="Jazyk odpovědí (nebo 'auto' pro detekci)")
     @app_commands.choices(
         language=[
@@ -943,8 +945,13 @@ class AICog(commands.Cog):
             return await interaction.response.send_message(
                 f"❌ Nepodařilo se nastavit jazyk: {e}", ephemeral=True
             )
-        labels = {"cs": "čeština", "sk": "slovenčina", "pl": "polski", "en": "English",
-                  "auto": "auto (detekce)"}
+        labels = {
+            "cs": "čeština",
+            "sk": "slovenčina",
+            "pl": "polski",
+            "en": "English",
+            "auto": "auto (detekce)",
+        }
         if self.embed_logger:
             await self.embed_logger.log_custom(
                 service="AI Commands",
@@ -1235,9 +1242,7 @@ class AICog(commands.Cog):
             # else skips straight to the normal chat reply (no extra AI call).
             if _has_intent_trigger(clean_text or effective_query):
                 try:
-                    intent = await ai_service.classify_chat_intent(
-                        clean_text or effective_query
-                    )
+                    intent = await ai_service.classify_chat_intent(clean_text or effective_query)
                 except Exception as e:
                     logger.debug("intent classification failed: %s", e)
                     intent = {"action": "chat", "query": ""}
@@ -1480,17 +1485,16 @@ class AICog(commands.Cog):
             ]
             em.add_field(name="Podle účelu", value="\n".join(lines)[:1024], inline=False)
         if data["by_model"]:
-            lines = [
-                f"• `{m}`: ${v['cost']:.4f}"
-                for m, v in list(data["by_model"].items())[:10]
-            ]
+            lines = [f"• `{m}`: ${v['cost']:.4f}" for m, v in list(data["by_model"].items())[:10]]
             em.add_field(name="Podle modelu", value="\n".join(lines)[:1024], inline=False)
         return em
 
     @commands.command(name="aiusage")
     async def aiusage_prefix(self, ctx: commands.Context):
         """Show this month's AI token usage and estimated Groq spend (admin/tester only)."""
-        if not self._is_ai_admin(ctx.author, ctx.author if isinstance(ctx.author, discord.Member) else None):
+        if not self._is_ai_admin(
+            ctx.author, ctx.author if isinstance(ctx.author, discord.Member) else None
+        ):
             return await ctx.reply("❌ Nemáš oprávnění na tento příkaz.", mention_author=False)
         usage_service = self._get_usage_service()
         if not usage_service:
@@ -1520,7 +1524,9 @@ class AICog(commands.Cog):
             await interaction.followup.send(embed=em, ephemeral=True)
         except Exception as e:
             logger.exception("ai_usage_slash failed")
-            await interaction.followup.send(f"❌ Nepodařilo se načíst AI usage: {e}", ephemeral=True)
+            await interaction.followup.send(
+                f"❌ Nepodařilo se načíst AI usage: {e}", ephemeral=True
+            )
 
     # Nice error handling
     @commands.Cog.listener()

@@ -76,8 +76,7 @@ class SelfRolesQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS self_role_menus(
               message_id BIGINT PRIMARY KEY,
               guild_id   BIGINT NOT NULL,
@@ -89,8 +88,7 @@ class SelfRolesQueries:
               max_values INTEGER NOT NULL DEFAULT 1,
               created_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
+            """)
 
     @staticmethod
     async def create_menu(
@@ -170,9 +168,7 @@ class SelfRolesQueries:
         if pool is None:
             return False
         async with pool.acquire() as conn:
-            res = await conn.execute(
-                "DELETE FROM self_role_menus WHERE message_id=$1", message_id
-            )
+            res = await conn.execute("DELETE FROM self_role_menus WHERE message_id=$1", message_id)
         # asyncpg returns e.g. "DELETE 1"
         return res.rsplit(" ", 1)[-1] != "0"
 

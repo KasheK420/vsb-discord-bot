@@ -8,7 +8,7 @@ from discord import Interaction, app_commands
 from discord.ext import commands
 
 from bot.database.database_service import database_service
-from bot.database.queries.shame_queries import ShameQueries, clamp_limit, normalize_metric
+from bot.database.queries.shame_queries import ShameQueries, clamp_limit
 
 logger = logging.getLogger(__name__)
 
@@ -138,9 +138,7 @@ class HallOfShameCog(commands.Cog):
             )
         metric_value = metric.value if metric else "warnings"
         limit = clamp_limit(limit)
-        rows = await ShameQueries.leaderboard(
-            database_service.pool, by=metric_value, limit=limit
-        )
+        rows = await ShameQueries.leaderboard(database_service.pool, by=metric_value, limit=limit)
         if not rows:
             return await itx.followup.send(
                 "Zatím tu nikdo nemá žádný přestupek. 😇", ephemeral=True
@@ -160,9 +158,7 @@ class HallOfShameCog(commands.Cog):
             description="\n".join(lines),
             color=discord.Color.dark_red(),
         )
-        emb.set_footer(
-            text=f"Řazeno podle: {_METRIC_LABELS.get(metric_value, metric_value)}"
-        )
+        emb.set_footer(text=f"Řazeno podle: {_METRIC_LABELS.get(metric_value, metric_value)}")
         # Never ping the listed offenders.
         await itx.followup.send(
             embed=emb, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()

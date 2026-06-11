@@ -35,7 +35,7 @@ def xp_to_level(xp: int) -> int:
     """
     if xp <= 0:
         return 1
-    return max(1, int(math.isqrt(int(xp) // XP_PER_LEVEL_UNIT)))
+    return max(1, math.isqrt(int(xp) // XP_PER_LEVEL_UNIT))
 
 
 def level_to_xp(level: int) -> int:
@@ -51,8 +51,7 @@ class EconomyQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS xp_stats(
               user_id BIGINT PRIMARY KEY,
               xp BIGINT NOT NULL DEFAULT 0,
@@ -64,10 +63,8 @@ class EconomyQueries:
               daily_xp_date DATE NOT NULL DEFAULT CURRENT_DATE,
               last_updated TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS xp_events(
               id BIGSERIAL PRIMARY KEY,
               user_id BIGINT NOT NULL,
@@ -77,8 +74,7 @@ class EconomyQueries:
               meta TEXT,
               at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
+            """)
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_xp_events_user_at ON xp_events(user_id, at desc);"
             )
@@ -199,17 +195,16 @@ class EconomyQueries:
         rather than silently swallowing a bet."""
         if pool is None:
             raise RuntimeError("Databáze není dostupná")
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                await EconomyQueries._ensure_row(conn, user_id)
-                row = await conn.fetchrow(
-                    "SELECT points FROM xp_stats WHERE user_id=$1 FOR UPDATE", user_id
-                )
-                new_points = int(row["points"]) + int(delta_points)
-                if new_points < 0:
-                    raise ValueError("Insufficient points")
-                await conn.execute(
-                    """
+        async with pool.acquire() as conn, conn.transaction():
+            await EconomyQueries._ensure_row(conn, user_id)
+            row = await conn.fetchrow(
+                "SELECT points FROM xp_stats WHERE user_id=$1 FOR UPDATE", user_id
+            )
+            new_points = int(row["points"]) + int(delta_points)
+            if new_points < 0:
+                raise ValueError("Insufficient points")
+            await conn.execute(
+                """
                 UPDATE xp_stats
                    SET points = points + $2,
                        xp = xp + $3,
@@ -217,23 +212,23 @@ class EconomyQueries:
                        last_updated = now()
                  WHERE user_id = $1
                 """,
-                    user_id,
-                    delta_points,
-                    delta_xp,
-                    XP_PER_LEVEL_UNIT,
-                )
-                await conn.execute(
-                    """
+                user_id,
+                delta_points,
+                delta_xp,
+                XP_PER_LEVEL_UNIT,
+            )
+            await conn.execute(
+                """
                 INSERT INTO xp_events(user_id, kind, delta_xp, delta_points, meta)
                 VALUES ($1,'admin_adjust',$2,$3,$4)
                 """,
-                    user_id,
-                    delta_xp,
-                    delta_points,
-                    meta,
-                )
-                out = await conn.fetchrow("SELECT * FROM xp_stats WHERE user_id=$1", user_id)
-                return dict(out)
+                user_id,
+                delta_xp,
+                delta_points,
+                meta,
+            )
+            out = await conn.fetchrow("SELECT * FROM xp_stats WHERE user_id=$1", user_id)
+            return dict(out)
 
     @staticmethod
     async def spend_points(
@@ -444,31 +439,25 @@ class LotteryQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS lottery_state(
               round_id INT PRIMARY KEY,
               pool BIGINT NOT NULL DEFAULT 0,
               updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS lottery_tickets(
               round_id INT NOT NULL,
               user_id BIGINT NOT NULL,
               tickets BIGINT NOT NULL DEFAULT 0,
               PRIMARY KEY (round_id, user_id)
             );
-            """
-            )
-            await conn.execute(
-                """
+            """)
+            await conn.execute("""
             INSERT INTO lottery_state(round_id, pool) VALUES (1, 0)
             ON CONFLICT (round_id) DO NOTHING
-            """
-            )
+            """)
 
     @staticmethod
     async def load_state(pool: asyncpg.Pool | None) -> dict[str, Any]:
@@ -486,41 +475,37 @@ class LotteryQueries:
         }
 
     @staticmethod
-    async def add_tickets(
-        pool: asyncpg.Pool | None, user_id: int, tickets: int, cost: int
-    ) -> None:
+    async def add_tickets(pool: asyncpg.Pool | None, user_id: int, tickets: int, cost: int) -> None:
         """Atomically add tickets for a user and grow the pool by `cost`."""
         if pool is None:
             return
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    """
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                """
                 INSERT INTO lottery_state(round_id, pool) VALUES (1, $1)
                 ON CONFLICT (round_id)
                 DO UPDATE SET pool = lottery_state.pool + $1, updated_at = now()
                 """,
-                    cost,
-                )
-                await conn.execute(
-                    """
+                cost,
+            )
+            await conn.execute(
+                """
                 INSERT INTO lottery_tickets(round_id, user_id, tickets) VALUES (1, $1, $2)
                 ON CONFLICT (round_id, user_id)
                 DO UPDATE SET tickets = lottery_tickets.tickets + $2
                 """,
-                    user_id,
-                    tickets,
-                )
+                user_id,
+                tickets,
+            )
 
     @staticmethod
     async def reset_round(pool: asyncpg.Pool | None, carry: int) -> None:
         """Clear all tickets and set the pool to the carried-over amount."""
         if pool is None:
             return
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute("DELETE FROM lottery_tickets WHERE round_id=1")
-                await conn.execute(
-                    "UPDATE lottery_state SET pool=$1, updated_at=now() WHERE round_id=1",
-                    carry,
-                )
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute("DELETE FROM lottery_tickets WHERE round_id=1")
+            await conn.execute(
+                "UPDATE lottery_state SET pool=$1, updated_at=now() WHERE round_id=1",
+                carry,
+            )

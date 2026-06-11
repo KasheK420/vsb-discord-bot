@@ -2,7 +2,9 @@
 """
 Queries for discord_profiles
 """
+
 import asyncpg
+
 from ..models.discord_profile import DiscordProfile
 
 

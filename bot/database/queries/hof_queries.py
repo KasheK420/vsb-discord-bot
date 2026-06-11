@@ -23,8 +23,7 @@ class HOFQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS hall_of_fame_posts(
               message_id BIGINT PRIMARY KEY,
               channel_id BIGINT NOT NULL,
@@ -34,8 +33,7 @@ class HOFQueries:
               reaction_total INT NOT NULL,
               created_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
-            """
-            )
+            """)
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_hof_author ON hall_of_fame_posts(author_id);"
             )

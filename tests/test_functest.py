@@ -36,7 +36,6 @@ from bot.database.queries.economy_queries import xp_to_level  # noqa: E402
 from bot.services.groq_usage_service import estimate_cost  # noqa: E402
 from bot.services.smart_moderation_service import detect_pii  # noqa: E402
 
-
 # --------------------------------------------------------------------------- #
 # FunctestRun accumulator + cleanup tracking
 # --------------------------------------------------------------------------- #

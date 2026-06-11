@@ -28,7 +28,6 @@ from bot.cogs.ai import AICog  # noqa: E402
 from bot.cogs.gifpool_cog import looks_like_gif_url  # noqa: E402
 from bot.database.queries.gifpool_queries import GifPoolQueries  # noqa: E402
 
-
 # --------------------------------------------------------------------------- #
 # looks_like_gif_url (pure)
 # --------------------------------------------------------------------------- #
@@ -58,11 +57,11 @@ def test_looks_like_gif_url_accepts(url):
         "   ",
         None,
         "not a url",
-        "ftp://example.com/x.gif",          # wrong scheme
-        "https://example.com/photo.png",    # not a gif, unknown host
+        "ftp://example.com/x.gif",  # wrong scheme
+        "https://example.com/photo.png",  # not a gif, unknown host
         "javascript:alert(1)",
-        "tenor.com/view/x",                 # no scheme/netloc
-        "https://",                         # no netloc
+        "tenor.com/view/x",  # no scheme/netloc
+        "https://",  # no netloc
     ],
 )
 def test_looks_like_gif_url_rejects(url):
@@ -145,9 +144,7 @@ def _patch_random_pool(monkeypatch, *, roll, gif_url):
     async def fake_random(pool, guild_id):
         return gif_url
 
-    monkeypatch.setattr(
-        "bot.database.queries.gifpool_queries.GifPoolQueries.random", fake_random
-    )
+    monkeypatch.setattr("bot.database.queries.gifpool_queries.GifPoolQueries.random", fake_random)
 
 
 @pytest.mark.asyncio
@@ -187,9 +184,7 @@ async def test_maybe_random_gif_chance_zero_never_fires(monkeypatch):
         called["n"] += 1
         return "https://t/x.gif"
 
-    monkeypatch.setattr(
-        "bot.database.queries.gifpool_queries.GifPoolQueries.random", fake_random
-    )
+    monkeypatch.setattr("bot.database.queries.gifpool_queries.GifPoolQueries.random", fake_random)
     monkeypatch.setattr(ai_mod.random, "random", lambda: 0.0)
     assert await cog._maybe_random_gif(msg) is False
     assert called["n"] == 0  # short-circuited before any pool query
@@ -276,4 +271,4 @@ async def test_serious_message_never_sends_random_gif(cog, monkeypatch):
     await cog.on_message(msg)
 
     assert fired["gif"] is False  # serious → gif branch skipped
-    assert ai_called["n"] == 1    # normal AI reply produced
+    assert ai_called["n"] == 1  # normal AI reply produced

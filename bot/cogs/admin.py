@@ -269,9 +269,7 @@ class AdminCog(commands.Cog):
             return False
         return _is_admin_or_mod(member, self._moderator_role_id())
 
-    def _check_target(
-        self, interaction: Interaction, target: discord.abc.User
-    ) -> str | None:
+    def _check_target(self, interaction: Interaction, target: discord.abc.User) -> str | None:
         """
         Run the pure target validation against the live guild context. Returns a
         Czech error string (refusal) or None when the action may proceed.
@@ -285,16 +283,9 @@ class AdminCog(commands.Cog):
             target_id=target.id,
             actor_id=actor.id,
             bot_id=self.bot.user.id if self.bot.user else 0,
-            target_is_admin=bool(
-                target_member
-                and target_member.guild_permissions.administrator
-            ),
-            target_top_role=(
-                target_member.top_role.position if target_member else None
-            ),
-            actor_top_role=(
-                actor.top_role.position if isinstance(actor, discord.Member) else None
-            ),
+            target_is_admin=bool(target_member and target_member.guild_permissions.administrator),
+            target_top_role=(target_member.top_role.position if target_member else None),
+            actor_top_role=(actor.top_role.position if isinstance(actor, discord.Member) else None),
             bot_top_role=(me.top_role.position if me else None),
             guild_owner_id=(guild.owner_id if guild else None),
             # Hierarchy only meaningful when the target is actually in the guild.
@@ -328,8 +319,7 @@ class AdminCog(commands.Cog):
             await self.embed_logger.log_custom(
                 service="Manual Moderation",
                 title=f"{'🧪 ' if dry_run else '🛡️ '}{action}",
-                description=f"<@{actor.id}> → "
-                + (f"<@{target.id}>" if target else "(server)"),
+                description=f"<@{actor.id}> → " + (f"<@{target.id}>" if target else "(server)"),
                 level=level,
                 fields=fields,
             )
@@ -401,7 +391,10 @@ class AdminCog(commands.Cog):
             target=user,
             reason=reason,
             level=LogLevel.WARNING,
-            extra={"DM doručeno": "✅" if dm_ok else "❌", "Uloženo": "✅" if persisted else "⚠️ DB nedostupná"},
+            extra={
+                "DM doručeno": "✅" if dm_ok else "❌",
+                "Uloženo": "✅" if persisted else "⚠️ DB nedostupná",
+            },
         )
         await interaction.followup.send(
             f"✅ Varování uděleno <@{user.id}>." + ("" if dm_ok else " (DM se nepodařilo doručit)"),
@@ -464,9 +457,7 @@ class AdminCog(commands.Cog):
             )
         pool = self._db_pool()
         if pool is None:
-            return await interaction.followup.send(
-                "❌ Databáze není dostupná.", ephemeral=True
-            )
+            return await interaction.followup.send("❌ Databáze není dostupná.", ephemeral=True)
         from bot.database.queries.shame_queries import ShameQueries
 
         deleted = await ShameQueries.clear_user(pool, int(user.id))
@@ -551,9 +542,7 @@ class AdminCog(commands.Cog):
         try:
             await user.timeout(None, reason=f"untimeout by {interaction.user.id}")
         except discord.Forbidden:
-            return await interaction.followup.send(
-                "❌ Bot nemá oprávnění.", ephemeral=True
-            )
+            return await interaction.followup.send("❌ Bot nemá oprávnění.", ephemeral=True)
         except Exception as e:
             return await interaction.followup.send(f"❌ Selhalo: {e}", ephemeral=True)
 
@@ -574,7 +563,10 @@ class AdminCog(commands.Cog):
             return await interaction.followup.send(
                 "❌ Nemáš oprávnění používat moderátorské příkazy.", ephemeral=True
             )
-        if not interaction.user.guild_permissions.kick_members and not interaction.user.guild_permissions.administrator:
+        if (
+            not interaction.user.guild_permissions.kick_members
+            and not interaction.user.guild_permissions.administrator
+        ):
             return await interaction.followup.send(
                 "❌ Potřebuješ oprávnění Kick Members.", ephemeral=True
             )
@@ -620,7 +612,10 @@ class AdminCog(commands.Cog):
             return await interaction.followup.send(
                 "❌ Nemáš oprávnění používat moderátorské příkazy.", ephemeral=True
             )
-        if not interaction.user.guild_permissions.ban_members and not interaction.user.guild_permissions.administrator:
+        if (
+            not interaction.user.guild_permissions.ban_members
+            and not interaction.user.guild_permissions.administrator
+        ):
             return await interaction.followup.send(
                 "❌ Potřebuješ oprávnění Ban Members.", ephemeral=True
             )
@@ -660,16 +655,17 @@ class AdminCog(commands.Cog):
             return await interaction.followup.send(
                 "❌ Nemáš oprávnění používat moderátorské příkazy.", ephemeral=True
             )
-        if not interaction.user.guild_permissions.ban_members and not interaction.user.guild_permissions.administrator:
+        if (
+            not interaction.user.guild_permissions.ban_members
+            and not interaction.user.guild_permissions.administrator
+        ):
             return await interaction.followup.send(
                 "❌ Potřebuješ oprávnění Ban Members.", ephemeral=True
             )
         try:
             uid = int(user_id.strip())
         except ValueError:
-            return await interaction.followup.send(
-                "❌ Neplatné ID uživatele.", ephemeral=True
-            )
+            return await interaction.followup.send("❌ Neplatné ID uživatele.", ephemeral=True)
         try:
             await interaction.guild.unban(
                 discord.Object(id=uid), reason=f"{reason} (by {interaction.user.id})"
@@ -695,16 +691,19 @@ class AdminCog(commands.Cog):
         await interaction.followup.send(f"✅ Uživatel `{uid}` odbanován.", ephemeral=True)
 
     @mod.command(name="purge", description="Smazat posledních N zpráv v kanálu")
-    @app_commands.describe(count="Počet zpráv ke smazání (1–100)", user="Volitelně jen od tohoto uživatele")
-    async def purge(
-        self, interaction: Interaction, count: int, user: discord.Member | None = None
-    ):
+    @app_commands.describe(
+        count="Počet zpráv ke smazání (1–100)", user="Volitelně jen od tohoto uživatele"
+    )
+    async def purge(self, interaction: Interaction, count: int, user: discord.Member | None = None):
         await interaction.response.defer(ephemeral=True)
         if not self._ensure_mod(interaction):
             return await interaction.followup.send(
                 "❌ Nemáš oprávnění používat moderátorské příkazy.", ephemeral=True
             )
-        if not interaction.user.guild_permissions.manage_messages and not interaction.user.guild_permissions.administrator:
+        if (
+            not interaction.user.guild_permissions.manage_messages
+            and not interaction.user.guild_permissions.administrator
+        ):
             return await interaction.followup.send(
                 "❌ Potřebuješ oprávnění Manage Messages.", ephemeral=True
             )
@@ -732,9 +731,7 @@ class AdminCog(commands.Cog):
             level=LogLevel.INFO,
             extra={"Kanál": getattr(channel, "mention", "?"), "Smazáno": str(len(deleted))},
         )
-        await interaction.followup.send(
-            f"✅ Smazáno {len(deleted)} zpráv.", ephemeral=True
-        )
+        await interaction.followup.send(f"✅ Smazáno {len(deleted)} zpráv.", ephemeral=True)
 
     @mod.command(name="slowmode", description="Nastavit slowmode v aktuálním kanálu")
     @app_commands.describe(seconds="Sekundy mezi zprávami (0 = vypnuto, max 21600)")
@@ -744,7 +741,10 @@ class AdminCog(commands.Cog):
             return await interaction.followup.send(
                 "❌ Nemáš oprávnění používat moderátorské příkazy.", ephemeral=True
             )
-        if not interaction.user.guild_permissions.manage_channels and not interaction.user.guild_permissions.administrator:
+        if (
+            not interaction.user.guild_permissions.manage_channels
+            and not interaction.user.guild_permissions.administrator
+        ):
             return await interaction.followup.send(
                 "❌ Potřebuješ oprávnění Manage Channels.", ephemeral=True
             )
@@ -788,7 +788,9 @@ class AdminCog(commands.Cog):
             )
         st = mod.get_runtime_status()
         override = st.get("dry_run_override")
-        override_str = "neaktivní (config/env)" if override is None else ("ZAP" if override else "VYP")
+        override_str = (
+            "neaktivní (config/env)" if override is None else ("ZAP" if override else "VYP")
+        )
         embed = discord.Embed(title="🛡️ Stav moderace", color=discord.Color.blurple())
         embed.add_field(name="Verze", value=str(st["version"]), inline=True)
         embed.add_field(name="Povoleno", value="✅" if st["enabled"] else "❌", inline=True)
@@ -798,23 +800,29 @@ class AdminCog(commands.Cog):
             inline=False,
         )
         embed.add_field(name="Runtime override", value=override_str, inline=True)
-        embed.add_field(name="DRY-RUN v configu", value="✅" if st["dry_run_config"] else "❌", inline=True)
-        embed.add_field(name="AI confidence práh", value=str(st["ai_confidence_threshold"]), inline=True)
+        embed.add_field(
+            name="DRY-RUN v configu", value="✅" if st["dry_run_config"] else "❌", inline=True
+        )
+        embed.add_field(
+            name="AI confidence práh", value=str(st["ai_confidence_threshold"]), inline=True
+        )
         embed.add_field(
             name="AI volání dnes",
             value=f"{st['ai_calls_today']}/{st['daily_ai_limit']}",
             inline=True,
         )
         embed.add_field(name="Warning práh", value=str(st["warning_threshold"]), inline=True)
-        embed.add_field(name="Anti-raid", value="✅" if st["anti_raid_enabled"] else "❌", inline=True)
+        embed.add_field(
+            name="Anti-raid", value="✅" if st["anti_raid_enabled"] else "❌", inline=True
+        )
         embed.add_field(name="Fronta k revizi", value=str(st["review_queue_size"]), inline=True)
         embed.add_field(name="Kategorie slov", value=str(st["bad_word_categories"]), inline=True)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @mod.command(
-        name="dryrun", description="Přepnout dry-run (shadow) režim moderace za běhu"
+    @mod.command(name="dryrun", description="Přepnout dry-run (shadow) režim moderace za běhu")
+    @app_commands.describe(
+        state="on = jen logovat, off = reálné akce, reset = vrátit na config/env"
     )
-    @app_commands.describe(state="on = jen logovat, off = reálné akce, reset = vrátit na config/env")
     @app_commands.choices(
         state=[
             app_commands.Choice(name="on", value="on"),
@@ -892,9 +900,7 @@ class AdminCog(commands.Cog):
             except Exception:
                 pass
 
-    @mod.command(
-        name="sync", description="Force re-sync of all slash/context commands"
-    )
+    @mod.command(name="sync", description="Force re-sync of all slash/context commands")
     @app_commands.checks.has_permissions(administrator=True)
     async def sync_commands(self, interaction: Interaction, scope: str = "guild"):
         """
@@ -957,9 +963,7 @@ class AdminCog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ Sync failed: {e}", ephemeral=True)
 
-    @mod.command(
-        name="config", description="Show the current moderation.json (paginated)"
-    )
+    @mod.command(name="config", description="Show the current moderation.json (paginated)")
     @app_commands.checks.has_permissions(administrator=True)
     async def mod_config(self, interaction: Interaction):
         await interaction.response.defer(ephemeral=True)

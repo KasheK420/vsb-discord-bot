@@ -23,7 +23,7 @@ import logging
 import os
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from aiohttp import web
 
@@ -75,9 +75,7 @@ SECURITY_HEADERS = {
     "X-Robots-Tag": "noindex, nofollow",
     # Success/error pages use only inline <style> (no scripts, images, fonts);
     # lock everything else down.
-    "Content-Security-Policy": (
-        "default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
-    ),
+    "Content-Security-Policy": ("default-src 'none'; style-src 'unsafe-inline'; img-src data:;"),
 }
 
 
@@ -102,9 +100,7 @@ def resolve_client_ip(remote: str | None, headers) -> str | None:
     frame another IP, so for public peers the socket address wins.
     """
     try:
-        remote_is_private = remote is not None and ipaddress.ip_address(
-            remote
-        ).is_private
+        remote_is_private = remote is not None and ipaddress.ip_address(remote).is_private
     except ValueError:
         remote_is_private = False
     if remote_is_private:
@@ -135,9 +131,12 @@ class WebserverStats:
     so it is unit-testable without a running event loop.
     """
 
-    def __init__(self, abuse_threshold=WEBSERVER_ABUSE_THRESHOLD,
-                 abuse_window_s=WEBSERVER_ABUSE_WINDOW_S,
-                 alert_cooldown_s=WEBSERVER_ALERT_COOLDOWN_S):
+    def __init__(
+        self,
+        abuse_threshold=WEBSERVER_ABUSE_THRESHOLD,
+        abuse_window_s=WEBSERVER_ABUSE_WINDOW_S,
+        alert_cooldown_s=WEBSERVER_ALERT_COOLDOWN_S,
+    ):
         self.abuse_threshold = abuse_threshold
         self.abuse_window_s = abuse_window_s
         self.alert_cooldown_s = alert_cooldown_s
@@ -217,7 +216,7 @@ def format_abuse_alert(ip: str, hits: int, window_s: int) -> dict:
         "Client IP": ip or "unknown",
         "Requests": f"{hits} in {window_s}s",
         "Action": "Rate-limit triggered",
-        "Timestamp": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+        "Timestamp": datetime.now(UTC).strftime("%H:%M:%S UTC"),
     }
 
 
@@ -324,8 +323,9 @@ class OAuthWebServer:
         if not discord_id:
             # Routine probe / scanner — file log only, neutral 200.
             self._note_request(request, 200)
-            logger.debug("Root probe from %s ua=%s", client_ip,
-                         request.headers.get("User-Agent", "")[:80])
+            logger.debug(
+                "Root probe from %s ua=%s", client_ip, request.headers.get("User-Agent", "")[:80]
+            )
             return web.Response(
                 text="OK",
                 status=200,
@@ -359,7 +359,9 @@ class OAuthWebServer:
             self._note_request(request, 400)
             logger.debug(
                 "Invalid callback from %s (has_ticket=%s has_state=%s)",
-                client_ip, bool(ticket), bool(state),
+                client_ip,
+                bool(ticket),
+                bool(state),
             )
             return web.Response(
                 text="Bad Request",
@@ -370,7 +372,9 @@ class OAuthWebServer:
         # Process the authentication (auth_service handles success embeds itself).
         try:
             result = await self.auth_service.process_cas_callback(
-                ticket, state, client_ip=client_ip,
+                ticket,
+                state,
+                client_ip=client_ip,
                 request_headers=dict(request.headers),
             )
             user_info = (result or {}).get("user_info", {}) or {}
@@ -385,9 +389,7 @@ class OAuthWebServer:
             return web.Response(
                 text=html_content,
                 status=200,
-                headers=build_security_headers(
-                    {"Content-Type": "text/html; charset=utf-8"}
-                ),
+                headers=build_security_headers({"Content-Type": "text/html; charset=utf-8"}),
             )
         except Exception as e:
             # Genuine processing failure. File log + count. We do NOT spam the
@@ -402,9 +404,7 @@ class OAuthWebServer:
             return web.Response(
                 text=html_content,
                 status=500,
-                headers=build_security_headers(
-                    {"Content-Type": "text/html; charset=utf-8"}
-                ),
+                headers=build_security_headers({"Content-Type": "text/html; charset=utf-8"}),
             )
 
     async def handle_health(self, request: web.Request) -> web.Response:

@@ -12,7 +12,7 @@ Run from repo root:
 
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -43,6 +43,7 @@ TZ = timezone(timedelta(hours=2), name="TEST")
 # --------------------------------------------------------------------------- #
 # parse_event_datetime
 # --------------------------------------------------------------------------- #
+
 
 def test_parse_basic():
     dt = parse_event_datetime("2026-06-15 18:30", tz=TZ)
@@ -79,16 +80,16 @@ def test_parse_uses_prague_by_default():
         "",
         "   ",
         "garbage",
-        "2026/06/15 18:30",   # wrong separators
-        "2026-6-15 18:30",    # not zero-padded
-        "2026-06-15 18",      # missing minutes
-        "2026-06-15",         # no time
-        "18:30",              # no date
-        "2026-13-01 10:00",   # month 13
-        "2026-06-32 10:00",   # day 32
-        "2026-06-15 24:00",   # hour 24
-        "2026-06-15 10:60",   # minute 60
-        "2026-02-30 10:00",   # non-existent date
+        "2026/06/15 18:30",  # wrong separators
+        "2026-6-15 18:30",  # not zero-padded
+        "2026-06-15 18",  # missing minutes
+        "2026-06-15",  # no time
+        "18:30",  # no date
+        "2026-13-01 10:00",  # month 13
+        "2026-06-32 10:00",  # day 32
+        "2026-06-15 24:00",  # hour 24
+        "2026-06-15 10:60",  # minute 60
+        "2026-02-30 10:00",  # non-existent date
     ],
 )
 def test_parse_invalid_raises(bad):
@@ -104,6 +105,7 @@ def test_parse_none_raises():
 # --------------------------------------------------------------------------- #
 # reminder_times
 # --------------------------------------------------------------------------- #
+
 
 def test_reminder_times_default_offsets():
     start = datetime(2026, 6, 15, 18, 0, tzinfo=TZ)
@@ -135,6 +137,7 @@ def test_reminder_times_requires_aware():
 # is_reminder_due / is_event_past
 # --------------------------------------------------------------------------- #
 
+
 def test_reminder_due_at_or_after_fire_time():
     start = datetime(2026, 6, 15, 18, 0, tzinfo=TZ)
     fire_24 = reminder_times(start)[24]  # 2026-06-14 18:00
@@ -162,7 +165,7 @@ def test_reminder_due_cross_timezone():
     # fire_at in TZ (+02:00), now in UTC — comparison is absolute.
     start = datetime(2026, 6, 15, 18, 0, tzinfo=TZ)
     fire_24 = reminder_times(start)[24]  # 14th 18:00 +02:00 == 16:00 UTC
-    now_utc = datetime(2026, 6, 14, 16, 0, tzinfo=timezone.utc)
+    now_utc = datetime(2026, 6, 14, 16, 0, tzinfo=UTC)
     assert is_reminder_due(fire_24, now_utc) is True
 
 
@@ -186,6 +189,7 @@ def test_is_event_past():
 # count_rsvps
 # --------------------------------------------------------------------------- #
 
+
 def test_count_rsvps_basic():
     rows = [
         {"user_id": 1, "status": RSVP_GOING},
@@ -201,7 +205,7 @@ def test_count_rsvps_basic():
 
 def test_count_rsvps_empty_is_zero_filled():
     counts = count_rsvps([])
-    assert counts == {s: 0 for s in RSVP_STATES}
+    assert counts == dict.fromkeys(RSVP_STATES, 0)
 
 
 def test_count_rsvps_ignores_unknown_status():
@@ -224,6 +228,7 @@ def test_count_rsvps_all_states_present():
 # parse_reminder_offsets
 # --------------------------------------------------------------------------- #
 
+
 def test_reminder_offsets_default_when_empty():
     assert parse_reminder_offsets(None) == list(DEFAULT_REMINDER_OFFSETS_HOURS)
     assert parse_reminder_offsets("") == list(DEFAULT_REMINDER_OFFSETS_HOURS)
@@ -244,11 +249,11 @@ def test_reminder_offsets_dedupes():
 @pytest.mark.parametrize(
     "bad",
     [
-        "0",              # below min
-        "abc",            # not a number
-        "1.5",            # not whole
-        "-3",             # negative -> token "-3" not all-digits
-        "721",            # > 30 days (720h)
+        "0",  # below min
+        "abc",  # not a number
+        "1.5",  # not whole
+        "-3",  # negative -> token "-3" not all-digits
+        "721",  # > 30 days (720h)
     ],
 )
 def test_reminder_offsets_invalid_raises(bad):
@@ -265,6 +270,7 @@ def test_reminder_offsets_too_many_raises():
 # --------------------------------------------------------------------------- #
 # events_cog._humanize_lead (Czech grammar for arbitrary reminder offsets)
 # --------------------------------------------------------------------------- #
+
 
 def test_humanize_lead_czech_grammar():
     from bot.cogs.events_cog import _humanize_lead
@@ -333,9 +339,7 @@ async def test_event_create_rejects_non_admin_in_handler():
     discord.Member = _Member  # type: ignore[assignment]
     try:
         # callback is the underlying coroutine on the bound Command.
-        await EventsCog.create.callback(
-            cog, _Itx(), nazev="X", kdy="2999-01-01 10:00"
-        )
+        await EventsCog.create.callback(cog, _Itx(), nazev="X", kdy="2999-01-01 10:00")
     finally:
         discord.Member = orig_member  # type: ignore[assignment]
 

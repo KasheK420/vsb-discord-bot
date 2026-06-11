@@ -35,7 +35,6 @@ from bot.cogs.welcome_cog import (  # noqa: E402
 )
 from bot.services.ai_service import BudgetExceededError  # noqa: E402
 
-
 # --------------------------------------------------------------------------- #
 # _defang_mentions
 # --------------------------------------------------------------------------- #
@@ -43,9 +42,9 @@ from bot.services.ai_service import BudgetExceededError  # noqa: E402
 
 def test_defang_neutralizes_everyone():
     out = _defang_mentions("@everyone hi")
-    assert "@everyone" not in out          # raw token is broken up
-    assert "everyone" in out               # still readable
-    assert "​" in out                 # zero-width space inserted
+    assert "@everyone" not in out  # raw token is broken up
+    assert "everyone" in out  # still readable
+    assert "​" in out  # zero-width space inserted
 
 
 def test_defang_neutralizes_here():

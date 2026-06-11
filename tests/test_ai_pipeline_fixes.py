@@ -17,7 +17,7 @@ Run from repo root:
 
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -57,12 +57,8 @@ def patched_svc(svc, monkeypatch):
 def test_memory_isolated_per_channel(svc):
     svc.remember_turn("u1", "user", "otazka v obecnem", channel_id=111)
     svc.remember_turn("u1", "user", "otazka v technice", channel_id=222)
-    assert svc.get_chat_history("u1", 111) == [
-        {"role": "user", "content": "otazka v obecnem"}
-    ]
-    assert svc.get_chat_history("u1", 222) == [
-        {"role": "user", "content": "otazka v technice"}
-    ]
+    assert svc.get_chat_history("u1", 111) == [{"role": "user", "content": "otazka v obecnem"}]
+    assert svc.get_chat_history("u1", 222) == [{"role": "user", "content": "otazka v technice"}]
     # Channel-less bucket (slash-command style callers) is separate too.
     assert svc.get_chat_history("u1") == []
 
@@ -191,7 +187,7 @@ def test_rollback_only_pops_one_slot(svc):
 
 @pytest.mark.asyncio
 async def test_generate_response_raises_rate_limit_error(svc):
-    svc.requests_made = [datetime.now(timezone.utc)] * svc.requests_per_minute
+    svc.requests_made = [datetime.now(UTC)] * svc.requests_per_minute
     with pytest.raises(RateLimitError):
         await svc.generate_response(messages=[{"role": "user", "content": "ahoj"}])
 
@@ -216,7 +212,7 @@ async def test_user_events_evicted_after_window_expiry(svc):
     from collections import deque
 
     # Simulate a user whose last request is older than every window.
-    old = datetime.now(timezone.utc).timestamp() - 8 * 86400
+    old = datetime.now(UTC).timestamp() - 8 * 86400
     svc.user_events["u1"] = {
         "hour": deque([old]),
         "day": deque([old]),

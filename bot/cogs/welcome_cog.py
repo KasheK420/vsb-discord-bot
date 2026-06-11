@@ -7,7 +7,6 @@ import os
 import random
 
 import discord
-from discord import Interaction, app_commands
 from discord.ext import commands
 
 from bot.services.logging_service import LogLevel
@@ -106,7 +105,9 @@ class WelcomeCog(commands.Cog):
         ) or getattr(bot.config, "welcome_channel_id", None)
 
         # Verification channel (for DM instructions)
-        self.verification_channel_id: int | None = getattr(bot.config, "verification_channel_id", None)
+        self.verification_channel_id: int | None = getattr(
+            bot.config, "verification_channel_id", None
+        )
 
         # Tenor settings (optional). Default locale -> cs_CZ so retrieved GIFs match language where possible.
         api_key = getattr(bot.config, "tenor_api_key", "") or ""
@@ -198,7 +199,7 @@ class WelcomeCog(commands.Cog):
                 if len(lines) > 6:
                     lines = lines[:6]
                 text = "\n".join(lines)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # Slow/stuck AI call — fall back silently to the canned poem.
             if self.embed_logger:
                 await self.embed_logger.log_warning(
@@ -431,7 +432,5 @@ class WelcomeCog(commands.Cog):
         self._recent_bans.add(user.id)
         # Self-heal: drop the marker after a delay in case on_member_remove never
         # arrives (e.g. the user was not a guild member), so the set can't grow.
-        asyncio.get_running_loop().call_later(
-            30.0, self._recent_bans.discard, user.id
-        )
+        asyncio.get_running_loop().call_later(30.0, self._recent_bans.discard, user.id)
         await self._send_farewell_embed(guild, user, reason_label="zabanován")

@@ -68,7 +68,8 @@ class VSBBot(commands.Bot):
         if not hasattr(self.embed_logger, "update_status"):
             return
 
-        from bot.services.logging_service import LogCategory, LogLevel as _LL
+        from bot.services.logging_service import LogCategory
+        from bot.services.logging_service import LogLevel as _LL
 
         self._startup_status_fields["Phase"] = phase
         for k, v in fields.items():

@@ -155,7 +155,7 @@ def test_alert_fires_exactly_once_at_threshold():
     s = WebserverStats(abuse_threshold=3, abuse_window_s=60, alert_cooldown_s=600)
     assert s.record("9.9.9.9", status=200, now=0) is False  # 1
     assert s.record("9.9.9.9", status=200, now=1) is False  # 2
-    assert s.record("9.9.9.9", status=200, now=2) is True   # 3 -> alert
+    assert s.record("9.9.9.9", status=200, now=2) is True  # 3 -> alert
     # subsequent hits within cooldown do not re-alert
     assert s.record("9.9.9.9", status=200, now=3) is False
     assert s.record("9.9.9.9", status=200, now=4) is False
@@ -173,7 +173,7 @@ def test_sliding_window_drops_old_hits():
 def test_alert_again_after_cooldown():
     s = WebserverStats(abuse_threshold=2, abuse_window_s=1000, alert_cooldown_s=100)
     s.record("9.9.9.9", status=200, now=0)
-    assert s.record("9.9.9.9", status=200, now=1) is True   # first alert
+    assert s.record("9.9.9.9", status=200, now=1) is True  # first alert
     assert s.record("9.9.9.9", status=200, now=50) is False  # cooldown active
     # past cooldown and still over threshold -> alert again
     assert s.record("9.9.9.9", status=200, now=200) is True
@@ -238,9 +238,7 @@ def test_private_peer_trusts_cf_connecting_ip():
 
 
 def test_private_peer_falls_back_to_first_xff_hop():
-    ip = resolve_client_ip(
-        "10.0.0.5", {"X-Forwarded-For": "203.0.113.7, 172.18.0.2"}
-    )
+    ip = resolve_client_ip("10.0.0.5", {"X-Forwarded-For": "203.0.113.7, 172.18.0.2"})
     assert ip == "203.0.113.7"
 
 

@@ -91,9 +91,7 @@ class HelpCenterCog(commands.Cog):
             # acknowledgement once so the student knows the thread was seen, then
             # mark the thread replied so we don't spam it again.
             try:
-                await thread.send(
-                    EMPTY_KB_REPLY, allowed_mentions=discord.AllowedMentions.none()
-                )
+                await thread.send(EMPTY_KB_REPLY, allowed_mentions=discord.AllowedMentions.none())
                 await self.kb.mark_replied(thread.id, 0, [])
             except discord.Forbidden:
                 pass

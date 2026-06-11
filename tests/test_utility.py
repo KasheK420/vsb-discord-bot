@@ -32,10 +32,10 @@ from bot.utils.utility_logic import (  # noqa: E402
     validate_poll_options,
 )
 
-
 # --------------------------------------------------------------------------- #
 # parse_duration
 # --------------------------------------------------------------------------- #
+
 
 @pytest.mark.parametrize(
     "text,seconds",
@@ -45,11 +45,11 @@ from bot.utils.utility_logic import (  # noqa: E402
         ("2h", 7200),
         ("1d", 86400),
         ("1w", 604800),
-        ("10 m", 600),       # whitespace tolerated
-        ("2H", 7200),        # case-insensitive
+        ("10 m", 600),  # whitespace tolerated
+        ("2H", 7200),  # case-insensitive
         ("1d2h30m", 86400 + 7200 + 1800),  # compound
         ("90s", 90),
-        ("  5m  ", 300),     # surrounding whitespace
+        ("  5m  ", 300),  # surrounding whitespace
     ],
 )
 def test_parse_duration_valid(text, seconds):
@@ -62,12 +62,12 @@ def test_parse_duration_valid(text, seconds):
         "",
         "   ",
         "abc",
-        "10",        # no unit
-        "10x",       # bad unit
-        "m",         # no number
-        "10m!",      # trailing garbage
-        "10minutes", # 'inutes' is stray text
-        "-5m",       # leading minus is stray
+        "10",  # no unit
+        "10x",  # bad unit
+        "m",  # no number
+        "10m!",  # trailing garbage
+        "10minutes",  # 'inutes' is stray text
+        "-5m",  # leading minus is stray
     ],
 )
 def test_parse_duration_invalid_raises(text):
@@ -82,9 +82,9 @@ def test_parse_duration_none_raises():
 
 def test_parse_duration_out_of_range():
     with pytest.raises(DurationError):
-        parse_duration("0s")          # below min
+        parse_duration("0s")  # below min
     with pytest.raises(DurationError):
-        parse_duration("400d")        # above 365d max
+        parse_duration("400d")  # above 365d max
 
 
 def test_format_duration_roundtrip_compact():
@@ -97,6 +97,7 @@ def test_format_duration_roundtrip_compact():
 # --------------------------------------------------------------------------- #
 # draw_winners
 # --------------------------------------------------------------------------- #
+
 
 def test_draw_winners_deterministic_with_seeded_rng():
     entrants = [10, 20, 30, 40, 50]
@@ -139,6 +140,7 @@ def test_draw_winners_distinct_no_repeats():
 # validate_poll_options
 # --------------------------------------------------------------------------- #
 
+
 def test_validate_poll_options_ok():
     assert validate_poll_options(["Ano", "Ne"]) == ["Ano", "Ne"]
     assert validate_poll_options([" Ano ", "Ne", "Možná"]) == ["Ano", "Ne", "Možná"]
@@ -169,14 +171,15 @@ def test_validate_poll_options_rejects_duplicates_case_insensitive():
 # normalize_tag_name
 # --------------------------------------------------------------------------- #
 
+
 @pytest.mark.parametrize(
     "raw,expected",
     [
         ("Hello", "hello"),
         ("  Mixed Case  ", "mixed-case"),
-        ("hello   world", "hello-world"),   # collapse internal whitespace
+        ("hello   world", "hello-world"),  # collapse internal whitespace
         ("FAQ_1", "faq_1"),
-        ("příkaz", "příkaz"),               # diacritics preserved
+        ("příkaz", "příkaz"),  # diacritics preserved
         ("a-b_c", "a-b_c"),
     ],
 )
@@ -214,6 +217,7 @@ def test_normalize_tag_name_idempotent():
 # sanitize_mentions
 # --------------------------------------------------------------------------- #
 
+
 def test_sanitize_mentions_defangs_everyone_and_here():
     out = sanitize_mentions("hey @everyone and @here!")
     assert "@everyone" not in out
@@ -235,6 +239,7 @@ def test_sanitize_mentions_leaves_user_mentions():
 # --------------------------------------------------------------------------- #
 # poll_results
 # --------------------------------------------------------------------------- #
+
 
 def test_poll_results_ranks_and_percentages():
     options = ["Ano", "Ne", "Možná"]

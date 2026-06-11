@@ -38,9 +38,7 @@ def format_verify_status(row: dict | None) -> dict:
         "type": "Učitel / Teacher" if user_type == 2 else "Student",
         "login": row.get("login") or "—",
         "verified_at": (
-            verified_at.strftime("%Y-%m-%d %H:%M UTC")
-            if hasattr(verified_at, "strftime")
-            else "—"
+            verified_at.strftime("%Y-%m-%d %H:%M UTC") if hasattr(verified_at, "strftime") else "—"
         ),
     }
 
@@ -154,10 +152,12 @@ class VerificationCog(commands.Cog):
 
     @verify.command(name="claim", description="Claim Host or Absolvent role")
     @app_commands.describe(role_type="Role to claim")
-    @app_commands.choices(role_type=[
-        app_commands.Choice(name="Host", value="host"),
-        app_commands.Choice(name="Absolvent", value="absolvent")
-    ])
+    @app_commands.choices(
+        role_type=[
+            app_commands.Choice(name="Host", value="host"),
+            app_commands.Choice(name="Absolvent", value="absolvent"),
+        ]
+    )
     async def claim_role(self, interaction: Interaction, role_type: str):
         """Allow verified users to claim Host or Absolvent roles."""
         from bot.cogs.auth_management_cog import AuthManagementCog, user_is_active
@@ -176,8 +176,7 @@ class VerificationCog(commands.Cog):
         try:
             async with self.db_pool.acquire() as conn:
                 row = await conn.fetchrow(
-                    "SELECT activity FROM users WHERE id = $1",
-                    interaction.user.id
+                    "SELECT activity FROM users WHERE id = $1", interaction.user.id
                 )
         except Exception as e:
             logger.error(f"claim_role: verification check failed for {user_id}: {e}")
@@ -191,16 +190,16 @@ class VerificationCog(commands.Cog):
             await interaction.response.send_message(
                 "Nejprve se musíš ověřit, než si můžeš nárokovat speciální role.\n"
                 "You must be verified first before claiming special roles.",
-                ephemeral=True
+                ephemeral=True,
             )
             return
 
         # Resolve the requested role
         if role_type == "host":
-            role_id = getattr(config, 'host_role_id', None)
+            role_id = getattr(config, "host_role_id", None)
             role_name = "Host"
         else:
-            role_id = getattr(config, 'absolvent_role_id', None)
+            role_id = getattr(config, "absolvent_role_id", None)
             role_name = "Absolvent"
 
         if not role_id:
@@ -280,7 +279,7 @@ class VerificationCog(commands.Cog):
                     "User": f"<@{user_id}>",
                     "Role": role_name,
                     "Roles Restored": ", ".join(restored) if restored else "None",
-                }
+                },
             )
 
     @commands.Cog.listener()

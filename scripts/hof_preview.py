@@ -13,6 +13,7 @@ drawing helpers but with DejaVu Sans + Noto Color Emoji bundled via the Docker
 image (see Dockerfile). The trophy/star glyph is drawn as a vector so it looks
 identical on every platform.
 """
+
 from __future__ import annotations
 
 import math
@@ -100,7 +101,9 @@ def placeholder_avatar(size: int, initial: str, c1, c2) -> Image.Image:
     f = fonts(int(size * 0.45), bold=True)
     bb = d.textbbox((0, 0), initial, font=f)
     tw, th = bb[2] - bb[0], bb[3] - bb[1]
-    d.text(((size - tw) / 2 - bb[0], (size - th) / 2 - bb[1]), initial, font=f, fill=(255, 255, 255))
+    d.text(
+        ((size - tw) / 2 - bb[0], (size - th) / 2 - bb[1]), initial, font=f, fill=(255, 255, 255)
+    )
     return av
 
 
@@ -226,8 +229,8 @@ def reaction_pill(draw_img, x, y, emoji, count, tf, ef, *, h=40, highlight=False
 DATA = dict(
     author="KasheK",
     initial="K",
-    av_c1=(88, 101, 242),   # blurple
-    av_c2=(235, 69, 158),   # pink
+    av_c1=(88, 101, 242),  # blurple
+    av_c2=(235, 69, 158),  # pink
     content="ngl tohle je úplně nejlepší hláška co tu kdy padla 😂 přihlašte mě do síně slávy hned teď ⭐🔥",
     channel="#general",
     when="dnes v 14:32",
@@ -307,7 +310,9 @@ def variant_golden(d=DATA) -> Image.Image:
     # gold frame
     dr = ImageDraw.Draw(img)
     for i, col in enumerate([(120, 92, 30), (200, 158, 70), GOLD]):
-        dr.rounded_rectangle((10 + i, 10 + i, W - 11 - i, H - 11 - i), radius=28, outline=col, width=2)
+        dr.rounded_rectangle(
+            (10 + i, 10 + i, W - 11 - i, H - 11 - i), radius=28, outline=col, width=2
+        )
 
     # trophy + title
     draw_star(img, W // 2, 70, 30, fill=GOLD)
@@ -340,7 +345,9 @@ def variant_golden(d=DATA) -> Image.Image:
     # big star badge
     by2 = by + bub_h + 22
     draw_star(img, 64, by2 + 20, 20, fill=GOLD)
-    draw_rich(img, (92, by2 + 2), f"{d['stars']} reakcí v síni slávy", fonts(30, bold=True), ef, GOLD_SOFT)
+    draw_rich(
+        img, (92, by2 + 2), f"{d['stars']} reakcí v síni slávy", fonts(30, bold=True), ef, GOLD_SOFT
+    )
 
     return img.convert("RGB")
 
@@ -369,7 +376,9 @@ def variant_clean(d=DATA) -> Image.Image:
     # star badge top-right
     draw_star(img, W - 40 - 36, oy + 36, 20, fill=GOLD)
     bw = fonts(26, bold=True).getlength(str(d["stars"]))
-    dr.text((W - 40 - 36 - 14 - bw, oy + 22), str(d["stars"]), font=fonts(26, bold=True), fill=GOLD_SOFT)
+    dr.text(
+        (W - 40 - 36 - 14 - bw, oy + 22), str(d["stars"]), font=fonts(26, bold=True), fill=GOLD_SOFT
+    )
 
     av = placeholder_avatar(72, d["initial"], d["av_c1"], d["av_c2"])
     img.alpha_composite(av, (ox + 28, oy + 28))

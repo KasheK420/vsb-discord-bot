@@ -31,7 +31,7 @@ import discord
 
 from ..utils.ai_helper import ask_ai, moderate_message
 from ..utils.config import Config
-from .logging_service import EmbedLogger, LogLevel
+from .logging_service import LogLevel
 
 logger = logging.getLogger(__name__)
 
@@ -47,9 +47,7 @@ _IPV4_RE = re.compile(
 # Discord mention forms: @everyone, @here, <@123>, <@!123>, <@&123>, <#123>
 _DISCORD_MENTION_RE = re.compile(r"(@everyone|@here|<@[!&]?\d+>|<#\d+>)")
 # Strict email: requires a real TLD and is not part of a mention/handle.
-_EMAIL_RE = re.compile(
-    r"(?<![\w@#<])[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?![\w>])"
-)
+_EMAIL_RE = re.compile(r"(?<![\w@#<])[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?![\w>])")
 # Strict phone: optional country/area code, then 9 grouped digits with separators.
 # Excludes bare run-on integers (indexes, versions) because separators/grouping
 # are required and word boundaries prevent matching inside longer tokens.
@@ -624,7 +622,9 @@ class SmartModerationService:
         if not is_candidate:
             logger.debug(
                 "[Moderation] pass(no-candidate): author=%s score=%s viol=%s",
-                message.author.id, suspicion_score, violations,
+                message.author.id,
+                suspicion_score,
+                violations,
             )
             return
 
@@ -651,7 +651,9 @@ class SmartModerationService:
         else:
             logger.info(
                 "[Moderation] ai-budget-exhausted: author=%s score=%s viol=%s",
-                message.author.id, suspicion_score, violations,
+                message.author.id,
+                suspicion_score,
+                violations,
             )
 
         # 6) AI UNAVAILABLE (budget exhausted / transport error). Do NOT punish
@@ -685,9 +687,7 @@ class SmartModerationService:
             return
 
         # AI confirmed an actual violation -> confidence-gated punitive path.
-        await self._handle_inappropriate_content(
-            message, ai_result, violations, suspicion_score
-        )
+        await self._handle_inappropriate_content(message, ai_result, violations, suspicion_score)
 
     async def _log_ai_cleared(
         self,
@@ -707,7 +707,10 @@ class SmartModerationService:
         reason = (ai_result.get("reason") or "")[:200]
         logger.info(
             "[Moderation] ai-cleared: regex matched %r but AI judged OK (author=%s, conf=%s): %s",
-            term_str, message.author.id, ai_result.get("confidence"), reason,
+            term_str,
+            message.author.id,
+            ai_result.get("confidence"),
+            reason,
         )
         if not self.embed_logger:
             return
@@ -751,7 +754,10 @@ class SmartModerationService:
         all_violations = sorted(set(violations + (["hate_detected"] if matched_terms else [])))
         logger.info(
             "[Moderation] candidate-to-review (AI unavailable: %s): author=%s terms=%s viol=%s",
-            why, message.author.id, term_str, all_violations,
+            why,
+            message.author.id,
+            term_str,
+            all_violations,
         )
 
         # Always queue for human review (independent of the score threshold —
@@ -795,7 +801,8 @@ class SmartModerationService:
         """
         logger.info(
             "[Moderation] candidate DETECTED but unenforced: author=%s reason=%s",
-            message.author.id, skip_reason,
+            message.author.id,
+            skip_reason,
         )
         warning = {
             "timestamp": datetime.now(UTC),
@@ -809,9 +816,7 @@ class SmartModerationService:
             "message_id": message.id,
         }
         if self.embed_logger:
-            await self._log_moderation_incident(
-                message, warning, "none", skip_reason=skip_reason
-            )
+            await self._log_moderation_incident(message, warning, "none", skip_reason=skip_reason)
 
     async def _enforce_hard_slur_without_ai(
         self,
@@ -848,17 +853,15 @@ class SmartModerationService:
         user_id = str(message.author.id)
         self.user_warnings.setdefault(user_id, [])
         self.user_warnings[user_id].append(warning)
-        action = self._determine_action(
-            "high", len(self.user_warnings[user_id]), all_violations
-        )
+        action = self._determine_action("high", len(self.user_warnings[user_id]), all_violations)
         logger.info(
             "[Moderation] hard-slur (no-AI opt-in): author=%s action=%s",
-            message.author.id, action,
+            message.author.id,
+            action,
         )
         await self._execute_action(message, action, warning)
         if self.embed_logger:
             await self._log_moderation_incident(message, warning, action)
-
 
     async def _should_moderate_message(self, message: discord.Message) -> bool:
         if message.author.bot or not message.guild:
@@ -988,9 +991,7 @@ class SmartModerationService:
             self.user_cross_channel[user_id].append(
                 (message.channel.id, norm_content, current_time)
             )
-            window = cc_cfg.get(
-                "window_seconds", limits.get("cross_channel_spam_window_sec", 20)
-            )
+            window = cc_cfg.get("window_seconds", limits.get("cross_channel_spam_window_sec", 20))
             threshold = cc_cfg.get(
                 "channels_threshold", limits.get("cross_channel_spam_channels", 3)
             )
@@ -1237,7 +1238,9 @@ class SmartModerationService:
 
         self.user_warnings[user_id].append(warning)
 
-        action = self._determine_action(severity, len(self.user_warnings[user_id]), warning["violations"])
+        action = self._determine_action(
+            severity, len(self.user_warnings[user_id]), warning["violations"]
+        )
         await self._execute_action(message, action, warning)
 
         if self.embed_logger:
@@ -1505,8 +1508,9 @@ class SmartModerationService:
             f"[DRY-RUN] BY UDĚLAL: {action} uživateli <@{message.author.id}> "
             f"důvod: {reason} ({source}{conf_str})"
         )
-        logger.info("[Moderation][DRY-RUN] action=%s user=%s reason=%s",
-                    action, message.author.id, reason)
+        logger.info(
+            "[Moderation][DRY-RUN] action=%s user=%s reason=%s", action, message.author.id, reason
+        )
         if self.embed_logger:
             await self.embed_logger.log_custom(
                 service="Smart Moderation",
@@ -2465,7 +2469,9 @@ class _StaffActionView(discord.ui.View):
     never in dry-run mode).
     """
 
-    def __init__(self, service, target: discord.abc.User, kind: str, warning: dict, timeout: float = 86400):
+    def __init__(
+        self, service, target: discord.abc.User, kind: str, warning: dict, timeout: float = 86400
+    ):
         super().__init__(timeout=timeout)
         self.service = service
         self.target = target
@@ -2499,9 +2505,7 @@ class _StaffActionView(discord.ui.View):
                 content=f"❌ Bot nemá oprávnění provést {self.kind}.", view=None
             )
         except Exception as e:
-            await interaction.response.edit_message(
-                content=f"❌ Akce selhala: {e}", view=None
-            )
+            await interaction.response.edit_message(content=f"❌ Akce selhala: {e}", view=None)
 
     @discord.ui.button(label="Dismiss", style=discord.ButtonStyle.secondary)
     async def dismiss(self, interaction: discord.Interaction, button: discord.ui.Button):

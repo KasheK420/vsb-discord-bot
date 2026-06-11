@@ -12,13 +12,12 @@ Spuštění z kořene repa:
 
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import discord  # noqa: E402
 from discord import app_commands  # noqa: E402
 
 from bot.cogs.diagnostics_cog import (  # noqa: E402
@@ -37,7 +36,6 @@ from bot.cogs.server_log_cog import (  # noqa: E402
     redact_links,
     truncate,
 )
-
 
 # --------------------------------------------------------------------------- #
 # status_icon
@@ -74,7 +72,7 @@ def test_format_component_line_unknown_key_falls_back_to_key():
 
 
 def test_build_report_all_ok():
-    results = {k: (True, "ok") for k in SELFTEST_COMPONENTS}
+    results = dict.fromkeys(SELFTEST_COMPONENTS, (True, "ok"))
     text, all_ok = build_selftest_report(results)
     assert all_ok is True
     # všechny komponenty jsou na výstupu
@@ -305,9 +303,7 @@ def test_diagnostics_cog_no_flat_app_commands():
     ]
     assert flat == []
     # a všechny Command objekty v namespace mají jako parent skupinu diag
-    in_group = [
-        m for m in vars(DiagnosticsCog).values() if isinstance(m, app_commands.Command)
-    ]
+    in_group = [m for m in vars(DiagnosticsCog).values() if isinstance(m, app_commands.Command)]
     assert in_group, "očekávané slash subkomandy v namespace"
     assert all(m.parent is DiagnosticsCog.diag for m in in_group)
 
@@ -354,19 +350,19 @@ def test_truncate_none():
 
 
 def test_account_age_days():
-    now = datetime(2026, 1, 11, tzinfo=timezone.utc)
-    created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    now = datetime(2026, 1, 11, tzinfo=UTC)
+    created = datetime(2026, 1, 1, tzinfo=UTC)
     assert account_age_days(created, now) == 10
 
 
 def test_account_age_days_naive_input_treated_as_utc():
-    now = datetime(2026, 1, 11, tzinfo=timezone.utc)
+    now = datetime(2026, 1, 11, tzinfo=UTC)
     created = datetime(2026, 1, 4)  # naive
     assert account_age_days(created, now) == 7
 
 
 def test_account_age_days_future_is_clamped_to_zero():
-    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
     created = now + timedelta(days=5)
     assert account_age_days(created, now) == 0
 

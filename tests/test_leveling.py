@@ -22,12 +22,11 @@ import asyncio
 import os
 import sys
 
-import pytest
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from bot.cogs.reaction_roles_cog import build_custom_id, parse_custom_id  # noqa: E402
 from bot.database.queries.economy_queries import level_to_xp, xp_to_level  # noqa: E402
 from bot.database.queries.leveling_queries import (  # noqa: E402
     LevelingQueries,
@@ -36,8 +35,6 @@ from bot.database.queries.leveling_queries import (  # noqa: E402
     sort_key,
 )
 from bot.database.queries.reaction_roles_queries import parse_roles  # noqa: E402
-from bot.cogs.reaction_roles_cog import build_custom_id, parse_custom_id  # noqa: E402
-
 
 # --------------------------------------------------------------------------- #
 # progress_pct
@@ -172,7 +169,9 @@ class _FakeConn:
 
     async def fetchrow(self, sql: str, *args):
         s = " ".join(sql.split())
-        if s.startswith("SELECT user_id, xp, points, level, messages, reactions_received FROM xp_stats WHERE user_id"):
+        if s.startswith(
+            "SELECT user_id, xp, points, level, messages, reactions_received FROM xp_stats WHERE user_id"
+        ):
             uid = args[0]
             for r in self.rows:
                 if r["user_id"] == uid:
@@ -228,9 +227,30 @@ class _FakePool:
 
 def _sample_rows():
     return [
-        {"user_id": 1, "xp": 5000, "points": 10, "level": 10, "messages": 100, "reactions_received": 5},
-        {"user_id": 2, "xp": 200, "points": 999, "level": 2, "messages": 40, "reactions_received": 0},
-        {"user_id": 3, "xp": 800, "points": 50, "level": 4, "messages": 60, "reactions_received": 2},
+        {
+            "user_id": 1,
+            "xp": 5000,
+            "points": 10,
+            "level": 10,
+            "messages": 100,
+            "reactions_received": 5,
+        },
+        {
+            "user_id": 2,
+            "xp": 200,
+            "points": 999,
+            "level": 2,
+            "messages": 40,
+            "reactions_received": 0,
+        },
+        {
+            "user_id": 3,
+            "xp": 800,
+            "points": 50,
+            "level": 4,
+            "messages": 60,
+            "reactions_received": 2,
+        },
         {"user_id": 4, "xp": 0, "points": 0, "level": 1, "messages": 0, "reactions_received": 0},
     ]
 
@@ -389,8 +409,14 @@ def test_build_leaderboard_embed_highlights_invoker():
 def test_build_leaderboard_embed_paging_and_offpage_footer():
     # 15 users -> two pages of 10; invoker is last (lowest xp), off page 0
     rows = [
-        {"user_id": i, "xp": (100 - i) * 10, "points": 0, "level": 1,
-         "messages": 0, "reactions_received": 0}
+        {
+            "user_id": i,
+            "xp": (100 - i) * 10,
+            "points": 0,
+            "level": 1,
+            "messages": 0,
+            "reactions_received": 0,
+        }
         for i in range(1, 16)
     ]
     cog = _make_cog_with_pool(_FakePool(rows))

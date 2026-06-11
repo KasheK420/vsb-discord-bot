@@ -6,7 +6,6 @@ Queries for discord_user_stats
 from __future__ import annotations
 
 import asyncpg
-from typing import Optional
 
 from ..models.discord_user_stats import DiscordUserStats
 
@@ -15,7 +14,7 @@ class DiscordStatsQueries:
     def __init__(self, db_pool: asyncpg.Pool):
         self.pool = db_pool
 
-    async def get(self, discord_id: int) -> Optional[DiscordUserStats]:
+    async def get(self, discord_id: int) -> DiscordUserStats | None:
         sql = "SELECT * FROM discord_user_stats WHERE discord_id = $1"
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(sql, discord_id)
@@ -33,7 +32,7 @@ class DiscordStatsQueries:
     async def touch_seen(
         self,
         discord_id: int,
-        last_login_ip: Optional[str] = None,
+        last_login_ip: str | None = None,
         increment_login: bool = True,
     ) -> None:
         """

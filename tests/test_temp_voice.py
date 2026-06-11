@@ -31,10 +31,10 @@ from bot.utils.temp_voice_logic import (  # noqa: E402
     temp_channel_name,
 )
 
-
 # --------------------------------------------------------------------------- #
 # temp_channel_name
 # --------------------------------------------------------------------------- #
+
 
 def test_temp_channel_name_basic():
     assert temp_channel_name("Lukas") == "🔊 Lukas"
@@ -60,6 +60,7 @@ def test_temp_channel_name_truncated_within_discord_limit():
 # sanitize_rename
 # --------------------------------------------------------------------------- #
 
+
 def test_sanitize_rename_ok():
     assert sanitize_rename("  Moje   herna ") == "Moje herna"
 
@@ -79,16 +80,17 @@ def test_sanitize_rename_too_long_raises():
 # clamp_user_limit
 # --------------------------------------------------------------------------- #
 
+
 @pytest.mark.parametrize(
     "given,expected",
     [
         (0, 0),
         (5, 5),
         (99, 99),
-        (100, 99),     # capped
-        (1000, 99),    # capped
-        (-1, 0),       # floored
-        (-50, 0),      # floored
+        (100, 99),  # capped
+        (1000, 99),  # capped
+        (-1, 0),  # floored
+        (-50, 0),  # floored
     ],
 )
 def test_clamp_user_limit(given, expected):
@@ -103,6 +105,7 @@ def test_clamp_user_limit_garbage_defaults_to_zero():
 # --------------------------------------------------------------------------- #
 # is_owner
 # --------------------------------------------------------------------------- #
+
 
 def test_is_owner_true():
     assert is_owner(123, 123) is True
@@ -125,6 +128,7 @@ def test_is_owner_garbage_is_false():
 # should_delete_channel
 # --------------------------------------------------------------------------- #
 
+
 def test_should_delete_when_empty():
     assert should_delete_channel([]) is True
     assert should_delete_channel(None) is True  # type: ignore[arg-type]
@@ -143,6 +147,7 @@ def test_should_delete_ignores_none_entries():
 # --------------------------------------------------------------------------- #
 # can_claim_ownership
 # --------------------------------------------------------------------------- #
+
 
 def test_can_claim_when_owner_absent_and_claimer_present():
     # owner 1 left; claimer 2 is in the channel -> may claim.
@@ -172,6 +177,7 @@ def test_can_claim_garbage_is_false():
 # --------------------------------------------------------------------------- #
 # pick_new_owner
 # --------------------------------------------------------------------------- #
+
 
 def test_pick_new_owner_returns_first_remaining():
     assert pick_new_owner(1, [2, 3]) == 2

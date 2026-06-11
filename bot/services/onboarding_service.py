@@ -1,6 +1,6 @@
 # bot/services/onboarding_service.py
 import logging
-from typing import Optional, Dict, Any, Tuple
+from typing import Any, Optional
 
 import discord
 
@@ -202,7 +202,9 @@ class OnboardingService:
                     logger.debug(f"Startup status update (onboarding) failed: {e}")
 
         except discord.Forbidden:
-            error = Exception(f"No permission to send messages in channel {verification_channel_id}")
+            error = Exception(
+                f"No permission to send messages in channel {verification_channel_id}"
+            )
             logger.error(str(error))
             if self.embed_logger:
                 await self.embed_logger.log_error(
@@ -268,7 +270,7 @@ class OnboardingService:
     # Interaction / role helpers
     # ---------------------------
 
-    def _parse_role_custom_id(self, custom_id: str) -> Optional[Tuple[str, int]]:
+    def _parse_role_custom_id(self, custom_id: str) -> tuple[str, int] | None:
         """
         Accepts:
           - 'role_host_<id>' / 'role_absolvent_<id>'
@@ -442,9 +444,7 @@ class OnboardingService:
         verification_status = (
             "✅ Verified"
             if was_verified
-            else "❌ Unverified"
-            if was_verified is False
-            else "❓ Unknown"
+            else "❌ Unverified" if was_verified is False else "❓ Unknown"
         )
 
         if self.embed_logger:
@@ -479,7 +479,7 @@ class OnboardingService:
             f"Member left: {member.name}#{member.discriminator} ({member.id}) - Was verified: {was_verified}"
         )
 
-    async def handle_user_kicked(self, member: discord.Member, reason: Optional[str] = None):
+    async def handle_user_kicked(self, member: discord.Member, reason: str | None = None):
         """Separate log entry for kicked users."""
         if self.embed_logger:
             await self.embed_logger.log_custom(
@@ -493,7 +493,7 @@ class OnboardingService:
                 },
             )
 
-    async def handle_user_banned(self, user: discord.User, reason: Optional[str] = None):
+    async def handle_user_banned(self, user: discord.User, reason: str | None = None):
         """Separate log entry for banned users."""
         if self.embed_logger:
             await self.embed_logger.log_custom(
@@ -511,7 +511,7 @@ class OnboardingService:
     # Stats
     # ---------------------------
 
-    async def get_verification_stats(self, bot: discord.Client) -> Dict[str, Any]:
+    async def get_verification_stats(self, bot: discord.Client) -> dict[str, Any]:
         """
         Generate onboarding / verification statistics from the guild.
 

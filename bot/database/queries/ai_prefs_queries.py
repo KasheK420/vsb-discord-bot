@@ -27,14 +27,12 @@ class AIPrefsQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
+            await conn.execute("""
             CREATE TABLE IF NOT EXISTS ai_user_prefs(
               user_id  TEXT PRIMARY KEY,
               language TEXT NOT NULL
             );
-            """
-            )
+            """)
 
     @staticmethod
     async def get_language(pool: asyncpg.Pool | None, user_id: str) -> str | None:
@@ -48,9 +46,7 @@ class AIPrefsQueries:
         return str(row) if row else None
 
     @staticmethod
-    async def upsert_language(
-        pool: asyncpg.Pool | None, user_id: str, language: str
-    ) -> None:
+    async def upsert_language(pool: asyncpg.Pool | None, user_id: str, language: str) -> None:
         """Insert or update a user's language preference. No-op without a pool."""
         if pool is None:
             return
@@ -72,6 +68,4 @@ class AIPrefsQueries:
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute(
-                "DELETE FROM ai_user_prefs WHERE user_id=$1", str(user_id)
-            )
+            await conn.execute("DELETE FROM ai_user_prefs WHERE user_id=$1", str(user_id))

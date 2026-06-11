@@ -23,10 +23,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.services.ai_service import AIService  # noqa: E402
-from bot.services import search_service  # noqa: E402
-from bot.services.tenor_service import TenorClient  # noqa: E402
 from bot.cogs.ai import _has_intent_trigger  # noqa: E402
+from bot.services import search_service  # noqa: E402
+from bot.services.ai_service import AIService  # noqa: E402
+from bot.services.tenor_service import TenorClient  # noqa: E402
 
 
 @pytest.fixture
@@ -286,9 +286,7 @@ class _FakeSession:
 
 
 def _patch_session(monkeypatch, session):
-    monkeypatch.setattr(
-        search_service.aiohttp, "ClientSession", lambda *a, **k: session
-    )
+    monkeypatch.setattr(search_service.aiohttp, "ClientSession", lambda *a, **k: session)
 
 
 @pytest.mark.asyncio
@@ -323,9 +321,7 @@ async def test_search_web_falls_back_to_wikipedia(monkeypatch):
                 {
                     "title": "Rekurze",
                     "extract": "Rekurze je technika.",
-                    "content_urls": {
-                        "desktop": {"page": "https://cs.wikipedia.org/wiki/Rekurze"}
-                    },
+                    "content_urls": {"desktop": {"page": "https://cs.wikipedia.org/wiki/Rekurze"}},
                 },
             ),  # cs wiki hit
         ]
@@ -357,9 +353,7 @@ async def test_search_web_tries_en_after_cs(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_search_web_all_empty_returns_none(monkeypatch):
-    session = _FakeSession(
-        [(200, {"AbstractText": ""}), (404, {}), (404, {})]
-    )
+    session = _FakeSession([(200, {"AbstractText": ""}), (404, {}), (404, {})])
     _patch_session(monkeypatch, session)
     out = await search_service.search_web("nonexistent gibberish")
     assert out is None

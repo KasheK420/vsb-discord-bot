@@ -22,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from datetime import datetime, timezone  # noqa: E402
+from datetime import UTC, datetime  # noqa: E402
 
 from bot.cogs.stats_cog import _fmt_duration  # noqa: E402
 from bot.database.queries.stats_queries import (  # noqa: E402
@@ -33,10 +33,10 @@ from bot.database.queries.stats_queries import (  # noqa: E402
     utc_today_iso,
 )
 
-
 # --------------------------------------------------------------------------- #
 # Buffer aggregation
 # --------------------------------------------------------------------------- #
+
 
 def test_merge_buffer_counts_per_channel_per_day():
     buf: dict = {}
@@ -69,6 +69,7 @@ def test_merge_buffer_returns_same_dict():
 # Growth
 # --------------------------------------------------------------------------- #
 
+
 def test_growth_positive():
     assert compute_growth(10, 3) == 7
 
@@ -84,6 +85,7 @@ def test_growth_zero_balanced():
 # --------------------------------------------------------------------------- #
 # Top-N ranking
 # --------------------------------------------------------------------------- #
+
 
 def test_top_n_orders_by_count_desc():
     items = [("a", 3), ("b", 10), ("c", 7)]
@@ -113,17 +115,18 @@ def test_top_n_works_with_int_keys():
 # days range parsing / clamping
 # --------------------------------------------------------------------------- #
 
+
 @pytest.mark.parametrize(
     "raw,expected",
     [
         (7, 7),
         (1, 1),
         (90, 90),
-        (0, 1),        # below lo -> clamped up
+        (0, 1),  # below lo -> clamped up
         (-5, 1),
-        (1000, 90),    # above hi -> clamped down
-        ("30", 30),    # numeric string
-        (14.9, 14),    # float truncated
+        (1000, 90),  # above hi -> clamped down
+        ("30", 30),  # numeric string
+        (14.9, 14),  # float truncated
     ],
 )
 def test_clamp_days_values(raw, expected):
@@ -144,6 +147,7 @@ def test_clamp_days_custom_bounds():
 # --------------------------------------------------------------------------- #
 # duration formatter
 # --------------------------------------------------------------------------- #
+
 
 def test_fmt_duration_hours_and_minutes():
     assert _fmt_duration(3 * 3600 + 12 * 60) == "3h 12m"
@@ -169,12 +173,14 @@ def test_fmt_duration_exact_hour_shows_zero_minutes():
 # UTC date key — collection and DB reads must agree on the day boundary.
 # --------------------------------------------------------------------------- #
 
+
 def test_utc_today_iso_matches_utc_date():
-    assert utc_today_iso() == datetime.now(timezone.utc).date().isoformat()
+    assert utc_today_iso() == datetime.now(UTC).date().isoformat()
 
 
 def test_utc_today_iso_is_parseable_iso():
     # Must round-trip through date.fromisoformat (used by the flush path).
     from datetime import date as _date
+
     parsed = _date.fromisoformat(utc_today_iso())
-    assert parsed == datetime.now(timezone.utc).date()
+    assert parsed == datetime.now(UTC).date()

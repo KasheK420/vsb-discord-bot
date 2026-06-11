@@ -26,20 +26,17 @@ class KBQueries:
 
             # IMMUTABLE wrapper for unaccent() so it can be used inside index expressions safely
             # (Some environments complain about direct unaccent() in expression indexes.)
-            await conn.execute(
-                """
+            await conn.execute("""
                 CREATE OR REPLACE FUNCTION immutable_unaccent(text)
                 RETURNS text
                 LANGUAGE sql
                 IMMUTABLE
                 PARALLEL SAFE
                 AS $$ SELECT public.unaccent($1) $$;
-                """
-            )
+                """)
 
             # Tables
-            await conn.execute(
-                """
+            await conn.execute("""
                 CREATE TABLE IF NOT EXISTS kb_articles (
                   id           BIGSERIAL PRIMARY KEY,
                   title        TEXT NOT NULL,
@@ -51,11 +48,9 @@ class KBQueries:
                   updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                   content_fts  tsvector
                 );
-                """
-            )
+                """)
 
-            await conn.execute(
-                """
+            await conn.execute("""
                 CREATE TABLE IF NOT EXISTS kb_auto_replies (
                   thread_id       BIGINT PRIMARY KEY,
                   post_message_id BIGINT NOT NULL,
@@ -63,11 +58,9 @@ class KBQueries:
                   created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                   updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
-                """
-            )
+                """)
 
-            await conn.execute(
-                """
+            await conn.execute("""
                 CREATE TABLE IF NOT EXISTS kb_feedback (
                   thread_id BIGINT NOT NULL,
                   user_id   BIGINT NOT NULL,
@@ -76,12 +69,10 @@ class KBQueries:
                   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                   PRIMARY KEY(thread_id, user_id)
                 );
-                """
-            )
+                """)
 
             # Trigger function to keep FTS up to date (use IMMUTABLE wrapper)
-            await conn.execute(
-                """
+            await conn.execute("""
                 CREATE OR REPLACE FUNCTION kb_articles_fts_trigger() RETURNS trigger AS $$
                 BEGIN
                   NEW.content_fts :=
@@ -94,17 +85,14 @@ class KBQueries:
                   RETURN NEW;
                 END
                 $$ LANGUAGE plpgsql;
-                """
-            )
+                """)
 
             await conn.execute("DROP TRIGGER IF EXISTS kb_articles_fts_tg ON kb_articles;")
-            await conn.execute(
-                """
+            await conn.execute("""
                 CREATE TRIGGER kb_articles_fts_tg
                   BEFORE INSERT OR UPDATE ON kb_articles
                   FOR EACH ROW EXECUTE FUNCTION kb_articles_fts_trigger();
-                """
-            )
+                """)
 
             # Indexes
             await conn.execute(

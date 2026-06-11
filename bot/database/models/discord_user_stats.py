@@ -2,20 +2,20 @@
 """
 DiscordUserStats model (matches table: discord_user_stats)
 """
+
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
 
 
 @dataclass
 class DiscordUserStats:
-    discord_id: int   
-    first_seen_at: Optional[datetime] = None
-    last_seen_at: Optional[datetime] = None
+    discord_id: int
+    first_seen_at: datetime | None = None
+    last_seen_at: datetime | None = None
     login_count: int = 0
     message_count: int = 0
     join_count: int = 0
-    last_login_ip: Optional[str] = None  # INET
+    last_login_ip: str | None = None  # INET
 
     @classmethod
     def from_row(cls, row: dict) -> "DiscordUserStats":
