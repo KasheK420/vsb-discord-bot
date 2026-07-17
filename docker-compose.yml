@@ -2,8 +2,11 @@ services:
   postgres:
     image: postgres:15-alpine
     environment:
-      POSTGRES_DB: vsb_bot  # This creates the database!
-      POSTGRES_USER: vsb_bot
+      # Must match what the bot connects to (DB_NAME/DB_USER from .env) —
+      # a hardcoded name here left the bot retrying against a database that
+      # was never created on a fresh `docker compose up`.
+      POSTGRES_DB: ${DB_NAME:-vsb_discord}  # This creates the database!
+      POSTGRES_USER: ${DB_USER:-vsb_bot}
       POSTGRES_PASSWORD: ${DB_PASSWORD}
     volumes:
       - postgres_data:/var/lib/postgresql/data

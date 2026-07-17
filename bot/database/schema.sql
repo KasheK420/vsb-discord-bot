@@ -1,13 +1,14 @@
 -- bot/database/schema.sql
 -- PostgreSQL schema for VSB Discord Bot
 
--- Create database
-CREATE DATABASE IF NOT EXISTS vsb_discord;
+-- NOTE: Postgres has no CREATE DATABASE IF NOT EXISTS. Create the database
+-- out-of-band (docker-compose does it via POSTGRES_DB) before running this:
+--   createdb vsb_discord
 
 -- Users table
 CREATE TABLE IF NOT EXISTS users (
-    id VARCHAR(20) PRIMARY KEY,  -- Discord user ID
-    login VARCHAR(10) NOT NULL UNIQUE,  -- VSB login
+    id BIGINT PRIMARY KEY,  -- Discord user ID (snowflake; code binds int)
+    login VARCHAR(64) NOT NULL UNIQUE,  -- VSB login
     activity SMALLINT DEFAULT 0,  -- 0=inactive, 1=active
     type SMALLINT NOT NULL,  -- 0=student, 2=teacher
     verification VARCHAR(12) NOT NULL,
@@ -19,10 +20,10 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 -- Indexes for users
-CREATE INDEX idx_users_login ON users(login);
-CREATE INDEX idx_users_activity ON users(activity);
-CREATE INDEX idx_users_type ON users(type);
-CREATE INDEX idx_users_verified_at ON users(verified_at);
+CREATE INDEX IF NOT EXISTS idx_users_login ON users(login);
+CREATE INDEX IF NOT EXISTS idx_users_activity ON users(activity);
+CREATE INDEX IF NOT EXISTS idx_users_type ON users(type);
+CREATE INDEX IF NOT EXISTS idx_users_verified_at ON users(verified_at);
 
 -- Polls table
 CREATE TABLE IF NOT EXISTS polls (
@@ -38,8 +39,8 @@ CREATE TABLE IF NOT EXISTS polls (
 );
 
 -- Indexes for polls
-CREATE INDEX idx_polls_end ON polls("end");
-CREATE INDEX idx_polls_author ON polls(author);
+CREATE INDEX IF NOT EXISTS idx_polls_end ON polls("end");
+CREATE INDEX IF NOT EXISTS idx_polls_author ON polls(author);
 
 -- Migration: Import data from MySQL
 -- This would need to be run separately with actual data

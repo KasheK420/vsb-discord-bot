@@ -172,6 +172,20 @@ def validate_mod_target(
     return None
 
 
+def _is_emoji_char(ch: str) -> bool:
+    """True for codepoints that render as emoji/pictographs (incl. skin tones,
+    flags and variation selectors). Letters with diacritics are NOT emoji."""
+    cp = ord(ch)
+    return (
+        0x1F000 <= cp <= 0x1FAFF  # pictographs, symbols, supplemental
+        or 0x2600 <= cp <= 0x27BF  # misc symbols + dingbats
+        or 0x2B00 <= cp <= 0x2BFF  # misc symbols and arrows
+        or 0x1F1E6 <= cp <= 0x1F1FF  # regional indicators (flags)
+        or 0x1F3FB <= cp <= 0x1F3FF  # skin tone modifiers
+        or cp in (0x200D, 0xFE0F, 0x20E3, 0x2764, 0x2728, 0x203C, 0x2049)
+    )
+
+
 def normalize_violation(name: str) -> str:
     """Strip the conventional '_detected' suffix so violation names match config keys."""
     if not name:
@@ -1108,8 +1122,11 @@ class SmartModerationService:
         if mention_count > limits.get("max_mentions_per_message", 5):
             violations.append("mention_spam")
 
-        # Emoji analysis (rough count)
-        emoji_count = len([c for c in content if ord(c) > 127])
+        # Emoji analysis. Count actual emoji codepoints and custom Discord
+        # emoji (<:name:id>) — NOT every non-ASCII char, which used to flag
+        # ordinary Czech/Polish text (č, š, ž, ą, ł…) as "emoji spam".
+        emoji_count = sum(1 for c in content if _is_emoji_char(c))
+        emoji_count += len(re.findall(r"<a?:\w+:\d+>", content))
         if emoji_count > limits.get("max_emojis_per_message", 20):
             violations.append("emoji_spam")
 
@@ -2005,8 +2022,12 @@ class SmartModerationService:
         if trusted_roles and await self._has_role_name(member, trusted_roles):
             return True
 
-        # If account is old enough and meets criteria
-        return account_age_days >= min_account_age
+        # The age/join/warning checks above are necessary gates, not sufficient
+        # on their own — positive trust requires premium or a trusted role.
+        # (The old `return account_age_days >= min_account_age` fallthrough was
+        # always True here, which silently exempted every established member
+        # from moderation and made trusted_role_names dead config.)
+        return False
 
     # Additional handlers for specific violations
     async def _handle_raid_detection(self, guild: discord.Guild):

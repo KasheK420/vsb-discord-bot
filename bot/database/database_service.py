@@ -85,6 +85,13 @@ class DatabaseService:
             # Create connection pool
             self.pool = await self._create_connection_pool()
 
+            # Core schema safety net: the users table backs CAS verification
+            # and nothing else creates it (alembic is disabled, schema.sql is
+            # never executed automatically).
+            from bot.database.queries.user_queries import UserQueries
+
+            await UserQueries.ensure_schema(self.pool)
+
             # Import legacy data if dump file exists (currently skipped but logged)
             # await self._run_data_import()
 

@@ -1083,7 +1083,9 @@ class EmbedLogger:
             title=f"{emoji} {title}",
             description=description[:2000] if description else None,  # Discord limit
             color=color,
-            timestamp=datetime.utcnow(),
+            # Aware UTC — discord.py renders a naive Embed.timestamp as *local*
+            # time, shifting every log embed when the host TZ isn't UTC.
+            timestamp=discord.utils.utcnow(),
         )
 
         # Track statistics

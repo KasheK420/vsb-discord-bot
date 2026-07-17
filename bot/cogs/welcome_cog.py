@@ -427,7 +427,10 @@ class WelcomeCog(commands.Cog):
         if member.bot:
             return
         # If this removal is the side effect of a ban, the ban handler already
-        # posted a farewell — don't post a second "odešel" message.
+        # posted a farewell — don't post a second "odešel" message. BAN_ADD and
+        # MEMBER_REMOVE are independent gateway events with no ordering
+        # guarantee, so give the ban event a moment to land first.
+        await asyncio.sleep(2.0)
         if member.id in self._recent_bans:
             self._recent_bans.discard(member.id)
             return

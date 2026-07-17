@@ -15,6 +15,35 @@ class UserQueries:
     def __init__(self, db_pool: asyncpg.Pool):
         self.pool = db_pool
 
+    @staticmethod
+    async def ensure_schema(pool: asyncpg.Pool) -> None:
+        """Create the users table if missing.
+
+        Nothing else creates it automatically (alembic is disabled and
+        schema.sql is never mounted), so on a fresh database the CAS
+        verification flow crashed with UndefinedTableError. ``id`` is BIGINT —
+        every caller binds a Python int Discord snowflake.
+        """
+        if pool is None:
+            return
+        async with pool.acquire() as conn:
+            await conn.execute("""
+            CREATE TABLE IF NOT EXISTS users(
+              id BIGINT PRIMARY KEY,
+              login VARCHAR(64) NOT NULL UNIQUE,
+              activity SMALLINT DEFAULT 0,
+              type SMALLINT NOT NULL,
+              verification VARCHAR(64) NOT NULL,
+              real_name VARCHAR(150),
+              attributes JSONB,
+              verified_at TIMESTAMP,
+              created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_users_activity ON users(activity);")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_users_type ON users(type);")
+
     async def get_user_by_id(self, user_id: int) -> User | None:
         """Get user by Discord ID (BIGINT)"""
         query = "SELECT * FROM users WHERE id = $1"

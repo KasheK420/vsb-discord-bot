@@ -232,8 +232,10 @@ class HealthMonitorService:
             return None, None, "no session"
         urls = ["https://1.1.1.1", "https://github.com"]
         last_err = ""
-        start = time.perf_counter()
         for url in urls:
+            # Per-endpoint timer: a timeout on the first URL must not inflate
+            # the latency reported for the one that succeeds.
+            start = time.perf_counter()
             try:
                 async with self._session.get(url) as resp:
                     if resp.status < 500:

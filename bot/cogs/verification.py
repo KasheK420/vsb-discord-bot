@@ -282,8 +282,9 @@ class VerificationCog(commands.Cog):
                 },
             )
 
-    @commands.Cog.listener()
-    async def on_app_command_error(
+    # NOTE: cog_app_command_error override — discord.py never dispatches an
+    # "on_app_command_error" event, so the old listener of that name never ran.
+    async def cog_app_command_error(
         self, interaction: Interaction, error: app_commands.AppCommandError
     ):
         from discord.app_commands import errors

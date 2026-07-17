@@ -21,7 +21,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
 class Config:
     # Discord
     bot_token: str = os.getenv("DISCORD_BOT_TOKEN", "")
-    guild_id: int = int(os.getenv("DISCORD_GUILD_ID", "631124326522945546"))
+    guild_id: int = int(os.getenv("DISCORD_GUILD_ID", "631124326522945546") or "631124326522945546")
     command_prefix: str = os.getenv("COMMAND_PREFIX", "!")
 
     # OAuth2
@@ -37,34 +37,54 @@ class Config:
 
     # Database (Postgres)
     db_host: str = os.getenv("DB_HOST", "postgres")
-    db_port: int = int(os.getenv("DB_PORT", "5432"))
+    db_port: int = int(os.getenv("DB_PORT", "5432") or "5432")
     db_name: str = os.getenv("DB_NAME", "vsb_discord")
     db_user: str = os.getenv("DB_USER", "vsb_bot")
     db_password: str = os.getenv("DB_PASSWORD", "")
 
     # Roles
-    student_role_id: int = int(os.getenv("STUDENT_ROLE_ID", "691417700949295114"))
-    teacher_role_id: int = int(os.getenv("TEACHER_ROLE_ID", "689909803119935665"))
-    admin_role_id: int = int(os.getenv("ADMIN_ROLE_ID", "689908370018402343"))
-    erasmus_role_id: int = int(os.getenv("ERASMUS_ROLE_ID", "690947461992284211"))
-    admin_help_role_id: int = int(os.getenv("ADMIN_HELP_ROLE_ID", "691501757943250966"))
-    developer_role_id: int = int(os.getenv("DEVELOPER_ROLE_ID", "692150310231212092"))
-    host_role_id: int = int(os.getenv("HOST_ROLE_ID", "690325052658548756"))
-    absolvent_role_id: int = int(os.getenv("ABSOLVENT_ROLE_ID", "690325135542190091"))
-    moderator_role_id: int = int(os.getenv("MODERATOR_ROLE_ID", "0"))
-    vip_role_id: int = int(os.getenv("VIP_ROLE_ID", "0"))
+    student_role_id: int = int(
+        os.getenv("STUDENT_ROLE_ID", "691417700949295114") or "691417700949295114"
+    )
+    teacher_role_id: int = int(
+        os.getenv("TEACHER_ROLE_ID", "689909803119935665") or "689909803119935665"
+    )
+    admin_role_id: int = int(
+        os.getenv("ADMIN_ROLE_ID", "689908370018402343") or "689908370018402343"
+    )
+    erasmus_role_id: int = int(
+        os.getenv("ERASMUS_ROLE_ID", "690947461992284211") or "690947461992284211"
+    )
+    admin_help_role_id: int = int(
+        os.getenv("ADMIN_HELP_ROLE_ID", "691501757943250966") or "691501757943250966"
+    )
+    developer_role_id: int = int(
+        os.getenv("DEVELOPER_ROLE_ID", "692150310231212092") or "692150310231212092"
+    )
+    host_role_id: int = int(os.getenv("HOST_ROLE_ID", "690325052658548756") or "690325052658548756")
+    absolvent_role_id: int = int(
+        os.getenv("ABSOLVENT_ROLE_ID", "690325135542190091") or "690325135542190091"
+    )
+    moderator_role_id: int = int(os.getenv("MODERATOR_ROLE_ID", "0") or "0")
+    vip_role_id: int = int(os.getenv("VIP_ROLE_ID", "0") or "0")
     classes_role_ids: list[int] = field(
         default_factory=lambda: [int(x) for x in _split_csv("CLASSES_ROLE_IDS")]
     )
 
     # Channels
-    welcome_channel_id: int = int(os.getenv("WELCOME_CHANNEL_ID", "1411740046817624184"))
-    bot_channel_id: int = int(os.getenv("BOT_CHANNEL_ID", "691419856632938556"))
-    admin_log_channel_id: int = int(os.getenv("ADMIN_LOG_CHANNEL_ID", "0"))
-    verification_channel_id: int = int(os.getenv("VERIFICATION_CHANNEL_ID", "691407527253901312"))
-    teachers_accounts_channel_id: int = int(os.getenv("TEACHERS_ACCOUNTS_CHANNEL_ID", "0"))
-    giveaway_channel_id: int = int(os.getenv("GIVEAWAY_CHANNEL_ID", "0"))
-    vsb_news_channel_id: int = int(os.getenv("VSB_NEWS_CHANNEL_ID", "0"))
+    welcome_channel_id: int = int(
+        os.getenv("WELCOME_CHANNEL_ID", "1411740046817624184") or "1411740046817624184"
+    )
+    bot_channel_id: int = int(
+        os.getenv("BOT_CHANNEL_ID", "691419856632938556") or "691419856632938556"
+    )
+    admin_log_channel_id: int = int(os.getenv("ADMIN_LOG_CHANNEL_ID", "0") or "0")
+    verification_channel_id: int = int(
+        os.getenv("VERIFICATION_CHANNEL_ID", "691407527253901312") or "691407527253901312"
+    )
+    teachers_accounts_channel_id: int = int(os.getenv("TEACHERS_ACCOUNTS_CHANNEL_ID", "0") or "0")
+    giveaway_channel_id: int = int(os.getenv("GIVEAWAY_CHANNEL_ID", "0") or "0")
+    vsb_news_channel_id: int = int(os.getenv("VSB_NEWS_CHANNEL_ID", "0") or "0")
 
     # Health Monitor
     health_channel_id: int = int(
@@ -85,8 +105,8 @@ class Config:
     tester_ids: list[int] = field(
         default_factory=lambda: [int(x) for x in _split_csv("TESTER_IDS")]
     )
-    messenger_delete_after: int = int(os.getenv("MESSENGER_DELETE_AFTER", "10"))
-    channel_clean_delete_after: int = int(os.getenv("CHANNEL_CLEAN_DELETE_AFTER", "120"))
+    messenger_delete_after: int = int(os.getenv("MESSENGER_DELETE_AFTER", "10") or "10")
+    channel_clean_delete_after: int = int(os.getenv("CHANNEL_CLEAN_DELETE_AFTER", "120") or "120")
     verification_teacher_url_prefix: str = os.getenv("VERIFICATION_TEACHER_URL_PREFIX", "")
 
     # Apps / feature flags
@@ -98,7 +118,9 @@ class Config:
     # is executed — actions are only logged. Default True for safety.
     mod_dry_run: bool = _env_bool("MOD_DRY_RUN", True)
     # AI moderation confidence threshold: punitive AI action only when confidence >= this.
-    mod_ai_confidence_threshold: float = float(os.getenv("MOD_AI_CONFIDENCE_THRESHOLD", "0.85"))
+    mod_ai_confidence_threshold: float = float(
+        os.getenv("MOD_AI_CONFIDENCE_THRESHOLD", "0.85") or "0.85"
+    )
     # Channel where moderation/dry-run/human-in-the-loop embeds are posted.
     mod_log_channel_id: int = int(os.getenv("MOD_LOG_CHANNEL_ID", "0") or "0")
 
@@ -135,7 +157,7 @@ class Config:
 
     # Optional SMTP (for future use)
     smtp_host: str = os.getenv("SMTP_HOST", "")
-    smtp_port: int = int(os.getenv("SMTP_PORT", "465"))
+    smtp_port: int = int(os.getenv("SMTP_PORT", "465") or "465")
     smtp_user: str = os.getenv("SMTP_USER", "")
     smtp_pass: str = os.getenv("SMTP_PASS", "")
 

@@ -228,6 +228,11 @@ class AuthService:
         self.user_queries = UserQueries(db_pool)
         self.embed_logger = embed_logger
 
+        # Strong refs to fire-and-forget tasks: asyncio only weak-refs running
+        # tasks, so an unreferenced task can be GC'd mid-flight and its
+        # exception silently lost (the CAS pending-state persist depends on it).
+        self._bg_tasks: set[asyncio.Task] = set()
+
         self.cas_server_url = "https://www.sso.vsb.cz"
         self.cas_login_url = f"{self.cas_server_url}/login"
         self.cas_validate_url = f"{self.cas_server_url}/p3/serviceValidate"
@@ -459,9 +464,21 @@ class AuthService:
         # Best-effort durable persistence (does not block URL generation).
         if self.db_pool is not None:
             try:
-                asyncio.create_task(
+                task = asyncio.create_task(
                     self._persist_pending_state(state, discord_user_id, extra_meta or {}, now)
                 )
+                self._bg_tasks.add(task)
+
+                def _persist_done(t: asyncio.Task) -> None:
+                    self._bg_tasks.discard(t)
+                    if not t.cancelled() and t.exception():
+                        logger.warning(
+                            "CAS pending-state DB persist failed (verification won't "
+                            "survive a restart for this state): %s",
+                            t.exception(),
+                        )
+
+                task.add_done_callback(_persist_done)
             except RuntimeError:
                 # No running loop (e.g. called from sync test context) — in-memory
                 # store above is still authoritative for this process.

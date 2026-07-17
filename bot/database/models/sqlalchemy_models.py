@@ -3,7 +3,7 @@ bot/database/models/sqlalchemy_models.py
 SQLAlchemy models for Alembic migrations
 """
 
-from sqlalchemy import JSON, Column, DateTime, Integer, SmallInteger, String, Text
+from sqlalchemy import JSON, BigInteger, Column, DateTime, Integer, SmallInteger, String, Text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.sql import func
 
@@ -15,8 +15,10 @@ class User(Base):
 
     __tablename__ = "users"
 
-    id = Column(String(20), primary_key=True)  # Discord user ID
-    login = Column(String(10), nullable=False, unique=True)  # VSB login
+    # BIGINT: the whole query/auth layer binds Discord snowflakes as Python
+    # ints — a String column here breaks asyncpg on any provisioned-from-model DB.
+    id = Column(BigInteger, primary_key=True)  # Discord user ID
+    login = Column(String(64), nullable=False, unique=True)  # VSB login
     activity = Column(SmallInteger, default=0)  # 0=inactive, 1=active
     type = Column(SmallInteger, nullable=False)  # 0=student, 2=teacher
     verification = Column(String(12), nullable=False)
