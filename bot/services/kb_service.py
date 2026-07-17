@@ -127,7 +127,7 @@ class KBService:
         # plainto_tsquery works reasonably for multi-language with 'simple'
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
-                """
+                r"""
                 with q as (
                     select
                         to_tsquery('simple', unaccent(regexp_replace($1, '\s+', ' & ', 'g'))) as ts,

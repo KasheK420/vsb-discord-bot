@@ -157,31 +157,44 @@ class EconomyCog(commands.Cog):
             logger.error(f"Error awarding message XP: {e}")
 
     @commands.Cog.listener()
-    async def on_reaction_add(self, reaction: discord.Reaction, user: discord.User):
-        """Award XP for reactions received."""
-        if not self.enabled or reaction.message.guild is None:
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        """Award XP for reactions received.
+
+        Raw event on purpose: the non-raw ``on_reaction_add`` only fires for
+        messages in the in-memory cache, so reactions on anything older (or on
+        any message after a restart) never awarded XP. The raw payload carries
+        both the reactor and the message author, so no message fetch is needed.
+        """
+        if not self.enabled or payload.guild_id is None:
             return
-        author = reaction.message.author
-        if author.bot or user.id == author.id:
+        author_id = payload.message_author_id
+        if author_id is None or payload.user_id == author_id:
+            return
+        # Reactor must be a human (member is set on guild reaction adds).
+        if payload.member is not None and payload.member.bot:
+            return
+        # Don't award XP to bot authors when we can tell (cache best-effort).
+        author = self.bot.get_user(author_id)
+        if author is not None and author.bot:
             return
         # Silently skip when DB is unavailable instead of spamming error logs.
         if database_service.pool is None:
             return
         # Anti-farm: rate-limit XP per (reactor, author) pair.
-        if not self._can_award_reaction(user.id, author.id):
+        if not self._can_award_reaction(payload.user_id, author_id):
             return
 
         try:
-            st = await EconomyQueries.get_stats(database_service.pool, author.id)
+            st = await EconomyQueries.get_stats(database_service.pool, author_id)
             todays = st.get("daily_xp", 0) if st else 0
 
             if todays >= self.daily_cap:
                 return
 
             xp = min(self.xp_rx, self.daily_cap - todays)
-            meta = f"emoji={reaction.emoji}, by={user.id}"
+            meta = f"emoji={payload.emoji}, by={payload.user_id}"
             await EconomyQueries.add_reaction_received(
-                database_service.pool, author.id, xp, self.pt_rx, meta
+                database_service.pool, author_id, xp, self.pt_rx, meta
             )
         except Exception as e:
             logger.error(f"Error awarding reaction XP: {e}")

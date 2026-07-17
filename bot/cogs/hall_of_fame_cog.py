@@ -68,6 +68,10 @@ class HallOfFameCog(commands.Cog):
         self._famed_max = 4096
         self._last_enum: dict[int, float] = {}
         self._enum_cooldown_sec = 60.0
+        # Per-message cooldown for fetching *uncached* messages in the raw
+        # reaction listener (one REST call per fetch — must be throttled too).
+        self._last_fetch: dict[int, float] = {}
+        self._fetch_cooldown_sec = 30.0
 
     async def cog_load(self):
         await HOFQueries.ensure_schema(database_service.pool)
@@ -206,7 +210,7 @@ class HallOfFameCog(commands.Cog):
         if last is not None and (now - last) < self._enum_cooldown_sec:
             return
         self._last_enum[message.id] = now
-        self._prune_enum_cache(now)
+        self._prune_cache(self._last_enum, now)
         # 4) Skip enumeration entirely if it's already in the Hall of Fame (DB).
         if await HOFQueries.was_posted(database_service.pool, message.id):
             self._mark_famed(message.id)
@@ -226,20 +230,63 @@ class HallOfFameCog(commands.Cog):
         while len(self._famed) > self._famed_max:
             self._famed.pop()
 
-    def _prune_enum_cache(self, now: float) -> None:
-        """Cap memory: drop reaction-enumeration cooldown entries older than 10
-        minutes once the cache grows past a small bound."""
-        if len(self._last_enum) <= 512:
+    @staticmethod
+    def _prune_cache(cache: dict[int, float], now: float) -> None:
+        """Cap memory: drop per-message cooldown entries older than 10 minutes
+        once the cache grows past a small bound."""
+        if len(cache) <= 512:
             return
         cutoff = now - 600
-        for mid in [m for m, t in self._last_enum.items() if t < cutoff]:
-            self._last_enum.pop(mid, None)
+        for mid in [m for m, t in cache.items() if t < cutoff]:
+            cache.pop(mid, None)
 
     @commands.Cog.listener()
-    async def on_reaction_add(self, reaction: discord.Reaction, user: discord.User):
-        if reaction.message.guild is None:
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        """Entry point for fame checks.
+
+        Uses the RAW event on purpose: ``on_reaction_add`` only fires for
+        messages in the bot's in-memory message cache (~1000 most recent, empty
+        after every restart), so reactions on older messages silently never
+        triggered the Hall of Fame. The raw event fires for *every* reaction;
+        we resolve the full message from cache when possible and fetch it
+        (throttled) otherwise.
+        """
+        if payload.guild_id is None:
             return
-        await self._check_message(reaction.message)
+        if payload.channel_id == self.hof_channel_id:
+            return
+        # Cheap exits that need no message object at all.
+        if payload.message_id in self._famed:
+            return
+        if database_service.pool is None:
+            return
+        # No self-fame trigger: the author reacting to their own message can't
+        # be the reaction that pushes it over (their reaction doesn't count).
+        author_id = getattr(payload, "message_author_id", None)
+        if author_id is not None and payload.user_id == author_id:
+            return
+
+        message = discord.utils.get(self.bot.cached_messages, id=payload.message_id)
+        if message is None:
+            # Uncached — fetching costs one REST call per event, so throttle it
+            # per message just like the reactor enumeration below.
+            now = time.monotonic()
+            last = self._last_fetch.get(payload.message_id)
+            if last is not None and (now - last) < self._fetch_cooldown_sec:
+                return
+            self._last_fetch[payload.message_id] = now
+            self._prune_cache(self._last_fetch, now)
+            channel = self.bot.get_channel(payload.channel_id)
+            if channel is None or not hasattr(channel, "fetch_message"):
+                return
+            try:
+                message = await channel.fetch_message(payload.message_id)
+            except (discord.NotFound, discord.Forbidden):
+                return
+            except discord.HTTPException as e:
+                logger.debug("HOF fetch_message failed: %s", e)
+                return
+        await self._check_message(message)
 
     # NOTE: we intentionally do NOT recheck on reaction removal — once a message
     # is famed it stays famed, and removals can only lower the count.

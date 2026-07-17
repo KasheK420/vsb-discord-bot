@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 
 import discord
 from discord import Interaction, app_commands
@@ -92,18 +93,23 @@ class HallOfShameCog(commands.Cog):
         if database_service.pool is None:
             return
         try:
-            entries = await member.guild.audit_logs(
-                limit=1, action=discord.AuditLogAction.kick
-            ).flatten()
-            if entries and entries[0].target and entries[0].target.id == member.id:
-                entry = entries[0]
-                await ShameQueries.add_event(
-                    database_service.pool,
-                    user_id=member.id,
-                    kind="kick",
-                    reason=entry.reason,
-                    moderator_id=entry.user.id if entry.user else None,
-                )
+            # audit_logs() is an async iterator in discord.py 2.x (the old
+            # .flatten() helper was removed). Only count a kick whose audit
+            # entry is fresh, otherwise a voluntary leave of a previously
+            # kicked member would be miscounted as another kick.
+            cutoff = discord.utils.utcnow() - timedelta(minutes=2)
+            async for entry in member.guild.audit_logs(
+                limit=5, action=discord.AuditLogAction.kick, after=cutoff
+            ):
+                if entry.target and entry.target.id == member.id and entry.created_at >= cutoff:
+                    await ShameQueries.add_event(
+                        database_service.pool,
+                        user_id=member.id,
+                        kind="kick",
+                        reason=entry.reason,
+                        moderator_id=entry.user.id if entry.user else None,
+                    )
+                    break
         except discord.Forbidden:
             # Bot lacks View Audit Log — cannot reliably distinguish a kick from a leave.
             logger.debug("HallOfShame: no audit-log permission, skipping kick detection")

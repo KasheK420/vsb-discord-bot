@@ -194,3 +194,101 @@ def test_mark_famed_idempotent_under_bound():
     for _ in range(50):
         cog._mark_famed(7)  # same message repeatedly (reaction bursts)
     assert cog._famed == {7}
+
+
+# --------------------------------------------------------------------------- #
+# Hall of Fame: raw reaction listener (works for uncached messages too)
+# --------------------------------------------------------------------------- #
+
+
+class _FakePayload:
+    def __init__(self, **kw):
+        self.guild_id = kw.get("guild_id", 1)
+        self.channel_id = kw.get("channel_id", 10)
+        self.message_id = kw.get("message_id", 100)
+        self.user_id = kw.get("user_id", 42)
+        self.message_author_id = kw.get("message_author_id", 7)
+        self.member = kw.get("member")
+        self.emoji = kw.get("emoji", "⭐")
+
+
+def _raw_hof_cog(bot=None):
+    from unittest.mock import AsyncMock
+
+    from bot.cogs.hall_of_fame_cog import HallOfFameCog
+
+    cog = HallOfFameCog.__new__(HallOfFameCog)
+    cog.bot = bot
+    cog.hof_channel_id = 999
+    cog.threshold = 3
+    cog._famed = set()
+    cog._famed_max = 4096
+    cog._last_enum = {}
+    cog._enum_cooldown_sec = 60.0
+    cog._last_fetch = {}
+    cog._fetch_cooldown_sec = 30.0
+    cog._check_message = AsyncMock()
+    return cog
+
+
+@pytest.mark.asyncio
+async def test_raw_listener_ignores_dms_and_hof_channel(monkeypatch):
+    from bot.cogs import hall_of_fame_cog as mod
+
+    monkeypatch.setattr(mod.database_service, "pool", object())
+    cog = _raw_hof_cog()
+    await cog.on_raw_reaction_add(_FakePayload(guild_id=None))
+    await cog.on_raw_reaction_add(_FakePayload(channel_id=999))
+    cog._check_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_raw_listener_skips_self_reaction(monkeypatch):
+    from bot.cogs import hall_of_fame_cog as mod
+
+    monkeypatch.setattr(mod.database_service, "pool", object())
+    cog = _raw_hof_cog()
+    await cog.on_raw_reaction_add(_FakePayload(user_id=7, message_author_id=7))
+    cog._check_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_raw_listener_fetches_uncached_message_and_throttles(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from bot.cogs import hall_of_fame_cog as mod
+
+    monkeypatch.setattr(mod.database_service, "pool", object())
+    fetched = object()
+    channel = MagicMock()
+    channel.fetch_message = AsyncMock(return_value=fetched)
+    bot = MagicMock()
+    bot.cached_messages = []  # nothing in cache → must fetch
+    bot.get_channel = MagicMock(return_value=channel)
+    cog = _raw_hof_cog(bot=bot)
+
+    payload = _FakePayload()
+    await cog.on_raw_reaction_add(payload)
+    cog._check_message.assert_awaited_once_with(fetched)
+
+    # Second reaction on the same message within the cooldown → no second fetch.
+    await cog.on_raw_reaction_add(payload)
+    assert channel.fetch_message.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_raw_listener_uses_cached_message_without_fetch(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from bot.cogs import hall_of_fame_cog as mod
+
+    monkeypatch.setattr(mod.database_service, "pool", object())
+    cached = MagicMock()
+    cached.id = 100
+    bot = MagicMock()
+    bot.cached_messages = [cached]
+    cog = _raw_hof_cog(bot=bot)
+
+    await cog.on_raw_reaction_add(_FakePayload(message_id=100))
+    cog._check_message.assert_awaited_once_with(cached)
+    bot.get_channel.assert_not_called()

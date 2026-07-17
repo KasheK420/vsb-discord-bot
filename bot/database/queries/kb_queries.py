@@ -218,7 +218,7 @@ class KBQueries:
     ) -> list[dict[str, Any]]:
         async with pool.acquire() as conn:
             rows = await conn.fetch(
-                """
+                r"""
                 WITH q AS (
                     SELECT
                         to_tsquery('simple', immutable_unaccent(regexp_replace($1, '\s+', ' & ', 'g'))) AS ts,

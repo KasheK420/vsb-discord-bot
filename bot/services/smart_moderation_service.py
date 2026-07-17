@@ -409,7 +409,9 @@ class SmartModerationService:
         # připojíme event listenery jistým způsobem
         self.bot.add_listener(self.on_message, "on_message")
         self.bot.add_listener(self.on_member_join, "on_member_join")
-        self.bot.add_listener(self.on_reaction_add, "on_reaction_add")
+        # Raw event: the non-raw variant only fires for cached messages, which
+        # let reaction spam on older messages bypass the rate-limit entirely.
+        self.bot.add_listener(self.on_raw_reaction_add, "on_raw_reaction_add")
 
         # volitelně: předpočítej/načti config, napiš info do std logu
         logger.info(
@@ -522,9 +524,12 @@ class SmartModerationService:
         """Instance wrapper around the pure detect_pii helper."""
         return detect_pii(content)
 
-    async def on_reaction_add(self, reaction: discord.Reaction, user: discord.User):
-        """Monitor reaction spam"""
-        if user.bot:
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        """Monitor reaction spam (raw event → fires even for uncached messages)."""
+        if payload.guild_id is None:
+            return
+        user = payload.member
+        if user is None or user.bot:
             return
 
         current_time = time.time()
@@ -543,7 +548,9 @@ class SmartModerationService:
 
         # Check for spam
         if len(self.user_reaction_limits[user_id]) > max_reactions:
-            await self._handle_reaction_spam(user, reaction.message.channel)
+            channel = self.bot.get_channel(payload.channel_id)
+            if channel is not None and getattr(channel, "guild", None) is not None:
+                await self._handle_reaction_spam(user, channel)
 
     async def on_message(self, message: discord.Message):
         """
