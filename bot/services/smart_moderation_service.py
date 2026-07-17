@@ -561,7 +561,7 @@ class SmartModerationService:
             self.user_reaction_limits[user_id].popleft()
 
         # Check for spam
-        if len(self.user_reaction_limits[user_id]) > max_reactions:
+        if len(self.user_reaction_limits[user_id]) > max_reactions and self.bot is not None:
             channel = self.bot.get_channel(payload.channel_id)
             if channel is not None and getattr(channel, "guild", None) is not None:
                 await self._handle_reaction_spam(user, channel)
