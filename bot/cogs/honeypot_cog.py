@@ -584,9 +584,10 @@ class HoneypotCog(commands.Cog):
                     await msg.edit(embed=embed)
                     return f"aktualizován existující panel ({msg.id})"
             sent = await channel.send(embed=embed)
-            # Pinning is a nicety; a full pin list must not fail the setup.
-            with contextlib.suppress(discord.HTTPException):
-                await sent.pin(reason="Honeypot warning")
+            # Deliberately NOT pinned. Pinning emits a "someone pinned a
+            # message" system message, and this channel has to read as empty
+            # apart from the warning — anything else muddies the signal that
+            # posting here is wrong.
             return f"publikován nový panel ({sent.id})"
         except discord.HTTPException as e:
             return f"selhalo: {e}"

@@ -27,6 +27,9 @@ from datetime import UTC, datetime
 
 from aiohttp import web
 
+from ..database.database_service import database_service
+from ..database.queries.ip_ban_queries import IPBanQueries
+from ..services.ip_ban_service import get_ip_ban_service
 from ..services.logging_service import LogLevel
 
 logging.basicConfig(level=logging.INFO)
@@ -233,6 +236,8 @@ class OAuthWebServer:
         self.app.middlewares.append(self._security_middleware)
         self.request_count = 0
         self.stats = WebserverStats()
+        # Strong refs for fire-and-forget tasks — see _spawn().
+        self._bg_tasks: set[asyncio.Task] = set()
         self._runner: web.AppRunner | None = None
         self._summary_task: asyncio.Task | None = None
         self.setup_routes()
@@ -248,6 +253,18 @@ class OAuthWebServer:
     # ----------------------------------------------------------------- #
     @web.middleware
     async def _security_middleware(self, request: web.Request, handler):
+        # Banlist first: a banned client must never reach a handler, and the
+        # check is a set lookup in memory, so it costs less than the routing
+        # it replaces. /health is exempt so a ban can never take monitoring down.
+        if request.path != "/health":
+            banned = self._banned_ip(request)
+            if banned:
+                return web.Response(
+                    status=403,
+                    text="Forbidden",
+                    headers=build_security_headers({"Content-Type": "text/plain"}),
+                )
+
         try:
             resp = await handler(request)
         except web.HTTPException as exc:
@@ -278,6 +295,30 @@ class OAuthWebServer:
         # (Informational only — never trusted for auth.)
         return resolve_client_ip(request.remote, request.headers)
 
+    def _spawn(self, coro) -> None:
+        """
+        Fire-and-forget a coroutine while keeping a strong reference.
+
+        asyncio only holds a weak reference to a running task, so a bare
+        create_task() can be garbage-collected mid-flight and the work silently
+        never happens. Holding it until the done callback fires prevents that.
+        """
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _banned_ip(self, request: web.Request) -> str | None:
+        """The client's IP if it is on the banlist, else None."""
+        service = get_ip_ban_service()
+        if service is None:
+            return None
+        ip = self._client_ip(request)
+        if ip and service.is_banned(ip):
+            # Counting is best effort — never block the 403 on a DB write.
+            self._spawn(IPBanQueries.bump_blocked(database_service.pool, ip))
+            return ip
+        return None
+
     def _note_request(self, request: web.Request, status: int) -> None:
         """Record a hit and fire a one-shot abuse alert if threshold crossed."""
         self.request_count += 1
@@ -285,7 +326,15 @@ class OAuthWebServer:
         should_alert = self.stats.record(ip, status=status)
         if should_alert:
             # schedule (don't await inside sync helper) — best effort.
-            asyncio.create_task(self._emit_abuse_alert(ip))
+            self._spawn(self._emit_abuse_alert(ip))
+            # Same signal, second consumer: turn the alert into an actual ban.
+            service = get_ip_ban_service()
+            if service is not None:
+                self._spawn(
+                    service.on_abuse_detected(
+                        ip, self.stats.abuse_threshold, self.stats.abuse_window_s
+                    )
+                )
 
     async def _emit_abuse_alert(self, ip: str | None) -> None:
         logger.warning("Webserver abuse threshold crossed for IP=%s", ip)
