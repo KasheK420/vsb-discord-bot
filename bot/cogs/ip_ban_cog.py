@@ -111,7 +111,7 @@ class IPBanCog(commands.Cog):
             color=discord.Color.green() if cf_ok else discord.Color.orange(),
         )
         embed.add_field(name="Banů v databázi", value=str(total))
-        embed.add_field(name="V paměti (aktivní)", value=str(len(self.service._cache)))
+        embed.add_field(name="V paměti (aktivní)", value=str(self.service.cached_count))
         embed.add_field(
             name="Cloudflare",
             value=("✅ " if cf_ok else "⚠️ ") + cf_msg[:200],

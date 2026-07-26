@@ -263,6 +263,11 @@ class IPBanService:
             return False
         return ip in self._cache
 
+    @property
+    def cached_count(self) -> int:
+        """How many bans the middleware is currently enforcing."""
+        return len(self._cache)
+
     async def ban(
         self,
         ip: str,
@@ -349,6 +354,23 @@ class IPBanService:
                         await self.cloudflare.unblock(row["cf_rule_id"])
                 if expired:
                     logger.info("[IPBan] %d banů vypršelo", len(expired))
+
+                # Re-read the whole banlist so the cache is self-healing.
+                #
+                # The cache is what the middleware actually enforces, and until
+                # now it only ever changed in-process. Any divergence from the
+                # table — a failed write, a manual DB edit, a second process —
+                # was therefore permanent until a restart, silently keeping an
+                # IP blocked with no row to explain why. Reloading turns that
+                # into a problem that fixes itself within one interval.
+                before = self._cache
+                await self.reload_cache()
+                drifted = before ^ self._cache
+                if drifted:
+                    logger.warning(
+                        "[IPBan] cache se rozešla s databází, srovnáno: %s",
+                        ", ".join(sorted(drifted)[:10]),
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as e:

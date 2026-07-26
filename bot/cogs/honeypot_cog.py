@@ -46,6 +46,9 @@ MUTE_DURATION_SECONDS = 24 * 60 * 60
 # Ban deletes messages natively; 7 days is Discord's maximum.
 BAN_DELETE_SECONDS = 7 * 24 * 60 * 60
 
+# Discord's hard cap for one bulk-delete call.
+BULK_DELETE_CHUNK = 100
+
 # Marker embedded in the warning message's footer so the bot recognises its own
 # panel after a restart and updates it instead of posting a duplicate.
 WARNING_MARKER = "vsb-honeypot-warning-v1"
@@ -463,7 +466,9 @@ class HoneypotCog(commands.Cog):
         archived: list[dict[str, Any]] = []
 
         for channel_id, message_ids in by_channel.items():
-            channel = guild.get_channel(channel_id)
+            # get_channel_or_thread, not get_channel: spam posted into a thread
+            # would otherwise resolve to None and be skipped entirely.
+            channel = guild.get_channel_or_thread(channel_id)
             if not isinstance(channel, discord.abc.Messageable):
                 continue
 
@@ -484,16 +489,22 @@ class HoneypotCog(commands.Cog):
 
             if not to_delete:
                 continue
-            try:
-                # bulk delete only works on messages younger than 14 days, which
-                # every message in a 30-minute window is.
-                await channel.delete_messages(to_delete, reason="Honeypot purge")
-            except (discord.HTTPException, AttributeError):
-                # Bulk delete refused (DM channel, or a single-message batch) —
-                # fall back to one-by-one; a message already gone is fine.
-                for msg in to_delete:
-                    with contextlib.suppress(discord.HTTPException):
-                        await msg.delete()
+            # Discord caps bulk delete at 100 per call, and discord.py raises
+            # ClientException — NOT HTTPException — when handed more. A spam
+            # wave is exactly when that limit is hit, so chunk rather than
+            # relying on the fallback to catch it.
+            for start in range(0, len(to_delete), BULK_DELETE_CHUNK):
+                chunk = to_delete[start : start + BULK_DELETE_CHUNK]
+                try:
+                    # Bulk delete needs messages younger than 14 days, which
+                    # everything in a 30-minute window is.
+                    await channel.delete_messages(chunk, reason="Honeypot purge")
+                except (discord.HTTPException, discord.ClientException, AttributeError):
+                    # Bulk delete unavailable here — one by one; already-gone
+                    # messages are fine.
+                    for msg in chunk:
+                        with contextlib.suppress(discord.HTTPException):
+                            await msg.delete()
 
         self.index.forget_user(user_id)
         return archived, by_channel

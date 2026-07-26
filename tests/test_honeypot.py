@@ -19,11 +19,15 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from bot.cogs.honeypot_cog import (  # noqa: E402
+    BULK_DELETE_CHUNK,
+    MUTE_DURATION_SECONDS,
+    PURGE_WINDOW_SECONDS,
     decide_action,
     format_purge_summary,
     is_immune,
     truncate_archive,
 )
+from bot.services.message_index_service import DEFAULT_MAX_PER_USER  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # Escalation
@@ -133,3 +137,36 @@ def test_long_single_message_is_clipped():
     out = truncate_archive([{"channel_id": 1, "content": "y" * 500}])
     assert "…" in out
     assert len(out) < 250
+
+
+# --------------------------------------------------------------------------- #
+# Constants that encode Discord's limits
+# --------------------------------------------------------------------------- #
+
+
+def test_bulk_delete_chunk_respects_discord_limit():
+    """
+    Discord caps bulk delete at 100, and discord.py raises ClientException —
+    not HTTPException — when handed more, so the except clause would not catch
+    it. The purge chunks instead; this pins the chunk size.
+    """
+    assert 1 < BULK_DELETE_CHUNK <= 100
+
+
+def test_a_full_index_needs_more_than_one_chunk():
+    """
+    The index holds up to 500 messages per user, so a purge genuinely can
+    exceed one bulk-delete call. If this ever stopped being true the chunking
+    would be dead code and the limit could silently regress.
+    """
+    assert DEFAULT_MAX_PER_USER > BULK_DELETE_CHUNK
+
+
+def test_purge_window_is_within_bulk_delete_age_limit():
+    """Bulk delete refuses messages older than 14 days; 30 minutes is safe."""
+    assert PURGE_WINDOW_SECONDS < 14 * 24 * 3600
+
+
+def test_mute_is_within_discord_timeout_maximum():
+    """Discord rejects a timeout longer than 28 days."""
+    assert 0 < MUTE_DURATION_SECONDS <= 28 * 24 * 3600
