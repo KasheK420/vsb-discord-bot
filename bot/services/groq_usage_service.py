@@ -36,24 +36,21 @@ def __service__():
 # Keyed by the *API model name* sent to Groq (result["model"] / request model).
 # Prices are intentionally on the higher side of published Groq on-demand
 # pricing so the budget guard errs toward stopping early rather than overspending.
-# Source: Groq pricing page (https://groq.com/pricing) as of 2025.
+# Source: Groq pricing page (https://groq.com/pricing).
+#
+# Kept in sync with MODEL_REGISTRY in bot/services/ai_service.py — only models
+# Groq still serves. Models absent here (e.g. qwen3.6-27b, gpt-oss-safeguard-20b,
+# whose per-token prices we have not verified) fall through to _FALLBACK_PRICE,
+# which over-estimates on purpose so the budget guard stops early rather than
+# silently overspending. Never invent a price to fill a gap here.
+# Model list verified against GET /openai/v1/models on 2026-07-26.
 # ---------------------------------------------------------------------------
 MODEL_PRICING_USD_PER_MTOK: dict[str, dict[str, float]] = {
     # input, output
-    "llama-3.1-8b-instant": {"in": 0.05, "out": 0.08},
-    "llama-3.3-70b-versatile": {"in": 0.59, "out": 0.79},
-    "meta-llama/llama-guard-4-12b": {"in": 0.20, "out": 0.20},
     "openai/gpt-oss-120b": {"in": 0.15, "out": 0.75},
     "openai/gpt-oss-20b": {"in": 0.10, "out": 0.50},
-    "deepseek-r1-distill-llama-70b": {"in": 0.75, "out": 0.99},
-    "meta-llama/llama-4-maverick-17b-128e-instruct": {"in": 0.20, "out": 0.60},
-    "meta-llama/llama-4-scout-17b-16e-instruct": {"in": 0.11, "out": 0.34},
-    "qwen/qwen3-32b": {"in": 0.29, "out": 0.59},
-    # Legacy Groq classics — best-effort conservative estimates
-    "llama3-8b-8192": {"in": 0.05, "out": 0.08},
-    "llama3-70b-8192": {"in": 0.59, "out": 0.79},
-    "mixtral-8x7b-32768": {"in": 0.24, "out": 0.24},
-    "gemma-7b-it": {"in": 0.07, "out": 0.07},
+    "llama-3.3-70b-versatile": {"in": 0.59, "out": 0.79},
+    "llama-3.1-8b-instant": {"in": 0.05, "out": 0.08},
 }
 
 # Fallback price for an unknown model: use a conservative (expensive-ish) guess

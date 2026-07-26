@@ -113,7 +113,7 @@ class Config:
     # NEW: AI mention reply + personas toggles
     ai_reply_on_mention: bool = _env_bool("AI_REPLY_ON_MENTION", True)
     ai_personas_enabled: bool = _env_bool("AI_PERSONAS_ENABLED", True)
-    WELCOME_POEM_MODEL: str = os.getenv("WELCOME_POEM_MODEL", "llama4-scout")
+    WELCOME_POEM_MODEL: str = os.getenv("WELCOME_POEM_MODEL", "gpt-oss-120b")
 
     # AI cost governance (Groq) — monthly hard budget in USD (default ~$12).
     groq_monthly_budget_usd: float = float(os.getenv("GROQ_MONTHLY_BUDGET_USD", "12") or "12")

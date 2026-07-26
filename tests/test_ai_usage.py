@@ -68,11 +68,13 @@ def test_cost_from_usage_handles_none_usage():
 
 
 def test_pricing_table_has_required_models():
+    # Only models Groq still serves. Llama 4 Scout was removed here when Groq
+    # decommissioned it on 2026-07-17; see tests/test_ai_models.py.
     required = [
         "llama-3.1-8b-instant",
-        "meta-llama/llama-4-scout-17b-16e-instruct",
         "llama-3.3-70b-versatile",
         "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
     ]
     for m in required:
         assert m in MODEL_PRICING_USD_PER_MTOK
@@ -206,7 +208,7 @@ async def test_month_spend_without_pool_is_zero():
 async def test_record_usage_persists_with_pool():
     svc = _service_with_spend(0.0)
     cost = await svc.record_usage(
-        model="meta-llama/llama-4-scout-17b-16e-instruct",
+        model="openai/gpt-oss-120b",
         usage={"prompt_tokens": 1000, "completion_tokens": 500},
         purpose="chat",
     )

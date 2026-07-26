@@ -3,6 +3,7 @@ bot/services/ai_service.py
 AI service using Groq API for Discord bot with comprehensive logging
 """
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -29,6 +30,112 @@ class RateLimitError(Exception):
     """Raised when the service-level RPM rate limit is hit (user-visible message)."""
 
 
+# ---------------------------------------------------------------------------
+# Model registry — single source of truth for what we may send to Groq.
+#
+# Module-level (not per-instance) so tests can assert on it without building an
+# AIService, and so there is exactly one place to edit when Groq retires a
+# model. Verified against GET /openai/v1/models on 2026-07-26.
+#
+# IMPORTANT: only add models this Groq account actually serves. Groq answers an
+# unknown model with `404 model_not_found`, not with a graceful degradation.
+# tests/test_ai_models.py pins these invariants.
+# ---------------------------------------------------------------------------
+MODEL_REGISTRY: dict[str, dict[str, Any]] = {
+    "gpt-oss-120b": {
+        "display": "OpenAI GPT-OSS 120B",
+        "api_name": "openai/gpt-oss-120b",
+        "ctx": 131_072,
+        "tps": 500,
+        "in_price": 0.15,
+        "out_price": 0.75,
+    },
+    "gpt-oss-20b": {
+        "display": "OpenAI GPT-OSS 20B",
+        "api_name": "openai/gpt-oss-20b",
+        "ctx": 131_072,
+        "tps": 1000,
+        "in_price": 0.10,
+        "out_price": 0.50,
+    },
+    "llama-3-3-70b-128k": {
+        "display": "Llama 3.3 70B Versatile 128k",
+        "api_name": "llama-3.3-70b-versatile",
+        "ctx": 131_072,
+        "tps": 394,
+        "in_price": 0.59,
+        "out_price": 0.79,
+    },
+    "llama-3-1-8b-128k": {
+        "display": "Llama 3.1 8B Instant 128k",
+        "api_name": "llama-3.1-8b-instant",
+        "ctx": 131_072,
+        "tps": 840,
+        "in_price": 0.05,
+        "out_price": 0.08,
+    },
+    "qwen3-6-27b": {
+        "display": "Qwen3.6 27B",
+        "api_name": "qwen/qwen3.6-27b",
+        "ctx": 131_072,
+        "tps": 600,
+        # Pricing not published in our reference table yet — left None so the
+        # budget guard uses its conservative fallback rather than a made-up number.
+        "in_price": None,
+        "out_price": None,
+    },
+    # Safety-classification model. Replaces the retired Llama Guard 4 12B.
+    "gpt-oss-safeguard-20b": {
+        "display": "OpenAI GPT-OSS Safeguard 20B",
+        "api_name": "openai/gpt-oss-safeguard-20b",
+        "ctx": 131_072,
+        "tps": 800,
+        "in_price": None,
+        "out_price": None,
+    },
+}
+
+# Friendly key of the model used whenever a caller does not name one.
+DEFAULT_MODEL_KEY = "gpt-oss-120b"
+
+# Ordered degradation path used when the requested model is not served.
+#
+# This deliberately does NOT read default_model. In July 2026 the fallback was
+# `fallback_key = self.default_model`, so when the default (Llama 4 Scout) was
+# decommissioned the safety net pointed straight back at the dead model. The
+# chain must always contain an alternative to the default.
+FALLBACK_CHAIN: list[str] = ["gpt-oss-120b", "llama-3-3-70b-128k", "llama-3-1-8b-128k"]
+
+# Retired registry keys → live replacement key.
+#
+# Keeps stale references working: env vars baked into a running container
+# (WELCOME_POEM_MODEL=llama4-scout), admin muscle memory in /ai_model, and old
+# docs. Without this, resolve_model_name() treats an unknown key as a raw API
+# name and forwards "llama4-scout" to Groq, which 404s.
+RETIRED_MODEL_ALIASES: dict[str, str] = {
+    "llama4-scout": "gpt-oss-120b",
+    "llama4-maverick": "gpt-oss-120b",
+    "deepseek-r1-llama70b": "llama-3-3-70b-128k",
+    "qwen3-32b": "qwen3-6-27b",
+    "llama-guard-4-12b": "gpt-oss-safeguard-20b",
+    "llama3-8b-8192": "llama-3-1-8b-128k",
+    "llama3-70b-8192": "llama-3-3-70b-128k",
+    "mixtral-8x7b-32768": "llama-3-1-8b-128k",
+    "gemma-7b-it": "llama-3-1-8b-128k",
+    # Raw API names of retired models, so a raw-name caller is also caught.
+    "meta-llama/llama-4-scout-17b-16e-instruct": "gpt-oss-120b",
+    "meta-llama/llama-4-maverick-17b-128e-instruct": "gpt-oss-120b",
+    "meta-llama/llama-guard-4-12b": "gpt-oss-safeguard-20b",
+    "deepseek-r1-distill-llama-70b": "llama-3-3-70b-128k",
+    "qwen/qwen3-32b": "qwen3-6-27b",
+}
+
+# How often to re-read Groq's live model list. Groq retires models on a fixed
+# date; a daily refresh means the "model not served" guard reacts on its own
+# instead of staying stale for the lifetime of the container.
+MODEL_REFRESH_INTERVAL_SECONDS = 6 * 60 * 60
+
+
 def __service__():
     return AIService()
 
@@ -43,119 +150,14 @@ class AIService:
         self.supported_api_models: set[str] = set()
         self.groq_base_url = "https://api.groq.com/openai/v1"
 
-        # Model registry with metadata
-        self.MODEL_REGISTRY = {
-            # Production
-            "llama-3-1-8b-128k": {
-                "display": "Llama 3.1 8B Instant 128k",
-                "api_name": "llama-3.1-8b-instant",
-                "ctx": 131_072,
-                "tps": 840,
-                "in_price": 0.05,
-                "out_price": 0.08,
-            },
-            "llama-3-3-70b-128k": {
-                "display": "Llama 3.3 70B Versatile 128k",
-                "api_name": "llama-3.3-70b-versatile",
-                "ctx": 131_072,
-                "tps": 394,
-                "in_price": 0.59,
-                "out_price": 0.79,
-            },
-            "llama-guard-4-12b": {
-                "display": "Llama Guard 4 12B 128k",
-                "api_name": "meta-llama/llama-guard-4-12b",
-                "ctx": 131_072,
-                "tps": 325,
-                "in_price": 0.20,
-                "out_price": 0.20,
-            },
-            "gpt-oss-120b": {
-                "display": "OpenAI GPT-OSS 120B",
-                "api_name": "openai/gpt-oss-120b",
-                "ctx": 131_072,
-                "tps": 500,
-                "in_price": 0.15,
-                "out_price": 0.75,
-            },
-            "gpt-oss-20b": {
-                "display": "OpenAI GPT-OSS 20B",
-                "api_name": "openai/gpt-oss-20b",
-                "ctx": 131_072,
-                "tps": 1000,
-                "in_price": 0.10,
-                "out_price": 0.50,
-            },
-            # Preview (IDs exactly as in docs)
-            "deepseek-r1-llama70b": {
-                "display": "DeepSeek R1 Distill Llama 70B 128k",
-                "api_name": "deepseek-r1-distill-llama-70b",
-                "ctx": 131_072,
-                "tps": 400,
-                "in_price": 0.75,
-                "out_price": 0.99,
-            },
-            "llama4-maverick": {
-                "display": "Llama 4 Maverick (17Bx128E) 128k",
-                "api_name": "meta-llama/llama-4-maverick-17b-128e-instruct",
-                "ctx": 131_072,
-                "tps": 562,
-                "in_price": 0.20,
-                "out_price": 0.60,
-            },
-            "llama4-scout": {
-                "display": "Llama 4 Scout (17Bx16E) 128k",
-                "api_name": "meta-llama/llama-4-scout-17b-16e-instruct",
-                "ctx": 131_072,
-                "tps": 594,
-                "in_price": 0.11,
-                "out_price": 0.34,
-            },
-            "qwen3-32b": {
-                "display": "Qwen3 32B 131k",
-                "api_name": "qwen/qwen3-32b",
-                "ctx": 131_072,
-                "tps": 662,
-                "in_price": 0.29,
-                "out_price": 0.59,
-            },
-            # Keep your Groq classics too (they still work)
-            "llama3-8b-8192": {
-                "display": "Llama 3 8B 8k (Groq)",
-                "api_name": "llama3-8b-8192",
-                "ctx": 8192,
-                "tps": 1300,
-                "in_price": None,
-                "out_price": None,
-            },
-            "llama3-70b-8192": {
-                "display": "Llama 3 70B 8k (Groq)",
-                "api_name": "llama3-70b-8192",
-                "ctx": 8192,
-                "tps": 300,
-                "in_price": None,
-                "out_price": None,
-            },
-            "mixtral-8x7b-32768": {
-                "display": "Mixtral 8x7B 32k (Groq)",
-                "api_name": "mixtral-8x7b-32768",
-                "ctx": 32768,
-                "tps": 250,
-                "in_price": None,
-                "out_price": None,
-            },
-            "gemma-7b-it": {
-                "display": "Gemma 7B Instruct (Groq)",
-                "api_name": "gemma-7b-it",
-                "ctx": 8192,
-                "tps": 600,
-                "in_price": None,
-                "out_price": None,
-            },
-        }
+        # Model registry with metadata (module-level constant, see top of file)
+        self.MODEL_REGISTRY = MODEL_REGISTRY
 
-        # Default model key (friendly key)  <-- changed to the 8B Instant
-        self.default_model: str = "llama4-scout"
+        # Default model key (friendly key)
+        self.default_model: str = DEFAULT_MODEL_KEY
+
+        # Background task handle for the periodic /models refresh.
+        self._model_refresh_task: asyncio.Task | None = None
 
         # Rate limiting (service-level RPM)
         self.requests_per_minute = 30
@@ -706,18 +708,73 @@ class AIService:
     def get_model_info(self, key: str) -> dict[str, Any] | None:
         return self.MODEL_REGISTRY.get(key)
 
-    def resolve_model_name(self, key_or_name: str | None) -> str:
+    def resolve_model_key(self, key_or_name: str | None) -> str:
         """
-        Accepts a registry key (preferred) or a raw API name.
-        Returns the API model name to send to the provider.
+        Normalize whatever a caller passed into a *registry key*.
+
+        Handles three inputs: a live registry key (returned as-is), a retired
+        key or retired raw API name (translated via RETIRED_MODEL_ALIASES), and
+        anything unknown (falls back to the default rather than forwarding a
+        name Groq will 404 on).
         """
         if not key_or_name:
-            return self.MODEL_REGISTRY[self.default_model]["api_name"]
-        info = self.MODEL_REGISTRY.get(key_or_name)
-        if info:
-            return info["api_name"]
-        # Not in registry -> assume it's already a raw API name
-        return key_or_name
+            return self.default_model
+        if key_or_name in self.MODEL_REGISTRY:
+            return key_or_name
+        alias = RETIRED_MODEL_ALIASES.get(key_or_name)
+        if alias:
+            logger.info("[AI] Model %r is retired on Groq; using %r instead.", key_or_name, alias)
+            return alias
+        # A live raw API name is legitimate — map it back to its registry key.
+        for key, meta in self.MODEL_REGISTRY.items():
+            if meta["api_name"] == key_or_name:
+                return key
+        logger.warning(
+            "[AI] Unknown model %r requested; falling back to default %r.",
+            key_or_name,
+            self.default_model,
+        )
+        return self.default_model
+
+    def resolve_model_name(self, key_or_name: str | None) -> str:
+        """
+        Accepts a registry key (preferred), a retired key, or a raw API name.
+        Returns an API model name that Groq actually serves.
+        """
+        return self.MODEL_REGISTRY[self.resolve_model_key(key_or_name)]["api_name"]
+
+    def pick_supported_model(self, key_or_name: str | None) -> tuple[str, str]:
+        """
+        Return (registry_key, api_name) for a model this account can actually
+        call right now.
+
+        If `supported_api_models` (refreshed from GET /models) says the request
+        is unavailable, walk FALLBACK_CHAIN for the first live alternative.
+        The chain is independent of `default_model` on purpose: a decommissioned
+        default must not take the fallback down with it.
+        """
+        key = self.resolve_model_key(key_or_name)
+        api_name = self.MODEL_REGISTRY[key]["api_name"]
+
+        # No live list yet (startup, or /models call failed) — trust the registry.
+        if not self.supported_api_models:
+            return key, api_name
+        if api_name in self.supported_api_models:
+            return key, api_name
+
+        for candidate in FALLBACK_CHAIN:
+            candidate_api = self.MODEL_REGISTRY[candidate]["api_name"]
+            if candidate_api in self.supported_api_models:
+                return candidate, candidate_api
+
+        # Nothing in the chain is served — take any live registry entry before
+        # giving up, so the bot degrades instead of hard-failing every call.
+        for candidate, meta in self.MODEL_REGISTRY.items():
+            if meta["api_name"] in self.supported_api_models:
+                return candidate, meta["api_name"]
+
+        logger.error("[AI] No registered model is served by this Groq account.")
+        return key, api_name
 
     # ---------- NEW: per-user rolling counters ----------
     def _prune_old(self, q: deque, window_seconds: int):
@@ -884,6 +941,71 @@ class AIService:
     def clear_cache(self) -> None:
         self._response_cache.clear()
 
+    async def _audit_registry_against_live_models(self) -> None:
+        """
+        Compare the registry against Groq's live model list and shout if we are
+        offering something that no longer exists.
+
+        This is the check that would have caught the July 2026 Llama 4 Scout
+        decommission the moment the container restarted, instead of letting it
+        surface as a 404 in front of a joining member. Auditing only — it never
+        mutates the registry, so the fix stays an explicit code change.
+        """
+        if not self.supported_api_models:
+            return
+
+        dead = {
+            key: meta["api_name"]
+            for key, meta in self.MODEL_REGISTRY.items()
+            if meta["api_name"] not in self.supported_api_models
+        }
+        if not dead:
+            return
+
+        default_api = self.MODEL_REGISTRY[self.default_model]["api_name"]
+        default_is_dead = default_api not in self.supported_api_models
+
+        logger.error(
+            "[AI] %d registered model(s) are no longer served by Groq: %s%s",
+            len(dead),
+            ", ".join(sorted(dead.values())),
+            "  <-- INCLUDING THE DEFAULT" if default_is_dead else "",
+        )
+
+        if self.embed_logger:
+            await self.embed_logger.log_custom(
+                service="AI Service",
+                title="⚠️ Decommissioned Models In Registry",
+                description=(
+                    "Groq no longer serves some models this bot offers. "
+                    "Requests for them fall back automatically, but the registry "
+                    "should be updated in `bot/services/ai_service.py`."
+                ),
+                level=LogLevel.ERROR if default_is_dead else LogLevel.WARNING,
+                fields={
+                    "Dead models": ", ".join(f"`{n}`" for n in sorted(dead.values()))[:1000],
+                    "Default affected": "🔴 YES — falling back" if default_is_dead else "🟢 no",
+                    "Current default": f"`{default_api}`",
+                },
+            )
+
+    async def _model_refresh_loop(self) -> None:
+        """Re-read Groq's model list periodically so the guard never goes stale."""
+        while True:
+            try:
+                await asyncio.sleep(MODEL_REFRESH_INTERVAL_SECONDS)
+                await self.refresh_supported_models()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # never let this loop kill itself
+                logger.warning("[AI] Periodic model refresh failed: %s", e)
+
+    async def stop(self) -> None:
+        """Cancel the background model-refresh task (mirrors health_service.stop)."""
+        if self._model_refresh_task:
+            self._model_refresh_task.cancel()
+            self._model_refresh_task = None
+
     async def refresh_supported_models(self) -> None:
         try:
             async with (
@@ -899,6 +1021,8 @@ class AIService:
                 data = await r.json()
                 self.supported_api_models = {m["id"] for m in data.get("data", [])}
                 logger.info(f"[AI] Groq account can use {len(self.supported_api_models)} models.")
+
+                await self._audit_registry_against_live_models()
 
                 if self.embed_logger:
                     await self.embed_logger.log_custom(
@@ -973,8 +1097,16 @@ class AIService:
                 ],
             )
 
-        # Refresh supported models from Groq
+        # Refresh supported models from Groq (also audits the registry).
         await self.refresh_supported_models()
+
+        # Keep that list fresh — Groq retires models on announced dates and a
+        # long-running container would otherwise trust a stale snapshot forever.
+        if self._model_refresh_task is None:
+            self._model_refresh_task = asyncio.create_task(
+                self._model_refresh_loop(), name="ai-model-refresh-loop"
+            )
+
         logger.info("AI service initialized with Groq API")
 
     async def generate_response(
@@ -1042,29 +1174,32 @@ class AIService:
             api_messages.append({"role": "system", "content": self._preserve_language_directive})
         api_messages.extend(messages)
 
-        # Resolve model key/name to provider API name
-        model_key = model or self.default_model
-        api_model = self.resolve_model_name(model_key)
-        model_info = self.get_model_info(model_key)
+        # Resolve the request to a model this account can actually call.
+        # pick_supported_model() walks FALLBACK_CHAIN when the requested model
+        # is not served, so a decommissioned model degrades instead of 404-ing.
+        requested_key = model or self.default_model
+        requested_api = self.MODEL_REGISTRY[self.resolve_model_key(requested_key)]["api_name"]
+        model_key, api_model = self.pick_supported_model(requested_key)
 
-        # 🔁 NEW: if the requested API model is not in supported set, fall back to default
-        if self.supported_api_models and api_model not in self.supported_api_models:
-            fallback_key = self.default_model
-            fallback_api = self.resolve_model_name(fallback_key)
+        if api_model != requested_api:
+            logger.warning(
+                "[AI] Requested model %r (%s) unavailable; using %r (%s).",
+                requested_key,
+                requested_api,
+                model_key,
+                api_model,
+            )
             if self.embed_logger:
                 await self.embed_logger.log_custom(
                     service="AI Service",
                     title="Model Not Available - Falling Back",
-                    description="Requested model is not supported by this Groq account, using default instead.",
+                    description="Requested model is not served by this Groq account, using a live alternative.",
                     level=LogLevel.WARNING,
                     fields={
-                        "Requested": f"{model_key} → `{api_model}`",
-                        "Fallback": f"{fallback_key} → `{fallback_api}`",
+                        "Requested": f"{requested_key} → `{requested_api}`",
+                        "Fallback": f"{model_key} → `{api_model}`",
                     },
                 )
-            model_key = fallback_key
-            api_model = fallback_api
-            model_info = self.get_model_info(model_key)
 
         request_data = {
             "model": api_model,
@@ -1647,9 +1782,12 @@ Provide 3-5 actionable suggestions."""
         old_info = self.get_model_info(old_key)
         old_api = old_info["api_name"] if old_info else self.resolve_model_name(old_key)
 
-        # Validate model exists in registry or allow raw API names
+        # Normalize through the registry so a retired key (or raw API name) can
+        # never be installed as the default — that is exactly how Llama 4 Scout
+        # stayed wired in after Groq decommissioned it.
+        model_key = self.resolve_model_key(model_key)
         new_info = self.get_model_info(model_key)
-        new_api = new_info["api_name"] if new_info else model_key
+        new_api = new_info["api_name"]
 
         # Set the new model
         self.default_model = model_key
