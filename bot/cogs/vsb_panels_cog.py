@@ -114,9 +114,14 @@ VRATNY_CHANNELS = (
     CH_VSB_NOVINKY,
 )
 
-# Written before the cleanup deletes anything. /opt/VSB_BOT/var is bind-mounted,
-# so this survives a container rebuild.
-VRATNY_BACKUP_PATH = os.getenv("VRATNY_BACKUP_PATH", "/app/var/log/vratny_backup.json")
+# Written before the cleanup deletes anything.
+#
+# MUST live under /app/logs — that is the ONLY host bind mount
+# (/opt/VSB_BOT/var/log/discord-bot). An earlier version of this pointed at
+# /app/var/log, which is the container's writable layer: the backup looked like
+# it had been written, and was destroyed by the next `docker compose up -d`.
+# A backup on ephemeral storage is worse than none, because it is trusted.
+VRATNY_BACKUP_PATH = os.getenv("VRATNY_BACKUP_PATH", "/app/logs/vratny_backup.json")
 
 
 STUDY_PANEL = Panel(
