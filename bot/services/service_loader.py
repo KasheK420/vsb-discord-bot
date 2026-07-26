@@ -206,6 +206,14 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         await bot.add_cog(WelcomeCog(bot))
         await bot.add_cog(HallOfFameCog(bot))
         await bot.add_cog(HallOfShameCog(bot))
+
+        # Hall of Shame renderer for OUR moderation actions. Discord's AutoMod
+        # already posts its own (system, type 24) alerts into the same channel;
+        # this covers what AutoMod structurally cannot see — the honeypot, our
+        # spam heuristics and manual staff actions.
+        from bot.services.shame_reporter import ShameReporter, set_shame_reporter
+
+        set_shame_reporter(ShameReporter(bot, getattr(bot.config, "hall_of_shame_channel_id", 0)))
         await bot.add_cog(EconomyCog(bot))
         await bot.add_cog(GamblingCog(bot))
         await bot.add_cog(ShopCog(bot))

@@ -34,6 +34,7 @@ from bot.database.database_service import database_service
 from bot.database.queries.honeypot_queries import HoneypotQueries
 from bot.services.logging_service import LogLevel
 from bot.services.message_index_service import RecentMessageIndex
+from bot.services.shame_reporter import ShameAction, get_shame_reporter
 
 logger = logging.getLogger(__name__)
 
@@ -351,6 +352,10 @@ class HoneypotCog(commands.Cog):
             action,
         )
 
+        # Capture the text before deleting — the Hall of Shame entry quotes it,
+        # and after the delete there is nothing left to quote.
+        offending_content = message.content or ""
+
         # Always remove the triggering message first, whatever the stage.
         try:
             await message.delete()
@@ -363,6 +368,38 @@ class HoneypotCog(commands.Cog):
             await self._kick(message, member, guild, count)
         else:
             await self._ban(message, member, guild, count)
+
+        await self._report_to_shame(message, action, count, offending_content)
+
+    async def _report_to_shame(
+        self, message: discord.Message, action: str, count: int, content: str
+    ) -> None:
+        """Mirror the incident into the Hall of Shame, beside AutoMod's alerts."""
+        reporter = get_shame_reporter()
+        if reporter is None:
+            return
+        label = {
+            "mute": "Umlčení na 24 h + promazání zpráv",
+            "kick": "Vyhození ze serveru",
+            "ban": "Trvalý ban",
+        }.get(action, action)
+        try:
+            await reporter.report(
+                ShameAction(
+                    actor=message.author,
+                    action=label,
+                    rule="Nástražná místnost (honeypot)",
+                    reason=(
+                        f"{count}. zpráva v místnosti, kam se nesmí psát. "
+                        "Typicky známka kompromitovaného účtu."
+                    ),
+                    channel_id=message.channel.id,
+                    content=content,
+                    severity="warn" if action == "mute" else "block",
+                )
+            )
+        except Exception as e:  # never let reporting undo moderation
+            logger.debug("[Honeypot] shame report failed: %s", e)
 
     # ---------------- stages ----------------
 
