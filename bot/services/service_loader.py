@@ -229,6 +229,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         from bot.cogs.diagnostics_cog import DiagnosticsCog
         from bot.cogs.events_cog import EventsCog
         from bot.cogs.honeypot_cog import HoneypotCog
+        from bot.cogs.vsb_panels_cog import VSBPanelsCog
         from bot.cogs.giveaway_cog import GiveawayCog
         from bot.cogs.help_center_cog import HelpCenterCog
         from bot.cogs.leveling_cog import LevelingCog
@@ -255,6 +256,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         await _try_add("TempVoiceCog", lambda: TempVoiceCog(bot))
         await _try_add("EventsCog", lambda: EventsCog(bot))
         await _try_add("HoneypotCog", lambda: HoneypotCog(bot))
+        await _try_add("VSBPanelsCog", lambda: VSBPanelsCog(bot))
         from bot.cogs.gifpool_cog import GifPoolCog
 
         await _try_add("GifPoolCog", lambda: GifPoolCog(bot))
