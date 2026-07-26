@@ -65,6 +65,9 @@ class Config:
     teachers_accounts_channel_id: int = int(os.getenv("TEACHERS_ACCOUNTS_CHANNEL_ID", "0"))
     giveaway_channel_id: int = int(os.getenv("GIVEAWAY_CHANNEL_ID", "0"))
     vsb_news_channel_id: int = int(os.getenv("VSB_NEWS_CHANNEL_ID", "0"))
+    # Public spam-trap channel. Anyone who posts here gets escalated (mute ->
+    # kick -> ban); see bot/cogs/honeypot_cog.py. 0 disables the trap entirely.
+    honeypot_channel_id: int = int(os.getenv("HONEYPOT_CHANNEL_ID", "1530954116191490098"))
 
     # Health Monitor
     health_channel_id: int = int(
