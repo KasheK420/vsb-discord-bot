@@ -536,6 +536,38 @@ class VSBBot(commands.Bot):
             except Exception as e:
                 logger.error(f"Error stopping web server: {e}")
 
+        # Stop the background loops that talk to Postgres BEFORE the pool is
+        # closed underneath them, and give the log sink a last flush so the
+        # shutdown lines still reach bot_logs.
+        try:
+            from bot.services.service_loader import get_moderation
+
+            moderation = get_moderation()
+            if moderation and hasattr(moderation, "stop"):
+                await moderation.stop()
+        except Exception as e:
+            logger.error(f"Error stopping moderation loops: {e}")
+
+        try:
+            from bot.services.bot_config_service import get_config_service, set_config_service
+
+            cfg_service = get_config_service()
+            if cfg_service:
+                await cfg_service.stop()
+                set_config_service(None)
+        except Exception as e:
+            logger.error(f"Error stopping bot config service: {e}")
+
+        try:
+            from bot.services.bot_log_sink import get_log_sink, set_log_sink
+
+            sink = get_log_sink()
+            if sink:
+                await sink.stop()
+                set_log_sink(None)
+        except Exception as e:
+            logger.error(f"Error stopping DB log sink: {e}")
+
         try:
             await self.db_service.close()
         except Exception as e:

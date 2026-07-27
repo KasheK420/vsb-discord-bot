@@ -113,6 +113,37 @@ async def init_core_services(bot: discord.Client, config):
                 pass
         # Don't raise - onboarding is not critical
 
+    # --- Shared bot <-> web contract tables (docs/2026-07-28-db-kontrakt-web.md)
+    # The bot OWNS these four tables and creates them here, with the same
+    # ensure_schema mechanism every other table uses. Non-fatal: if the DDL
+    # fails the bot keeps running exactly as before, only the web-facing
+    # features degrade (the web is required to tolerate `undefined_table`).
+    try:
+        from bot.database.queries.bot_config_queries import BotConfigQueries
+        from bot.database.queries.moderation_queue_queries import ModerationQueueQueries
+        from bot.database.queries.user_warning_state_queries import UserWarningStateQueries
+
+        pool = database_service.pool
+        await ModerationQueueQueries.ensure_schema(pool)
+        await BotConfigQueries.ensure_schema(pool)
+        await UserWarningStateQueries.ensure_schema(pool)
+        logger.info("Web-contract schema ready (moderation_queue, bot_config, user_warning_state)")
+    except Exception as e:
+        logger.error(f"Failed to ensure web-contract schema (non-fatal): {e}")
+
+    # --- Postgres log sink (bot_logs) -------------------------------------
+    # Attached to the ROOT logger next to stdout/bot.log and the Discord log
+    # threads. Created only now, because before this point there is no pool to
+    # write into. Failure here must never stop the bot from starting.
+    try:
+        from bot.services.bot_log_sink import BotLogSink, set_log_sink
+
+        log_sink = BotLogSink(lambda: database_service.pool)
+        await log_sink.setup()
+        set_log_sink(log_sink)
+    except Exception as e:
+        logger.error(f"Failed to start DB log sink (non-fatal): {e}")
+
     # Ensure KB schema (extensions, tables, indexes) so Help-Center is ready
     try:
         if database_service.pool is not None:
@@ -236,11 +267,10 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
 
         from bot.cogs.diagnostics_cog import DiagnosticsCog
         from bot.cogs.events_cog import EventsCog
-        from bot.cogs.honeypot_cog import HoneypotCog
-        from bot.cogs.ip_ban_cog import IPBanCog
-        from bot.cogs.vsb_panels_cog import VSBPanelsCog
         from bot.cogs.giveaway_cog import GiveawayCog
         from bot.cogs.help_center_cog import HelpCenterCog
+        from bot.cogs.honeypot_cog import HoneypotCog
+        from bot.cogs.ip_ban_cog import IPBanCog
         from bot.cogs.leveling_cog import LevelingCog
         from bot.cogs.onboarding_extras_cog import OnboardingExtrasCog
         from bot.cogs.reaction_roles_cog import ReactionRolesCog
@@ -250,6 +280,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         from bot.cogs.temp_voice_cog import TempVoiceCog
         from bot.cogs.ticket_cog import TicketCog
         from bot.cogs.utility_cog import UtilityCog
+        from bot.cogs.vsb_panels_cog import VSBPanelsCog
 
         await _try_add("LevelingCog", lambda: LevelingCog(bot))
         await _try_add("ReactionRolesCog", lambda: ReactionRolesCog(bot))
@@ -393,6 +424,30 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
 
         mod_init_time = (datetime.utcnow() - mod_start).total_seconds()
         logger.info(f"Smart moderation service initialized in {mod_init_time:.2f}s")
+
+        # Configuration overlay from the web (bot_config). The defaults snapshot
+        # MUST be taken before any overlay is applied — it is the whitelist and
+        # the rollback target. Non-fatal: without it the bot simply runs the
+        # plain moderation.json.
+        try:
+            import copy as _copy
+
+            from bot.services.bot_config_service import BotConfigService, set_config_service
+
+            config_service = BotConfigService(
+                lambda: database_service.pool,
+                _copy.deepcopy(_moderation.config),
+                apply_callback=_moderation.apply_effective_config,
+            )
+            await config_service.setup()
+            set_config_service(config_service)
+            bot.bot_config_service = config_service
+            logger.info(
+                "Bot config overlay active (v%s, reload every 60s)",
+                config_service.effective.get("version", "?"),
+            )
+        except Exception as e:
+            logger.error(f"Failed to start bot_config overlay (non-fatal): {e}")
     except Exception as e:
         logger.error(f"Failed to initialize moderation service: {e}")
         if embed_logger:
@@ -585,11 +640,38 @@ async def shutdown_services(embed_logger: EmbedLogger | None = None):
     if _moderation:
         try:
             logger.info("Shutting down moderation service...")
-            # Moderation service doesn't have explicit shutdown, just log
+            stop = getattr(_moderation, "stop", None)
+            if stop:
+                await stop()
             logger.info("Moderation service stopped")
         except Exception as e:
             shutdown_errors.append(f"Moderation: {e}")
             logger.error(f"Error shutting down moderation service: {e}")
+
+    # Stop the config poll loop
+    try:
+        from bot.services.bot_config_service import get_config_service, set_config_service
+
+        cfg_service = get_config_service()
+        if cfg_service:
+            await cfg_service.stop()
+            set_config_service(None)
+    except Exception as e:
+        shutdown_errors.append(f"BotConfig: {e}")
+        logger.error(f"Error stopping bot config service: {e}")
+
+    # Detach + final flush of the DB log sink BEFORE the pool goes away, so the
+    # shutdown lines themselves still make it into bot_logs.
+    try:
+        from bot.services.bot_log_sink import get_log_sink, set_log_sink
+
+        sink = get_log_sink()
+        if sink:
+            await sink.stop()
+            set_log_sink(None)
+    except Exception as e:
+        shutdown_errors.append(f"LogSink: {e}")
+        logger.error(f"Error stopping DB log sink: {e}")
 
     # Shutdown database service
     try:

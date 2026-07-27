@@ -17,6 +17,7 @@ FEATURES:
 """
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
@@ -29,11 +30,26 @@ from pathlib import Path
 
 import discord
 
+from ..database.queries.moderation_queue_queries import (
+    ModerationQueueQueries,
+    is_stale_pending,
+    severity_from_score,
+)
+from ..database.queries.user_warning_state_queries import UserWarningStateQueries
 from ..utils.ai_helper import ask_ai, moderate_message
 from ..utils.config import Config
 from .logging_service import LogLevel
 
 logger = logging.getLogger(__name__)
+
+# How often the bot looks for decisions (from Discord buttons or from the web)
+# that still need to be carried out. Contract section 2: ~15 s.
+QUEUE_LOOP_INTERVAL_S = 15.0
+# Pending queue rows older than this are expired at startup (contract).
+QUEUE_EXPIRY_HOURS = 48
+# After a failed warning-state read we stop hammering a dead database for this
+# long; the counters simply behave like they did before (memory only).
+WARN_STATE_RETRY_COOLDOWN_S = 60.0
 
 
 # --------------------------------------------------------------------------- #
@@ -282,6 +298,23 @@ class SmartModerationService:
         # True/False forces shadow mode on/off for the running process only.
         self._dry_run_override: bool | None = None
 
+        # --- DB contract with the web (docs/2026-07-28-db-kontrakt-web.md) --- #
+        # Background task polling `moderation_queue` for decisions to execute.
+        self._queue_task: asyncio.Task | None = None
+        # Queue rows currently being executed (Discord button vs. 15 s loop).
+        self._executing: set[int] = set()
+        self._cleanup_task: asyncio.Task | None = None
+        # Escalation counters restored from `user_warning_state`: the number of
+        # warnings a user had BEFORE this process started. Added on top of the
+        # in-memory list so a restart no longer resets everyone to zero.
+        self._persisted_warn: dict[str, int] = {}
+        self._persisted_warn_last_at: dict[str, datetime] = {}
+        self._warn_state_loaded: set[str] = set()
+        # monotonic() timestamp until which we do not retry reading the state
+        # (set after a DB failure so a dead database costs one query, not one
+        # per message).
+        self._warn_state_retry_after: float = 0.0
+
         # Rate limiting tracking
         self.user_rate_limits = defaultdict(deque)
         self.user_reaction_limits = defaultdict(deque)
@@ -420,7 +453,22 @@ class SmartModerationService:
         )
 
         # Start background tasks
-        asyncio.create_task(self._cleanup_old_data())
+        if self._cleanup_task is None:
+            self._cleanup_task = asyncio.create_task(
+                self._cleanup_old_data(), name="moderation-cleanup"
+            )
+
+        # Rehydrate the review queue from the database and start the decision
+        # loop (contract section 2). Wrapped: a database problem must not stop
+        # the moderation service from starting.
+        try:
+            await self._bootstrap_moderation_queue()
+        except Exception as e:
+            logger.warning("[Moderation] moderation_queue bootstrap failed (non-fatal): %s", e)
+        if self._queue_task is None:
+            self._queue_task = asyncio.create_task(
+                self._moderation_queue_loop(), name="moderation-queue-loop"
+            )
 
         if self.embed_logger:
             await self.embed_logger.log_system_event(
@@ -851,9 +899,8 @@ class SmartModerationService:
                 )
             return
         user_id = str(message.author.id)
-        self.user_warnings.setdefault(user_id, [])
-        self.user_warnings[user_id].append(warning)
-        action = self._determine_action("high", len(self.user_warnings[user_id]), all_violations)
+        warning_count = await self._record_warning(user_id, warning)
+        action = self._determine_action("high", warning_count, all_violations)
         logger.info(
             "[Moderation] hard-slur (no-AI opt-in): author=%s action=%s",
             message.author.id,
@@ -1220,9 +1267,6 @@ class SmartModerationService:
             ai_result.get("severity", "low"),
         )
 
-        if user_id not in self.user_warnings:
-            self.user_warnings[user_id] = []
-
         warning = {
             "timestamp": datetime.now(UTC),
             "violations": violations + ai_result.get("categories", ai_result.get("violations", [])),
@@ -1236,11 +1280,10 @@ class SmartModerationService:
             "message_id": message.id,
         }
 
-        self.user_warnings[user_id].append(warning)
+        # Counter = this process + whatever survived the last restart.
+        warning_count = await self._record_warning(user_id, warning)
 
-        action = self._determine_action(
-            severity, len(self.user_warnings[user_id]), warning["violations"]
-        )
+        action = self._determine_action(severity, warning_count, warning["violations"])
         await self._execute_action(message, action, warning)
 
         if self.embed_logger:
@@ -1932,7 +1975,7 @@ class SmartModerationService:
             "Rule score": str(warning.get("suspicion_score", 0)),
             "Důvod (reasoning)": reason_text,
             "Akce": action_field,
-            "Warning count": str(len(self.user_warnings.get(str(author.id), []))),
+            "Warning count": str(self.warning_count(author.id)),
             "Message ID": str(message.id),
         }
 
@@ -1985,11 +2028,11 @@ class SmartModerationService:
                 # If subtraction fails, treat as not trusted
                 return False
 
-        # Warning count check
+        # Warning count check (restart-surviving: includes user_warning_state)
         if criteria.get("no_warnings_required", True):
             max_warnings = criteria.get("warns_max_for_trust", 0)
-            user_warnings = len(self.user_warnings.get(str(member.id), []))
-            if user_warnings > max_warnings:
+            await self._ensure_warn_state(member.id)
+            if self.warning_count(member.id) > max_warnings:
                 return False
 
         # Phone verification (not available via discord.py; skip)
@@ -2137,7 +2180,6 @@ class SmartModerationService:
         offence.
         """
         user_id = str(message.author.id)
-        self.user_warnings.setdefault(user_id, [])
         warning = {
             "timestamp": datetime.now(UTC),
             "violations": ["cross_channel_spam", "repetitive_content"],
@@ -2149,10 +2191,10 @@ class SmartModerationService:
             "channel": getattr(message.channel, "name", "?"),
             "message_id": message.id,
         }
-        self.user_warnings[user_id].append(warning)
+        warning_count = await self._record_warning(user_id, warning)
         action = self._determine_action(
             "medium",
-            len(self.user_warnings[user_id]),
+            warning_count,
             warning["violations"],
             is_spam=True,
         )
@@ -2195,10 +2237,237 @@ class SmartModerationService:
                     context=f"Reaction spam by {user.id}",
                 )
 
+    # ----------------------------------------------------------------- #
+    # moderation_queue — shared review queue (contract section 2)
+    # ----------------------------------------------------------------- #
+
+    @staticmethod
+    def _pool():
+        """Current asyncpg pool or None. Imported lazily (circular imports)."""
+        try:
+            from ..database.database_service import database_service
+        except Exception:
+            return None
+        return getattr(database_service, "pool", None)
+
+    async def _bootstrap_moderation_queue(self) -> None:
+        """
+        Startup housekeeping for the shared queue:
+          * pending rows older than 48 h become ``expired``;
+          * the remaining pending rows are loaded back into ``review_queue`` so
+            /modqueue and the in-memory pruning keep working after a restart.
+        """
+        pool = self._pool()
+        if pool is None:
+            return
+        expired = await ModerationQueueQueries.expire_stale_pending(pool, hours=QUEUE_EXPIRY_HOURS)
+        rows = await ModerationQueueQueries.load_pending(pool)
+        restored = 0
+        now = datetime.now(UTC)
+        known = {item.get("db_id") for item in self.review_queue}
+        for row in rows:
+            if row["id"] in known:
+                continue
+            if is_stale_pending(row.get("created_at"), now, hours=QUEUE_EXPIRY_HOURS):
+                continue  # should already be 'expired'; never resurrect it
+            self.review_queue.append(
+                {
+                    "db_id": int(row["id"]),
+                    "message_id": int(row["message_id"]) if row["message_id"] else None,
+                    "channel_id": int(row["channel_id"]),
+                    "author_id": int(row["user_id"]),
+                    "content": row["content"] or "",
+                    "violations": [
+                        v.strip() for v in str(row["reason"] or "").split(",") if v.strip()
+                    ],
+                    "suspicion_score": 0,
+                    "timestamp": row["created_at"],
+                    "status": "pending",
+                }
+            )
+            restored += 1
+        logger.info(
+            "[Moderation] moderation_queue bootstrap: %d expired, %d pending restored",
+            expired,
+            restored,
+        )
+
+    async def _moderation_queue_loop(self) -> None:
+        """
+        Every ~15 s: carry out decisions that are recorded but not yet executed.
+
+        Picks up rows decided by the WEB as well as by Discord buttons (the
+        buttons execute immediately and this loop is their safety net). Any
+        failure sets ``error`` AND ``executed_at`` so a row can never be retried
+        forever. The loop itself never dies: every iteration is wrapped.
+        """
+        while True:
+            try:
+                await asyncio.sleep(QUEUE_LOOP_INTERVAL_S)
+                await self.process_queue_decisions()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning("[Moderation] queue loop iteration failed (ignored): %s", e)
+
+    async def process_queue_decisions(self, *, limit: int = 25) -> int:
+        """Execute every pending decision once. Returns how many were handled."""
+        pool = self._pool()
+        if pool is None:
+            return 0
+        rows = await ModerationQueueQueries.fetch_executable(pool, limit=limit)
+        handled = 0
+        for row in rows:
+            row_id = int(row["id"])
+            if row_id in self._executing:
+                # A Discord button is mid-flight on this row (it decided and is
+                # executing right now, before executed_at is written). Skipping
+                # avoids deleting the same message twice.
+                continue
+            error: str | None = None
+            self._executing.add(row_id)
+            try:
+                try:
+                    await self._execute_queue_decision(row)
+                except Exception as e:
+                    error = f"{type(e).__name__}: {e}"
+                    logger.warning("[Moderation] queue item %s execution failed: %s", row_id, error)
+                try:
+                    await ModerationQueueQueries.mark_executed(pool, row_id, error=error)
+                except Exception as e:
+                    # Could not close the row out — leave it, the next pass
+                    # retries. (Bounded: only reachable while the DB is broken.)
+                    logger.warning("[Moderation] cannot mark queue item executed: %s", e)
+                    continue
+            finally:
+                self._executing.discard(row_id)
+            self._mark_local_review_item(row_id, row.get("status", "?"))
+            handled += 1
+        return handled
+
+    async def _execute_queue_decision(self, row: dict) -> None:
+        """
+        Carry out one decision.
+
+        ``approved`` -> the flagged message is removed (the intervention was
+        confirmed). ``rejected`` -> false positive, nothing happens at all.
+
+        Dry-run is honoured exactly like every other punitive path: nothing
+        destructive happens, only a log line. Deliberately conservative: an
+        approval deletes the message and records the warning, it never bans or
+        kicks autonomously — those stay human-in-the-loop on Discord.
+        """
+        status = str(row.get("status") or "").lower()
+        if status != "approved":
+            logger.info(
+                "[Moderation] queue item %s rejected (%s) — no action",
+                row.get("id"),
+                row.get("decided_source"),
+            )
+            return
+
+        if self._is_dry_run():
+            logger.info(
+                "[Moderation][DRY-RUN] queue item %s approved by %s — would delete message %s",
+                row.get("id"),
+                row.get("decided_source"),
+                row.get("message_id"),
+            )
+            return
+
+        message_id = row.get("message_id")
+        channel_id = row.get("channel_id")
+        if not message_id or not channel_id or self.bot is None:
+            return
+
+        channel = self.bot.get_channel(int(channel_id))
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(int(channel_id))
+            except discord.NotFound:
+                return  # channel is gone — nothing left to moderate
+        try:
+            msg = await channel.fetch_message(int(message_id))
+        except discord.NotFound:
+            return  # already deleted — the decision is satisfied
+        await msg.delete()
+        logger.info(
+            "[Moderation] queue item %s approved by %s (%s) — message %s deleted",
+            row.get("id"),
+            row.get("decided_source"),
+            row.get("decided_by"),
+            message_id,
+        )
+        if self.embed_logger:
+            await self.embed_logger.log_custom(
+                service="Manual Review",
+                title="Rozhodnutí fronty provedeno",
+                description=f"Zásah schválen — zpráva <@{row.get('user_id')}> smazána.",
+                level=LogLevel.WARNING,
+                fields={
+                    "Fronta ID": str(row.get("id")),
+                    "Rozhodl": f"<@{row.get('decided_by')}>" if row.get("decided_by") else "—",
+                    "Zdroj": str(row.get("decided_source") or "—"),
+                    "Důvod": str(row.get("reason") or "—")[:200],
+                },
+            )
+
+    def _mark_local_review_item(self, db_id: int, status: str) -> None:
+        """Keep the in-memory mirror of the queue in sync (pure bookkeeping)."""
+        for item in self.review_queue:
+            if item.get("db_id") == db_id:
+                item["status"] = status
+                item["reviewed_at"] = datetime.now(UTC)
+                return
+
+    async def decide_queue_item(
+        self,
+        db_id: int,
+        *,
+        status: str,
+        decided_by: int | None,
+        decided_source: str = "discord",
+    ) -> bool:
+        """
+        Record a decision and execute it right away (used by the Discord
+        buttons). Returns False when the row was already decided by somebody
+        else — the ``WHERE status='pending'`` guard makes this race-safe.
+        """
+        pool = self._pool()
+        if pool is None:
+            return False
+        row = await ModerationQueueQueries.decide(
+            pool,
+            db_id,
+            status=status,
+            decided_by=decided_by,
+            decided_source=decided_source,
+        )
+        if row is None:
+            return False
+        error: str | None = None
+        # Claim the row so the 15 s loop does not execute it a second time in
+        # the window between the decision and executed_at being written.
+        self._executing.add(int(db_id))
+        try:
+            try:
+                await self._execute_queue_decision(row)
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+                logger.warning("[Moderation] queue item %s execution failed: %s", db_id, error)
+            try:
+                await ModerationQueueQueries.mark_executed(pool, db_id, error=error)
+            except Exception as e:
+                logger.warning("[Moderation] cannot mark queue item executed: %s", e)
+        finally:
+            self._executing.discard(int(db_id))
+        self._mark_local_review_item(db_id, status)
+        return True
+
     async def _queue_for_manual_review(
         self, message: discord.Message, violations: list[str], score: int
     ):
-        """Queue message for manual review"""
+        """Queue message for manual review (in memory + shared `moderation_queue`)."""
         review_item = {
             "message_id": message.id,
             "channel_id": message.channel.id,
@@ -2208,9 +2477,33 @@ class SmartModerationService:
             "suspicion_score": score,
             "timestamp": datetime.now(UTC),
             "status": "pending",
+            "db_id": None,
         }
 
         self.review_queue.append(review_item)
+
+        # Persist so the web can see and decide. A DB outage only costs the
+        # web-side visibility — the in-memory queue and the Discord log stay.
+        try:
+            review_item["db_id"] = await ModerationQueueQueries.enqueue(
+                self._pool(),
+                message_id=message.id,
+                channel_id=message.channel.id,
+                user_id=message.author.id,
+                content=(message.content or "")[:4000],
+                reason=", ".join(violations[:8]) or "manual_review",
+                severity=severity_from_score(score, violations),
+                ai_meta={
+                    "suspicion_score": score,
+                    "violations": violations,
+                    "channel": getattr(message.channel, "name", "?"),
+                },
+            )
+        except Exception as e:
+            logger.warning("[Moderation] moderation_queue INSERT failed (memory only): %s", e)
+
+        if review_item["db_id"]:
+            await self._post_review_buttons(message, review_item, violations, score)
 
         if self.embed_logger:
             await self.embed_logger.log_custom(
@@ -2228,70 +2521,206 @@ class SmartModerationService:
                 },
             )
 
+    async def _post_review_buttons(
+        self,
+        message: discord.Message,
+        review_item: dict,
+        violations: list[str],
+        score: int,
+    ) -> None:
+        """
+        Offer the same decision on Discord that the web offers in its UI.
+
+        Pressing a button writes ``decided_source='discord'`` through exactly the
+        same code path the web uses, so the two can never disagree — whoever
+        gets there first wins the optimistic lock.
+        """
+        channel = await self._get_mod_log_channel()
+        if channel is None:
+            return
+        body = (
+            f"🕵️ **Ke kontrole #{review_item['db_id']}** — <@{message.author.id}> "
+            f"v {getattr(message.channel, 'mention', '?')}\n"
+            f"Důvod: {', '.join(violations[:5]) or 'n/a'} (score {score})\n"
+            f"> {self._escape_log_content(message.content or '', 300)}"
+        )
+        try:
+            await channel.send(
+                body, view=_ReviewDecisionView(self, int(review_item["db_id"]), message.author.id)
+            )
+        except Exception as e:
+            logger.warning("[Moderation] cannot post review buttons: %s", e)
+
     async def _cleanup_old_data(self):
         """Periodic cleanup of old tracking data"""
         while True:
-            await asyncio.sleep(3600)  # Every hour
+            try:
+                await asyncio.sleep(3600)  # Every hour
+                await self._cleanup_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                # Never let the housekeeping task die — it also drives the
+                # warning decay that keeps escalation honest.
+                logger.warning("[Moderation] cleanup iteration failed (ignored): %s", e)
 
-            current_time = time.time()
-            cleaned_items = 0
+    async def _cleanup_once(self):
+        """One housekeeping pass (extracted so the loop can guard it)."""
+        current_time = time.time()
+        cleaned_items = 0
 
-            # Clean old rate limit data
-            for user_id in list(self.user_rate_limits.keys()):
-                while (
-                    self.user_rate_limits[user_id]
-                    and current_time - self.user_rate_limits[user_id][0] > 600
-                ):  # 10 minutes
-                    self.user_rate_limits[user_id].popleft()
-                    cleaned_items += 1
+        # Clean old rate limit data
+        for user_id in list(self.user_rate_limits.keys()):
+            while (
+                self.user_rate_limits[user_id]
+                and current_time - self.user_rate_limits[user_id][0] > 600
+            ):  # 10 minutes
+                self.user_rate_limits[user_id].popleft()
+                cleaned_items += 1
 
-                if not self.user_rate_limits[user_id]:
-                    del self.user_rate_limits[user_id]
+            if not self.user_rate_limits[user_id]:
+                del self.user_rate_limits[user_id]
 
-            # Clean old reaction data
-            for user_id in list(self.user_reaction_limits.keys()):
-                while (
-                    self.user_reaction_limits[user_id]
-                    and current_time - self.user_reaction_limits[user_id][0] > 3600
-                ):  # 1 hour
-                    self.user_reaction_limits[user_id].popleft()
-                    cleaned_items += 1
+        # Clean old reaction data
+        for user_id in list(self.user_reaction_limits.keys()):
+            while (
+                self.user_reaction_limits[user_id]
+                and current_time - self.user_reaction_limits[user_id][0] > 3600
+            ):  # 1 hour
+                self.user_reaction_limits[user_id].popleft()
+                cleaned_items += 1
 
-                if not self.user_reaction_limits[user_id]:
-                    del self.user_reaction_limits[user_id]
+            if not self.user_reaction_limits[user_id]:
+                del self.user_reaction_limits[user_id]
 
-            # Clean old warnings (keep for configured duration)
-            retention_days = self.config.get("logging", {}).get("store_user_history_days", 90)
-            cutoff_time = datetime.now(UTC) - timedelta(days=retention_days)
+        # Clean old warnings (keep for configured duration)
+        retention_days = self.config.get("logging", {}).get("store_user_history_days", 90)
+        cutoff_time = datetime.now(UTC) - timedelta(days=retention_days)
 
-            for user_id in list(self.user_warnings.keys()):
-                old_count = len(self.user_warnings[user_id])
-                self.user_warnings[user_id] = [
-                    warning
-                    for warning in self.user_warnings[user_id]
-                    if warning["timestamp"] > cutoff_time
-                ]
-                cleaned_items += old_count - len(self.user_warnings[user_id])
+        for user_id in list(self.user_warnings.keys()):
+            old_count = len(self.user_warnings[user_id])
+            self.user_warnings[user_id] = [
+                warning
+                for warning in self.user_warnings[user_id]
+                if warning["timestamp"] > cutoff_time
+            ]
+            cleaned_items += old_count - len(self.user_warnings[user_id])
 
-                if not self.user_warnings[user_id]:
-                    del self.user_warnings[user_id]
+            if not self.user_warnings[user_id]:
+                del self.user_warnings[user_id]
 
-            # Prune the manual review queue (it holds full message content).
-            cleaned_items += self._prune_review_queue(cutoff_time)
+        # Same decay rule applied to the RESTORED counters (contract section 4:
+        # "stávající pravidla úpadku zůstávají, jen stav přežije restart").
+        cleaned_items += self._decay_persisted_warnings(cutoff_time)
+        try:
+            await UserWarningStateQueries.purge_older_than(self._pool(), days=retention_days)
+        except Exception as e:
+            logger.warning("[Moderation] user_warning_state purge failed (non-fatal): %s", e)
 
-            if cleaned_items > 0 and self.embed_logger:
-                await self.embed_logger.log_custom(
-                    service="Smart Moderation",
-                    title="Data Cleanup Completed",
-                    description="Periodic cleanup of old moderation data",
-                    level=LogLevel.INFO,
-                    fields={
-                        "Items Cleaned": str(cleaned_items),
-                        "Retention Period": f"{retention_days} days",
-                        "Active Users Tracked": str(len(self.user_warnings)),
-                        "Rate Limit Entries": str(len(self.user_rate_limits)),
-                    },
-                )
+        # Prune the manual review queue (it holds full message content).
+        cleaned_items += self._prune_review_queue(cutoff_time)
+
+        if cleaned_items > 0 and self.embed_logger:
+            await self.embed_logger.log_custom(
+                service="Smart Moderation",
+                title="Data Cleanup Completed",
+                description="Periodic cleanup of old moderation data",
+                level=LogLevel.INFO,
+                fields={
+                    "Items Cleaned": str(cleaned_items),
+                    "Retention Period": f"{retention_days} days",
+                    "Active Users Tracked": str(len(self.user_warnings)),
+                    "Rate Limit Entries": str(len(self.user_rate_limits)),
+                },
+            )
+
+    # ----------------------------------------------------------------- #
+    # user_warning_state — escalation counters that survive a restart
+    # (contract section 4)
+    # ----------------------------------------------------------------- #
+
+    def _decay_persisted_warnings(self, cutoff_time: datetime) -> int:
+        """
+        Drop restored counters whose last warning is older than the retention
+        cutoff. Mirror of the in-memory decay above; pure (no I/O), so the rule
+        can be unit-tested. Returns how many users were forgotten.
+        """
+        removed = 0
+        for user_id in list(self._persisted_warn.keys()):
+            last_at = self._persisted_warn_last_at.get(user_id)
+            if last_at is None or last_at <= cutoff_time:
+                self._persisted_warn.pop(user_id, None)
+                self._persisted_warn_last_at.pop(user_id, None)
+                # Force a re-read if the user shows up again — the DB row may
+                # still hold a fresher value than we remember.
+                self._warn_state_loaded.discard(user_id)
+                removed += 1
+        return removed
+
+    def warning_count(self, user_id: str | int) -> int:
+        """
+        Effective escalation counter: warnings recorded in this process PLUS the
+        count restored from ``user_warning_state``. Synchronous — uses only what
+        is already cached.
+        """
+        uid = str(user_id)
+        return len(self.user_warnings.get(uid, [])) + self._persisted_warn.get(uid, 0)
+
+    async def _ensure_warn_state(self, user_id: str | int) -> None:
+        """
+        Load a user's persisted counter once per process (lazy, on first use).
+
+        Never raises and never blocks the message pipeline for long: after a DB
+        failure we back off for WARN_STATE_RETRY_COOLDOWN_S and behave exactly
+        like the old in-memory-only implementation.
+        """
+        uid = str(user_id)
+        if uid in self._warn_state_loaded:
+            return
+        if time.monotonic() < self._warn_state_retry_after:
+            return
+        pool = self._pool()
+        if pool is None:
+            self._warn_state_retry_after = time.monotonic() + WARN_STATE_RETRY_COOLDOWN_S
+            return
+        try:
+            row = await UserWarningStateQueries.get(pool, int(uid))
+        except Exception as e:
+            self._warn_state_retry_after = time.monotonic() + WARN_STATE_RETRY_COOLDOWN_S
+            logger.warning("[Moderation] warning-state read failed for %s: %s", uid, e)
+            return
+        self._warn_state_loaded.add(uid)
+        if not row:
+            return
+        retention_days = self.config.get("logging", {}).get("store_user_history_days", 90)
+        cutoff = datetime.now(UTC) - timedelta(days=retention_days)
+        last_at = row.get("last_at")
+        if last_at is None or last_at <= cutoff:
+            return  # decayed — treat as zero, the hourly purge removes the row
+        self._persisted_warn[uid] = max(0, int(row.get("count") or 0))
+        self._persisted_warn_last_at[uid] = last_at
+
+    async def _record_warning(self, user_id: str | int, warning: dict) -> int:
+        """
+        Append a warning in memory and persist the resulting counter.
+
+        Returns the effective warning count used for escalation. The DB write is
+        best-effort: if it fails, escalation still works for this process, it
+        just will not survive a restart.
+        """
+        uid = str(user_id)
+        await self._ensure_warn_state(uid)
+        self.user_warnings.setdefault(uid, []).append(warning)
+        count = self.warning_count(uid)
+        last_at = warning.get("timestamp") or datetime.now(UTC)
+        self._persisted_warn_last_at[uid] = last_at
+        try:
+            await UserWarningStateQueries.upsert(
+                self._pool(), int(uid), count=count, last_at=last_at
+            )
+        except Exception as e:
+            logger.warning("[Moderation] warning-state write failed for %s: %s", uid, e)
+        return count
 
     def _prune_review_queue(self, cutoff_time: datetime) -> int:
         """Prune the in-memory manual review queue.
@@ -2331,7 +2760,8 @@ class SmartModerationService:
             "ai_calls_today": self.ai_calls_today,
             "daily_limit": self.config.get("limits", {}).get("daily_ai_limit", 500),
             "total_users_warned": len(self.user_warnings),
-            "total_warnings_issued": total_warnings,
+            "restored_users_warned": len(self._persisted_warn),
+            "total_warnings_issued": total_warnings + sum(self._persisted_warn.values()),
             "active_users_tracked": active_users_tracked,
             "review_queue_size": len(self.review_queue),
             "bad_word_categories": len(self.config.get("bad_words", {})),
@@ -2384,6 +2814,38 @@ class SmartModerationService:
 
         logger.info("Daily AI usage limits reset")
 
+    def apply_effective_config(self, config: dict) -> None:
+        """
+        Swap in the effective configuration computed by
+        :class:`bot.services.bot_config_service.BotConfigService`
+        (moderation.json defaults + the web's ``bot_config`` overlay).
+
+        Synchronous and cheap: replace the dict, recompile the regexes. Called
+        at startup and again whenever the overlay changes (~60 s poll), so a
+        setting can be changed from the web WITHOUT restarting the bot. Raising
+        here is caught by the caller and simply leaves the previous config
+        active.
+        """
+        if not isinstance(config, dict) or not config:
+            raise ValueError("effective config must be a non-empty dict")
+        old_version = self.config.get("version", "unknown")
+        self.config = config
+        self._compile_regex_patterns()
+        logger.info(
+            "[Moderation] effective config applied (v%s -> v%s, %d pattern groups)",
+            old_version,
+            self.config.get("version", "unknown"),
+            len(self.compiled_regex),
+        )
+
+    async def stop(self) -> None:
+        """Cancel background loops (graceful shutdown / tests)."""
+        for task in (self._queue_task, self._cleanup_task):
+            if task:
+                task.cancel()
+        self._queue_task = None
+        self._cleanup_task = None
+
     async def reload_configuration(self):
         """Reload configuration and recompile patterns"""
         old_version = self.config.get("version", "unknown")
@@ -2391,6 +2853,19 @@ class SmartModerationService:
 
         self._load_configuration()
         self._compile_regex_patterns()
+
+        # Re-apply the web overlay on top of the freshly read file. Without this
+        # /modreload would silently throw away every bot_config change until
+        # somebody edited the config on the web again.
+        try:
+            from .bot_config_service import get_config_service
+
+            cfg_service = get_config_service()
+            if cfg_service is not None:
+                cfg_service.defaults = copy.deepcopy(self.config)
+                await cfg_service.reload(force=True)
+        except Exception as e:
+            logger.warning("[Moderation] overlay re-apply after reload failed: %s", e)
 
         if self.embed_logger:
             await self.embed_logger.log_custom(
@@ -2415,23 +2890,31 @@ class SmartModerationService:
         return self.user_warnings.get(user_id, [])
 
     async def clear_user_warnings(self, user_id: str):
-        """Clear warnings for a user"""
-        if user_id in self.user_warnings:
-            warning_count = len(self.user_warnings[user_id])
-            del self.user_warnings[user_id]
+        """Clear warnings for a user (memory + persisted counter)."""
+        uid = str(user_id)
+        warning_count = self.warning_count(uid)
+        had_state = uid in self.user_warnings or uid in self._persisted_warn
+        self.user_warnings.pop(uid, None)
+        self._persisted_warn.pop(uid, None)
+        self._persisted_warn_last_at.pop(uid, None)
+        self._warn_state_loaded.add(uid)
+        try:
+            await UserWarningStateQueries.clear(self._pool(), int(uid))
+        except Exception as e:
+            logger.warning("[Moderation] warning-state clear failed for %s: %s", uid, e)
 
-            if self.embed_logger:
-                await self.embed_logger.log_custom(
-                    service="Smart Moderation",
-                    title="User Warnings Cleared",
-                    description="All warnings cleared for user",
-                    level=LogLevel.INFO,
-                    fields={
-                        "User": f"<@{user_id}>",
-                        "Warnings Cleared": str(warning_count),
-                        "Action": "Manual admin action",
-                    },
-                )
+        if had_state and self.embed_logger:
+            await self.embed_logger.log_custom(
+                service="Smart Moderation",
+                title="User Warnings Cleared",
+                description="All warnings cleared for user",
+                level=LogLevel.INFO,
+                fields={
+                    "User": f"<@{user_id}>",
+                    "Warnings Cleared": str(warning_count),
+                    "Action": "Manual admin action",
+                },
+            )
 
     def get_review_queue(self) -> list[dict]:
         """Get pending review items"""
@@ -2443,6 +2926,20 @@ class SmartModerationService:
             self.review_queue[item_id]["status"] = action
             self.review_queue[item_id]["reviewed_by"] = moderator_id
             self.review_queue[item_id]["reviewed_at"] = datetime.now(UTC)
+
+            # Mirror the decision into the shared queue when the item is backed
+            # by a row (so the web sees the same outcome). Best effort.
+            db_id = self.review_queue[item_id].get("db_id")
+            if db_id and action in ("approved", "rejected"):
+                try:
+                    await self.decide_queue_item(
+                        int(db_id),
+                        status=action,
+                        decided_by=int(moderator_id) if moderator_id else None,
+                        decided_source="discord",
+                    )
+                except Exception as e:
+                    logger.warning("[Moderation] review decision not persisted: %s", e)
 
             if self.embed_logger:
                 await self.embed_logger.log_custom(
@@ -2458,6 +2955,69 @@ class SmartModerationService:
                         "Item ID": str(item_id),
                     },
                 )
+
+
+class _ReviewDecisionView(discord.ui.View):
+    """
+    Approve / reject buttons for one ``moderation_queue`` row.
+
+    Both buttons go through ``SmartModerationService.decide_queue_item``, i.e.
+    exactly the same UPDATE the web performs, with ``decided_source='discord'``.
+    The ``WHERE status='pending'`` guard means a row already decided on the web
+    simply reports "už rozhodnuto" instead of being executed twice.
+
+    Note: this view is not persistent across restarts (discord.py would need a
+    registered custom_id view). After a restart the row is still decidable from
+    the web, and the 15 s loop executes it — the buttons are a convenience, not
+    the contract.
+    """
+
+    def __init__(self, service, db_id: int, target_id: int, timeout: float = 86400):
+        super().__init__(timeout=timeout)
+        self.service = service
+        self.db_id = int(db_id)
+        self.target_id = int(target_id)
+
+    async def _decide(self, interaction: discord.Interaction, status: str, label: str):
+        perms = getattr(interaction.user, "guild_permissions", None)
+        if not perms or not (perms.manage_messages or perms.ban_members):
+            await interaction.response.send_message(
+                "Nemáš oprávnění rozhodovat o moderační frontě.", ephemeral=True
+            )
+            return
+        try:
+            ok = await self.service.decide_queue_item(
+                self.db_id,
+                status=status,
+                decided_by=interaction.user.id,
+                decided_source="discord",
+            )
+        except Exception as e:
+            await interaction.response.edit_message(
+                content=f"❌ Rozhodnutí selhalo: {e}", view=None
+            )
+            return
+        if not ok:
+            await interaction.response.edit_message(
+                content=f"⏭️ Položka #{self.db_id} už byla rozhodnuta jinde (web / jiný mod).",
+                view=None,
+            )
+            return
+        await interaction.response.edit_message(
+            content=(
+                f"{label} — položka #{self.db_id} pro <@{self.target_id}> "
+                f"(rozhodl <@{interaction.user.id}>)."
+            ),
+            view=None,
+        )
+
+    @discord.ui.button(label="Smazat (potvrdit zásah)", style=discord.ButtonStyle.danger)
+    async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._decide(interaction, "approved", "✅ Zásah potvrzen")
+
+    @discord.ui.button(label="Nechat (falešný poplach)", style=discord.ButtonStyle.secondary)
+    async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._decide(interaction, "rejected", "🚫 Falešný poplach")
 
 
 class _StaffActionView(discord.ui.View):
