@@ -1,0 +1,315 @@
+# Revize a doplněk promptu pro Claude Design
+
+Navazuje na `2026-07-26-claude-design-prompt.md`. Vlož jako pokračování konverzace
+s Claude Design — odkazuje na už navržené obrazovky a mění/doplňuje je.
+
+---
+
+Návrh je dobrý základ, ale potřebuje šest zásahů. Dva z nich mění věci, které jsi
+už navrhl — přepracuj je, nepřidávej vedle.
+
+## 1. ZMĚNA: dvě oddělené věci — přihlášení a ověření
+
+Tohle je nejdůležitější oprava celého návrhu, protože jsi to sloučil do jednoho.
+Jsou to **dva nezávislé mechanismy, které spolu nesouvisí a musí fungovat každý sám**:
+
+| | **PŘIHLÁŠENÍ** | **OVĚŘENÍ** |
+|---|---|---|
+| Čím | Discord OAuth2 | univerzitní SSO (Apereo **CAS v3** — v zadání zmiňováno jako SAML, ale technicky je to CAS) |
+| Odpovídá na otázku | „kdo jsi a co smíš" | „jsi opravdu student VŠB?" |
+| Kdy se děje | při každém příchodu na web | jednou, a pak když se změní údaje |
+| Kde začíná | tlačítko na webu | **v botovi i na webu** |
+| Výsledek | relace + role | ověřený stav + přidělené role |
+
+**Zahoď CAS přihlašovací obrazovku.** Do webu se člověk dostane výhradně přes
+**Discord OAuth2**. Web si stáhne účet a role a tím zná identitu i oprávnění.
+
+Co se z Discordu při přihlášení načte a UI to má umět zobrazit:
+- Discord účet: jméno, avatar, ID
+- Členství na našem serveru (kdo na něm není, dovnitř nesmí — navrhni pro to
+  samostatnou obrazovku „nejsi členem serveru" s pozvánkou, ne chybu 403)
+- **Seznam rolí**, ze kterých se odvozují všechna oprávnění
+- Kdy uživatel na server vstoupil
+
+### Ověření VŠB zůstává, a má dvě rovnocenné cesty
+
+Po přihlášení Discordem uživatel **vidí svůj stav ověření** a může ho odtud zařídit.
+Zároveň **musí dál fungovat stávající cesta z bota** — jednorázový odkaz s platností
+15 minut, který si člověk vyžádá na Discordu. Obě cesty končí stejně a produkují
+stejný výsledek; návrh nesmí jednu zvýhodnit tak, aby druhá vypadala rozbitě.
+
+**Karta „Ověření VŠB" v profilu** — navrhni ji pro tři stavy:
+
+1. **Ověřeno** — zelený stav. Ukaž: školní login (`abc0123`), jméno z univerzitní
+   evidence, příslušnost (student / vyučující / absolvent), fakultu, datum ověření,
+   a **které role z toho vyplynuly**. Akce: „ověřit znovu" (když se změnil ročník
+   nebo se stal absolventem).
+2. **Neověřeno** — neutrální, ne poplašný stav. Vysvětli, co ověření odemkne
+   (přístup do skladu, studentské role, kanály fakulty), a dej **tlačítko
+   „Ověřit přes VŠB"**, které rovnou spustí CAS tok z webu.
+3. **Vypršelo / údaje se změnily** — jantarový stav. Ukaž, co se změnilo
+   (např. `Student` → `Absolvent`) a co to znamená pro role.
+
+**Průběh ověření z webu** — navrhni tyhle mezistavy, každý má svou obrazovku:
+- odchod na univerzitní přihlášení (krátká stránka „přesměrováváme tě na VŠB",
+  ať uživatel nemá pocit, že spadl na cizí web)
+- návrat a ověřování lístku (vteřina až dvě)
+- úspěch: co se propojilo a jaké role přibyly, s odkazem zpět do aplikace
+- neúspěch: vypršelý lístek, odmítnuté přihlášení, technická chyba — každý s jiným
+  textem a jinou nabídkou, co dál
+
+**Průběh ověření z bota** (existující cesta, návrh ji musí respektovat): uživatel
+dostane na Discordu jednorázový odkaz platný 15 minut, klikne, projde CAS a přistane
+na potvrzovací stránce. **Tahle stránka je pro nepřihlášeného návštěvníka** — přišel
+z e-mailu nebo z Discordu, na web se nikdy nepřihlásil. Nesmí ho tedy nutit
+k přihlášení Discordem, aby se dozvěděl, že ověření prošlo. Navrhni ji jako
+samostatnou, plnohodnotnou stránku mimo shell aplikace, s nabídkou „pokračovat na web"
+až na konci.
+
+**Nikdy nezobrazuj** hodnotu jednorázového lístku ani stav párování.
+
+### Oprávnění se odvozují z rolí
+
+Nahraď dřívější čtyři úrovně tímto — role jsou skutečné role na serveru:
+
+| Role na Discordu | Co smí |
+|---|---|
+| bez ověření (jen `@everyone`) | přihlásí se, ale vidí jen výzvu „ověř se na Discordu" |
+| `Student` / `Absolvent` / `Host` | veřejné zóny, peněženka, stahování, nahrávání |
+| `Teacher` | navíc: označení u svých předmětů, možnost nechat materiál stáhnout |
+| `MOD` | interní zóna ke čtení + moderační akce |
+| `ADMIN` / `DEV` | vše včetně konfigurace, Cloudflare, Groq, nebezpečných operací |
+
+Navrhni v profilu i v hlavičce **viditelný indikátor odvozených oprávnění**:
+„přihlášen jako X · role `Student`, `FEI`, `3B` · přístup: veřejná zóna". Uživatel
+musí pochopit, proč něco nevidí, aniž by se ptal.
+
+Role se mohou změnit, zatímco je uživatel přihlášený. Navrhni pro to nenápadné
+upozornění „tvoje role se změnily, obnov přihlášení" a stav, kdy někdo o přístup
+přijde uprostřed práce — nesmí to vypadat jako chyba aplikace.
+
+CAS v návrhu úplně nezmizí: v interní zóně zůstává **audit ověření** (kdo se kdy
+ověřoval, s jakým výsledkem), protože ta data bot sbírá a moderátoři je potřebují
+při podpoře. Jen to není přihlašovací cesta do webu.
+
+## 2. ZMĚNA: rozděl studentskou část na oddělené aplikace
+
+Tohle je největší výtka k dosavadnímu návrhu — **splynulo ti to do jedné velké
+aplikace**. Student, který si přišel stáhnout skripta, nemá vidět nic o herních
+serverech, a naopak.
+
+Navrhni to jako **tři samostatné aplikace pod jedním střešním rozhraním**, každá
+s vlastní navigací, vlastním domovem a vlastním barevným akcentem:
+
+```
+┌──┬──────────────────────────────────────────────────┐
+│📚│  SKLAD — studijní materiály                       │
+│💬│  KOMUNITA — profil, kredity, žebříčky, role       │
+│🎮│  HRY — herní servery                              │
+│──│                                                   │
+│⚙️│  ADMINISTRACE (jen pro MOD a ADMIN)               │
+└──┴──────────────────────────────────────────────────┘
+```
+
+Vlevo úzká svislá lišta jako přepínač aplikací (podobný princip, jakým se v Discordu
+přepínají servery — ale **nekopíruj jeho vzhled**). Vedle ní teprve navigace zvolené
+aplikace.
+
+Co je společné napříč aplikacemi a zůstává v horní liště vždy:
+- identita a avatar
+- **peněženka s kredity** (je jedna pro všechno)
+- přepínač světlý/tmavý
+- notifikace
+
+Co je vlastní každé aplikaci: navigace, domovská obrazovka, akcentní barva,
+prázdné stavy, tón textů.
+
+Administrace je čtvrtá aplikace ve stejném přepínači, ale vizuálně jasně odlišená
+(hustší, střízlivější) a lidem bez role se v liště vůbec nezobrazí.
+
+Navrhni také **rozcestník po přihlášení**, když uživatel nemá preferovanou aplikaci —
+tři velké dlaždice s tím, co v každé najde.
+
+## 3. NOVÉ: kreditový systém propojený s Discordem
+
+Pracovní název „social credit system" (nadsázka odkazující na Čínu) — v rozhraní
+to má být hravé, ale ne cynické. Body se **získávají za přínos komunitě**, nikdy se
+neodebírají za trest.
+
+### Dvě oddělené veličiny — toto je klíčové rozhodnutí návrhu
+
+| | XP | Kredity |
+|---|---|---|
+| K čemu je | status, level, žebříček | utrácení ve skladu |
+| Získává se | aktivitou na Discordu | levelem, nahráváním, nákupem |
+| Utrácí se | **nikdy** | ano |
+| Vidí ostatní | ano | ne |
+
+Kdyby to byla jedna měna, stažení souboru by uživateli sebralo level a žebříček by
+říkal „kdo nejmíň utrácí" místo „kdo je nejaktivnější". Návrh je musí vizuálně
+odlišit natolik, aby si je nikdo nespletl — jiná ikona, jiná barva, jiné místo.
+
+### Jak se XP a kredity získávají
+
+Výchozí hodnoty k vyladění, ale návrh je má umět zobrazit konkrétně:
+
+| Činnost | XP | Kredity | Omezení |
+|---|---|---|---|
+| Zpráva na Discordu | +1 | — | max 1× za 60 s |
+| Obdržená reakce na tvou zprávu | +2 | — | max 20 denně |
+| Meme/obrázek s 5+ reakcemi | +25 | +10 | 1× za zprávu |
+| Denní návštěva | +5 | +10 | |
+| Level up | — | +100 | |
+| Hlas v místnosti | +1/10 min | — | jen když nejsi sám |
+| **Nahraný materiál po schválení** | +50 | +30 až +150 | podle kvality |
+| Tvůj materiál někdo stáhl | +2 | +5 | |
+| Nákup | — | dle balíčku | |
+
+Návrhový důsledek: **reakce, které dostaneš, váží víc než zprávy, které napíšeš.**
+To je záměr — odměňuje se to, co ostatní ocenili, ne objem. Ať je to v rozhraní
+vysvětlené, protože to lidi mění chování.
+
+### Obrazovky, které k tomu patří (aplikace KOMUNITA)
+
+- **Můj profil** — level s postupem k dalšímu, XP, kredity, odznaky, statistiky
+  aktivity (zprávy, reakce, hlasové minuty), moje role, moje nahrané materiály
+- **Peněženka** — zůstatek, historie transakcí se znaménkem a barvou, kredity
+  v úschově čekající na schválení materiálu, „jak vydělat víc"
+- **Žebříčky** — podle XP, podle nahraných materiálů, podle obdržených reakcí.
+  Tři samostatné, ne jeden složený. Vlastní pozice vždy viditelná, i když je stá.
+- **Jak to funguje** — otevřeně vysvětlená pravidla zisku. Neprůhledná ekonomika
+  vyvolá podezření, že je zmanipulovaná.
+
+### Čeho se v návrhu vyvarovat
+
+**Neodebírej kredity za prohřešky.** Nabízí se to („social credit"), ale vytváří to
+dvojí trest a pocit, že se dá chování koupit. Moderační zásah ať ovlivní nanejvýš
+násobič zisku po dobu trestu — a i to ať je viditelné a časově omezené.
+
+**Nedělej z farmení jediný způsob.** Rozhraní má ukazovat, že se kredity dají získat
+i jednorázově kvalitním materiálem, ne jen dlouhodobým sezením na Discordu.
+
+## 4. NOVÉ: modulární tvorba Discord zpráv a role panelů
+
+Dnes se panely s výběrem rolí definují v kódu. Admin je má umět postavit na webu.
+**Inspiruj se tím, co umí MEE6** — jeho editor vlastních zpráv a reaction rolí je
+dobrý referenční bod.
+
+### 4.1 Editor embedů — nejdůležitější obrazovka administrace
+
+Dvousloupcové rozvržení: vlevo formulář, vpravo **živý náhled, který vypadá přesně
+jako Discord**. Ne přibližně — přesně, včetně šířky, odsazení, barevného proužku
+vlevo, velikostí písma a toho, jak Discord zalamuje.
+
+Editovatelné části embedu: barva proužku, autor (jméno, ikona, odkaz), nadpis
+a jeho odkaz, popis (s podporou Discord markdownu), pole (název, hodnota, inline
+ano/ne, přetahovatelné pořadí), velký obrázek, náhledový obrázek, patička, časové
+razítko.
+
+Rozhraní musí hlídat a **zobrazovat limity Discordu průběžně**, ne až při uložení:
+nadpis 256 znaků, popis 4096, pole nejvýš 25, hodnota pole 1024, celkem 6000.
+Navrhni to jako nenápadné počítadlo u každého pole, které zčervená až u hranice.
+
+Vlož podporu **proměnných** — `{user}`, `{server}`, `{počet_členů}`, `{role}` —
+s našeptávačem a s tím, že se v náhledu vykreslí ukázkovou hodnotou.
+
+### 4.2 Stavebnice interaktivních prvků
+
+Pod embedem se skládají řádky komponent. Discord dovolí 5 řádků, v každém buď
+5 tlačítek, nebo 1 rozbalovací menu — návrh to musí vynutit vizuálně (do plného
+řádku prostě nejde přidat další prvek).
+
+**Tlačítko:** popisek, emoji, styl (šedé / modré / zelené / červené / odkaz),
+a co dělá — přidat roli, přepnout roli, otevřít odkaz, otevřít ticket, spustit
+vlastní akci.
+
+**Rozbalovací menu:** placeholder, minimum a maximum voleb, a položky (popisek,
+popis, emoji, přiřazená role). Přepínač **„výběr je výlučný"** — u fakulty chceš,
+aby nová volba nahradila starou; u her ne.
+
+Navrhni k tomu **knihovnu šablon**: hotové předlohy „výběr fakulty", „výběr ročníku",
+„herní role", „pravidla s potvrzením", „ticket panel". Admin začne šablonou a upraví,
+ne od prázdné plochy.
+
+### 4.3 Správa publikovaných panelů
+
+Seznam všeho, co bot na server poslal: název, kanál, typ, počet rolí, kdy vytvořeno,
+kolikrát na to lidé klikli. Akce: upravit (a znovu publikovat na stejné místo),
+duplikovat, přesunout do jiného kanálu, zrušit publikaci.
+
+Návrh musí počítat s tím, že **úprava mění existující zprávu na Discordu**. Ať je
+před uložením jasné, jestli se edituje živá zpráva, nebo se vytváří nová.
+
+### 4.4 Další věci ve stylu MEE6, které do stavebnice patří
+
+- **Uvítací a rozlučkové zprávy** — embed + kam se pošle + proměnné
+- **Automatické role při vstupu**
+- **Plánované a opakované zprávy** — např. připomínka zkouškového každé pondělí
+- **Vlastní příkazy** — spouštěč a odpověď (embed nebo text)
+- **Reakce na klíčová slova**
+- **Rank karta** — vzhled obrázku s levelem, který bot posílá
+
+Návrh nemusí rozkreslit všechno do detailu, ale **informační architektura s tím musí
+počítat**, aby to nebylo později přišroubované bokem.
+
+## 5. NOVÉ: Cloudflare v administraci
+
+Samostatná sekce pod ZABEZPEČENÍ, výhradně pro `ADMIN`. Pracuje s API klíčem
+omezeným jen na naši doménu — návrh to má dát najevo („tento klíč má přístup pouze
+k zóně vsb-discord.cz").
+
+Obrazovky:
+
+- **Firewall a bany** — IP pravidla (už navrženo), plus jejich stav propsání
+- **GEO blokace** — mapa nebo seznam zemí s přepínači povoleno/blokováno.
+  Cílový stav: povolena Evropa bez Ukrajiny, Běloruska a Ruska. Návrh musí zvládnout
+  ukázat, kolik zemí je povoleno a co se stane s návštěvníkem odjinud. Přidej
+  varování, když někdo chce zablokovat Česko nebo Slovensko.
+- **Provoz a útoky** — požadavky za období, kolik zablokoval firewall, odkud,
+  nejčastěji napadané cesty. Toto je jediné místo v celé aplikaci, kde graf dává
+  smysl bez ptaní.
+- **Cache** — poměr trefy do cache, tlačítko vymazat (s potvrzením a odhadem dopadu)
+- **Stav zóny** — certifikát a jeho platnost, DNS záznamy jen ke čtení, stav tunelu
+
+Kritické pro návrh: **nikdy nezobrazuj hodnotu API klíče.** Jen „nastaven / chybí",
+datum poslední změny, jaká má oprávnění a tlačítko „přepsat" (zapsat, ne přečíst).
+A ukaž, když klíč nemá potřebné oprávnění — s konkrétním návodem, co v Cloudflare
+doplnit.
+
+## 6. NOVÉ: Groq a náklady na AI
+
+Rozšiř dřívější obrazovku „AI a náklady" o skutečné napojení na Groq:
+
+- **Útrata** vůči měsíčnímu rozpočtu, s prahem varování a projekcí, kdy dojde
+- **Rozpad podle účelu** (moderace, odpovědi, překlady, uvítací básničky) a podle
+  modelu — dvě různá dělení téhož čísla, obě užitečná
+- **Živý seznam dostupných modelů** načtený z Groq, s cenou za vstup a výstup,
+  rychlostí a velikostí kontextu. Návrh musí umět **označit model, který zmizel** —
+  Groq modely vyřazuje k oznámenému datu a pak vrací chybu.
+- **Záložní řetězec modelů** — přetahovatelné pořadí, na které se přepne, když
+  hlavní model selže
+- **Poslední volání** — čas, model, účel, tokeny, cena, latence, úspěch/chyba
+- **Co se stane při vyčerpání rozpočtu** — napsané přímo u ukazatele, ne
+  v dokumentaci: moderace přestane používat AI a zprávy jdou do fronty k ručnímu
+  posouzení
+
+Návrh musí počítat i se stavem **„klíč nefunguje"** a **„model byl vyřazen"** —
+obojí se reálně stalo a moderátor musí hned vidět proč.
+
+---
+
+## Shrnutí toho, co se mění oproti prvnímu návrhu
+
+1. **Přihlášení a ověření jsou dvě různé věci.** Do webu se vchází přes Discord
+   OAuth2; ověření VŠB přes CAS zůstává jako samostatná funkce se dvěma vstupy
+   (z webu i stávajícím jednorázovým odkazem z bota) a se stavovou kartou v profilu.
+2. Studentská část = **tři oddělené aplikace** (Sklad / Komunita / Hry) v přepínači,
+   ne jedna splynulá plocha. Administrace jako čtvrtá.
+3. **XP a kredity jsou dvě různé veličiny** a nesmí se plést.
+4. Přidat **editor embedů a stavebnici role panelů** ve stylu MEE6, s přesným
+   živým náhledem.
+5. Přidat sekci **Cloudflare** (firewall, GEO, provoz, cache) pro adminy.
+6. Rozšířit **AI a náklady** o skutečné napojení na Groq včetně stavů selhání.
+
+Vše ostatní z prvního zadání platí — zejména zákaz generické administrační šablony,
+odstupňované potvrzování destruktivních akcí, a čeština v celém rozhraní.
