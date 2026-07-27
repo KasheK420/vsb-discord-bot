@@ -374,6 +374,51 @@ formulace — tohle je jediná část aplikace, kde humor škodí.
 - Slučování duplicit vyučujících (různé zápisy téhož jména)
 - Fronta nahlášených hodnocení
 
+## 8. ZMĚNA: místo nákupu kreditů navrhni podporu provozu
+
+**Zahoď obrazovku „koupit kredity" s balíčky.** V první verzi se kredity neprodávají.
+Místo toho navrhni sekci **„Podpoř provoz"**, která má jiný účel i jiný tón: nejde
+o obchod, ale o složení se na náklady, které komunita reálně má (úložiště, servery,
+doména, AI).
+
+### Stránka „Podpoř provoz"
+
+Nahoře **otevřený rozpočet** — kolik provoz skutečně stojí a kolik se vybralo.
+Tohle je hlavní obsah stránky, ne vedlejší graf. Návrh má ukázat konkrétní položky
+(úložiště, VPS, doména, AI) s měsíční částkou a stav pokrytí za aktuální měsíc.
+Průhlednost je tady zároveň funkce i zdůvodnění, proč se vybírá.
+
+Pod tím možnosti podpory — návrh musí zvládnout několik rovnocenných cest, žádná
+z nich nesmí vypadat jako ta „správná":
+- jednorázově i pravidelně
+- bankovním převodem, včetně **QR kódu k naskenování** (v Česku nejrozšířenější
+  a nejlevnější cesta — navrhni QR jako plnohodnotnou variantu, ne jako poslední
+  položku v seznamu)
+- přes externí platformu typu Ko-fi
+- kryptem (okrajové, ale ať tam je)
+
+### Co podporovatel dostane — pozor, tohle je návrhově zásadní
+
+**Za podporu se NEDÁVAJÍ kredity.** Dostane **uznání**, které nemá směnnou hodnotu:
+- role podporovatele na Discordu (barevná, kosmetická)
+- odznak u jména v profilu a u jeho materiálů
+- jméno na stránce podporovatelů, pokud si to přeje
+- volitelně: přednostní odpověď v ticketech
+
+Návrh to musí komunikovat srozumitelně a bez rozpaků: „podporou nic nekupuješ,
+pomáháš platit provoz". Nikde nesmí být převodní tabulka „za 200 Kč tolik kreditů" —
+tím by se z podpory stal prodej se všemi důsledky.
+
+Navrhni k tomu **stránku podporovatelů** — seznam nebo zeď jmen s možností zůstat
+anonymní. Věcně a vděčně, žádné úrovně typu „bronzový/zlatý sponzor", které z toho
+dělají ceník.
+
+### Stav v profilu
+
+V profilu karta „Podporuji provoz" — od kdy, jakou formou, s odkazem na správu
+pravidelné podpory a na její zrušení. Zrušení musí být stejně snadné jako založení
+a nesmí se schovávat.
+
 ---
 
 ## Shrnutí toho, co se mění oproti prvnímu návrhu
@@ -392,9 +437,11 @@ formulace — tohle je jediná část aplikace, kde humor škodí.
    strukturovaných škálách. Předměty existují dřív než soubory — katalog je páteř
    studentské části, ne vedlejší produkt nahrávání.
 
-Poznámka k nákupu kreditů: obrazovku navrhni, ale počítej s tím, že se **v první
-verzi nemusí zapnout**. Ekonomika musí dávat smysl i bez možnosti kredity koupit,
-jen ze zisku za přínos. Návrh proto nesmí stavět na tom, že si každý dokoupí.
+8. **Nákup kreditů se ruší.** Místo něj sekce „Podpoř provoz" s otevřeným
+   rozpočtem, kde podporovatel dostane uznání, nikoli kredity. Kredity se tedy
+   dají získat **výhradně přínosem** — aktivitou a nahráváním. Celá ekonomika
+   musí dávat smysl bez jediné koruny; návrh nesmí nikde stavět na tom, že si
+   uživatel něco dokoupí.
 
 Vše ostatní z prvního zadání platí — zejména zákaz generické administrační šablony,
 odstupňované potvrzování destruktivních akcí, a čeština v celém rozhraní.
