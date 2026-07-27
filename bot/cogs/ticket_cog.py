@@ -781,6 +781,24 @@ class TicketCog(commands.Cog):
         except discord.HTTPException as e:
             return f"chyba: {e}"
 
+    @staticmethod
+    def _thread_permissions(channel: discord.TextChannel, obj) -> discord.Permissions:
+        """
+        Permissions as they apply INSIDE a thread of this channel.
+
+        TextChannel.permissions_for() runs _apply_implicit_permissions(), which
+        clears attach_files and embed_links whenever send_messages is denied.
+        That models the channel correctly and threads incorrectly: we
+        deliberately deny send_messages so nobody chats in the ticket channel
+        itself, while replies happen in threads under
+        send_messages_in_threads, where attachments do work.
+
+        Calling the base implementation skips that clamp (and the voice-permission
+        stripping, which is irrelevant here) and answers the question we are
+        actually asking.
+        """
+        return discord.abc.GuildChannel.permissions_for(channel, obj)
+
     def check_permissions(self, channel: discord.TextChannel) -> list[str]:
         """Run the preflight against the channel's real, resolved permissions."""
         guild = channel.guild
@@ -788,18 +806,18 @@ class TicketCog(commands.Cog):
         if me is None:
             return ["Bot není členem serveru."]
 
-        bot_perms = channel.permissions_for(me)
+        bot_perms = self._thread_permissions(channel, me)
 
         # The opener is a verified student — the role the panel is actually for.
         opener_role = guild.get_role(int(getattr(self.bot.config, "student_role_id", 0) or 0))
-        opener = channel.permissions_for(opener_role) if opener_role else None
+        opener = self._thread_permissions(channel, opener_role) if opener_role else None
 
         # Staff: any configured staff role that exists is good enough.
         staff_perms = []
         for rid in _staff_role_ids(self.bot.config):
             role = guild.get_role(int(rid or 0))
             if role is not None:
-                staff_perms.append(channel.permissions_for(role))
+                staff_perms.append(self._thread_permissions(channel, role))
 
         def staff_any(attr: str) -> bool:
             return any(getattr(p, attr) for p in staff_perms) if staff_perms else True
