@@ -374,50 +374,90 @@ formulace — tohle je jediná část aplikace, kde humor škodí.
 - Slučování duplicit vyučujících (různé zápisy téhož jména)
 - Fronta nahlášených hodnocení
 
-## 8. ZMĚNA: místo nákupu kreditů navrhni podporu provozu
+## 8. ZMĚNA: provozovatelem je spolek, kredity nejsou zboží
 
-**Zahoď obrazovku „koupit kredity" s balíčky.** V první verzi se kredity neprodávají.
-Místo toho navrhni sekci **„Podpoř provoz"**, která má jiný účel i jiný tón: nejde
-o obchod, ale o složení se na náklady, které komunita reálně má (úložiště, servery,
-doména, AI).
+**Zahoď obrazovku „koupit kredity" s balíčky.** Projekt neprovozuje soukromá osoba,
+ale **zapsaný spolek** (česká forma neziskové organizace s vlastním IČO). To mění
+model peněz i to, jak o něm rozhraní mluví.
 
-### Stránka „Podpoř provoz"
+### Rozdíl, který musí být z návrhu zřejmý
 
-Nahoře **otevřený rozpočet** — kolik provoz skutečně stojí a kolik se vybralo.
-Tohle je hlavní obsah stránky, ne vedlejší graf. Návrh má ukázat konkrétní položky
-(úložiště, VPS, doména, AI) s měsíční částkou a stav pokrytí za aktuální měsíc.
-Průhlednost je tady zároveň funkce i zdůvodnění, proč se vybírá.
+Není to e-shop s virtuální měnou. Je to **členství ve spolku**, se kterým jsou
+spojené členské výhody.
 
-Pod tím možnosti podpory — návrh musí zvládnout několik rovnocenných cest, žádná
-z nich nesmí vypadat jako ta „správná":
-- jednorázově i pravidelně
-- bankovním převodem, včetně **QR kódu k naskenování** (v Česku nejrozšířenější
-  a nejlevnější cesta — navrhni QR jako plnohodnotnou variantu, ne jako poslední
-  položku v seznamu)
-- přes externí platformu typu Ko-fi
-- kryptem (okrajové, ale ať tam je)
+| Špatně (prodej) | Správně (členství) |
+|---|---|
+| „Kup 2000 kreditů za 200 Kč" | „Staň se členem spolku — 200 Kč na rok" |
+| balíčky s cenou za kus | jeden roční příspěvek |
+| převodní tabulka peníze → kredity | výčet členských výhod, kredity jsou jednou z nich |
+| košík a pokladna | přihláška ke členství |
 
-### Co podporovatel dostane — pozor, tohle je návrhově zásadní
+Rozhraní tedy **nesmí nikde obsahovat převodní kurz** mezi korunami a kredity, ani
+nákup po množstvích. Kdo platí, **vstupuje do spolku**; kredity dostává jako jednu
+z výhod, ne jako zakoupené zboží.
 
-**Za podporu se NEDÁVAJÍ kredity.** Dostane **uznání**, které nemá směnnou hodnotu:
-- role podporovatele na Discordu (barevná, kosmetická)
-- odznak u jména v profilu a u jeho materiálů
-- jméno na stránce podporovatelů, pokud si to přeje
-- volitelně: přednostní odpověď v ticketech
+### Tři úrovně účasti
 
-Návrh to musí komunikovat srozumitelně a bez rozpaků: „podporou nic nekupuješ,
-pomáháš platit provoz". Nikde nesmí být převodní tabulka „za 200 Kč tolik kreditů" —
-tím by se z podpory stal prodej se všemi důsledky.
+Navrhni je jako jasně odlišené, ne jako ceník se sloupci:
 
-Navrhni k tomu **stránku podporovatelů** — seznam nebo zeď jmen s možností zůstat
-anonymní. Věcně a vděčně, žádné úrovně typu „bronzový/zlatý sponzor", které z toho
-dělají ceník.
+1. **Uživatel** — přihlášený Discordem, ověřený VŠB. Zdarma. Kredity si vydělává
+   aktivitou a nahráváním materiálů. Tohle je plnohodnotný stav, ne „free verze" —
+   návrh nesmí vyvolávat pocit, že bez placení je člověk občan druhé kategorie.
+2. **Člen spolku** — platí roční členský příspěvek. Navíc dostává měsíční příděl
+   kreditů, odznak, barevnou roli na Discordu a **hlas na členské schůzi**.
+3. **Podporovatel** — přispěje jednorázově bez členství. Dostane poděkování
+   a jméno na stránce podporovatelů, žádné kredity.
+
+To právo hlasovat je u spolku skutečné a stojí za to ho v návrhu zdůraznit —
+odlišuje členství od předplatného líp než jakákoli výhoda.
+
+### Stránka „Spolek"
+
+Nahoře **otevřený rozpočet**: kolik provoz reálně stojí (úložiště, VPS, doména, AI)
+a jak je pokrytý. Tohle je hlavní obsah, ne vedlejší graf. U neziskovky to není
+marketing, ale doklad, že se vybírá na náklady.
+
+Pod tím přihláška ke členství a možnosti platby — žádná z nich nesmí vypadat jako
+ta „správná":
+- **QR kód k naskenování** pro převod na účet spolku (v Česku nejrozšířenější
+  a bez poplatků — navrhni ho jako plnohodnotnou variantu, ne poslední v seznamu)
+- platební karta
+- externí platforma typu Ko-fi
+- krypto (okrajové, ale ať tam je)
+
+### Povinná identita spolku v rozhraní
+
+Spolek je právnická osoba a musí být v aplikaci dohledatelný. Navrhni v patičce
+a na samostatné stránce:
+- název spolku, **IČO**, sídlo, spisová značka u rejstříkového soudu
+- **stanovy** ke stažení
+- výroční zpráva o hospodaření
+- kontakt a jméno statutárního orgánu
+- zásady zpracování osobních údajů — **správcem je spolek**, ne fyzická osoba
+
+Tyhle odkazy nemají být schované v drobném písmu. U neziskovky, která vybírá peníze
+od studentů, je dohledatelnost součástí důvěryhodnosti.
+
+### Stránka členů a podporovatelů
+
+Zeď jmen s možností zůstat anonymní. Věcně a vděčně, **bez úrovní typu
+„bronzový / zlatý sponzor"** — to z členství dělá ceník a popírá celý model.
 
 ### Stav v profilu
 
-V profilu karta „Podporuji provoz" — od kdy, jakou formou, s odkazem na správu
-pravidelné podpory a na její zrušení. Zrušení musí být stejně snadné jako založení
-a nesmí se schovávat.
+Karta „Členství" — od kdy, do kdy platí, jaký příspěvek, kdy se obnovuje, odkaz
+na správu a na **ukončení členství**. Vystoupit musí být stejně snadné jako
+vstoupit a nesmí se schovávat. Navrhni i stav „členství brzy vyprší" a „vypršelo"
+(kredity nasbírané dřív zůstávají, jen přestane chodit měsíční příděl).
+
+### Administrace: správa členské základny
+
+V interní zóně přibude sekce **Spolek** (jen pro `ADMIN`):
+- seznam členů, stav zaplacení, datum vzniku a konce členství
+- přijaté příspěvky a dary, spárované platby vs. nespárované
+- evidence pro výroční zprávu
+- ruční potvrzení platby, která dorazila převodem (párování podle variabilního
+  symbolu — navrhni obrazovku, kde admin dopáruje, co automat nepoznal)
 
 ---
 
@@ -437,11 +477,14 @@ a nesmí se schovávat.
    strukturovaných škálách. Předměty existují dřív než soubory — katalog je páteř
    studentské části, ne vedlejší produkt nahrávání.
 
-8. **Nákup kreditů se ruší.** Místo něj sekce „Podpoř provoz" s otevřeným
-   rozpočtem, kde podporovatel dostane uznání, nikoli kredity. Kredity se tedy
-   dají získat **výhradně přínosem** — aktivitou a nahráváním. Celá ekonomika
-   musí dávat smysl bez jediné koruny; návrh nesmí nikde stavět na tom, že si
-   uživatel něco dokoupí.
+8. **Provozovatelem je zapsaný spolek, ne soukromá osoba.** Nákup kreditů se ruší
+   a nahrazuje **členstvím ve spolku** s ročním příspěvkem, kde jsou kredity jednou
+   z členských výhod (spolu s hlasem na členské schůzi). Rozhraní nesmí nikde
+   obsahovat převodní kurz koruny → kredity ani nákup po množstvích. Ekonomika musí
+   fungovat i pro nečlena, který si kredity vydělá výhradně přínosem — návrh nesmí
+   vzbuzovat dojem, že bez placení je člověk uživatel druhé kategorie. K tomu
+   povinná identita spolku (IČO, sídlo, stanovy, výroční zpráva) a v administraci
+   správa členské základny.
 
 Vše ostatní z prvního zadání platí — zejména zákaz generické administrační šablony,
 odstupňované potvrzování destruktivních akcí, a čeština v celém rozhraní.
