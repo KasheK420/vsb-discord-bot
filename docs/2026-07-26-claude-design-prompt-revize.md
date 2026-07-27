@@ -296,6 +296,84 @@ Rozšiř dřívější obrazovku „AI a náklady" o skutečné napojení na Gro
 Návrh musí počítat i se stavem **„klíč nefunguje"** a **„model byl vyřazen"** —
 obojí se reálně stalo a moderátor musí hned vidět proč.
 
+## 7. NOVÉ: katalog předmětů a vyučujících s hodnocením
+
+Katalog předmětů, oborů a vyučujících se **naplní automaticky crawlerem** ze
+školních stránek — popisy předmětů, sylaby, kdo je učí, na které fakultě a katedře.
+
+To má zásadní návrhový důsledek, který změní obrazovky skladu: **předměty existují
+dřív než soubory.** Katalog není vedlejší produkt nahrávání, je to páteř celé
+studentské části. Student přijde hledat „Matematická analýza II" a najde ji vždy —
+i když k ní zatím nikdo nic nenahrál.
+
+### Detail předmětu — přepracovat
+
+Rozšiř dřívější návrh o data z katalogu:
+- kód a plný název, fakulta, katedra, kredity, semestr, forma zakončení
+- oficiální popis a sylabus (z crawleru, jasně označené jako převzaté ze školy)
+- kdo předmět učí (odkazy na profily vyučujících)
+- **hodnocení předmětu** — souhrn i rozpad
+- materiály ve skladu, seskupené podle typu
+- tlačítko sledovat, diskuzní vlákno
+
+Prázdný stav je tady důležitý: předmět bez materiálů má vypadat jako **pozvánka
+k nahrání** („k tomuhle předmětu tu zatím nic není — buď první, +N kreditů"),
+ne jako chyba.
+
+### Profil vyučujícího
+
+Jméno, katedra, předměty které učí, kontakt (jen to, co je veřejné na školním webu),
+materiály k jeho předmětům, a hodnocení.
+
+### Hodnocení — nejcitlivější část celé aplikace
+
+Hodnotí se **skutečné, jmenovitě identifikovatelné osoby**. Špatně navržené
+rozhraní z toho udělá pranýř a přinese komunitě problém. Návrh to musí aktivně
+bránit, ne jen doufat.
+
+Pravidla, která má rozhraní vynutit a zviditelnit:
+
+1. **Strukturované škály, ne volný text jako hlavní obsah.** Navrhni čtyři
+   nezávislé osy hodnocené 1–5, každá s vysvětlením, co znamená krajní hodnota:
+   - náročnost předmětu
+   - srozumitelnost výkladu
+   - férovost zkoušení
+   - ochota poradit a komunikovat
+
+   Volný komentář může být doplněk, ale nesmí být to první, co člověk vidí.
+   Číselné osy se hůř zneužívají k útoku a líp se z nich čte trend.
+
+2. **Souhrn se nezobrazí pod určitým počtem hodnocení.** Průměr ze dvou hodnocení
+   je hodnota, která uškodí, ne informace. Navrhni stav „zatím málo hodnocení
+   (3 z 5 potřebných)" a co uživatel uvidí místo čísla.
+
+3. **Vždy ukaž rozdělení, ne jen průměr.** Sloupečky 1–5. Předmět s hodnocením
+   3,0 poskládaným ze samých trojek je něco úplně jiného než ze samých jedniček
+   a pětek — a to druhé je informace, kterou student potřebuje.
+
+4. **Jeden člověk, jedno hodnocení na dvojici předmět+vyučující**, s možností ho
+   změnit. Hodnotit smí jen **ověřený student** (viz sekce 1).
+
+5. **Kontext akademického roku.** Hodnocení staré pět let ať je viditelně starší
+   a ať jde filtrovat. Vyučující se mění.
+
+6. **Nahlášení hodnocení** u každého záznamu, mířící do interní zóny. Navrhni
+   moderační frontu i pro tohle — stejná ergonomie jako u zpráv a materiálů.
+
+7. **Právo na reakci.** Navrhni stav, kdy se vyučující ozve. Nemusí být hotová
+   funkce, ale informační architektura s tím musí počítat, jinak se to bude
+   dolepovat pod tlakem.
+
+Tón textů kolem hodnocení ať je věcný a dospělý. Žádné „zničte je" ani hravé
+formulace — tohle je jediná část aplikace, kde humor škodí.
+
+### Interní zóna: správa katalogu
+
+- Stav posledního běhu crawleru, kolik předmětů přibylo/změnilo se, chyby
+- Ruční úprava záznamu (crawler nesežene všechno správně)
+- Slučování duplicit vyučujících (různé zápisy téhož jména)
+- Fronta nahlášených hodnocení
+
 ---
 
 ## Shrnutí toho, co se mění oproti prvnímu návrhu
@@ -310,6 +388,13 @@ obojí se reálně stalo a moderátor musí hned vidět proč.
    živým náhledem.
 5. Přidat sekci **Cloudflare** (firewall, GEO, provoz, cache) pro adminy.
 6. Rozšířit **AI a náklady** o skutečné napojení na Groq včetně stavů selhání.
+7. Přidat **katalog předmětů a vyučujících** plněný crawlerem, s hodnocením na
+   strukturovaných škálách. Předměty existují dřív než soubory — katalog je páteř
+   studentské části, ne vedlejší produkt nahrávání.
+
+Poznámka k nákupu kreditů: obrazovku navrhni, ale počítej s tím, že se **v první
+verzi nemusí zapnout**. Ekonomika musí dávat smysl i bez možnosti kredity koupit,
+jen ze zisku za přínos. Návrh proto nesmí stavět na tom, že si každý dokoupí.
 
 Vše ostatní z prvního zadání platí — zejména zákaz generické administrační šablony,
 odstupňované potvrzování destruktivních akcí, a čeština v celém rozhraní.
