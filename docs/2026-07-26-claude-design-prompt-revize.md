@@ -303,8 +303,76 @@ Katalog předmětů, oborů a vyučujících se **naplní automaticky crawlerem*
 
 To má zásadní návrhový důsledek, který změní obrazovky skladu: **předměty existují
 dřív než soubory.** Katalog není vedlejší produkt nahrávání, je to páteř celé
-studentské části. Student přijde hledat „Matematická analýza II" a najde ji vždy —
+studentské části. Student přijde hledat „Matematická analýza 1" a najde ji vždy —
 i když k ní zatím nikdo nic nenahrál.
+
+### Skutečná data, se kterými návrh počítá
+
+Crawler je hotový a ověřený na živých datech. Pro jeden akademický rok:
+
+| | Počet |
+|---|---|
+| studijní programy | **155** |
+| studijní plány | **241** |
+| unikátní předměty | **4 000 – 8 000** |
+| sekcí sylabu u jednoho předmětu | **15 – 17** |
+| vyučujících u jednoho předmětu | až **9** |
+
+Struktura jednoho předmětu, jak ji dostaneme:
+- **kód** ve tvaru `470-2110/05` (katedra–číslo/**verze**), zkratka `MA1`, název
+- metadata: garantující katedra, kredity, garant, úroveň studia, jazyk výuky,
+  **rok zavedení**, **rok zrušení**, určeno pro fakulty a typy studia
+- **vyučující**: jméno a příznaky **cvičící** / **přednášející** (rozlišené!)
+- **16 sekcí sylabu**: Anotace, Cíle předmětu, Vyučovací metody, Povinná literatura,
+  Doporučená literatura, Další studijní materiály, Forma ověření výsledků,
+  E-learning, Další požadavky, Prerekvizity, Korekvizity, **Osnova předmětu**,
+  Podmínky absolvování, Výskyt ve studijních plánech, Hodnocení výuky
+
+### Tři důsledky, které musí návrh vyřešit
+
+**1. Týž předmět má v různých plánech jiné hodnoty.** Kredity, zakončení, ročník
+i semestr nejsou vlastností předmětu, ale **vazby předmět↔plán**. Matematická
+analýza 1 je v **160 studijních plánech** a leckde jinak.
+
+Rozhraní tedy nesmí ukázat jedno globální číslo. Když je student přihlášený a známe
+jeho fakultu a ročník, ukaž **jeho hodnoty** („ve tvém programu: 6 kreditů,
+zakončení Zk, 1. ročník ZS") a ostatní varianty nabídni pod tím. Když ho neznáme,
+ukaž rozptyl („4–7 kreditů podle programu"), ne průměr.
+
+**2. Předmět má verzi a verze se mění.** `470-2110/05` se příští rok může stát
+`/06`. Kdyby materiály visely na plné verzi, po aktualizaci katalogu by student
+u nové verze neviděl nic a starší materiály by osiřely.
+
+Návrh proto musí pracovat s předmětem jako s **kontinuitou napříč verzemi**
+(`470-2110`), a verzi ukazovat jako údaj, ne jako identitu. U staršího materiálu
+ať je vidět, ke které verzi vznikl. Přidej stav pro **zrušený předmět** (má
+vyplněný rok zrušení) — nemá zmizet, ale má být označený jako dobíhající.
+
+**3. Sylabus je 16 sekcí, ne odstavec.** Návrh ho nesmí vysypat pod sebe.
+Navrhni strukturu, kde je nahoře to, co student hledá nejčastěji (**Anotace**,
+**Osnova**, **Podmínky absolvování**, **Povinná literatura**), a zbytek je
+rozbalitelný. Sekce bývají různě dlouhé i prázdné — počítej s obojím.
+
+### Hledání
+
+Student hledá předmět třemi způsoby a všechny musí fungovat v jednom poli:
+- **zkratkou** — `MA1` (nejčastější)
+- **kódem** — `470-2110`
+- **názvem** — „matematická analýza", i bez diakritiky a s překlepem
+
+Návrh napovídání má u výsledku ukázat zkratku, kód, název a fakultu naráz —
+zkratky se napříč fakultami opakují.
+
+### Osobní údaje vyučujících
+
+Crawler sbírá i **osobní čísla** vyučujících (interní identifikátor typu `BOU10`).
+Ta se **nikde nezobrazují** — slouží jen k párování záznamů uvnitř systému, aby
+šly rozlišit dva vyučující téhož jména. Veřejně jde jen jméno, katedra a předměty,
+tedy to, co škola sama zveřejňuje.
+
+Rozlišení **cvičící vs. přednášející** naopak využij — u hodnocení dává smysl
+hodnotit zvlášť přednášky a zvlášť cvičení, protože je často vedou jiní lidé
+a student má na každé jiný názor.
 
 ### Detail předmětu — přepracovat
 
@@ -340,6 +408,10 @@ Pravidla, která má rozhraní vynutit a zviditelnit:
    - férovost zkoušení
    - ochota poradit a komunikovat
 
+   Data rozlišují **cvičícího** a **přednášejícího** — u předmětu, kde to jsou
+   různí lidé, ať jde hodnotit každá role zvlášť. Student má na přednášky a na
+   cvičení běžně jiný názor a slévat to do jednoho čísla informaci ničí.
+
    Volný komentář může být doplněk, ale nesmí být to první, co člověk vidí.
    Číselné osy se hůř zneužívají k útoku a líp se z nich čte trend.
 
@@ -369,9 +441,22 @@ formulace — tohle je jediná část aplikace, kde humor škodí.
 
 ### Interní zóna: správa katalogu
 
-- Stav posledního běhu crawleru, kolik předmětů přibylo/změnilo se, chyby
-- Ruční úprava záznamu (crawler nesežene všechno správně)
-- Slučování duplicit vyučujících (různé zápisy téhož jména)
+Crawler běží několik hodin (drží 1 požadavek za sekundu, protože jde o produkční
+systém univerzity) a spouští se jednou za semestr, ne denně. Návrh tomu má
+odpovídat — je to dávková úloha, ne živý přenos.
+
+- **Stav běhu**: kdy naposled, jak dlouho trval, kolik programů/plánů/předmětů
+  prošlo, kolik přibylo, změnilo se a zmizelo. U běžícího crawlu průběh po krocích.
+- **Přehled změn od minula** — co je nové, co se přejmenovalo, co dostalo rok
+  zrušení. Tohle admin reálně čte, protože podle toho ví, co se stalo se
+  studijními plány.
+- **Chyby** — předměty, které se nepodařilo stáhnout nebo rozparsovat. Server
+  vrací i pro neexistující předmět odpověď 200, takže „nenalezeno" je stav, který
+  se pozná až podle prázdného obsahu — návrh to má umět zobrazit jako varování,
+  ne jako pád.
+- **Ruční úprava záznamu** — crawler nesežene všechno správně a některé programy
+  na svůj studijní plán vůbec neodkazují
+- **Slučování duplicit vyučujících** (různé zápisy téhož jména)
 - Fronta nahlášených hodnocení
 
 ## 8. ZMĚNA: provozovatelem je spolek, kredity nejsou zboží
