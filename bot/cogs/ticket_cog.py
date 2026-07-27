@@ -144,6 +144,68 @@ def _log_channel_id(config) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# Permission preflight
+#
+# A ticket is a thread inside the panel's channel, so it inherits that channel's
+# overwrites. That makes one mistake invisible and fatal: denying
+# SEND_MESSAGES_IN_THREADS leaves the person who opened the ticket unable to say
+# anything in it, while the bot reports success and the thread looks fine.
+#
+# It happened in production — members opened tickets and sat mute in them, and
+# staff could not even see the channel. Nothing in the logs said so, because
+# nothing had failed. These checks turn that into a loud startup warning.
+# --------------------------------------------------------------------------- #
+
+
+def diagnose_permissions(
+    *,
+    bot_can_create_private_threads: bool,
+    bot_can_send_in_threads: bool,
+    bot_can_manage_threads: bool,
+    opener_can_view: bool,
+    opener_can_send_in_threads: bool,
+    opener_can_attach: bool,
+    staff_can_view: bool,
+    staff_can_send_in_threads: bool,
+) -> list[str]:
+    """
+    Pure: list what is wrong with the ticket channel's permissions.
+
+    Returns human-readable Czech problems, most severe first. Empty list means
+    the channel is usable.
+    """
+    problems: list[str] = []
+
+    if not bot_can_create_private_threads:
+        problems.append("Bot nemůže vytvářet privátní vlákna — tickety nepůjdou otevřít vůbec.")
+    if not bot_can_send_in_threads:
+        problems.append("Bot nemůže psát ve vláknech — ticket vznikne, ale bude prázdný.")
+
+    if not opener_can_view:
+        problems.append("Zakladatel ticketu kanál nevidí — tlačítko panelu se mu nezobrazí.")
+    if not opener_can_send_in_threads:
+        problems.append(
+            "Zakladatel ticketu nemůže psát ve vlákně (SEND_MESSAGES_IN_THREADS) — "
+            "otevře ticket a bude v něm němý."
+        )
+    if not opener_can_attach:
+        problems.append(
+            "Zakladatel ticketu nemůže přikládat soubory — u podpory je snímek "
+            "obrazovky často to hlavní."
+        )
+
+    if not staff_can_view:
+        problems.append("Tým kanál nevidí — o ticketech se nedozví, ani když ho bot označí.")
+    if not staff_can_send_in_threads:
+        problems.append("Tým nemůže psát ve vláknech — na ticket nedokáže odpovědět.")
+
+    if not bot_can_manage_threads:
+        problems.append("Bot nemůže spravovat vlákna — zavírání ticketů selže.")
+
+    return problems
+
+
+# --------------------------------------------------------------------------- #
 # Persistent views
 # --------------------------------------------------------------------------- #
 
@@ -719,6 +781,40 @@ class TicketCog(commands.Cog):
         except discord.HTTPException as e:
             return f"chyba: {e}"
 
+    def check_permissions(self, channel: discord.TextChannel) -> list[str]:
+        """Run the preflight against the channel's real, resolved permissions."""
+        guild = channel.guild
+        me = guild.me
+        if me is None:
+            return ["Bot není členem serveru."]
+
+        bot_perms = channel.permissions_for(me)
+
+        # The opener is a verified student — the role the panel is actually for.
+        opener_role = guild.get_role(int(getattr(self.bot.config, "student_role_id", 0) or 0))
+        opener = channel.permissions_for(opener_role) if opener_role else None
+
+        # Staff: any configured staff role that exists is good enough.
+        staff_perms = []
+        for rid in _staff_role_ids(self.bot.config):
+            role = guild.get_role(int(rid or 0))
+            if role is not None:
+                staff_perms.append(channel.permissions_for(role))
+
+        def staff_any(attr: str) -> bool:
+            return any(getattr(p, attr) for p in staff_perms) if staff_perms else True
+
+        return diagnose_permissions(
+            bot_can_create_private_threads=bot_perms.create_private_threads,
+            bot_can_send_in_threads=bot_perms.send_messages_in_threads,
+            bot_can_manage_threads=bot_perms.manage_threads,
+            opener_can_view=opener.view_channel if opener else True,
+            opener_can_send_in_threads=opener.send_messages_in_threads if opener else True,
+            opener_can_attach=opener.attach_files if opener else True,
+            staff_can_view=staff_any("view_channel"),
+            staff_can_send_in_threads=staff_any("send_messages_in_threads"),
+        )
+
     @commands.Cog.listener()
     async def on_ready(self):
         """Keep the ticket panel present and in sync, like the VSB panels."""
@@ -729,6 +825,27 @@ class TicketCog(commands.Cog):
         if not isinstance(channel, discord.TextChannel):
             logger.warning("[Tickets] kanál %s není textový/nedostupný", TICKET_CHANNEL_ID)
             return
+
+        problems = self.check_permissions(channel)
+        for p in problems:
+            logger.error("[Tickets] oprávnění: %s", p)
+        if problems and self.embed_logger:
+            try:
+                from bot.services.logging_service import LogLevel
+
+                await self.embed_logger.log_custom(
+                    service="System",
+                    title="⚠️ Ticket kanál má vadná oprávnění",
+                    description=(
+                        f"V <#{channel.id}> něco brání ticketům fungovat. "
+                        "Panel se publikoval, ale nemusí být použitelný."
+                    ),
+                    level=LogLevel.ERROR,
+                    fields={f"Problém {i + 1}": p for i, p in enumerate(problems[:6])},
+                )
+            except Exception as e:
+                logger.debug("[Tickets] permission report failed: %s", e)
+
         logger.info("[Tickets] panel: %s", await self.publish_panel(channel))
 
     @group.command(name="close", description="Zavře aktuální ticket")
