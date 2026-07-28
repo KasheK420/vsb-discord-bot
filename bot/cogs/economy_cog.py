@@ -7,6 +7,12 @@
 #              small, consistent amount of points too, but games never touch xp.
 # This cog only *grants* xp (+ a little points) for activity. Spending/winning of
 # points happens exclusively in the casino/gambling/shop cogs.
+#
+# TUNING lives in bot_config, not here: every number below comes from the
+# ``economy`` section of the web-editable overlay (see bot/utils/economy_logic.py
+# and docs/2026-07-28-db-kontrakt-web.md §3). The defaults reproduce the exact
+# behaviour this cog had before the section existed, so nothing changes until
+# somebody edits it from the web.
 from __future__ import annotations
 
 import logging
@@ -18,6 +24,16 @@ from discord.ext import commands
 
 from bot.database.database_service import database_service
 from bot.database.queries.economy_queries import EconomyQueries
+from bot.utils.economy_logic import (
+    ActivityWindow,
+    build_economy_defaults,
+    clamp_to_daily_cap,
+    compute_message_award,
+    compute_reaction_award,
+    merge_economy,
+    normalize_economy_config,
+    should_award_reaction,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,16 +87,16 @@ class EconomyCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.embed_logger = getattr(bot, "embed_logger", None)
-        self.enabled = getattr(bot.config, "xp_enabled", True)
-        self.cooldown = getattr(bot.config, "xp_message_cooldown_sec", 15)
-        # cooldown for *receiving* reaction XP, keyed per (reactor, author) pair
-        # so two users cannot farm each other by spamming reactions.
-        self.reaction_cooldown = getattr(bot.config, "xp_reaction_cooldown_sec", 60)
-        self.xp_msg = getattr(bot.config, "xp_per_message", 5)
-        self.pt_msg = getattr(bot.config, "points_per_message", 1)
-        self.xp_rx = getattr(bot.config, "xp_per_reaction_received", 2)
-        self.pt_rx = getattr(bot.config, "points_per_reaction_received", 1)
-        self.daily_cap = getattr(bot.config, "xp_daily_cap", 500)
+        # Base defaults = env vars = exactly what this cog did before the
+        # bot_config section existed. Registered as the overlay whitelist in
+        # cog_load; the web can then deep-merge on top of it.
+        self.base_economy = build_economy_defaults(bot.config)
+        self.econ = normalize_economy_config(self.base_economy)
+        # Reload marker of the config service the current `econ` came from.
+        self._econ_reloads = -1
+        # Sliding window of awarded messages per user (diminishing returns).
+        self._activity = ActivityWindow()
+        self._apply_econ()
         # Daily-reward tuning (config flags optional; sensible defaults).
         # TODO(config): expose DAILY_REWARD_BASE / DAILY_REWARD_STREAK_BONUS /
         # DAILY_REWARD_COOLDOWN_HOURS in bot/utils/config.py.
@@ -95,10 +111,66 @@ class EconomyCog(commands.Cog):
         self._sweep_every = 512
         self._sweep_counter = 0
 
+    # ------------------------------------------------------------------ #
+    # Configuration (bot_config overlay, section "economy")
+    # ------------------------------------------------------------------ #
+
+    def _apply_econ(self) -> None:
+        """Mirror the normalized config onto the attributes the cog reads.
+
+        Kept as plain attributes (not properties) because they are part of this
+        cog's tested surface and other code sets them directly in tests.
+        """
+        self.enabled = bool(self.econ["enabled"])
+        self.cooldown = self.econ["message"]["cooldown_sec"]
+        # cooldown for *receiving* reaction XP, keyed per (reactor, author) pair
+        # so two users cannot farm each other by spamming reactions.
+        self.reaction_cooldown = self.econ["reaction"]["cooldown_sec"]
+        self.xp_msg = self.econ["message"]["xp"]
+        self.pt_msg = self.econ["message"]["points"]
+        self.xp_rx = self.econ["reaction"]["xp"]
+        self.pt_rx = self.econ["reaction"]["points"]
+        self.daily_cap = self.econ["daily_cap_xp"]
+
+    def _refresh_econ(self) -> None:
+        """Pick up a new ``economy`` section after the 60 s overlay poll.
+
+        Cheap: only rebuilds when the config service's reload counter moved.
+        A missing/broken service leaves the current config untouched — the
+        economy must keep working when the DB or the overlay is down.
+        """
+        try:
+            from bot.services.bot_config_service import get_config_service
+
+            service = get_config_service()
+            if service is None or service.reloads == self._econ_reloads:
+                return
+            self._econ_reloads = service.reloads
+            # Layered over base_economy, never over the shipped literals: an
+            # overlay that is missing (registration failed, DB was down) must
+            # not silently discard an XP_PER_MESSAGE set in the deployment.
+            self.econ = merge_economy(self.base_economy, service.section("economy"))
+            self._apply_econ()
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning("Economy config refresh failed (keeping current): %s", e)
+
     async def cog_load(self):
-        """Initialize schema and sync commands."""
+        """Initialize schema, register config defaults and sync commands."""
         if database_service.pool is not None:
             await EconomyQueries.ensure_schema(database_service.pool)
+        # Contribute the "economy" defaults to the web-editable overlay. Without
+        # this the key is not whitelisted and the web could not tune anything.
+        try:
+            from bot.services.bot_config_service import get_config_service
+
+            service = get_config_service()
+            if service is not None:
+                service.register_defaults("economy", self.base_economy)
+                await service.reload(force=True)
+                self._refresh_econ()
+                logger.info("Economy config section registered (overlay-tunable)")
+        except Exception as e:
+            logger.warning("Economy config registration failed (using defaults): %s", e)
         try:
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             self.bot.tree.add_command(self.group, guild=guild_obj)
@@ -116,6 +188,9 @@ class EconomyCog(commands.Cog):
         now = time.time()
         _sweep_stale(self._last_msg_ts, self.cooldown, now)
         _sweep_stale(self._last_rx_ts, self.reaction_cooldown, now)
+        window = getattr(self, "_activity", None)
+        if window is not None:
+            window.sweep(now, self.econ["diminishing"]["window_min"] * 60)
 
     def _can_award_message(self, user_id: int) -> bool:
         """Check cooldown for message XP."""
@@ -133,6 +208,7 @@ class EconomyCog(commands.Cog):
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         """Award XP for messages."""
+        self._refresh_econ()
         if not self.enabled or message.guild is None or message.author.bot:
             return
         # Silently skip when DB is unavailable instead of spamming error logs.
@@ -142,16 +218,30 @@ class EconomyCog(commands.Cog):
             return
 
         try:
+            # Diminishing returns: how many awards this user already got inside
+            # the window (the current one counts). Recorded only for awards that
+            # passed the cooldown, so the window stays small.
+            recent = 1
+            dim = self.econ["diminishing"]
+            if dim["enabled"]:
+                recent = self._activity.record(
+                    message.author.id, time.time(), dim["window_min"] * 60
+                )
+
+            award = compute_message_award(message.content, self.econ, recent_count=recent)
+            if award["xp"] <= 0 and award["points"] <= 0:
+                return
+
             # Get stats with proper int user_id
             st = await EconomyQueries.get_stats(database_service.pool, message.author.id)
             todays = st.get("daily_xp", 0) if st else 0
 
-            if todays >= self.daily_cap:
+            xp = clamp_to_daily_cap(award["xp"], todays, self.daily_cap)
+            if xp <= 0 and self.daily_cap > 0:
                 return
 
-            xp = min(self.xp_msg, self.daily_cap - todays)
             await EconomyQueries.add_message_xp(
-                database_service.pool, message.author.id, xp, self.pt_msg
+                database_service.pool, message.author.id, xp, award["points"]
             )
         except Exception as e:
             logger.error(f"Error awarding message XP: {e}")
@@ -159,10 +249,22 @@ class EconomyCog(commands.Cog):
     @commands.Cog.listener()
     async def on_reaction_add(self, reaction: discord.Reaction, user: discord.User):
         """Award XP for reactions received."""
+        self._refresh_econ()
         if not self.enabled or reaction.message.guild is None:
             return
         author = reaction.message.author
-        if author.bot or user.id == author.id:
+        if author.bot:
+            return
+        # Self-reactions, bot reactors and (optionally) fresh alt accounts.
+        allowed, _reason = should_award_reaction(
+            self.econ,
+            reactor_is_bot=bool(getattr(user, "bot", False)),
+            reactor_id=user.id,
+            author_id=author.id,
+            reactor_created_at=getattr(user, "created_at", None),
+            now=discord.utils.utcnow(),
+        )
+        if not allowed:
             return
         # Silently skip when DB is unavailable instead of spamming error logs.
         if database_service.pool is None:
@@ -172,16 +274,20 @@ class EconomyCog(commands.Cog):
             return
 
         try:
+            award = compute_reaction_award(self.econ)
+            if award["xp"] <= 0 and award["points"] <= 0:
+                return
+
             st = await EconomyQueries.get_stats(database_service.pool, author.id)
             todays = st.get("daily_xp", 0) if st else 0
 
-            if todays >= self.daily_cap:
+            xp = clamp_to_daily_cap(award["xp"], todays, self.daily_cap)
+            if xp <= 0 and self.daily_cap > 0:
                 return
 
-            xp = min(self.xp_rx, self.daily_cap - todays)
             meta = f"emoji={reaction.emoji}, by={user.id}"
             await EconomyQueries.add_reaction_received(
-                database_service.pool, author.id, xp, self.pt_rx, meta
+                database_service.pool, author.id, xp, award["points"], meta
             )
         except Exception as e:
             logger.error(f"Error awarding reaction XP: {e}")
@@ -210,7 +316,7 @@ class EconomyCog(commands.Cog):
             )
             emb.add_field(
                 name="📅 Dnešní XP",
-                value=f"**{st.get('daily_xp', 0)}** / {self.daily_cap}",
+                value=f"**{st.get('daily_xp', 0)}** / {self.daily_cap or '∞'}",
                 inline=True,
             )
             await itx.followup.send(embed=emb, ephemeral=True)

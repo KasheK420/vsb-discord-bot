@@ -2862,7 +2862,9 @@ class SmartModerationService:
 
             cfg_service = get_config_service()
             if cfg_service is not None:
-                cfg_service.defaults = copy.deepcopy(self.config)
+                # set_base_defaults (not a plain assignment): sections other
+                # cogs registered — e.g. ``economy`` — must survive the reload.
+                cfg_service.set_base_defaults(copy.deepcopy(self.config))
                 await cfg_service.reload(force=True)
         except Exception as e:
             logger.warning("[Moderation] overlay re-apply after reload failed: %s", e)

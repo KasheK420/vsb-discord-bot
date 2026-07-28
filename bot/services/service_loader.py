@@ -121,13 +121,18 @@ async def init_core_services(bot: discord.Client, config):
     try:
         from bot.database.queries.bot_config_queries import BotConfigQueries
         from bot.database.queries.moderation_queue_queries import ModerationQueueQueries
+        from bot.database.queries.panel_publish_queries import PanelPublishQueries
         from bot.database.queries.user_warning_state_queries import UserWarningStateQueries
 
         pool = database_service.pool
         await ModerationQueueQueries.ensure_schema(pool)
         await BotConfigQueries.ensure_schema(pool)
         await UserWarningStateQueries.ensure_schema(pool)
-        logger.info("Web-contract schema ready (moderation_queue, bot_config, user_warning_state)")
+        await PanelPublishQueries.ensure_schema(pool)
+        logger.info(
+            "Web-contract schema ready (moderation_queue, bot_config, "
+            "user_warning_state, panel_publish_queue)"
+        )
     except Exception as e:
         logger.error(f"Failed to ensure web-contract schema (non-fatal): {e}")
 
@@ -298,6 +303,10 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         await _try_add("HoneypotCog", lambda: HoneypotCog(bot))
         await _try_add("VSBPanelsCog", lambda: VSBPanelsCog(bot))
         await _try_add("IPBanCog", lambda: IPBanCog(bot))
+        from bot.cogs.web_panels_cog import WebPanelsCog
+
+        # After VSBPanelsCog: it owns _apply_role_diff and the standing panels.
+        await _try_add("WebPanelsCog", lambda: WebPanelsCog(bot))
         from bot.cogs.gifpool_cog import GifPoolCog
 
         await _try_add("GifPoolCog", lambda: GifPoolCog(bot))

@@ -112,6 +112,9 @@ class BotConfigService:
         # Pristine snapshot — never mutated, so a bad overlay can always be
         # rolled back by simply deleting the row on the web side.
         self.defaults: dict[str, Any] = copy.deepcopy(defaults or {})
+        # Extra default sections contributed by cogs (e.g. ``economy``). Kept
+        # separately so a moderation.json reload cannot silently drop them.
+        self._extra_defaults: dict[str, Any] = {}
         self.effective: dict[str, Any] = copy.deepcopy(self.defaults)
         self._apply_callback = apply_callback
         self._task: asyncio.Task | None = None
@@ -120,6 +123,48 @@ class BotConfigService:
         self.last_rejected: list[str] = []
         self.last_error: str | None = None
         self.reloads = 0
+
+    # ----------------------------------------------------------------- #
+    # Defaults ownership
+    # ----------------------------------------------------------------- #
+
+    def register_defaults(self, section: str, values: dict[str, Any]) -> None:
+        """
+        Let a cog contribute its own top-level defaults section.
+
+        ``moderation.json`` is the whitelist for everything moderation-shaped,
+        but features that live elsewhere (the XP economy) still want the same
+        web-editable overlay. Registering here does three things at once: the
+        key becomes whitelisted (:func:`filter_overlay` accepts it), it lands in
+        ``effective.*`` so the web can see what the bot really runs, and it
+        survives a ``/modreload`` because it is remembered separately.
+
+        Does NOT reload by itself — the caller decides when (usually
+        ``await service.reload(force=True)`` right after registering).
+        """
+        if not isinstance(section, str) or not section or section.startswith(EFFECTIVE_PREFIX):
+            raise ValueError(f"invalid defaults section: {section!r}")
+        snapshot = copy.deepcopy(values or {})
+        self._extra_defaults[section] = snapshot
+        self.defaults[section] = copy.deepcopy(snapshot)
+        # Keep the currently-effective view usable even before the next reload.
+        self.effective.setdefault(section, copy.deepcopy(snapshot))
+
+    def set_base_defaults(self, base: dict[str, Any]) -> None:
+        """
+        Replace the moderation.json-derived defaults, keeping registered extras.
+
+        Used by ``/modreload``: assigning ``service.defaults`` directly would
+        throw away every section a cog registered.
+        """
+        self.defaults = copy.deepcopy(base or {})
+        for section, values in self._extra_defaults.items():
+            self.defaults[section] = copy.deepcopy(values)
+
+    def section(self, name: str) -> dict[str, Any]:
+        """Effective sub-config for ``name`` ({} when absent or not a dict)."""
+        value = self.effective.get(name)
+        return value if isinstance(value, dict) else {}
 
     async def setup(self) -> None:
         """Ensure the table, do the first load, then start the 60 s poll loop."""

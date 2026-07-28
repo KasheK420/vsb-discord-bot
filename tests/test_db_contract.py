@@ -36,6 +36,7 @@ from bot.database.queries.moderation_queue_queries import (  # noqa: E402
     severity_from_score,
 )
 from bot.services.bot_config_service import (  # noqa: E402
+    BotConfigService,
     build_effective,
     deep_merge,
     filter_overlay,
@@ -349,6 +350,61 @@ def test_empty_overlay_is_exactly_the_defaults():
     effective, rejected = build_effective(defaults, {})
     assert effective == defaults
     assert rejected == []
+
+
+def _bare_config_service(defaults):
+    """BotConfigService without a pool (no DB is touched in these tests)."""
+    return BotConfigService(lambda: None, defaults)
+
+
+def test_register_defaults_whitelists_a_cog_owned_section():
+    svc = _bare_config_service({"enabled": True})
+    svc.register_defaults("economy", {"message": {"xp": 5}})
+    effective, rejected = build_effective(svc.defaults, {"economy": {"message": {"xp": 9}}})
+    assert rejected == []
+    assert effective["economy"]["message"]["xp"] == 9
+    assert effective["enabled"] is True
+
+
+def test_register_defaults_deep_merges_instead_of_truncating_the_section():
+    svc = _bare_config_service({})
+    svc.register_defaults("economy", {"message": {"xp": 5, "points": 1}, "daily_cap_xp": 500})
+    effective, _ = build_effective(svc.defaults, {"economy": {"message": {"xp": 9}}})
+    # The web sent one nested key; everything else must survive.
+    assert effective["economy"] == {"message": {"xp": 9, "points": 1}, "daily_cap_xp": 500}
+
+
+def test_register_defaults_stores_a_copy_not_a_reference():
+    values = {"message": {"xp": 5}}
+    svc = _bare_config_service({})
+    svc.register_defaults("economy", values)
+    values["message"]["xp"] = 999
+    assert svc.defaults["economy"]["message"]["xp"] == 5
+
+
+@pytest.mark.parametrize("bad", ["", None, 123, "effective.economy"])
+def test_register_defaults_refuses_a_bad_section_name(bad):
+    svc = _bare_config_service({})
+    with pytest.raises(ValueError):
+        svc.register_defaults(bad, {})
+
+
+def test_set_base_defaults_keeps_registered_sections_alive():
+    """/modreload replaces the moderation.json defaults — a cog's section must
+    not silently disappear with it."""
+    svc = _bare_config_service({"enabled": True, "version": "1.0"})
+    svc.register_defaults("economy", {"daily_cap_xp": 500})
+    svc.set_base_defaults({"enabled": False, "version": "2.0"})
+    assert svc.defaults["version"] == "2.0"
+    assert svc.defaults["economy"] == {"daily_cap_xp": 500}
+
+
+def test_section_returns_an_empty_dict_for_unknown_or_scalar_keys():
+    svc = _bare_config_service({"enabled": True})
+    assert svc.section("economy") == {}
+    assert svc.section("enabled") == {}
+    svc.register_defaults("economy", {"daily_cap_xp": 500})
+    assert svc.section("economy") == {"daily_cap_xp": 500}
 
 
 def test_apply_effective_config_refuses_an_empty_config():
