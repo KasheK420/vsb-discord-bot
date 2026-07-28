@@ -4,7 +4,10 @@
 # docs/2026-07-28-db-kontrakt-web.md §3.2 a §7):
 #
 #   * uvítací a rozlučková zpráva      — sekce ``messages.welcome`` / ``goodbye``
-#   * automatické role při vstupu      — sekce ``messages.autorole``
+#   * automatické role při vstupu      — sekce ``messages.autorole``, a to
+#     JAKO JEDINÝ ZDROJ: `onboarding_extras_cog` měl vlastní tabulku, obě cesty
+#     běžely vedle sebe a nováček dostal součet. Od 2026-07-28 rozdává role jen
+#     tenhle cog a příkaz `/autorole` píše sem (viz `migrate_legacy_autoroles`).
 #   * reakce na klíčová slova          — sekce ``messages.keywords``
 #   * plánované a opakované zprávy     — tabulka ``scheduled_messages``
 #
@@ -41,6 +44,7 @@ from bot.database.queries.scheduled_messages_queries import ScheduledMessagesQue
 from bot.utils.messages_config import (
     MESSAGES_DEFAULTS,
     compile_keyword_rules,
+    merge_legacy_autoroles,
     normalize_messages_config,
     rule_applies,
     rule_matches,
@@ -48,7 +52,7 @@ from bot.utils.messages_config import (
 )
 from bot.utils.panel_payload import describe_errors
 from bot.utils.schedule_logic import is_stale_once, plan_next_run
-from bot.utils.variables import build_context, render_spec
+from bot.utils.variables import build_context, highest_role_name, render_spec
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +144,7 @@ class MessagesCog(commands.Cog):
                 await service.reload(force=True)
                 self._refresh()
                 logger.info("[Messages] sekce 'messages' zaregistrována (editovatelná z webu)")
+                await self.migrate_legacy_autoroles(service)
         except Exception as e:
             logger.warning("[Messages] registrace konfigurace selhala (jedu na výchozím): %s", e)
         if self._task is None:
@@ -149,6 +154,73 @@ class MessagesCog(commands.Cog):
         if self._task:
             self._task.cancel()
             self._task = None
+
+    async def migrate_legacy_autoroles(self, service: Any) -> bool:
+        """
+        Jednorázově slije starou tabulku `autorole_config` do konfigurace.
+
+        Do téhle chvíle měly automatické role dva nezávislé zdroje a nový člen
+        dostal jejich SOUČET (viz komentář u
+        :func:`bot.utils.messages_config.merge_legacy_autoroles`). Po migraci
+        je zdrojem pravdy jen sekce ``messages.autorole``.
+
+        Průběh: přečti tabulku -> je-li v ní něco, zapiš sjednocení do overlay
+        -> tabulku vyprázdni. Prázdná tabulka JE příznak „hotovo“, takže se
+        migrace nemůže spustit podruhé a vzkřísit role, které admin mezitím
+        z konfigurace smazal. Kdyby zápis do konfigurace selhal, tabulka se
+        nemaže a zkusí se to při dalším startu.
+
+        Nikdy nevyhazuje: bot musí nastartovat i s rozbitou databází.
+        """
+        pool = database_service.pool
+        if pool is None or service is None:
+            return False
+        try:
+            guild_id = int(getattr(getattr(self.bot, "config", None), "guild_id", 0) or 0)
+        except (TypeError, ValueError):
+            guild_id = 0
+        if not guild_id:
+            return False
+
+        try:
+            from bot.database.queries.onboarding_extras_queries import OnboardingExtrasQueries
+
+            human = await OnboardingExtrasQueries.get_autoroles(pool, guild_id)
+            bots = await OnboardingExtrasQueries.get_autoroles(pool, guild_id, for_bots=True)
+        except Exception as e:
+            logger.warning("[Messages] čtení staré tabulky autorolí selhalo: %s", e)
+            return False
+
+        patch = merge_legacy_autoroles(
+            service.section("messages"), legacy_human=human, legacy_bot=bots
+        )
+        if patch is None:
+            return False
+
+        ok = await service.patch_section("messages", {"autorole": patch}, updated_by="bot:migrace")
+        if not ok:
+            logger.warning(
+                "[Messages] migraci autorolí se nepodařilo zapsat, stará tabulka zůstává "
+                "(zkusí se při dalším startu)"
+            )
+            return False
+
+        try:
+            await OnboardingExtrasQueries.set_autoroles(pool, guild_id, [])
+            await OnboardingExtrasQueries.set_autoroles(pool, guild_id, [], for_bots=True)
+        except Exception as e:
+            # Konfigurace už je správně; nevyprázdněná tabulka jen znamená, že
+            # se příště migrace zopakuje — a sjednocení je idempotentní.
+            logger.warning("[Messages] starou tabulku autorolí se nepodařilo vyprázdnit: %s", e)
+
+        self._refresh()
+        logger.warning(
+            "[Messages] automatické role sjednoceny do konfigurace: %d pro lidi, %d pro boty "
+            "(dřív se rozdávaly ze dvou nezávislých seznamů)",
+            len(patch.get("role_ids") or []),
+            len(patch.get("bot_role_ids") or []),
+        )
+        return True
 
     # ------------------------------------------------------------------ #
     # Společné odesílání
@@ -208,11 +280,19 @@ class MessagesCog(commands.Cog):
         return message, None, False
 
     def _member_values(self, member: discord.abc.User, guild: discord.Guild | None) -> dict[str, str]:
-        """Kontext proměnných pro zprávu o konkrétním člověku."""
+        """
+        Kontext proměnných pro zprávu o konkrétním člověku.
+
+        `{role}` je tady jeho nejvyšší skutečná role (§6). Nováček, který má
+        zatím jen `@everyone`, žádnou nemá — v takovém případě se hodnota
+        NEDOSAZUJE a token zůstane doslova. Prázdný řetězec by z „Vítej mezi
+        {role}“ udělal větu bez konce a nikdo by nepoznal, kde se to zlomilo.
+        """
         return build_context(
             user=getattr(member, "mention", str(member)),
             server=guild.name if guild else None,
             member_count=(guild.member_count if guild else None),
+            role=highest_role_name(getattr(member, "roles", None)),
         )
 
     # ------------------------------------------------------------------ #
@@ -300,9 +380,24 @@ class MessagesCog(commands.Cog):
                 out.add(int(rid))
         return out
 
-    async def _grant_autoroles(self, member: discord.Member, reason: str) -> None:
+    def autorole_ids_for(self, member: Any) -> list[int]:
+        """
+        Které role má tenhle příchozí dostat — jediné místo, kde se to rozhoduje.
+
+        Lidé berou ``role_ids``, boti ``bot_role_ids``. ``skip_bots`` (výchozí
+        true) znamená, že bot nedostane nic, i kdyby byl seznam pro boty plný —
+        je to hlavní vypínač, ne filtr seznamu.
+        """
         cfg = self.cfg["autorole"]
-        role_ids = cfg["role_ids"]
+        if getattr(member, "bot", False):
+            return [] if cfg["skip_bots"] else list(cfg["bot_role_ids"])
+        return list(cfg["role_ids"])
+
+    async def _grant_autoroles(
+        self, member: discord.Member, reason: str, role_ids: list[int] | None = None
+    ) -> None:
+        cfg = self.cfg["autorole"]
+        role_ids = self.autorole_ids_for(member) if role_ids is None else role_ids
         if not role_ids:
             return
         if cfg["delay_sec"]:
@@ -333,9 +428,11 @@ class MessagesCog(commands.Cog):
 
     async def _maybe_autorole_on_join(self, member: discord.Member) -> None:
         cfg = self.cfg["autorole"]
-        if not cfg["enabled"] or cfg["verified_only"]:
+        if not cfg["enabled"]:
             return
-        if member.bot and cfg["skip_bots"]:
+        if cfg["verified_only"] and not member.bot:
+            # „Až po ověření“ se týká lidí; bot se nikdy neověří, takže by mu
+            # tahle volba roli sebrala nadobro.
             return
         await self._grant_autoroles(member, "Automatická role při vstupu (nastaveno z webu)")
 
@@ -404,11 +501,7 @@ class MessagesCog(commands.Cog):
             with contextlib.suppress(discord.HTTPException):
                 await message.delete()
         if rule.get("reply"):
-            values = build_context(
-                user=message.author.mention,
-                server=message.guild.name if message.guild else None,
-                member_count=(message.guild.member_count if message.guild else None),
-            )
+            values = self._member_values(message.author, message.guild)
             spec = render_spec(rule["reply"], values)
             kwargs = message_kwargs(spec)
             try:

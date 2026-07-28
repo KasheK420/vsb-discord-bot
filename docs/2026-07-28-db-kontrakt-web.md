@@ -122,6 +122,11 @@ co měníš; zbytek si drží default).
     "min_account_age_days": 0       // 0 = vypnuto; jinak ignoruj mladší účty
   },
   "daily_cap_xp": 500,              // 0 = bez stropu
+  "daily": {                        // `/xp daily` — denní odměna v bodech
+    "base": 100,                    // 0–100 000
+    "streak_bonus": 25,             // přírůstek za každý den série, 0–100 000
+    "cooldown_hours": 24            // 1–8760; nula by byla nekonečná odměna
+  },
   "diminishing": {                  // klesající výnos
     "enabled": false,
     "window_min": 10,               // okno v minutách
@@ -156,6 +161,11 @@ Pravidla, na která se web může spolehnout:
 - `factor` se aplikuje jen na základní odměnu, prémie za délku se přičítá až
   po něm. Odměna se nikdy neškáluje na nulu, dokud je základ i faktor kladný.
 - Reakce sama na sebe je ignorovaná vždy (není konfigurovatelná).
+- **Denní odměna** (`daily`) byla do 2026-07-28 zadrátovaná v cogu. Výchozí
+  hodnoty jsou pořád ty dosavadní a env proměnné (`DAILY_REWARD_BASE` …) je
+  dál přebíjejí jako základ, takže existující nasazení se nikam nepohne.
+  `cooldown_hours` má minimum 1 — nula by z denní odměny udělala tlačítko na
+  nekonečno bodů.
 
 ### 3.2 Sekce `messages` — uvítání, rozloučení, autorole, klíčová slova
 
@@ -183,13 +193,16 @@ nic nezapíše, bot se chová přesně jako dřív.
   },
   "autorole": {
     "enabled": false,
-    "role_ids": [],               // max 25 Discord id
+    "role_ids": [],               // role pro lidi, max 25 Discord id
+    "bot_role_ids": [],           // role pro nově příchozí BOTY, max 25
     "verified_only": false,       // true = role až ve chvíli, kdy člověk získá
                                   //        některou z ověřovacích rolí
+                                  //        (týká se lidí; bot se neověří nikdy,
+                                  //         takže ten je dostane hned)
     "verified_role_ids": [],      // prázdné = student/vyučující/erasmus/absolvent
                                   //           podle konfigurace bota
     "delay_sec": 0,               // 0–3600; odklad proti join-and-leave vlnám
-    "skip_bots": true
+    "skip_bots": true             // true = boti nedostanou nic, ani z bot_role_ids
   },
   "keywords": {
     "enabled": false,
@@ -235,6 +248,48 @@ Pravidla, na která se web může spolehnout:
   `cooldown_sec` 0–86400, max 25 rolí, max 50 pravidel, max 50 kanálů v seznamu.
 - Změna se projeví do ~60 s (poll overlay), bez restartu. Pravidla se
   překompilují při přenačtení, ne u každé zprávy.
+
+### 3.2.1 Automatické role mají jediný zdroj pravdy
+
+Do 2026-07-28 měly automatické role **dva nezávislé zdroje**: tabulku
+`autorole_config` (spravovanou slash příkazem `/autorole`) a tuhle sekci
+(spravovanou z webu). Obě cesty se spouštěly při vstupu a nový člen dostal
+**součet** obou seznamů — takže admin, který upravil jeden z nich, měnil ve
+skutečnosti jen půlku a druhá polovina mu roli dál rozdávala.
+
+Od teď platí:
+
+- **Zdroj pravdy je `messages.autorole`.** Role při vstupu přiděluje jen
+  `bot/cogs/messages_cog.py`; `onboarding_extras_cog` je už nerozdává vůbec.
+- **Slash příkaz `/autorole add|remove|list` funguje dál**, ale je to tenká
+  fasáda: čte a zapisuje tutéž sekci (overlay klíč `messages`, deep-merge, pole
+  `updated_by = discord:<id admina>`). `/autorole list` navíc vypíše, jestli je
+  sekce zapnutá a kdy se role přidělují — seznam ve vypnuté sekci vypadá jako
+  funkční nastavení.
+- **`/autorole add` sekci zároveň zapne**, když byla vypnutá (a povolí boty,
+  když se přidává role pro boty). Stará cesta žádný vypínač neměla; zapsat id
+  do vypnuté sekce by znamenalo roli, která nikdy nepřijde.
+- Když konfigurační služba zrovna neběží, příkaz to **řekne** a nic nezapíše —
+  nezapisuje do mrtvé tabulky.
+
+**Co se stane při prvním startu po nasazení.** Bot jednou přečte
+`autorole_config`; když v ní něco je, zapíše do `messages.autorole`
+**sjednocení** obou seznamů (`role_ids`, `bot_role_ids`), nastaví
+`enabled: true` (a `skip_bots: false`, pokud byly v tabulce role pro boty)
+a **tabulku vyprázdní**. Sjednocení, ne náhrada: dneska se rozdávají role
+z obou zdrojů, takže cokoli jiného by někomu tiše sebralo roli, kterou dosud
+dostával. `enabled: true` ze stejného důvodu — stará cesta neměla vypínač.
+
+Prázdná tabulka *je* příznak „migrováno", takže se migrace nemůže spustit
+podruhé a vzkřísit role, které admin mezitím z konfigurace smazal. Když se
+zápis do konfigurace nepovede, tabulka se nemaže a zkusí se to při dalším
+startu; opakované sjednocení je idempotentní.
+
+Jeden důsledek, o kterém je dobré vědět: pokud měl někdo v konfiguraci
+rozepsaný, ale **vypnutý** seznam rolí a zároveň neprázdnou starou tabulku,
+migrace obojí sloučí a zapne. Výsledek je vidět v administraci na jednom místě
+a dá se vypnout jedním přepínačem — což je pořád lepší než dva seznamy, o nichž
+nikdo neví, který zrovna platí.
 
 ## 4. `user_warning_state` — čítače eskalace (dnes jen v paměti)
 
@@ -410,7 +465,7 @@ zprávy.
 | `{user}` | zmínka na člověka (`<@id>`) | uvítání, rozloučení, odpověď na klíčové slovo |
 | `{server}` | název serveru | všude |
 | `{počet_členů}` | počet členů serveru, s oddělenými tisíci | všude |
-| `{role}` | role, které se zpráva týká | zatím nikde (viz níž) |
+| `{role}` | role, o kterou v daném místě jde | popisky tlačítek a voleb panelu; uvítání, rozloučení a odpověď na klíčové slovo (viz níž) |
 
 Tři pravidla, na kterých web staví náhled:
 
@@ -431,9 +486,35 @@ embedu (nadpis, popis, jméno autora, patička, názvy i hodnoty polí) a do
 popisků komponent; **do adres se nedosazuje** — proměnná uvnitř URL by z ní
 udělala neplatnou adresu a Discord by odmítl celý embed.
 
-`{role}` je v seznamu proto, že ho nabízí editor; hodnotu mu zatím nikdo
-nepředává, takže se chová jako neznámá proměnná (zůstane doslova). Až bude
-existovat kontext, ve kterém „role“ něco znamená, přibude sem řádek — ne dřív.
+### `{role}` — co znamená a odkud se bere
+
+`{role}` znamená **„role, o kterou v daném místě jde"** a má právě dva zdroje:
+
+1. **U komponenty panelu** roli, kterou to tlačítko nebo ta volba **uděluje**
+   (`components[].buttons[].role_id`, `options[].role_id`). Dosazuje se do
+   popisku (`label`) a u volby i do `description`, takže „Chci {role}" na dvou
+   tlačítkách dá dvě různá tlačítka. Tohle je jednoznačné: komponenta má právě
+   jednu roli.
+2. **U zprávy adresované konkrétnímu člověku** (uvítání, rozloučení, odpověď
+   na klíčové slovo) jeho **nejvyšší skutečnou roli** — tedy tu nejvýš
+   postavenou kromě `@everyone`. „Ověřený student", ne „@everyone".
+
+Dosazuje se **název role jako obyčejný text**, ne zmínka `<@&id>`. Důvod je
+praktický: tatáž hodnota jde i do popisku tlačítka, kde Discord zmínku
+nevykreslí, a dvojí tvar téže proměnné by byl horší než jednotný text. (Ukázková
+hodnota v náhledu je proto `Ověřený student`, ne `@Ověřený student`.)
+
+Kde ani jeden zdroj neplatí, **token zůstane doslova** — podle pravidla 1 výš.
+Konkrétně:
+
+- ve **společném textu panelu** (`content`, embed): panel uděluje rolí víc a
+  vybrat z nich jednu by byla lež;
+- u **plánované zprávy**: nemá adresáta ani komponenty;
+- u **nováčka, který má zatím jen `@everyone`**;
+- u **role, kterou guilda nezná** (smazaná mezi uložením a publikací panelu).
+
+Prázdný řetězec se nedosazuje nikdy: „Vítej mezi " bez konce věty je horší než
+viditelné „Vítej mezi {role}", protože na první pohled nevypadá jako chyba.
 
 ## 7. `scheduled_messages` — plánované a opakované zprávy
 

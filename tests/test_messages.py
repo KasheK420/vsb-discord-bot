@@ -36,6 +36,7 @@ from bot.utils.events_logic import prague_tz  # noqa: E402
 from bot.utils.messages_config import (  # noqa: E402
     MESSAGES_DEFAULTS,
     compile_keyword_rules,
+    merge_legacy_autoroles,
     normalize_keyword_rule,
     normalize_messages_config,
     rule_applies,
@@ -56,10 +57,12 @@ from bot.utils.variables import (  # noqa: E402
     SAMPLE_VALUES,
     build_context,
     has_variables,
+    highest_role_name,
     normalize_name,
     render,
     render_embed,
     render_spec,
+    spec_role_ids,
     unknown_names,
 )
 
@@ -192,6 +195,108 @@ def test_render_spec_renders_component_labels():
     assert out["rows"][1]["options"][0]["description"] == "VŠB"
 
 
+# --------------------------------------------------------------------------- #
+# `{role}` — dva zdroje, jinde doslova (§6)
+# --------------------------------------------------------------------------- #
+
+
+class _Role:
+    def __init__(self, role_id, name, position, default=False):
+        self.id = role_id
+        self.name = name
+        self.position = position
+        self._default = default
+
+    def is_default(self):
+        return self._default
+
+
+def test_highest_role_name_picks_the_top_real_role():
+    roles = [
+        _Role(1, "@everyone", 0, default=True),
+        _Role(2, "Student", 5),
+        _Role(3, "Ověřený student", 9),
+    ]
+    assert highest_role_name(roles) == "Ověřený student"
+
+
+def test_highest_role_name_ignores_everyone_and_junk():
+    # Nováček má jen @everyone -> žádná hodnota, token zůstane doslova.
+    assert highest_role_name([_Role(1, "@everyone", 0, default=True)]) is None
+    assert highest_role_name([]) is None
+    assert highest_role_name(None) is None
+    assert highest_role_name([object(), _Role(2, "Student", 3)]) == "Student"
+
+
+def test_spec_role_ids_collects_buttons_and_options_without_duplicates():
+    spec = {
+        "rows": [
+            {
+                "type": "buttons",
+                "buttons": [
+                    {"kind": "button", "role_id": 10},
+                    {"kind": "link"},  # odkaz roli nemá
+                    {"kind": "button", "role_id": 10},
+                ],
+            },
+            {"type": "select", "options": [{"role_id": 11}, {"role_id": 0}, "junk"]},
+        ]
+    }
+    assert spec_role_ids(spec) == [10, 11]
+    assert spec_role_ids(None) == []
+
+
+def test_render_spec_resolves_role_per_component():
+    spec = {
+        "panel_id": "p",
+        "content": "Vyber si: {role}",
+        "embed": None,
+        "rows": [
+            {
+                "type": "buttons",
+                "buttons": [
+                    {"kind": "button", "role_id": 10, "label": "Chci {role}"},
+                    {"kind": "button", "role_id": 11, "label": "Chci {role}"},
+                ],
+            },
+            {
+                "type": "select",
+                "options": [{"role_id": 11, "label": "{role}", "description": "role {role}"}],
+            },
+        ],
+    }
+    out = render_spec(spec, {"server": "VŠB"}, role_names={10: "FEI", 11: "EKF"})
+    assert out["rows"][0]["buttons"][0]["label"] == "Chci FEI"
+    assert out["rows"][0]["buttons"][1]["label"] == "Chci EKF"
+    assert out["rows"][1]["options"][0]["label"] == "EKF"
+    assert out["rows"][1]["options"][0]["description"] == "role EKF"
+    # Ve společném textu panelu `{role}` hodnotu nemá — panel jich uděluje víc.
+    assert out["content"] == "Vyber si: {role}"
+
+
+def test_render_spec_keeps_role_literal_when_the_role_is_unknown():
+    # Role smazaná mezi uložením a publikací: prázdný popisek by byl horší.
+    spec = {
+        "panel_id": "p",
+        "content": None,
+        "embed": None,
+        "rows": [{"type": "buttons", "buttons": [{"kind": "button", "role_id": 99, "label": "{role}"}]}],
+    }
+    out = render_spec(spec, {"server": "VŠB"}, role_names={10: "FEI"})
+    assert out["rows"][0]["buttons"][0]["label"] == "{role}"
+
+
+def test_render_spec_runs_for_role_names_alone():
+    spec = {
+        "panel_id": "p",
+        "content": None,
+        "embed": None,
+        "rows": [{"type": "buttons", "buttons": [{"kind": "button", "role_id": 10, "label": "{role}"}]}],
+    }
+    out = render_spec(spec, None, role_names={10: "FEI"})
+    assert out["rows"][0]["buttons"][0]["label"] == "FEI"
+
+
 # =========================================================================== #
 # 2. Sekce `messages`
 # =========================================================================== #
@@ -231,6 +336,54 @@ def test_role_ids_drop_duplicates_and_garbage_but_keep_order():
 def test_delay_is_clamped():
     assert normalize_messages_config({"autorole": {"delay_sec": 99999}})["autorole"]["delay_sec"] == 3600
     assert normalize_messages_config({"autorole": {"delay_sec": -1}})["autorole"]["delay_sec"] == 0
+
+
+# --------------------------------------------------------------------------- #
+# Automatické role — jediný zdroj pravdy
+# --------------------------------------------------------------------------- #
+
+
+def test_autorole_section_has_a_bot_list_too():
+    cfg = normalize_messages_config({"autorole": {"bot_role_ids": ["7", 7, 9]}})["autorole"]
+    assert cfg["bot_role_ids"] == [7, 9]
+    assert normalize_messages_config(MESSAGES_DEFAULTS)["autorole"]["bot_role_ids"] == []
+
+
+def test_merge_legacy_is_a_noop_when_the_old_table_is_empty():
+    assert merge_legacy_autoroles({}, legacy_human=[], legacy_bot=[]) is None
+    assert merge_legacy_autoroles(None, legacy_human=None, legacy_bot=None) is None
+
+
+def test_merge_legacy_unions_both_lists_and_turns_the_section_on():
+    # Dneska se rozdávají role z OBOU zdrojů, takže sjednocení je jediná
+    # varianta, která nikomu tiše nesebere roli, kterou dosud dostával.
+    patch = merge_legacy_autoroles(
+        {"autorole": {"role_ids": [1, 2], "enabled": False}},
+        legacy_human=[2, 3],
+        legacy_bot=[],
+    )
+    assert patch["role_ids"] == [1, 2, 3]
+    assert patch["enabled"] is True
+    # Boti v tabulce nebyli -> `skip_bots` se nesahá.
+    assert "skip_bots" not in patch
+
+
+def test_merge_legacy_reenables_bots_when_the_old_table_had_them():
+    patch = merge_legacy_autoroles(
+        {"autorole": {"skip_bots": True}}, legacy_human=[], legacy_bot=[42]
+    )
+    assert patch["bot_role_ids"] == [42]
+    assert patch["skip_bots"] is False
+    assert patch["enabled"] is True
+
+
+def test_merge_legacy_is_idempotent():
+    # Kdyby se vyprázdnění staré tabulky nepovedlo, druhý průchod nesmí nic
+    # zdvojit ani přepsat.
+    first = merge_legacy_autoroles({}, legacy_human=[5], legacy_bot=[6])
+    second = merge_legacy_autoroles({"autorole": first}, legacy_human=[5], legacy_bot=[6])
+    assert second["role_ids"] == first["role_ids"] == [5]
+    assert second["bot_role_ids"] == first["bot_role_ids"] == [6]
 
 
 # --------------------------------------------------------------------------- #
@@ -965,3 +1118,141 @@ def test_process_due_never_lets_one_bad_row_kill_the_pass(monkeypatch):
 
     cog.handle_scheduled = boom
     assert asyncio.run(cog.process_due()) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Cog: automatické role a `{role}`
+# --------------------------------------------------------------------------- #
+
+
+class _Member:
+    def __init__(self, is_bot=False, roles=(), mention="<@1>"):
+        self.bot = is_bot
+        self.roles = list(roles)
+        self.mention = mention
+
+
+def _cog_with_autorole(**over):
+    cog = make_cog()
+    cfg = {"enabled": True, "role_ids": [1, 2], "bot_role_ids": [9]}
+    cfg.update(over)
+    cog.cfg = normalize_messages_config({"autorole": cfg})
+    return cog
+
+
+def test_autorole_list_depends_on_who_joined():
+    cog = _cog_with_autorole()
+    assert cog.autorole_ids_for(_Member()) == [1, 2]
+    # `skip_bots` je hlavní vypínač, ne filtr seznamu.
+    assert cog.autorole_ids_for(_Member(is_bot=True)) == []
+    cog = _cog_with_autorole(skip_bots=False)
+    assert cog.autorole_ids_for(_Member(is_bot=True)) == [9]
+
+
+def test_member_values_fill_role_from_the_highest_real_role():
+    cog = make_cog()
+    member = _Member(roles=[_Role(1, "@everyone", 0, default=True), _Role(2, "Student", 4)])
+    values = cog._member_values(member, FakeGuild())
+    assert values["role"] == "Student"
+
+
+def test_member_values_leave_role_out_for_a_brand_new_member():
+    cog = make_cog()
+    member = _Member(roles=[_Role(1, "@everyone", 0, default=True)])
+    values = cog._member_values(member, FakeGuild())
+    # Klíč tam NENÍ -> `{role}` zůstane v textu doslova (§6, pravidlo 1).
+    assert "role" not in values
+    assert render("Vítej mezi {role}", values) == "Vítej mezi {role}"
+
+
+class FakeConfigService:
+    """Tolik z BotConfigService, kolik migrace potřebuje."""
+
+    def __init__(self, messages=None, ok=True):
+        self.messages = messages or {}
+        self.ok = ok
+        self.patches = []
+
+    def section(self, name):
+        return self.messages if name == "messages" else {}
+
+    async def patch_section(self, name, patch, *, updated_by="bot"):
+        self.patches.append((name, patch, updated_by))
+        if not self.ok:
+            return False
+        self.messages = {**self.messages, **patch}
+        return True
+
+
+def _install_legacy(monkeypatch, human, bots, cleared=None):
+    from bot.database.queries.onboarding_extras_queries import OnboardingExtrasQueries
+
+    async def fake_get(pool, guild_id, *, for_bots=False):
+        return list(bots if for_bots else human)
+
+    async def fake_set(pool, guild_id, role_ids, *, for_bots=False):
+        if cleared is not None:
+            cleared.append((for_bots, list(role_ids)))
+
+    monkeypatch.setattr(OnboardingExtrasQueries, "get_autoroles", fake_get)
+    monkeypatch.setattr(OnboardingExtrasQueries, "set_autoroles", fake_set)
+    monkeypatch.setattr(
+        "bot.cogs.messages_cog.database_service", type("S", (), {"pool": object()})()
+    )
+
+
+def _cog_for_migration():
+    cog = make_cog()
+    cog.bot.config = type("C", (), {"guild_id": 631124326522945546})()
+    return cog
+
+
+def test_migration_folds_the_old_table_into_the_config_and_empties_it(monkeypatch):
+    cleared = []
+    _install_legacy(monkeypatch, human=[11, 12], bots=[99], cleared=cleared)
+    cog = _cog_for_migration()
+    service = FakeConfigService({"autorole": {"role_ids": [11]}})
+
+    assert asyncio.run(cog.migrate_legacy_autoroles(service)) is True
+    name, patch, by = service.patches[0]
+    assert name == "messages"
+    assert patch["autorole"]["role_ids"] == [11, 12]
+    assert patch["autorole"]["bot_role_ids"] == [99]
+    assert patch["autorole"]["enabled"] is True
+    assert by == "bot:migrace"
+    # Prázdná tabulka JE příznak „migrováno“ — jinak by se role vzkřísily.
+    assert cleared == [(False, []), (True, [])]
+
+
+def test_migration_does_nothing_when_the_old_table_is_empty(monkeypatch):
+    cleared = []
+    _install_legacy(monkeypatch, human=[], bots=[], cleared=cleared)
+    cog = _cog_for_migration()
+    service = FakeConfigService()
+    assert asyncio.run(cog.migrate_legacy_autoroles(service)) is False
+    assert service.patches == []
+    assert cleared == []
+
+
+def test_migration_keeps_the_old_table_when_the_config_write_fails(monkeypatch):
+    cleared = []
+    _install_legacy(monkeypatch, human=[7], bots=[], cleared=cleared)
+    cog = _cog_for_migration()
+    service = FakeConfigService(ok=False)
+    assert asyncio.run(cog.migrate_legacy_autoroles(service)) is False
+    # Nic se nesmazalo -> při příštím startu se to zkusí znovu.
+    assert cleared == []
+
+
+def test_migration_survives_a_broken_database(monkeypatch):
+    from bot.database.queries.onboarding_extras_queries import OnboardingExtrasQueries
+
+    async def boom(pool, guild_id, *, for_bots=False):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(OnboardingExtrasQueries, "get_autoroles", boom)
+    monkeypatch.setattr(
+        "bot.cogs.messages_cog.database_service", type("S", (), {"pool": object()})()
+    )
+    cog = _cog_for_migration()
+    assert asyncio.run(cog.migrate_legacy_autoroles(FakeConfigService())) is False

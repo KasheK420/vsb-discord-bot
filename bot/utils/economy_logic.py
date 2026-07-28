@@ -56,6 +56,14 @@ ECONOMY_DEFAULTS: dict[str, Any] = {
     },
     # 0 = unlimited. Today: 500 XP/day, enforced against xp_stats.daily_xp.
     "daily_cap_xp": 500,
+    # `/xp daily` — dosud tři konstanty zadrátované v cogu (TODO(config) tam
+    # stálo od první vlny). Jsou to čísla jako každá jiná v téhle sekci, takže
+    # patří sem: admin je změní z webu a nemusí kvůli tomu nasazovat bota.
+    "daily": {
+        "base": 100,  # základní odměna v bodech
+        "streak_bonus": 25,  # přírůstek za každý den série
+        "cooldown_hours": 24,  # jak často se dá vybrat
+    },
     "diminishing": {
         "enabled": False,
         "window_min": 10,
@@ -84,6 +92,8 @@ _MAX_ACCOUNT_AGE_DAYS = 3650
 _MAX_WINDOW_MIN = 1440
 _MAX_STEPS = 10
 _MAX_MIN_CHARS = 4000
+_MAX_DAILY_REWARD = 100_000
+_MAX_DAILY_COOLDOWN_H = 8760  # rok
 
 
 # --------------------------------------------------------------------------- #
@@ -175,6 +185,7 @@ def normalize_economy_config(raw: Any) -> dict[str, Any]:
     rx = _section(raw, "reaction")
     dim = _section(raw, "diminishing")
     lb = _section(raw, "length_bonus")
+    daily = _section(raw, "daily")
 
     return {
         "enabled": _as_bool(raw.get("enabled"), d["enabled"]),
@@ -211,6 +222,20 @@ def normalize_economy_config(raw: Any) -> dict[str, Any]:
         "daily_cap_xp": _as_int(
             raw.get("daily_cap_xp"), d["daily_cap_xp"], lo=0, hi=_MAX_DAILY_CAP
         ),
+        "daily": {
+            "base": _as_int(daily.get("base"), d["daily"]["base"], lo=0, hi=_MAX_DAILY_REWARD),
+            "streak_bonus": _as_int(
+                daily.get("streak_bonus"), d["daily"]["streak_bonus"], lo=0, hi=_MAX_DAILY_REWARD
+            ),
+            # Nula by znamenala „vyber si kolikrát chceš“ — z denní odměny by
+            # bylo tlačítko na nekonečno bodů, takže minimum je hodina.
+            "cooldown_hours": _as_int(
+                daily.get("cooldown_hours"),
+                d["daily"]["cooldown_hours"],
+                lo=1,
+                hi=_MAX_DAILY_COOLDOWN_H,
+            ),
+        },
         "diminishing": {
             "enabled": _as_bool(dim.get("enabled"), d["diminishing"]["enabled"]),
             "window_min": _as_int(
@@ -291,6 +316,19 @@ def build_economy_defaults(bot_config: Any) -> dict[str, Any]:
                 ),
             },
             "daily_cap_xp": getattr(bot_config, "xp_daily_cap", ECONOMY_DEFAULTS["daily_cap_xp"]),
+            "daily": {
+                "base": getattr(bot_config, "daily_reward_base", ECONOMY_DEFAULTS["daily"]["base"]),
+                "streak_bonus": getattr(
+                    bot_config,
+                    "daily_reward_streak_bonus",
+                    ECONOMY_DEFAULTS["daily"]["streak_bonus"],
+                ),
+                "cooldown_hours": getattr(
+                    bot_config,
+                    "daily_reward_cooldown_hours",
+                    ECONOMY_DEFAULTS["daily"]["cooldown_hours"],
+                ),
+            },
         }
     )
     return cfg

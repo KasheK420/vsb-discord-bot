@@ -407,3 +407,163 @@ def hierarchy_refusal(
     if target_top_role >= bot_top_role:
         return "Cíl má na Discordu vyšší nebo stejnou roli než bot — Discord akci nepovolí."
     return None
+
+
+# --------------------------------------------------------------------------- #
+# Zápis zásahu z webu do admin logu (kontrakt ovládání, §„Zpracování“)
+# --------------------------------------------------------------------------- #
+#
+# Do téhle chvíle zásah z webu skončil jen v `bot_actions`, v `shame_events`
+# a v souborovém logu. Moderátor, který sleduje Discord, o něm nevěděl —
+# u slash příkazu embed přišel, u kliknutí ve webu ne. Rozdíl mezi „vidím,
+# co se na serveru děje“ a „musím se doptat do administrace“ je přesně to,
+# proč se lidi přestanou dívat do admin kanálu.
+#
+# Tvar embedu je proto ZÁMĚRNĚ stejný jako u `admin.py::_mod_log` (stejná
+# služba => stejné vlákno admin kanálu, stejná pole), jen s dvěma věcmi navíc:
+# zdrojem („z webu“) a číslem požadavku, aby se dal řádek dohledat ve frontě.
+
+#: Služba pod kterou se loguje — musí sedět se slash příkazy, jinak by zásahy
+#: z webu skončily v jiném vlákně a sjednocení by bylo jen na papíře.
+WEB_LOG_SERVICE = "Manual Moderation"
+
+#: Zásahy, které někomu něco berou. Rozlišují se jen kvůli barvě embedu:
+#: trest je oranžový (musí být na první pohled vidět), technická akce zelená.
+PUNITIVE_KINDS = frozenset(
+    {"timeout", "kick", "ban", "message_delete", "ip_ban", "role_remove"}
+)
+
+#: Stav -> co se ukáže v poli „Stav“. Odmítnutí NENÍ chyba a nesmí tak vypadat.
+STATUS_WORDS: dict[str, str] = {
+    STATUS_DONE: "✅ provedeno",
+    STATUS_REFUSED: "🚫 odmítnuto botem",
+    STATUS_FAILED: "❌ selhalo",
+    STATUS_PENDING: "⏳ čeká ve frontě",
+}
+
+#: Začátek nadpisu. Emoji je jen JEDNO a je to zeměkoule — logger si před
+#: nadpis dává vlastní emoji podle úrovně (⚠️/❌), takže druhý křížek by byl
+#: jen šum. Závažnost nese barva a úroveň, tenhle prefix nese „z webu“.
+_TITLE_PREFIXES: dict[str, str] = {
+    STATUS_DONE: "🌐 Zásah z webu",
+    STATUS_REFUSED: "🌐 Odmítnuto (z webu)",
+    STATUS_FAILED: "🌐 Selhalo (z webu)",
+    STATUS_PENDING: "🌐 Čeká (z webu)",
+}
+
+#: Limit jednoho pole embedu na Discordu; text se ořezává tady, ať se
+#: nespoléhá na to, že to za nás udělá logger.
+FIELD_LIMIT = 1000
+
+
+def web_log_level(status: Any, kind: Any) -> str:
+    """
+    Jméno úrovně logu (``LogLevel[...]``) pro jeden uzavřený řádek fronty.
+
+    Trojí rozlišení podle kontraktu: *failed* je porucha (červeně), *refused*
+    je platná odpověď (jantarově — a proto WARNING, ne ERROR), *done* je
+    úspěch. Provedený trest zůstává oranžový i při úspěchu: ban, který
+    v admin kanálu vypadá jako zelená potvrzenka, se přehlédne.
+    """
+    name = str(status or "").strip().lower()
+    if name == STATUS_FAILED:
+        return "ERROR"
+    if name == STATUS_REFUSED:
+        return "WARNING"
+    return "WARNING" if str(kind or "").strip().lower() in PUNITIVE_KINDS else "SUCCESS"
+
+
+def result_summary(result: Any, *, limit: int = FIELD_LIMIT) -> str:
+    """
+    ``result`` jsonb -> jedna čitelná řádka do embedu.
+
+    Booleany se překládají do češtiny a ``noop`` se říká slovy: „beze změny“
+    je informace, kdežto ``noop = True`` je něco, co si musí čtenář přeložit.
+    """
+    if not isinstance(result, dict) or not result:
+        return "—"
+    parts: list[str] = []
+    rest = dict(result)
+    if rest.pop("noop", False):
+        parts.append("beze změny (nebylo co provést)")
+    for key, value in rest.items():
+        if isinstance(value, bool):
+            value = "ano" if value else "ne"
+        parts.append(f"`{key}`: {value}")
+    text = ", ".join(parts) or "—"
+    return text[: max(1, limit)]
+
+
+def target_label(kind: Any, target_id: Any) -> str | None:
+    """
+    Jak se v logu píše cíl akce — nebo None, když akce cíl nemá.
+
+    Zpráva NENÍ uživatel: `<@id>` by ze smazané zprávy udělalo zmínku na
+    náhodného člověka se stejným číslem.
+    """
+    tid = coerce_snowflake(target_id)
+    if tid is None:
+        return None
+    spec = KIND_SPECS.get(str(kind or "").strip().lower())
+    if spec is not None and spec.target == "message":
+        return f"zpráva `{tid}`"
+    return f"<@{tid}>"
+
+
+def web_log_entry(
+    *,
+    row_id: Any,
+    kind: Any,
+    status: Any,
+    target_id: Any = None,
+    requested_by: Any = None,
+    requester_name: Any = None,
+    reason: Any = None,
+    error: Any = None,
+    result: Any = None,
+) -> dict[str, Any]:
+    """
+    Jeden uzavřený řádek `bot_actions` -> podklad pro embed do admin kanálu.
+
+    Čistá funkce: vrací jen data (``service``, ``title``, ``description``,
+    ``level``, ``fields``). Sestavení a odeslání embedu dělá cog, takže se
+    tvar dá otestovat bez Discordu — a hlavně, selhání odeslání se nikdy
+    nepotká s výpočtem toho, co se má odeslat.
+    """
+    name = str(kind or "").strip().lower()
+    state = str(status or "").strip().lower()
+    label = kind_label(name) if name in KIND_SET else (name or "neznámá akce")
+    prefix = _TITLE_PREFIXES.get(state, "🌐 Zásah z webu")
+    actor = coerce_snowflake(requested_by)
+    who = _single_line(requester_name) or (str(actor) if actor else "neznámý")
+
+    target = target_label(name, target_id)
+    tid = coerce_snowflake(target_id)
+    target_text = target or "(server)"
+
+    fields: dict[str, str] = {
+        # První pole, protože je to jediná věc, kterou tenhle embed říká navíc
+        # proti slash příkazu: tohle NEudělal nikdo na Discordu.
+        "Zdroj": f"🌐 web (administrace) · požadavek `#{row_id}`",
+        "Akce": f"{label} (`{name or '?'}`)",
+        "Moderátor": (f"<@{actor}> ({who})" if actor else who),
+    }
+    if target is not None:
+        fields["Cíl"] = f"{target} (`{tid}`)"
+    fields["Důvod"] = (_single_line(reason) or "n/a")[:FIELD_LIMIT]
+    fields["Stav"] = STATUS_WORDS.get(state, state or "?")
+    if state == STATUS_REFUSED:
+        fields["Proč odmítnuto"] = (_single_line(error) or "bez vysvětlení")[:FIELD_LIMIT]
+    elif state == STATUS_FAILED:
+        fields["Chyba"] = (_single_line(error) or "bez popisu")[:FIELD_LIMIT]
+    else:
+        fields["Výsledek"] = result_summary(result)
+
+    return {
+        "service": WEB_LOG_SERVICE,
+        "title": f"{prefix}: {label} · #{row_id}",
+        "description": f"<@{actor}> (web) → {target_text}" if actor else f"web → {target_text}",
+        "level": web_log_level(state, name),
+        "fields": fields,
+    }
+

@@ -50,6 +50,7 @@ from bot.utils.bot_actions import (  # noqa: E402
     KIND_SPECS,
     KINDS,
     MODERATOR_KINDS,
+    WEB_LOG_SERVICE,
     audit_reason,
     clamp_int,
     classify_http_status,
@@ -68,6 +69,10 @@ from bot.utils.bot_actions import (  # noqa: E402
     precheck,
     refused,
     requires_target,
+    result_summary,
+    target_label,
+    web_log_entry,
+    web_log_level,
 )
 from bot.utils.nudge import (  # noqa: E402
     NUDGE_TARGETS,
@@ -1443,3 +1448,159 @@ def test_webserver_module_exposes_the_contract_names():
     # The web builds against these; renaming one is a contract break.
     for name in ("internal_token", "authorize_internal", "parse_nudge_body", "INTERNAL_PREFIX"):
         assert hasattr(webserver, name)
+
+
+# --------------------------------------------------------------------------- #
+# Admin log — zásah z webu musí být vidět i na Discordu
+# --------------------------------------------------------------------------- #
+def test_web_log_level_separates_a_refusal_from_an_outage():
+    # Odmítnutí je odpověď (jantarově), selhání je porucha (červeně).
+    assert web_log_level("refused", "ban") == "WARNING"
+    assert web_log_level("failed", "ban") == "ERROR"
+    # Provedený trest zůstává oranžový, ať se v kanálu nepřehlédne.
+    assert web_log_level("done", "ban") == "WARNING"
+    assert web_log_level("done", "reload_config") == "SUCCESS"
+
+
+def test_result_summary_translates_the_jsonb_into_a_sentence():
+    assert result_summary({}) == "—"
+    assert result_summary(None) == "—"
+    assert result_summary({"noop": True, "reason": "už zabanovaný je"}).startswith(
+        "beze změny"
+    )
+    assert result_summary({"minutes": 30, "banned": True}) == "`minutes`: 30, `banned`: ano"
+
+
+def test_target_label_never_mentions_a_message_id_as_a_person():
+    assert target_label("ban", TARGET_ID) == f"<@{TARGET_ID}>"
+    assert target_label("message_delete", 999) == "zpráva `999`"
+    assert target_label("reload_config", None) is None
+
+
+def test_web_log_entry_lands_in_the_same_service_as_the_slash_commands():
+    entry = web_log_entry(
+        row_id=42,
+        kind="ban",
+        status="done",
+        target_id=TARGET_ID,
+        requested_by=ACTOR_ID,
+        requester_name="Ka$heK",
+        reason="spam v #general",
+        result={"banned": True, "delete_days": 1},
+    )
+    # Stejná služba jako `admin.py::_mod_log` -> stejné vlákno admin kanálu.
+    assert entry["service"] == WEB_LOG_SERVICE
+    assert entry["level"] == "WARNING"
+    # Číslo požadavku je v nadpisu i proto, že logger dedupuje podle nadpisu:
+    # dva bany do 30 s by se jinak slily v jeden.
+    assert "#42" in entry["title"]
+    assert "web" in entry["fields"]["Zdroj"]
+    assert entry["fields"]["Moderátor"] == f"<@{ACTOR_ID}> (Ka$heK)"
+    assert entry["fields"]["Cíl"] == f"<@{TARGET_ID}> (`{TARGET_ID}`)"
+    assert entry["fields"]["Důvod"] == "spam v #general"
+    assert "banned" in entry["fields"]["Výsledek"]
+    assert f"<@{ACTOR_ID}>" in entry["description"]
+
+
+def test_web_log_entry_explains_a_refusal_instead_of_staying_silent():
+    entry = web_log_entry(
+        row_id=7,
+        kind="timeout",
+        status="refused",
+        target_id=TARGET_ID,
+        requested_by=ACTOR_ID,
+        requester_name="admin",
+        reason="test",
+        error="Cíl má vyšší roli než bot",
+    )
+    assert entry["level"] == "WARNING"
+    assert entry["fields"]["Proč odmítnuto"] == "Cíl má vyšší roli než bot"
+    assert "Výsledek" not in entry["fields"]
+
+
+def test_web_log_entry_survives_a_row_with_nothing_in_it():
+    entry = web_log_entry(row_id=None, kind=None, status=None)
+    assert entry["service"] == WEB_LOG_SERVICE
+    assert entry["fields"]["Důvod"] == "n/a"
+    assert "Cíl" not in entry["fields"]
+    assert entry["description"].startswith("web →")
+
+
+class FakeEmbedLogger:
+    def __init__(self, boom=False):
+        self.calls = []
+        self.boom = boom
+
+    async def log_custom(self, **kwargs):
+        if self.boom:
+            raise RuntimeError("Discord je pryč")
+        self.calls.append(kwargs)
+
+
+def test_process_once_announces_every_finished_row(monkeypatch):
+    async def fake_pending(pool, *, limit=10):
+        return [row("untimeout", id=1), row("teleport", id=2)]
+
+    async def fake_started(pool, row_id):
+        return None
+
+    async def fake_finish(pool, row_id, *, status, error=None, result=None):
+        return None
+
+    _patch_pool(monkeypatch, object())
+    monkeypatch.setattr(BotActionsQueries, "fetch_pending", fake_pending)
+    monkeypatch.setattr(BotActionsQueries, "mark_started", fake_started)
+    monkeypatch.setattr(BotActionsQueries, "finish", fake_finish)
+
+    cog = make_cog(FakeGuild(FakeMember()))
+    cog.bot.embed_logger = FakeEmbedLogger()
+    assert asyncio.run(cog.process_once()) == 2
+    # Odmítnutí se hlásí taky — ticho by z „bot to odmítl“ udělalo „nic se nestalo“.
+    assert len(cog.bot.embed_logger.calls) == 2
+    assert {c["service"] for c in cog.bot.embed_logger.calls} == {WEB_LOG_SERVICE}
+
+
+def test_a_broken_admin_log_never_changes_the_outcome(monkeypatch):
+    closed = []
+
+    async def fake_pending(pool, *, limit=10):
+        return [row("untimeout", id=5)]
+
+    async def fake_started(pool, row_id):
+        return None
+
+    async def fake_finish(pool, row_id, *, status, error=None, result=None):
+        closed.append((row_id, status))
+
+    _patch_pool(monkeypatch, object())
+    monkeypatch.setattr(BotActionsQueries, "fetch_pending", fake_pending)
+    monkeypatch.setattr(BotActionsQueries, "mark_started", fake_started)
+    monkeypatch.setattr(BotActionsQueries, "finish", fake_finish)
+
+    cog = make_cog(FakeGuild(FakeMember(timed_out=True)))
+    cog.bot.embed_logger = FakeEmbedLogger(boom=True)
+    assert asyncio.run(cog.process_once()) == 1
+    assert closed == [(5, "done")]
+
+
+def test_a_row_that_could_not_be_closed_is_not_announced(monkeypatch):
+    async def fake_pending(pool, *, limit=10):
+        return [row("untimeout", id=9)]
+
+    async def fake_started(pool, row_id):
+        return None
+
+    async def fake_finish(pool, row_id, *, status, error=None, result=None):
+        raise RuntimeError("db down")
+
+    _patch_pool(monkeypatch, object())
+    monkeypatch.setattr(BotActionsQueries, "fetch_pending", fake_pending)
+    monkeypatch.setattr(BotActionsQueries, "mark_started", fake_started)
+    monkeypatch.setattr(BotActionsQueries, "finish", fake_finish)
+
+    cog = make_cog(FakeGuild(FakeMember(timed_out=True)))
+    cog.bot.embed_logger = FakeEmbedLogger()
+    # Řádek zůstává pending a provede se znovu — hlásit ho teď by znamenalo
+    # dva embedy o jednom zásahu.
+    assert asyncio.run(cog.process_once()) == 0
+    assert cog.bot.embed_logger.calls == []

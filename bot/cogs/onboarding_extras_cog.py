@@ -3,10 +3,14 @@
 # MEE6-style onboarding extras, kept as a SEPARATE cog so the existing poem-based
 # WelcomeCog stays untouched. Three independent features:
 #
-#   1. Autorole   — on join, grant a configurable set of "base" roles. Admin
-#                   manages the list via /autorole add|remove|list. This is NOT
-#                   the verification/student role — it is a baseline role for
-#                   brand-new members, so it never collides with verification.
+#   1. Autorole   — /autorole add|remove|list. Since the 2026-07-28 unification
+#                   this cog only EDITS the list; granting the roles on join is
+#                   done by MessagesCog from the single ``messages.autorole``
+#                   section (docs/2026-07-28-db-kontrakt-web.md §3.2).
+#                   Before that, this cog kept its own table AND the web kept
+#                   its own list, both fired on join and the newcomer got the
+#                   SUM — so editing one of them silently did half of what the
+#                   admin expected. The command now writes where the bot reads.
 #   2. Welcomecard— on join, render a PIL welcome image (avatar, "Vítej {jméno}",
 #                   member ordinal number) and post it to the welcome/general
 #                   channel. Toggleable per-guild via /welcomecard toggle. Fully
@@ -29,6 +33,7 @@ from discord.ext import commands, tasks
 
 from bot.database.database_service import database_service
 from bot.database.queries.onboarding_extras_queries import OnboardingExtrasQueries
+from bot.utils.messages_config import MAX_ROLE_IDS, normalize_messages_config
 from bot.utils.utility_logic import DurationError, format_duration, parse_duration
 
 logger = logging.getLogger(__name__)
@@ -136,13 +141,43 @@ class OnboardingExtrasCog(commands.Cog):
         return any(r.id in admin_ids for r in getattr(member, "roles", []))
 
     # ================================================================== #
-    # 1) AUTOROLE
+    # 1) AUTOROLE — tenká fasáda nad `messages.autorole`
     # ================================================================== #
+    #
+    # Příkaz zůstává, jen píše jinam. Zdroj pravdy je konfigurační sekce
+    # `messages.autorole`, kterou čte MessagesCog a edituje web; kdyby příkaz
+    # dál psal do své tabulky, měl by admin zase dva seznamy a jeden z nich by
+    # ho tiše obcházel. Rozdávání rolí při vstupu tenhle cog nedělá vůbec.
     autorole_group = app_commands.Group(
         name="autorole",
         description="Automatické role pro nové členy (admin)",
         guild_only=True,
         default_permissions=discord.Permissions(manage_roles=True),
+    )
+
+    def _config_service(self):
+        """Konfigurační služba, nebo None, když ještě neběží."""
+        try:
+            from bot.services.bot_config_service import get_config_service
+
+            return get_config_service()
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning(f"[OnboardingExtras] config service lookup failed: {e}")
+            return None
+
+    def _autorole_cfg(self, service) -> dict:
+        """Normalizovaná podsekce ``messages.autorole`` (nikdy neúplná)."""
+        return normalize_messages_config(service.section("messages"))["autorole"]
+
+    async def _autorole_patch(self, itx: Interaction, service, patch: dict) -> bool:
+        """Zápis do overlay pod jménem toho, kdo příkaz spustil."""
+        return await service.patch_section(
+            "messages", {"autorole": patch}, updated_by=f"discord:{itx.user.id}"
+        )
+
+    _NO_CONFIG = (
+        "⚠️ Konfigurační služba zrovna neběží, takže nemám kam seznam zapsat. "
+        "Zkus to za chvíli, nebo uprav automatické role v administraci na webu."
     )
 
     @autorole_group.command(name="add", description="Přidá roli do automatických rolí")
@@ -180,20 +215,42 @@ class OnboardingExtrasCog(commands.Cog):
                 ephemeral=True,
             )
 
-        current = await OnboardingExtrasQueries.get_autoroles(
-            database_service.pool, itx.guild.id, for_bots=pro_boty
-        )
+        service = self._config_service()
+        if service is None:
+            return await itx.response.send_message(self._NO_CONFIG, ephemeral=True)
+        cfg = self._autorole_cfg(service)
+        key = "bot_role_ids" if pro_boty else "role_ids"
         target = "boty" if pro_boty else "lidi"
+        current = list(cfg[key])
         if role.id in current:
             return await itx.response.send_message(
                 f"Role **{role.name}** už je v seznamu (pro {target}).", ephemeral=True
             )
+        if len(current) >= MAX_ROLE_IDS:
+            return await itx.response.send_message(
+                f"Seznam už má {MAX_ROLE_IDS} rolí, což je maximum. Nejdřív něco odeber.",
+                ephemeral=True,
+            )
         current.append(role.id)
-        await OnboardingExtrasQueries.set_autoroles(
-            database_service.pool, itx.guild.id, current, for_bots=pro_boty
-        )
+        patch: dict = {key: current}
+        # Stará cesta žádný vypínač neměla — role prostě padaly. Kdyby příkaz
+        # jen zapsal id do vypnuté sekce, admin by čekal roli, která nepřijde.
+        notes: list[str] = []
+        if not cfg["enabled"]:
+            patch["enabled"] = True
+            notes.append("automatické role jsem zároveň **zapnul**")
+        if pro_boty and cfg["skip_bots"]:
+            patch["skip_bots"] = False
+            notes.append("a povolil je i pro boty")
+
+        if not await self._autorole_patch(itx, service, patch):
+            return await itx.response.send_message(
+                "❌ Zápis do konfigurace se nepovedl (databáze?). Nic jsem nezměnil.",
+                ephemeral=True,
+            )
+        tail = f" — {', '.join(notes)}." if notes else "."
         await itx.response.send_message(
-            f"✅ Role **{role.name}** přidána mezi automatické role (pro {target}).",
+            f"✅ Role **{role.name}** přidána mezi automatické role (pro {target}){tail}",
             ephemeral=True,
         )
 
@@ -209,18 +266,23 @@ class OnboardingExtrasCog(commands.Cog):
             return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
         if itx.guild is None:
             return await itx.response.send_message("Jen na serveru.", ephemeral=True)
-        current = await OnboardingExtrasQueries.get_autoroles(
-            database_service.pool, itx.guild.id, for_bots=pro_boty
-        )
+        service = self._config_service()
+        if service is None:
+            return await itx.response.send_message(self._NO_CONFIG, ephemeral=True)
+        cfg = self._autorole_cfg(service)
+        key = "bot_role_ids" if pro_boty else "role_ids"
         target = "boty" if pro_boty else "lidi"
+        current = list(cfg[key])
         if role.id not in current:
             return await itx.response.send_message(
                 f"Role **{role.name}** v seznamu (pro {target}) není.", ephemeral=True
             )
         current = [r for r in current if r != role.id]
-        await OnboardingExtrasQueries.set_autoroles(
-            database_service.pool, itx.guild.id, current, for_bots=pro_boty
-        )
+        if not await self._autorole_patch(itx, service, {key: current}):
+            return await itx.response.send_message(
+                "❌ Zápis do konfigurace se nepovedl (databáze?). Nic jsem nezměnil.",
+                ephemeral=True,
+            )
         await itx.response.send_message(
             f"✅ Role **{role.name}** odebrána ze seznamu (pro {target}).",
             ephemeral=True,
@@ -230,10 +292,12 @@ class OnboardingExtrasCog(commands.Cog):
     async def autorole_list(self, itx: Interaction) -> None:
         if itx.guild is None:
             return await itx.response.send_message("Jen na serveru.", ephemeral=True)
-        human_ids = await OnboardingExtrasQueries.get_autoroles(database_service.pool, itx.guild.id)
-        bot_ids = await OnboardingExtrasQueries.get_autoroles(
-            database_service.pool, itx.guild.id, for_bots=True
-        )
+        service = self._config_service()
+        if service is None:
+            return await itx.response.send_message(self._NO_CONFIG, ephemeral=True)
+        cfg = self._autorole_cfg(service)
+        human_ids = list(cfg["role_ids"])
+        bot_ids = list(cfg["bot_role_ids"])
         if not human_ids and not bot_ids:
             return await itx.response.send_message(
                 "Žádné automatické role nejsou nastaveny.", ephemeral=True
@@ -248,7 +312,15 @@ class OnboardingExtrasCog(commands.Cog):
                 out.append(f"• {role.mention if role else f'`{rid}` (smazaná?)'}")
             return "\n".join(out)
 
+        # Stav se vypisuje taky: seznam rolí ve vypnuté sekci vypadá jako
+        # funkční nastavení a přesně tak vznikají hodinové debaty nad tím,
+        # proč nováček roli nedostal.
+        state = "zapnuté" if cfg["enabled"] else "**vypnuté**"
+        when = "až po ověření" if cfg["verified_only"] else "hned při vstupu"
+        delay = f", odklad {cfg['delay_sec']} s" if cfg["delay_sec"] else ""
+        bots_note = " (boti přeskočeni)" if cfg["skip_bots"] else ""
         msg = (
+            f"Automatické role jsou {state} — přidělují se {when}{delay}{bots_note}.\n\n"
             "**Automatické role pro lidi:**\n"
             f"{_fmt(human_ids)}\n\n"
             "**Automatické role pro boty:**\n"
@@ -423,39 +495,13 @@ class OnboardingExtrasCog(commands.Cog):
             logger.warning(f"[OnboardingExtras] welcome card send failed: {e}")
 
     # ================================================================== #
-    # join handler (autorole + welcome card)
+    # join handler (welcome card only)
     # ================================================================== #
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
-        # --- autorole (humans get the human list, bots get the bot list) ---
-        try:
-            role_ids = await OnboardingExtrasQueries.get_autoroles(
-                database_service.pool, member.guild.id, for_bots=member.bot
-            )
-            me = member.guild.me
-            roles = []
-            for rid in role_ids:
-                r = member.guild.get_role(rid)
-                # Skip roles we can't actually grant (deleted, @everyone, managed,
-                # or above the bot) so one bad entry doesn't abort the whole add.
-                if r is None or r.is_default() or r.managed:
-                    continue
-                if me is not None and r >= me.top_role:
-                    logger.warning(
-                        f"[OnboardingExtras] skipping autorole {r.id}: above my top role"
-                    )
-                    continue
-                roles.append(r)
-            if roles:
-                await member.add_roles(*roles, reason="Autorole pro nového člena")
-        except discord.Forbidden:
-            logger.warning(
-                f"[OnboardingExtras] missing permission to assign autoroles in {member.guild.id}"
-            )
-        except Exception as e:
-            logger.warning(f"[OnboardingExtras] autorole failed: {e}")
-
-        # --- welcome card (humans only) ---
+        # Autorole ZÁMĚRNĚ nejsou tady. Rozdává je MessagesCog z jediné
+        # konfigurace (`messages.autorole`); dřív je rozdávaly oba cogy naráz
+        # a nový člen dostal součet obou seznamů. Viz hlavička souboru.
         if not member.bot:
             await self._send_welcome_card(member)
 

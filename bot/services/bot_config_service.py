@@ -167,6 +167,45 @@ class BotConfigService:
         value = self.effective.get(name)
         return value if isinstance(value, dict) else {}
 
+    async def patch_section(
+        self, name: str, patch: dict[str, Any], *, updated_by: str = "bot"
+    ) -> bool:
+        """
+        Deep-merge ``patch`` into the OVERLAY row for ``name`` and reload.
+
+        Why the bot writes the overlay at all: some settings have a slash
+        command as well as a web form (``/autorole``). Two writers, one row —
+        so the command must land in the same place the web edits and the bot
+        reads, otherwise the setting has two truths again, which is the very
+        thing this method exists to stop.
+
+        The read-modify-write is deliberate. Writing only ``patch`` would drop
+        every sibling key the web set, and writing the whole EFFECTIVE section
+        would freeze today's defaults into the overlay, so a later default
+        change would silently not apply.
+
+        Returns True when the write went through. Never raises: a DB outage
+        must not take down a slash command, let alone the bot.
+        """
+        if not isinstance(name, str) or not name or name.startswith(EFFECTIVE_PREFIX):
+            return False
+        if not isinstance(patch, dict) or not patch:
+            return False
+        pool = self._pool_provider()
+        try:
+            overlay = await BotConfigQueries.get_overlay(pool)
+            current = overlay.get(name)
+            merged = deep_merge(current if isinstance(current, dict) else {}, patch)
+            await BotConfigQueries.upsert(pool, name, merged, updated_by=updated_by)
+        except Exception as e:
+            self.last_error = str(e)[:200]
+            logger.warning("[BotConfig] patch of section %r failed: %s", name, e)
+            return False
+        # Force, because our own write bumps max(updated_at) but the caller
+        # wants the new value visible NOW, not on the next 60 s poll.
+        await self.reload(force=True)
+        return True
+
     async def setup(self) -> None:
         """Ensure the table, do the first load, then start the 60 s poll loop."""
         try:

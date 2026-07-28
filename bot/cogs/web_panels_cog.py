@@ -40,7 +40,7 @@ from bot.database.database_service import database_service
 from bot.database.queries.panel_publish_queries import PanelPublishQueries
 from bot.utils.nudge import wait_for_nudge
 from bot.utils.panel_payload import describe_errors, validate_payload
-from bot.utils.variables import build_context, render_spec
+from bot.utils.variables import build_context, render_spec, spec_role_ids
 
 logger = logging.getLogger(__name__)
 
@@ -292,10 +292,13 @@ class WebPanelsCog(commands.Cog):
         if action == "update" and not message_id:
             return None, "update vyžaduje message_id (bez něj použij action 'publish')"
 
-        # Proměnné (§6). Panel je hromadná zpráva bez adresáta, takže se dosazují
-        # jen serverové hodnoty; `{user}` a `{role}` zůstanou doslova a je na
-        # první pohled vidět, že do panelu nepatří. Dosazuje se AŽ po validaci,
-        # aby se limity Discordu počítaly z názvu serveru, ne z „{server}“.
+        # Proměnné (§6). Panel je hromadná zpráva bez adresáta, takže se ve
+        # společném textu dosazují jen serverové hodnoty; `{user}` zůstane
+        # doslova a je na první pohled vidět, že do panelu nepatří. `{role}`
+        # naopak kontext MÁ, ale jen u komponent: každé tlačítko a každá volba
+        # zná roli, kterou uděluje, takže se do jejich popisků dosadí právě ta.
+        # Dosazuje se AŽ po validaci, aby se limity Discordu počítaly z názvu
+        # serveru, ne z „{server}“.
         guild = getattr(channel, "guild", None)
         spec = render_spec(
             spec,
@@ -303,6 +306,7 @@ class WebPanelsCog(commands.Cog):
                 server=getattr(guild, "name", None),
                 member_count=getattr(guild, "member_count", None),
             ),
+            role_names=self._role_names(guild, spec),
         )
 
         try:
@@ -336,6 +340,27 @@ class WebPanelsCog(commands.Cog):
                 # only means the buttons would stop working after a restart.
                 logger.warning("[WebPanels] add_view after publish failed: %s", e)
         return int(result_id), None
+
+    def _role_names(self, guild: Any, spec: dict[str, Any]) -> dict[int, str]:
+        """
+        Názvy rolí, na které se panel odkazuje — podklad pro `{role}` (§6).
+
+        Role, kterou guilda nezná (smazaná mezi uložením a publikací), se do
+        mapy nedostane, takže `{role}` v tom jednom popisku zůstane doslova.
+        Dosadit prázdno by z tlačítka udělalo bezejmenný obdélník a nikdo by
+        nevěděl, že za tím je smazaná role.
+        """
+        if guild is None:
+            return {}
+        out: dict[int, str] = {}
+        for role_id in spec_role_ids(spec):
+            try:
+                role = guild.get_role(role_id)
+            except Exception:  # pragma: no cover - defensive
+                role = None
+            if role is not None and getattr(role, "name", None):
+                out[role_id] = str(role.name)
+        return out
 
     async def _resolve_channel(self, channel_id: Any) -> tuple[Any, str | None]:
         try:

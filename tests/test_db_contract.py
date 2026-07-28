@@ -16,6 +16,7 @@ Run from repo root:
     .venv/Scripts/python.exe -m pytest tests/test_db_contract.py -v
 """
 
+import asyncio
 import logging
 import os
 import sys
@@ -28,6 +29,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
+from bot.database.queries.bot_config_queries import BotConfigQueries  # noqa: E402
 from bot.database.queries.bot_logs_queries import parse_delete_count  # noqa: E402
 from bot.database.queries.moderation_queue_queries import (  # noqa: E402
     ModerationQueueQueries,
@@ -405,6 +407,49 @@ def test_section_returns_an_empty_dict_for_unknown_or_scalar_keys():
     assert svc.section("enabled") == {}
     svc.register_defaults("economy", {"daily_cap_xp": 500})
     assert svc.section("economy") == {"daily_cap_xp": 500}
+
+
+def test_patch_section_merges_into_the_overlay_row_not_over_it(monkeypatch):
+    """Slash příkaz i web píšou do stejného řádku — jeden nesmí smazat druhého."""
+    stored = {"messages": {"welcome": {"enabled": True}, "autorole": {"role_ids": [1]}}}
+    written = {}
+
+    async def fake_overlay(pool):
+        return stored
+
+    async def fake_upsert(pool, key, value, *, updated_by="bot"):
+        written["key"] = key
+        written["value"] = value
+        written["by"] = updated_by
+
+    monkeypatch.setattr(BotConfigQueries, "get_overlay", fake_overlay)
+    monkeypatch.setattr(BotConfigQueries, "upsert", fake_upsert)
+
+    svc = _bare_config_service({})
+    svc.register_defaults("messages", {"welcome": {}, "autorole": {}})
+    ok = asyncio.run(
+        svc.patch_section("messages", {"autorole": {"role_ids": [1, 2]}}, updated_by="discord:7")
+    )
+    assert ok is True
+    assert written["key"] == "messages"
+    assert written["by"] == "discord:7"
+    # Sourozenecké klíče přežily; změnil se jen ten poslaný.
+    assert written["value"]["welcome"] == {"enabled": True}
+    assert written["value"]["autorole"]["role_ids"] == [1, 2]
+
+
+def test_patch_section_refuses_nonsense_and_survives_a_dead_database(monkeypatch):
+    svc = _bare_config_service({})
+    assert asyncio.run(svc.patch_section("", {"a": 1})) is False
+    assert asyncio.run(svc.patch_section("effective.x", {"a": 1})) is False
+    assert asyncio.run(svc.patch_section("messages", {})) is False
+
+    async def boom(pool):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(BotConfigQueries, "get_overlay", boom)
+    # Výpadek databáze nesmí shodit slash příkaz, natož bota.
+    assert asyncio.run(svc.patch_section("messages", {"autorole": {}})) is False
 
 
 def test_apply_effective_config_refuses_an_empty_config():

@@ -735,3 +735,72 @@ def test_restore_views_rebuilds_persistent_views_from_the_db(monkeypatch):
 
     assert asyncio.run(cog.restore_views()) == 1
     assert {i.custom_id for i in cog.bot.views[0].children} == {"vsb:web:test-panel:a"}
+
+
+# --------------------------------------------------------------------------- #
+# `{role}` v panelu (§6) — komponenta zná roli, kterou uděluje
+# --------------------------------------------------------------------------- #
+class FakeRole:
+    def __init__(self, role_id, name):
+        self.id = role_id
+        self.name = name
+
+
+class FakeGuild:
+    def __init__(self, name="VŠB-TUO Discord", member_count=2480, roles=()):
+        self.name = name
+        self.member_count = member_count
+        self._roles = {r.id: r for r in roles}
+
+    def get_role(self, role_id):
+        return self._roles.get(role_id)
+
+
+class GuildChannel(FakeChannel):
+    def __init__(self, guild):
+        super().__init__()
+        self.guild = guild
+
+
+def test_publish_substitutes_the_button_role_into_its_label():
+    role_id = 895558055767457822
+    guild = FakeGuild(roles=[FakeRole(role_id, "18+")])
+    channel = GuildChannel(guild)
+    cog = make_cog(channel)
+    row = {
+        "id": 1,
+        "action": "publish",
+        "channel_id": 1,
+        "payload": minimal_payload(
+            embed={"title": "{server}", "description": "Role: {role}"},
+            components=[
+                {
+                    "type": "buttons",
+                    "buttons": [
+                        {
+                            "key": "unlock",
+                            "label": "Chci {role}",
+                            "action": "toggle_role",
+                            "role_id": role_id,
+                        }
+                    ],
+                }
+            ],
+        ),
+    }
+    _, error = asyncio.run(cog.handle_row(row))
+    assert error is None
+    view = cog.bot.views[0]
+    assert [c.label for c in view.children] == ["Chci 18+"]
+    embed = channel.sent[0]["embed"]
+    assert embed.title == "VŠB-TUO Discord"
+    # Společný text panelu roli nemá — panel jich uděluje víc než jednu.
+    assert embed.description == "Role: {role}"
+
+
+def test_role_names_skips_a_role_the_guild_no_longer_has():
+    guild = FakeGuild(roles=[FakeRole(1, "FEI")])
+    cog = make_cog()
+    spec = {"rows": [{"type": "buttons", "buttons": [{"role_id": 1}, {"role_id": 2}]}]}
+    assert cog._role_names(guild, spec) == {1: "FEI"}
+    assert cog._role_names(None, spec) == {}

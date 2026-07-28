@@ -96,13 +96,8 @@ class EconomyCog(commands.Cog):
         self._econ_reloads = -1
         # Sliding window of awarded messages per user (diminishing returns).
         self._activity = ActivityWindow()
+        # Nastaví i denní odměnu (sekce `economy.daily`) — viz `_apply_econ`.
         self._apply_econ()
-        # Daily-reward tuning (config flags optional; sensible defaults).
-        # TODO(config): expose DAILY_REWARD_BASE / DAILY_REWARD_STREAK_BONUS /
-        # DAILY_REWARD_COOLDOWN_HOURS in bot/utils/config.py.
-        self.daily_reward = getattr(bot.config, "daily_reward_base", 100)
-        self.daily_streak_bonus = getattr(bot.config, "daily_reward_streak_bonus", 25)
-        self.daily_cooldown_hours = getattr(bot.config, "daily_reward_cooldown_hours", 24)
         self._last_msg_ts: dict[int, float] = {}
         # key: (reactor_id, author_id) -> last awarded timestamp
         self._last_rx_ts: dict[tuple[int, int], float] = {}
@@ -131,6 +126,12 @@ class EconomyCog(commands.Cog):
         self.xp_rx = self.econ["reaction"]["xp"]
         self.pt_rx = self.econ["reaction"]["points"]
         self.daily_cap = self.econ["daily_cap_xp"]
+        # Denní odměna — dřív tři konstanty z `bot.config`, které se nedaly
+        # změnit bez nasazení. `build_economy_defaults` je z `bot.config` pořád
+        # bere jako výchozí, takže existující nasazení se nikam nepohne.
+        self.daily_reward = self.econ["daily"]["base"]
+        self.daily_streak_bonus = self.econ["daily"]["streak_bonus"]
+        self.daily_cooldown_hours = self.econ["daily"]["cooldown_hours"]
 
     def _refresh_econ(self) -> None:
         """Pick up a new ``economy`` section after the 60 s overlay poll.

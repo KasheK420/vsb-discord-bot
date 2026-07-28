@@ -106,6 +106,7 @@ def test_normalize_never_raises_and_always_returns_full_config(raw):
         "message",
         "reaction",
         "daily_cap_xp",
+        "daily",
         "diminishing",
         "length_bonus",
     }
@@ -189,6 +190,38 @@ def test_build_economy_defaults_survives_a_config_object_without_the_attrs():
         pass
 
     assert build_economy_defaults(Empty()) == normalize_economy_config({})
+
+
+def test_daily_reward_is_configurable_and_keeps_todays_numbers():
+    # TODO(config) z první vlny: tři konstanty v cogu -> sekce `economy.daily`.
+    cfg = normalize_economy_config({})
+    assert cfg["daily"] == {"base": 100, "streak_bonus": 25, "cooldown_hours": 24}
+    changed = normalize_economy_config({"daily": {"base": 250, "cooldown_hours": 12}})
+    assert changed["daily"]["base"] == 250
+    assert changed["daily"]["cooldown_hours"] == 12
+    assert changed["daily"]["streak_bonus"] == 25  # neposlané klíče drží default
+
+
+def test_daily_cooldown_can_never_become_a_free_money_button():
+    # Nula hodin = „vyber si kolikrát chceš“; minimum je proto hodina.
+    assert normalize_economy_config({"daily": {"cooldown_hours": 0}})["daily"]["cooldown_hours"] == 1
+    assert (
+        normalize_economy_config({"daily": {"cooldown_hours": -5}})["daily"]["cooldown_hours"] == 1
+    )
+    assert normalize_economy_config({"daily": {"base": -1}})["daily"]["base"] == 0
+    assert (
+        normalize_economy_config({"daily": {"base": 10**9}})["daily"]["base"] == 100_000
+    )
+
+
+def test_daily_reward_still_takes_the_deployment_env_as_its_default():
+    class FakeConfig:
+        daily_reward_base = 500
+        daily_reward_streak_bonus = 50
+        daily_reward_cooldown_hours = 12
+
+    cfg = build_economy_defaults(FakeConfig())
+    assert cfg["daily"] == {"base": 500, "streak_bonus": 50, "cooldown_hours": 12}
 
 
 def test_merge_economy_layers_the_overlay_over_the_env_base():

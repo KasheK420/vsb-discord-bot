@@ -47,13 +47,17 @@ MESSAGES_DEFAULTS: dict[str, Any] = {
     "autorole": {
         "enabled": False,
         "role_ids": [],
+        # Role pro nově příchozí BOTY. Dřív žily ve vlastní tabulce
+        # `autorole_config.bot_role_ids` a rozdával je jiný cog; od sjednocení
+        # (viz `merge_legacy_autoroles`) je zdroj pravdy jenom tenhle.
+        "bot_role_ids": [],
         # true = role se nedávají při vstupu, ale až když člověk získá některou
         # z ověřovacích rolí. Prázdný `verified_role_ids` znamená „ty, které
         # bot zná z konfigurace ověřování“.
         "verified_only": False,
         "verified_role_ids": [],
         "delay_sec": 0,  # 0 = hned; jinak počkat (proti join-and-leave vlnám)
-        "skip_bots": True,
+        "skip_bots": True,  # true = nově příchozí boti nedostanou nic
     },
     "keywords": {
         "enabled": False,
@@ -334,6 +338,59 @@ def rule_matches(rule: dict[str, Any], content: str) -> bool:
 
 
 # --------------------------------------------------------------------------- #
+# Automatické role — sjednocení dvou zdrojů
+# --------------------------------------------------------------------------- #
+#
+# PROČ TAHLE FUNKCE VŮBEC EXISTUJE
+# --------------------------------
+# Automatické role měly dva NEZÁVISLÉ zdroje, které běžely vedle sebe:
+# tabulka `autorole_config` (spravovaná přes `/autorole add`) a sekce
+# `messages.autorole` (spravovaná z webu). Nový člen dostal SOUČET obou.
+# Admin, který jeden ze seznamů upravil, si tedy myslel, že mění všechno —
+# a druhý seznam mu roli dál rozdával. To je přesně ten druh chyby, na kterou
+# se přijde až za měsíc a nikdo netuší proč.
+#
+# Zdrojem pravdy je od teď konfigurace (umí odklad, „až po ověření“ i vypínač).
+# Stará tabulka se při startu jednou vysype do konfigurace a vyprázdní —
+# prázdná tabulka je zároveň důkaz, že migrace proběhla, takže není potřeba
+# žádný další příznak, který by šel omylem přepsat z webu.
+
+
+def merge_legacy_autoroles(
+    current: Any, *, legacy_human: Any, legacy_bot: Any
+) -> dict[str, Any] | None:
+    """
+    Stará tabulka + současná konfigurace -> patch pro ``messages.autorole``.
+
+    Vrací ``None``, když není co migrovat (stará tabulka je prázdná). Jinak
+    vrací JEN klíče, které se mají zapsat.
+
+    Sjednocení je SOUČET, ne náhrada: dneska se rozdávají role z obou zdrojů,
+    takže cokoli jiného než sjednocení by při prvním startu někomu tiše vzalo
+    roli, kterou dosud dostával. Ze stejného důvodu se sekce zapíná
+    (``enabled: true``) — stará cesta žádný vypínač neměla, role prostě
+    padaly. Nechat ji vypnutou by znamenalo přestat je rozdávat.
+
+    Pořadí se drží: nejdřív to, co už je v konfiguraci, pak dooplněné z tabulky.
+    """
+    cfg = normalize_messages_config(current if isinstance(current, dict) else {})["autorole"]
+    human = _id_list(legacy_human, MAX_ROLE_IDS)
+    bots = _id_list(legacy_bot, MAX_ROLE_IDS)
+    if not human and not bots:
+        return None
+
+    patch: dict[str, Any] = {
+        "role_ids": _id_list(list(cfg["role_ids"]) + human, MAX_ROLE_IDS),
+        "bot_role_ids": _id_list(list(cfg["bot_role_ids"]) + bots, MAX_ROLE_IDS),
+        "enabled": True,
+    }
+    if bots:
+        # Boti roli dosud dostávali; `skip_bots` by je o ni po migraci připravil.
+        patch["skip_bots"] = False
+    return patch
+
+
+# --------------------------------------------------------------------------- #
 # Celá sekce
 # --------------------------------------------------------------------------- #
 
@@ -377,6 +434,7 @@ def normalize_messages_config(raw: Any) -> dict[str, Any]:
         "autorole": {
             "enabled": _as_bool(autorole.get("enabled"), d["autorole"]["enabled"]),
             "role_ids": _id_list(autorole.get("role_ids"), MAX_ROLE_IDS),
+            "bot_role_ids": _id_list(autorole.get("bot_role_ids"), MAX_ROLE_IDS),
             "verified_only": _as_bool(
                 autorole.get("verified_only"), d["autorole"]["verified_only"]
             ),

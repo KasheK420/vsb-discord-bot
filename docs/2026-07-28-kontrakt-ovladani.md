@@ -87,6 +87,41 @@ opakování; oprava = nový řádek. Řádky se nemažou (audit), úklid po 180 
 Po startu bot dokončí `pending` řádky starší 10 minut jako `failed`
 („bot byl mimo provoz"), aby se den staré bany neprováděly zpětně.
 
+## Každý zásah je vidět i na Discordu
+
+Uzavřený řádek se **vždy** ohlásí do admin log kanálu, do stejné služby
+(`Manual Moderation`), a tedy do stejného vlákna, jako zásahy ze slash příkazů
+(`bot/cogs/admin.py::_mod_log`). Moderátor, který sleduje Discord, tak vidí
+webové i discordové zásahy vedle sebe; dřív byl zásah z prohlížeče vidět jen
+v databázi.
+
+Embed má tvar:
+
+| pole | obsah |
+|---|---|
+| nadpis | `🌐 Zásah z webu: <druh> · #<id řádku>` (u odmítnutí `🌐 Odmítnuto (z webu)`, u selhání `🌐 Selhalo (z webu)`) |
+| popis | `<@žadatel> (web) → <@cíl>` (nebo `(server)` u akcí bez cíle) |
+| **Zdroj** | `🌐 web (administrace) · požadavek #<id>` |
+| **Akce** | český název + `kind` |
+| **Moderátor** | zmínka na žadatele + jeho jméno |
+| **Cíl** | `<@id> (id)`; u `message_delete` `zpráva <id>`, nikdy ne zmínka |
+| **Důvod** | `reason` z řádku, jak ho napsal web (bez prefixu `web:`) |
+| **Stav** | `✅ provedeno` / `🚫 odmítnuto botem` / `❌ selhalo` |
+| poslední pole | `Výsledek` (z `result`), nebo `Proč odmítnuto`, nebo `Chyba` |
+
+Pravidla, na kterých to stojí:
+
+- **`refused` se hlásí taky.** Odmítnutí je odpověď, ne ticho; „bot to
+  neudělal, protože cíl má vyšší roli“ je přesně to, co admin potřebuje vidět.
+  Barvou se liší podle kontraktu: refused jantarově (WARNING), failed červeně
+  (ERROR). Provedený trest zůstává oranžový, ať se v kanálu nepřehlédne.
+- **Číslo požadavku je v nadpisu**, protože logger dedupuje podle
+  (služba, nadpis) v okně 30 s — dva bany za sebou by se jinak slily v jeden.
+- **Hlásí se až po uzavření řádku.** Řádek, který se nepodařilo uzavřít, se
+  provede znovu, a dva embedy o jednom zásahu by byly horší než žádný.
+- **Selhání zápisu do Discordu nesmí nic změnit.** Akce už proběhla a řádek je
+  uzavřený; chyba logování se jen zapíše do souborového logu.
+
 ## Šťouch — `POST /internal/nudge`
 
 Aby moderátor nečekal 5 vteřin, vystavuje bot na svém interním webserveru:

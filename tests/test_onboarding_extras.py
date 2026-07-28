@@ -258,3 +258,64 @@ def test_welcomecard_group_guild_only_and_manage_guild_gated():
     assert isinstance(grp, app_commands.Group)
     assert grp.guild_only is True
     assert grp.default_permissions == discord.Permissions(manage_guild=True)
+
+
+# --------------------------------------------------------------------------- #
+# Automatické role: tenhle cog už je jen edituje, nerozdává (sjednocení 2026-07-28)
+# --------------------------------------------------------------------------- #
+
+
+def _bare_cog():
+    from bot.cogs.onboarding_extras_cog import OnboardingExtrasCog
+
+    cog = OnboardingExtrasCog.__new__(OnboardingExtrasCog)
+    cog.bot = None
+    cog.embed_logger = None
+    return cog
+
+
+class _FakeService:
+    def __init__(self, messages=None):
+        self.messages = messages or {}
+        self.patches = []
+
+    def section(self, name):
+        return self.messages if name == "messages" else {}
+
+    async def patch_section(self, name, patch, *, updated_by="bot"):
+        self.patches.append((name, patch, updated_by))
+        return True
+
+
+def test_autorole_cfg_reads_the_shared_config_section():
+    cog = _bare_cog()
+    service = _FakeService({"autorole": {"role_ids": ["5", 5, 6], "enabled": True}})
+    cfg = cog._autorole_cfg(service)
+    assert cfg["role_ids"] == [5, 6]
+    assert cfg["enabled"] is True
+    # Chybějící klíče jsou doplněné, takže příkaz může indexovat bez .get().
+    assert cfg["bot_role_ids"] == []
+    assert cfg["skip_bots"] is True
+
+
+def test_the_join_handler_no_longer_grants_autoroles(monkeypatch):
+    """Rozdávání dělá MessagesCog; dva zdroje daly nováčkovi součet obou."""
+    import asyncio
+    import inspect
+
+    from bot.cogs.onboarding_extras_cog import OnboardingExtrasCog
+
+    source = inspect.getsource(OnboardingExtrasCog.on_member_join)
+    assert "get_autoroles" not in source
+    assert "add_roles" not in source
+
+    cog = _bare_cog()
+    sent = []
+
+    async def fake_card(member):
+        sent.append(member)
+
+    cog._send_welcome_card = fake_card
+    member = type("M", (), {"bot": False})()
+    asyncio.run(OnboardingExtrasCog.on_member_join(cog, member))
+    assert sent == [member]

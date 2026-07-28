@@ -20,6 +20,12 @@
 # ``WebPanelsCog.restore_views``. A second implementation of any of those would
 # drift, and the drift would only show up as "the web bans differently".
 #
+# The same reasoning applies to the admin log: every finished row is announced
+# through the SAME embed logger service the slash commands use
+# (``admin.py::_mod_log``), so a moderator watching Discord sees browser-issued
+# actions and slash-issued actions side by side, in the same thread. See
+# :meth:`BotActionsCog.announce`.
+#
 # Failure policy: a bad row is DATA, not an exception. It becomes ``refused``
 # (the bot declined) or ``failed`` (something broke), always with
 # ``finished_at`` set, so no row is ever retried forever and the loop cannot
@@ -58,6 +64,7 @@ from bot.utils.bot_actions import (
     precheck,
     refused,
     requires_target,
+    web_log_entry,
 )
 from bot.utils.nudge import wait_for_nudge
 
@@ -171,6 +178,10 @@ class BotActionsCog(commands.Cog):
                 logger.warning("[BotActions] cannot close row %s: %s", row_id, e)
                 continue
             self._count(outcome)
+            # Až po úspěšném uzavření řádku: kdyby se logovalo dřív, řádek, který
+            # se nepodařilo uzavřít, by se provedl znovu a v admin kanálu by byl
+            # dvakrát. Selhání logování naopak nesmí sáhnout na stav řádku.
+            await self.announce(row, outcome)
             handled += 1
         return handled
 
@@ -341,6 +352,60 @@ class BotActionsCog(commands.Cog):
             )
         except Exception as e:
             logger.debug("[BotActions] shame audit write failed: %s", e)
+
+    async def announce(self, row: dict[str, Any], outcome: ActionOutcome) -> None:
+        """
+        Mirror a finished row into the admin log channel.
+
+        Why this exists
+        ---------------
+        The slash commands emit a moderation embed (``admin.py::_mod_log``);
+        the web did not, so anybody watching Discord saw half the moderation.
+        This sends the SAME shape to the SAME service (and therefore the same
+        thread), with the source and the queue row id added on top.
+
+        Refusals are announced too. A refusal is an answer, not silence: "the
+        bot declined because the target outranks it" is exactly the thing an
+        admin needs to see, and the row alone would never tell them.
+
+        Best effort in the strongest sense: the action is already done and the
+        row is already closed, so no failure here may change either. It cannot
+        raise — :meth:`process_once` would otherwise abandon the batch over a
+        rate-limited log message.
+        """
+        embed_logger = getattr(self.bot, "embed_logger", None)
+        if embed_logger is None:
+            return
+        try:
+            guild = self._guild()
+            entry = web_log_entry(
+                row_id=row.get("id"),
+                kind=row.get("kind"),
+                status=outcome.status,
+                target_id=row.get("target_id"),
+                requested_by=row.get("requested_by"),
+                requester_name=await self._requester_name(guild, row.get("requested_by")),
+                # The raw reason, not the audit-log one: "web: … (jméno)" would
+                # duplicate the Zdroj/Moderátor fields sitting right next to it.
+                reason=row.get("reason"),
+                error=outcome.error,
+                result=outcome.result,
+            )
+            from bot.services.logging_service import LogLevel
+
+            await embed_logger.log_custom(
+                service=entry["service"],
+                title=entry["title"],
+                description=entry["description"],
+                level=LogLevel[entry["level"]],
+                fields=entry["fields"],
+            )
+        except Exception as e:
+            logger.warning(
+                "[BotActions] admin log for row %s failed (action stands): %s",
+                row.get("id"),
+                e,
+            )
 
     # ----------------------------------------------------------------- #
     # Handlers — one per kind
