@@ -38,6 +38,7 @@ from discord.ext import commands
 from bot.cogs.vsb_panels_cog import _apply_role_diff
 from bot.database.database_service import database_service
 from bot.database.queries.panel_publish_queries import PanelPublishQueries
+from bot.utils.nudge import wait_for_nudge
 from bot.utils.panel_payload import describe_errors, validate_payload
 from bot.utils.variables import build_context, render_spec
 
@@ -190,7 +191,10 @@ class WebPanelsCog(commands.Cog):
         """Never dies: every iteration is wrapped, cancellation propagates."""
         while True:
             try:
-                await asyncio.sleep(LOOP_INTERVAL_S)
+                # Sleeps the full interval unless the web nudges us first — the
+                # nudge only shortens the wait, so losing it costs 10 s, never
+                # a publish.
+                await wait_for_nudge("panels", LOOP_INTERVAL_S)
                 await self.process_once()
             except asyncio.CancelledError:
                 raise

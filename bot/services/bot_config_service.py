@@ -33,6 +33,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ..database.queries.bot_config_queries import EFFECTIVE_PREFIX, BotConfigQueries
+from ..utils.nudge import wait_for_nudge
 
 logger = logging.getLogger(__name__)
 
@@ -184,8 +185,12 @@ class BotConfigService:
     async def _poll_loop(self) -> None:
         while True:
             try:
-                await asyncio.sleep(RELOAD_INTERVAL_S)
-                await self.reload()
+                # A nudge from the web shortens the 60 s wait and forces the
+                # reload, so an admin who just saved a setting does not have to
+                # wonder whether it took. Without it nothing changes: the poll
+                # still notices the new max(updated_at) on its own schedule.
+                nudged = await wait_for_nudge("config", RELOAD_INTERVAL_S)
+                await self.reload(force=nudged)
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # pragma: no cover - defensive

@@ -17,6 +17,7 @@ tested in tests/test_webserver.py.
 """
 
 import asyncio
+import hmac
 import html
 import ipaddress
 import logging
@@ -31,6 +32,7 @@ from ..database.database_service import database_service
 from ..database.queries.ip_ban_queries import IPBanQueries
 from ..services.ip_ban_service import get_ip_ban_service
 from ..services.logging_service import LogLevel
+from .nudge import normalize_target, nudge
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -224,6 +226,105 @@ def format_abuse_alert(ip: str, hits: int, window_s: int) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# Internal endpoints (`/internal/*`)
+#
+# THIS SERVER IS PUBLIC. It answers on https://sso.vsb-discord.cz through
+# Cloudflare -> NPM -> container:80 (verified 2026-07-28: GET / returns 200 with
+# a CF-RAY header). Anything under /internal/ is therefore hostile territory by
+# default and must survive being probed from the open internet.
+#
+# Three independent gates, all of which must pass:
+#
+#   1. NOT REGISTERED without a token. With BOT_INTERNAL_TOKEN unset the route
+#      does not exist at all, so a deployment that forgot the secret exposes
+#      nothing — it just loses the latency optimisation.
+#   2. NOT PROXIED. Every hop in front of this server stamps the request:
+#      Cloudflare adds CF-Connecting-IP/CF-Ray, NPM adds X-Forwarded-For and
+#      X-Real-IP. A sibling container on the docker network adds none of them.
+#      Any such header therefore means "this came from outside" and the answer
+#      is 404. The socket peer must additionally be a private address.
+#   3. BEARER TOKEN, compared with hmac.compare_digest.
+#
+# Failures are 404, not 401/403: an outsider must not even learn that the
+# endpoint exists. The nudge carries no data, so the worst a leaked token could
+# do is make a loop run early — but the gates above are what keep the actual
+# control channel (the bot_actions queue, which lives in the database and is
+# only writable by the web's DB user) out of reach.
+# --------------------------------------------------------------------------- #
+INTERNAL_PREFIX = "/internal/"
+
+# Headers that only a reverse proxy / CDN adds. Presence of ANY of them proves
+# the request did not come straight off the docker network.
+PROXY_FINGERPRINT_HEADERS = (
+    "X-Forwarded-For",
+    "X-Forwarded-Host",
+    "X-Forwarded-Proto",
+    "X-Forwarded-Scheme",
+    "X-Forwarded-Port",
+    "X-Real-IP",
+    "X-Original-URL",
+    "Forwarded",
+    "Via",
+    "CF-Connecting-IP",
+    "CF-Ray",
+    "CF-IPCountry",
+    "CF-Worker",
+    "True-Client-IP",
+)
+
+
+def internal_token() -> str | None:
+    """The shared secret, or None when the operator did not configure one."""
+    token = (os.getenv("BOT_INTERNAL_TOKEN") or "").strip()
+    return token or None
+
+
+def looks_proxied(headers) -> bool:
+    """True when the request carries a reverse-proxy / CDN fingerprint. Pure."""
+    for name in PROXY_FINGERPRINT_HEADERS:
+        try:
+            value = headers.get(name)
+        except Exception:  # pragma: no cover - exotic mapping
+            return True
+        if value:
+            return True
+    return False
+
+
+def is_internal_peer(remote: str | None) -> bool:
+    """True only for a private/loopback socket peer (i.e. a docker sibling)."""
+    if not remote:
+        return False
+    try:
+        addr = ipaddress.ip_address(remote)
+    except ValueError:
+        return False
+    return bool(addr.is_private or addr.is_loopback)
+
+
+def authorize_internal(auth_header: str | None, token: str | None) -> bool:
+    """
+    ``Authorization: Bearer <token>`` against the configured secret. Pure.
+
+    Constant-time comparison, and a missing token on either side is always a
+    refusal — never an accidental "no token configured means everyone passes".
+    """
+    if not token or not isinstance(auth_header, str):
+        return False
+    parts = auth_header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return False
+    return hmac.compare_digest(parts[1].strip(), token)
+
+
+def parse_nudge_body(data) -> str | None:
+    """``{"co": "actions"|"panels"|"config"}`` -> target name, or None. Pure."""
+    if not isinstance(data, dict):
+        return None
+    return normalize_target(data.get("co"))
+
+
+# --------------------------------------------------------------------------- #
 # Web server
 # --------------------------------------------------------------------------- #
 class OAuthWebServer:
@@ -240,6 +341,11 @@ class OAuthWebServer:
         self._bg_tasks: set[asyncio.Task] = set()
         self._runner: web.AppRunner | None = None
         self._summary_task: asyncio.Task | None = None
+        # Read once at construction: rotating the secret means restarting the
+        # container anyway (the web needs the new value too).
+        self.internal_token = internal_token()
+        self.nudges_accepted = 0
+        self.nudges_rejected = 0
         self.setup_routes()
 
     def setup_routes(self):
@@ -247,12 +353,29 @@ class OAuthWebServer:
         self.app.router.add_get("/", self.handle_root)
         self.app.router.add_get("/callback", self.handle_callback)
         self.app.router.add_get("/health", self.handle_health)
+        # No token -> no route. See the INTERNAL_PREFIX block above.
+        if self.internal_token:
+            self.app.router.add_post("/internal/nudge", self.handle_internal_nudge)
+            logger.info("Internal endpoint POST /internal/nudge registered (docker network only)")
+        else:
+            logger.info("BOT_INTERNAL_TOKEN not set - /internal/nudge NOT registered")
 
     # ----------------------------------------------------------------- #
     # Middleware: security headers on every response + uniform error swallow
     # ----------------------------------------------------------------- #
     @web.middleware
     async def _security_middleware(self, request: web.Request, handler):
+        # Internal paths are cut off before routing, so a future /internal/*
+        # route inherits the guard instead of having to remember it. A request
+        # that reached us through the proxy is answered like a 404 for a path
+        # that does not exist — same body, same headers, no hint.
+        if request.path.startswith(INTERNAL_PREFIX) and not self._internal_request_allowed(request):
+            return web.Response(
+                status=404,
+                text="",
+                headers=build_security_headers({"Content-Type": "text/plain"}),
+            )
+
         # Banlist first: a banned client must never reach a handler, and the
         # check is a set lookup in memory, so it costs less than the routing
         # it replaces. /health is exempt so a ban can never take monitoring down.
@@ -455,6 +578,62 @@ class OAuthWebServer:
                 status=500,
                 headers=build_security_headers({"Content-Type": "text/html; charset=utf-8"}),
             )
+
+    def _internal_request_allowed(self, request: web.Request) -> bool:
+        """
+        True only for a request that came straight off the docker network.
+
+        Deliberately ignores the token here — this gate is about WHERE the
+        request entered from, and it runs before routing so it also covers
+        paths that do not exist. The token is checked in the handler.
+        """
+        if not self.internal_token:
+            return False
+        if looks_proxied(request.headers):
+            logger.debug("Internal path %s refused: proxy headers present", request.path)
+            return False
+        if not is_internal_peer(request.remote):
+            logger.debug(
+                "Internal path %s refused: peer %s is not private", request.path, request.remote
+            )
+            return False
+        return True
+
+    async def handle_internal_nudge(self, request: web.Request) -> web.Response:
+        """
+        Wake one of the bot's polling loops (contract: "Šťouch").
+
+        Carries no data and changes nothing: the queue in the database stays the
+        only source of truth, so a lost, duplicated or refused nudge costs at
+        most one poll interval. That is what lets the web fire it with a 1 s
+        timeout and ignore the outcome.
+        """
+        if not authorize_internal(request.headers.get("Authorization"), self.internal_token):
+            self.nudges_rejected += 1
+            logger.warning("Internal nudge refused: bad or missing bearer token")
+            return web.Response(
+                status=404,
+                text="",
+                headers=build_security_headers({"Content-Type": "text/plain"}),
+            )
+        try:
+            data = await request.json()
+        except Exception:
+            data = None
+        target = parse_nudge_body(data)
+        if target is None:
+            self.nudges_rejected += 1
+            return web.json_response(
+                {"ok": False, "error": "očekávám {\"co\": \"actions\"|\"panels\"|\"config\"}"},
+                status=400,
+                headers=build_security_headers(),
+            )
+        nudge(target)
+        self.nudges_accepted += 1
+        logger.debug("Internal nudge accepted for %s", target)
+        return web.json_response(
+            {"ok": True}, status=202, headers=build_security_headers()
+        )
 
     async def handle_health(self, request: web.Request) -> web.Response:
         """Lightweight health check — always 200, never logged to Discord."""

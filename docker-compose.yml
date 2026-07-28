@@ -66,6 +66,11 @@ services:
       # Feature Flags
       APP_STUDENT_VERIFICATION_ENABLED: ${APP_STUDENT_VERIFICATION_ENABLED}
       APP_STUDENT_SCRAPER_ENABLED: ${APP_STUDENT_SCRAPER_ENABLED}
+
+      # Shared secret for POST /internal/nudge (bot <-> web admin panel).
+      # Empty -> the endpoint is not registered at all and the queues run on
+      # their own timers.
+      BOT_INTERNAL_TOKEN: ${BOT_INTERNAL_TOKEN}
       
       # Email Configuration (if needed)
       SMTP_HOST: ${SMTP_HOST}

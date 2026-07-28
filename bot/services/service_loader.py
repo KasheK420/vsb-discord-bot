@@ -119,6 +119,7 @@ async def init_core_services(bot: discord.Client, config):
     # fails the bot keeps running exactly as before, only the web-facing
     # features degrade (the web is required to tolerate `undefined_table`).
     try:
+        from bot.database.queries.bot_actions_queries import BotActionsQueries
         from bot.database.queries.bot_config_queries import BotConfigQueries
         from bot.database.queries.moderation_queue_queries import ModerationQueueQueries
         from bot.database.queries.panel_publish_queries import PanelPublishQueries
@@ -129,9 +130,10 @@ async def init_core_services(bot: discord.Client, config):
         await BotConfigQueries.ensure_schema(pool)
         await UserWarningStateQueries.ensure_schema(pool)
         await PanelPublishQueries.ensure_schema(pool)
+        await BotActionsQueries.ensure_schema(pool)
         logger.info(
             "Web-contract schema ready (moderation_queue, bot_config, "
-            "user_warning_state, panel_publish_queue)"
+            "user_warning_state, panel_publish_queue, bot_actions)"
         )
     except Exception as e:
         logger.error(f"Failed to ensure web-contract schema (non-fatal): {e}")
@@ -307,6 +309,11 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
 
         # After VSBPanelsCog: it owns _apply_role_diff and the standing panels.
         await _try_add("WebPanelsCog", lambda: WebPanelsCog(bot))
+        from bot.cogs.bot_actions_cog import BotActionsCog
+
+        # Last of the queue consumers: `resync_panels` calls into WebPanelsCog,
+        # and `ip_ban` into IPBanCog's service, so both must already exist.
+        await _try_add("BotActionsCog", lambda: BotActionsCog(bot))
         from bot.cogs.messages_cog import MessagesCog
 
         # Uvítací/rozlučkové zprávy, autorole, klíčová slova a plánované zprávy.
