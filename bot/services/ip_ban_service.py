@@ -329,9 +329,17 @@ class IPBanService:
         """
         Called by the webserver when an IP crosses the abuse threshold.
 
-        Auto-bans are time-limited on purpose: the threshold can misfire on a
-        shared NAT or a school proxy, and a permanent automatic ban would lock
-        out a whole building with nobody noticing.
+        Auto-bans jsou **trvalé** — rozhodnutí majitele (2026-07-29). Dřív byly
+        na 24 hodin s odůvodněním, že práh může sepnout na sdíleném NAT nebo
+        školním proxy a trvalý automatický ban by odřízl celou budovu, aniž by
+        si toho někdo všiml.
+
+        To riziko trvá, jen se s ním teď zachází jinak: ban je vidět
+        v administraci (`/administrace/banlist`), dá se zrušit jedním
+        kliknutím a `is_bannable()` dál odmítá privátní a vyhrazené rozsahy,
+        takže vlastní reverzní proxy zabanovat nejde. Kdyby se ukázalo, že
+        práh sepne na univerzitním rozsahu, patří ten rozsah na výjimku —
+        ne zpátky na dočasnost, která problém jen skryla na den.
         """
         if not ip or not is_bannable(ip):
             return
@@ -339,7 +347,7 @@ class IPBanService:
             ip,
             reason=f"Automaticky: {hits} požadavků za {window_s}s",
             added_by="auto",
-            duration=timedelta(hours=24),
+            duration=None,
         )
         logger.warning("[IPBan] auto-ban %s: %s", ip, msg if ok else f"přeskočeno ({msg})")
 

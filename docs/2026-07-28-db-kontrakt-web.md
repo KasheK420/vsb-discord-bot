@@ -7,8 +7,9 @@ konfigurace, čítače varování, publikace panelů a plánované zprávy přes
 jen v paměti/na Discordu a web je může číst a obsluhovat.
 
 Obsah: §1 `bot_logs`, §2 `moderation_queue`, §3 `bot_config` (+ §3.1 `economy`,
-§3.2 `messages`), §4 `user_warning_state`, §5 `panel_publish_queue`,
-§6 proměnné v textech, §7 `scheduled_messages`, §8 rank karta.
+§3.2 `messages`, §3.3 `tickets`), §4 `user_warning_state`,
+§5 `panel_publish_queue`, §6 proměnné v textech, §7 `scheduled_messages`,
+§8 rank karta, §9 přepis ticketů.
 
 Zásady:
 - Idempotentní DDL (`CREATE TABLE IF NOT EXISTS`, `ALTER … ADD COLUMN IF NOT EXISTS`).
@@ -616,6 +617,146 @@ v `requirements.txt` a v produkčním image (`python:3.11-slim` + `fonts-dejavu-
 Když Pillow nebo vykreslení selže, cog pošle textovou variantu s unicode
 ukazatelem — `render_bar()` v `leveling_queries.py`. Web tedy o rank kartě nic
 nekonfiguruje a nic nezobrazuje; je to funkce Discordu, ne administrace.
+
+## 9. `support_ticket_messages` — přepis ticketů (od 29. 7. 2026)
+
+```sql
+support_tickets(id, guild_id, channel_id, thread_id, opener_id, subject,
+                state, claimed_by, created_at, closed_at, closed_by)
+
+support_ticket_messages(id, ticket_id, author_id, kind, content, at)
+```
+
+Do 29. 7. 2026 byla druhá tabulka navzdory jménu jen audit: čtyři řádky na
+ticket (`open`, `claim`, `close`, `reopen`) a nic víc. Ticket cog teď má
+`on_message` listener, takže se ukládá i to, co si člen s týmem doopravdy
+napsal, a web může ticket zobrazit celý.
+
+### 9.1 Co se ukládá a co ne
+
+| Ukládá se | Neukládá se |
+|---|---|
+| text zprávy | obsah souborů (příloha se nestahuje) |
+| id autora (`author_id`) | editace zpráv |
+| čas (`at`) | reakce |
+| u příloh **název a odkaz** | smazání zprávy |
+
+Přílohy jdou do **téže řádky** jako text zprávy, formátem
+`[příloha] název — odkaz` pod textem. Vlastní `kind='attachment'` schválně
+není: příloha bez věty, která k ní patří, nedává smysl, a dvě řádky se stejným
+autorem a časem by web musel zase slepovat do jedné bubliny.
+
+**Odkazy na přílohy jsou podepsané a expirují.** Discord od roku 2024 přidává
+do CDN adres `?ex=&is=&hm=` a po zhruba 24 hodinách je odmítá. Ukládá se celá
+adresa, protože bez podpisu nefunguje vůbec — web u ní ale musí říct, že
+starší odkaz nemusí otevřít nic, jinak to vypadá jako jeho chyba.
+
+Ořez: 2000 znaků, stejný strop, jaký `add_message` používal u `open` od
+začátku. Nově je z ořezu poznat, že proběhl — obsah končí `… [zkráceno]`.
+Ořezává se přednostně text, ne seznam příloh.
+
+### 9.2 Druhy záznamů (`kind`)
+
+| `kind` | Kdo ho píše | Co v `content` |
+|---|---|---|
+| `open` | zakladatel | `[kategorie] předmět` + popis z formuláře |
+| `message` | zakladatel nebo tým | text zprávy + řádky s přílohami |
+| `claim` / `close` / `reopen` | tým | pevná anglická značka, ne text ke čtení |
+| `notice` | bot | znění upozornění o archivaci (viz §9.3) |
+| `purged` | bot (`author_id = 0`) | náhrobek po retenci (viz §9.4) |
+
+Web musí `message` a `open` kreslit jako bubliny s textem, zbytek jako
+služební události. `author_id = 0` znamená bota, ne uživatele s id nula.
+
+### 9.3 Členové o archivaci vědí dopředu
+
+Ukládat lidem soukromý rozhovor s moderátorem a neříct jim to je za čarou, i
+když jde „jen“ o support. Věta je proto na třech místech:
+
+1. **v panelu**, kde se ticket zakládá — odrážka v „Dobré vědět“, tedy dřív,
+   než kdo klikne;
+2. **v zakládacím embedu ticketu** — pole „🔒 Než začneš psát“ v prvním
+   příspěvku vlákna, i s délkou retence;
+3. **jednorázovou zprávou do už otevřených vláken**, která vznikla dřív, než
+   se archivace zapnula.
+
+Bod 3 je idempotentní přes databázi, ne přes příznak v paměti: po odeslání
+vznikne řádek `kind='notice'` a výběr vláken k obeslání se ptá
+`NOT EXISTS (… kind='notice')`. Restart bota tedy nepošle hlášku podruhé.
+Pořadí „nejdřív pošli, pak zapiš“ je zvolené schválně — když selže zápis,
+upozornění se zopakuje, což je lepší chyba než upozornění, které nedorazí.
+
+### 9.4 Retence: 90 dní od zavření
+
+Konverzace v ticketu jsou osobní údaje — student popisuje svůj problém,
+občas i se snímkem vlastního rozvrhu. Denní úklid (`purge_loop`, 24 h) proto
+maže **obsah** přepisu u ticketů zavřených před více než `retention_days`.
+Metadata ticketu (kdo, kdy, předmět, stav, kdo zavřel) zůstávají — statistiky
+a historie se tím neztratí.
+
+**Proč 90 dní:** zavřený ticket se v praxi otevírá znovu do pár týdnů
+(odvolání proti banu, „to samé se mi děje zas“), po čtvrtletí prakticky
+nikdy. Zároveň je to dost krátko na to, aby na serveru neležel rok starý
+soukromý rozhovor, který k ničemu neslouží.
+
+Po úklidu zbyde u ticketu **jeden řádek `kind='purged'`**. Bez něj by smazaný
+přepis vypadal úplně stejně jako ticket z doby, kdy se ještě nearchivovalo —
+a web by musel obě situace popsat jednou, tedy nutně nepřesnou větou.
+Opakované spuštění je bezpečné: řádky `purged` se nikdy nemažou a nikdy
+nevznikají podruhé.
+
+### 9.5 Sekce `tickets` v `bot_config` (§3)
+
+```json
+{
+  "archive_messages": true,
+  "retention_days": 90,
+  "purge_enabled": true
+}
+```
+
+- `archive_messages` — vypínač celé archivace. Když je `false`, `on_message`
+  nic nezapisuje; upozornění ve vlákně zůstává, což nikomu neublíží.
+- `retention_days` — 1 až 3650, mimo rozsah se ořízne, nesmysl spadne na 90.
+  Hodnota se propisuje do textu upozornění, aby vlákno neříkalo něco jiného,
+  než co bot dělá.
+- `purge_enabled` — úklid se dá vypnout zvlášť (ladění), aniž by se přestalo
+  archivovat.
+
+Sekci registruje ticket cog přes `register_defaults("tickets", …)`, takže je
+plnohodnotný overlay klíč s deep-merge a zrcadlí se do `effective.tickets`.
+
+### 9.6 Výkon: `on_message` běží na každé zprávě
+
+Na tříapůltisícovém serveru je „je tohle ticket?“ dotaz, který padne
+statisíckrát denně. Nesmí to být SELECT. Cog proto drží v paměti mapu
+`thread_id -> ticket_id` všech **nezavřených** ticketů:
+
+- plní se při `cog_load` (a znovu při `on_ready`, kdyby při startu ještě
+  neběžel databázový pool),
+- doplňuje se při založení ticketu (**před** prvním `send`, aby se neztratila
+  zpráva napsaná hned po otevření vlákna) a při znovuotevření,
+- vyhazuje se při zavření a při smazání vlákna.
+
+Listener tedy neudělá ani jeden SELECT; jediné I/O je INSERT, a to až ve
+chvíli, kdy je jisté, že jde o ticket a že je co uložit. Zavřené tickety
+v mapě nejsou schválně — vlákno je archivované a zamčené, nikdo do něj
+nenapíše. Selhání zápisu se jen zaloguje (`debug`), nikdy nebublá ven:
+`on_message` ostatních cogů běží nezávisle, ale výjimka odsud by se objevila
+v logu při každém řádku, který kdo v ticketu napíše.
+
+Rozpoznání ticketu jde **výhradně podle `thread_id`**, nikdy podle názvu
+vlákna — název si smí kdokoli s právem spravovat vlákna přejmenovat.
+
+### 9.7 Co web musí unést
+
+- Ticket **založený před nasazením** archivace nemá a nikdy mít nebude žádný
+  řádek `message`. Zpětně to dopočítat nejde. Web to musí říct větou
+  („archivace běží od …“), ne prázdným oknem.
+- Ticket s řádkem `purged` má říct, že přepis smazala retence.
+- Obsah zpráv je text od uživatelů. React ho escapuje sám; vkládání syrového
+  HTML (`dangerously…InnerHTML`) se na něj nesmí použít, ani na odkazy
+  z příloh.
 
 ## Pořadí nasazení
 

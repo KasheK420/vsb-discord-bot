@@ -23,13 +23,15 @@
 # only tree.add_command(group, guild=...).
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from dataclasses import dataclass
+from typing import Any
 
 import discord
 from discord import Interaction, app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from bot.database.database_service import database_service
 from bot.database.queries.ticket_queries import (
@@ -37,6 +39,18 @@ from bot.database.queries.ticket_queries import (
     TicketQueries,
     can_open_new_ticket,
     is_staff,
+)
+from bot.utils.ticket_transcript import (
+    KIND_MESSAGE,
+    KIND_NOTICE,
+    PANEL_NOTICE_LINE,
+    TICKETS_DEFAULTS,
+    archive_notice,
+    build_message_content,
+    normalize_tickets_config,
+    purge_tombstone,
+    should_archive_message,
+    truncate_content,
 )
 
 logger = logging.getLogger(__name__)
@@ -363,6 +377,17 @@ class TicketCog(commands.Cog):
         # on_ready fires again after every gateway RESUME; publish once.
         self._panel_published = False
 
+        # ``thread_id -> ticket_id`` for every non-closed ticket. This is the
+        # whole reason on_message can afford to exist: see _refresh_thread_cache.
+        self._ticket_threads: dict[int, int] = {}
+        self._threads_loaded = False
+
+        # Effective `tickets` section of bot_config (archiving + retention).
+        self._cfg: dict[str, Any] = normalize_tickets_config({})
+        self._cfg_reloads = -1
+
+        self._notice_swept = False
+
     async def cog_load(self):
         """Ensure schema, re-register persistent views, register the slash group."""
         if database_service.pool is not None:
@@ -370,6 +395,24 @@ class TicketCog(commands.Cog):
                 await TicketQueries.ensure_schema(database_service.pool)
             except Exception as e:
                 logger.warning(f"Ticket schema init failed: {e}")
+
+        # Archiving + retention are web-editable (contract §9). Registering the
+        # section whitelists it for the overlay and mirrors it into effective.*.
+        try:
+            from bot.services.bot_config_service import get_config_service
+
+            service = get_config_service()
+            if service is not None:
+                service.register_defaults("tickets", TICKETS_DEFAULTS)
+                await service.reload(force=True)
+                self._refresh_config()
+        except Exception as e:
+            logger.warning(f"[Tickets] registrace konfigurace selhala (jedu na výchozím): {e}")
+
+        await self._refresh_thread_cache()
+
+        if not self.purge_loop.is_running():
+            self.purge_loop.start()
 
         # Persistent views (stable custom_ids) — survive restarts.
         try:
@@ -386,14 +429,123 @@ class TicketCog(commands.Cog):
         except Exception as e:
             logger.warning(f"Ticket group registration: {e}")
 
+    async def cog_unload(self):
+        if self.purge_loop.is_running():
+            self.purge_loop.cancel()
+
+    # ----------------------------------------------------------------- #
+    # Configuration + the ticket-thread cache
+    # ----------------------------------------------------------------- #
+
+    def _refresh_config(self) -> None:
+        """Pick up a new `tickets` section if bot_config reloaded. Cheap: an int
+        comparison on the hot path, a normalize only when something changed."""
+        try:
+            from bot.services.bot_config_service import get_config_service
+
+            service = get_config_service()
+            if service is None or service.reloads == self._cfg_reloads:
+                return
+            self._cfg_reloads = service.reloads
+            self._cfg = normalize_tickets_config(service.section("tickets"))
+        except Exception as e:  # pragma: no cover - defensive
+            logger.debug("[Tickets] přenačtení konfigurace selhalo (držím starou): %s", e)
+
+    async def _refresh_thread_cache(self) -> None:
+        """
+        Load ``thread_id -> ticket_id`` for all non-closed tickets.
+
+        ``on_message`` fires for every message on the server. Asking the
+        database "is this channel a ticket?" each time would mean a query per
+        message — a few hundred thousand pointless round trips a day for the
+        handful that are actually tickets. So the answer lives in memory: this
+        fills it at startup, and open/close/reopen/delete keep it honest.
+        """
+        pool = database_service.pool
+        if pool is None:
+            return
+        try:
+            guild_id = int(getattr(self.bot.config, "guild_id", 0) or 0) or None
+            self._ticket_threads = await TicketQueries.open_thread_map(pool, guild_id=guild_id)
+            self._threads_loaded = True
+            logger.info("[Tickets] v paměti %d otevřených ticketů", len(self._ticket_threads))
+        except Exception as e:
+            # Not fatal, but it does mean nothing gets archived until it works —
+            # on_ready retries, which covers the "DB was still booting" case.
+            logger.warning("[Tickets] načtení seznamu ticketových vláken selhalo: %s", e)
+
     # ----------------------------------------------------------------- #
     # Listeners
     # ----------------------------------------------------------------- #
 
     @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        """
+        Archive what is actually said in a ticket.
+
+        Until this listener existed, `support_ticket_messages` held four
+        lifecycle rows and nothing else, so "read the ticket on the web" meant
+        "open Discord". Stored: text, author, time, and for attachments the
+        filename plus link. Not stored: file contents, edits, reactions.
+
+        Everything before the INSERT is in-memory, and it must stay that way —
+        this runs on every message the bot sees.
+        """
+        channel = message.channel
+        if not should_archive_message(
+            in_guild=message.guild is not None,
+            is_thread=isinstance(channel, discord.Thread),
+            thread_id=getattr(channel, "id", None),
+            known_threads=self._ticket_threads,
+            author_is_bot=message.author.bot,
+            is_system_message=getattr(message, "type", None)
+            not in (None, discord.MessageType.default, discord.MessageType.reply),
+        ):
+            return
+
+        # Deliberately after the cheap filter: refreshing config is an import
+        # plus a call, and 99.9 % of messages never get this far.
+        self._refresh_config()
+        if not self._cfg["archive_messages"]:
+            return
+
+        content = build_message_content(
+            message.content,
+            [(a.filename, a.url) for a in message.attachments],
+            sticker_names=[getattr(s, "name", "") for s in getattr(message, "stickers", ())],
+            embed_count=len(message.embeds),
+        )
+        if content is None:
+            # Nothing survived: no text, no attachment, no sticker. Writing an
+            # empty row would show up on the web as a lost message.
+            return
+
+        pool = database_service.pool
+        if pool is None:
+            return
+        ticket_id = self._ticket_threads.get(channel.id)
+        if ticket_id is None:  # pragma: no cover - raced with a close
+            return
+        try:
+            await TicketQueries.add_message(
+                pool,
+                ticket_id=ticket_id,
+                author_id=message.author.id,
+                content=content,
+                kind=KIND_MESSAGE,
+            )
+        except Exception as e:
+            # A failed transcript write must never break the message pipeline —
+            # every other cog's on_message runs independently, but an exception
+            # escaping here would still be logged as a bot error on every line
+            # somebody types in a ticket.
+            logger.debug("[Tickets] zápis zprávy do přepisu selhal: %s", e)
+
+    @commands.Cog.listener()
     async def on_thread_delete(self, thread: discord.Thread):
         """If a ticket thread is deleted manually (or by Discord), close its DB
         row so the opener is no longer blocked by the one-open-ticket limit."""
+        self._ticket_threads.pop(thread.id, None)
         pool = database_service.pool
         if pool is None:
             return
@@ -518,6 +670,12 @@ class TicketCog(commands.Cog):
                 "Už máš otevřený ticket. Nejdřív ho prosím zavři.", ephemeral=True
             )
 
+        # From this moment the thread is a ticket as far as on_message cares.
+        # Set BEFORE the first send: the opener can start typing the second the
+        # thread appears, and a message lost to a slow embed would be the one
+        # message that mattered.
+        self._ticket_threads[thread.id] = int(row["id"])
+
         # Add the opener to the private thread and post the control panel.
         try:
             await thread.add_user(interaction.user)
@@ -537,6 +695,15 @@ class TicketCog(commands.Cog):
         embed.add_field(name="Kategorie", value=f"{category.emoji} {category.label}", inline=True)
         if detail:
             embed.add_field(name="Popis", value=detail[:1024], inline=False)
+        # Tohle NENÍ ozdoba. Ukládat lidem soukromý rozhovor s moderátorem a
+        # neříct jim o tom je za čarou, i když jde „jen“ o support. Věta stojí
+        # v prvním příspěvku vlákna, takže ji člen vidí dřív, než začne psát.
+        self._refresh_config()
+        embed.add_field(
+            name="🔒 Než začneš psát",
+            value=archive_notice(self._cfg["retention_days"])[:1024],
+            inline=False,
+        )
         embed.set_thumbnail(url=interaction.user.display_avatar.url)
         embed.set_footer(text=f"VŠB Discord • Ticket #{row['id']}")
         try:
@@ -552,8 +719,17 @@ class TicketCog(commands.Cog):
             pool,
             ticket_id=int(row["id"]),
             author_id=interaction.user.id,
-            content=f"[{category.key}] {subject}\n{detail}"[:2000],
+            content=truncate_content(f"[{category.key}] {subject}\n{detail}"),
             kind="open",
+        )
+        # Zapiš, že upozornění o archivaci padlo — jednorázový sweep pro starší
+        # vlákna se pak tomuhle ticketu vyhne a nepošle ho podruhé.
+        await TicketQueries.add_message(
+            pool,
+            ticket_id=int(row["id"]),
+            author_id=(self.bot.user.id if self.bot.user else 0),
+            content=archive_notice(self._cfg["retention_days"]),
+            kind=KIND_NOTICE,
         )
         await interaction.followup.send(
             f"Tvůj ticket byl vytvořen: {thread.mention} ✅", ephemeral=True
@@ -630,6 +806,10 @@ class TicketCog(commands.Cog):
                 "Tento ticket už je zavřený.", ephemeral=True
             )
 
+        # Zavřené vlákno se archivuje a zamkne, takže už do něj nikdo nenapíše;
+        # ven z paměti, ať cache neroste přes celou historii serveru.
+        self._ticket_threads.pop(thread.id, None)
+
         await TicketQueries.add_message(
             pool,
             ticket_id=int(row["id"]),
@@ -684,6 +864,8 @@ class TicketCog(commands.Cog):
                 "Ticket se nepodařilo znovu otevřít – zakladatel už má jiný otevřený ticket.",
                 ephemeral=True,
             )
+
+        self._ticket_threads[thread.id] = int(row["id"])
 
         # Unarchive + unlock so people can write again.
         try:
@@ -748,7 +930,10 @@ class TicketCog(commands.Cog):
             value=(
                 "• Naráz můžeš mít otevřený **jeden** ticket\n"
                 "• Čím konkrétnější popis, tím rychlejší odpověď\n"
-                "• Do téhle místnosti se nepíše — použij formulář"
+                "• Do téhle místnosti se nepíše — použij formulář\n"
+                # Upozornění patří sem, ne až do vlákna: rozhodnutí „napíšu jim
+                # to“ padá tady, ne až po otevření ticketu.
+                + PANEL_NOTICE_LINE
             ),
             inline=False,
         )
@@ -836,6 +1021,15 @@ class TicketCog(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self):
         """Keep the ticket panel present and in sync, like the VSB panels."""
+        # Druhá šance pro cache: při cog_load ještě nemusel běžet databázový
+        # pool. Bez tohohle by po nešťastném startu tiše nepřibyla ani jedna
+        # zpráva a nikdo by si toho nevšiml.
+        if not self._threads_loaded:
+            await self._refresh_thread_cache()
+        if not self._notice_swept:
+            self._notice_swept = True
+            await self._sweep_archive_notice()
+
         if self._panel_published or not TICKET_CHANNEL_ID:
             return
         self._panel_published = True
@@ -905,6 +1099,97 @@ class TicketCog(commands.Cog):
         )
         embed.set_footer(text="VŠB Discord • Tickety")
         await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    # ----------------------------------------------------------------- #
+    # Archiving: the one-off notice + retention
+    # ----------------------------------------------------------------- #
+
+    async def _sweep_archive_notice(self) -> None:
+        """
+        Tell already-open tickets that their conversation is now archived.
+
+        Tickets opened before this feature shipped were promised nothing and
+        must not be quietly recorded. Newly-created tickets carry the notice in
+        their opening embed; these older ones get a one-off message.
+
+        Idempotent through the database, not through a flag in memory: a
+        ``kind='notice'`` row is written after the send, so a restart cannot
+        post the same warning twice. If the send works and the row fails, the
+        notice repeats next boot — the right way round to be wrong.
+        """
+        pool = database_service.pool
+        if pool is None:
+            return
+        self._refresh_config()
+        try:
+            guild_id = int(getattr(self.bot.config, "guild_id", 0) or 0) or None
+            pending = await TicketQueries.tickets_missing_notice(pool, guild_id=guild_id, limit=100)
+        except Exception as e:
+            logger.warning("[Tickets] výběr ticketů bez upozornění selhal: %s", e)
+            return
+        if not pending:
+            return
+
+        text = archive_notice(self._cfg["retention_days"])
+        embed = discord.Embed(
+            title="🔒 Změna: konverzace v ticketech se ukládá",
+            description=text,
+            color=CLR_NEUTRAL,
+        )
+        embed.set_footer(text="VŠB Discord • Tickety")
+
+        sent = 0
+        for t in pending:
+            thread = self.bot.get_channel(int(t["thread_id"]))
+            if not isinstance(thread, discord.Thread) or thread.archived:
+                continue
+            try:
+                await thread.send(embed=embed)
+            except discord.HTTPException as e:
+                logger.debug("[Tickets] upozornění do vlákna %s neprošlo: %s", t["thread_id"], e)
+                continue
+            try:
+                await TicketQueries.add_message(
+                    pool,
+                    ticket_id=int(t["id"]),
+                    author_id=(self.bot.user.id if self.bot.user else 0),
+                    content=text,
+                    kind=KIND_NOTICE,
+                )
+            except Exception as e:
+                logger.warning("[Tickets] zápis upozornění selhal (pošle se znovu): %s", e)
+            sent += 1
+            # Ne všechno naráz: sto vláken v řadě je pro rate limit zbytečná
+            # provokace a nikdo na to nečeká.
+            await asyncio.sleep(1.0)
+        if sent:
+            logger.info("[Tickets] upozornění o archivaci odesláno do %d vláken", sent)
+
+    @tasks.loop(hours=24)
+    async def purge_loop(self):
+        """Denní retenční úklid. Nikdy nesmí spadnout — jen zaloguje."""
+        try:
+            self._refresh_config()
+            if not self._cfg["purge_enabled"]:
+                return
+            days = self._cfg["retention_days"]
+            purged = await TicketQueries.purge_old_messages(
+                database_service.pool,
+                retention_days=days,
+                tombstone=purge_tombstone(days),
+            )
+            if purged:
+                logger.info(
+                    "[Tickets] retence: smazán přepis %d ticketů zavřených před více než %d dny",
+                    purged,
+                    days,
+                )
+        except Exception as e:
+            logger.error("[Tickets] retenční úklid selhal: %s", e)
+
+    @purge_loop.before_loop
+    async def _before_purge(self):
+        await self.bot.wait_until_ready()
 
     # ----------------------------------------------------------------- #
     # Internals

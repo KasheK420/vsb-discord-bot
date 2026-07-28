@@ -145,6 +145,14 @@ class TicketQueries:
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_support_tickets_one_open "
                 "ON support_tickets(guild_id, opener_id) WHERE state <> 'closed';"
             )
+            # Web čte přepis jednoho ticketu seřazený podle času; od chvíle, kdy
+            # se ukládají i skutečné zprávy, jich v tabulce nebudou stovky, ale
+            # desetitisíce. Bez tohohle indexu je z toho seq scan na každé
+            # otevření detailu.
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_support_ticket_messages_ticket "
+                "ON support_ticket_messages(ticket_id, at);"
+            )
 
     @staticmethod
     async def count_open_for_user(
@@ -317,3 +325,127 @@ class TicketQueries:
                 kind,
                 content,
             )
+
+    # ------------------------------------------------------------------ #
+    # Transcript archiving (on_message) — see bot/utils/ticket_transcript.py
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    async def open_thread_map(
+        pool: asyncpg.Pool | None, *, guild_id: int | None = None
+    ) -> dict[int, int]:
+        """
+        ``thread_id -> ticket_id`` for every ticket that is not closed.
+
+        This is what makes the ``on_message`` listener affordable: it runs on
+        every message on a ~3000-member server, and "is this a ticket?" has to
+        be answered from memory. The map is loaded once at startup and kept in
+        sync by the open/close/reopen handlers, so the listener issues **no**
+        SELECT at all — only an INSERT once it already knows it has a hit.
+
+        Closed tickets are deliberately absent: their threads are archived and
+        locked, so nothing can be written into them anyway.
+        """
+        if pool is None:
+            return {}
+        sql = "SELECT id, thread_id FROM support_tickets WHERE state <> 'closed'"
+        args: list[Any] = []
+        if guild_id is not None:
+            sql += " AND guild_id = $1"
+            args.append(guild_id)
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(sql, *args)
+        return {int(r["thread_id"]): int(r["id"]) for r in rows}
+
+    @staticmethod
+    async def tickets_missing_notice(
+        pool: asyncpg.Pool | None, *, guild_id: int | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """
+        Open tickets that have never been told their conversation is archived.
+
+        The absence of a ``kind='notice'`` row IS the idempotency flag, so the
+        one-off sweep can run on every boot without spamming a thread twice.
+        """
+        if pool is None:
+            return []
+        sql = """
+        SELECT t.id, t.thread_id, t.opener_id
+          FROM support_tickets t
+         WHERE t.state <> 'closed'
+           AND NOT EXISTS (
+                 SELECT 1 FROM support_ticket_messages m
+                  WHERE m.ticket_id = t.id AND m.kind = 'notice')
+        """
+        args: list[Any] = []
+        if guild_id is not None:
+            args.append(guild_id)
+            sql += f" AND t.guild_id = ${len(args)}"
+        args.append(limit)
+        sql += f" ORDER BY t.created_at ASC LIMIT ${len(args)}"
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(sql, *args)
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    async def message_kinds(pool: asyncpg.Pool | None, ticket_id: int) -> set[str]:
+        """Distinct ``kind`` values recorded for a ticket (for idempotency checks)."""
+        if pool is None:
+            return set()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT DISTINCT kind FROM support_ticket_messages WHERE ticket_id=$1",
+                ticket_id,
+            )
+        return {str(r["kind"]) for r in rows}
+
+    @staticmethod
+    async def purge_old_messages(
+        pool: asyncpg.Pool | None, *, retention_days: int, tombstone: str
+    ) -> int:
+        """
+        Delete the transcript of tickets closed more than ``retention_days`` ago.
+
+        A support conversation is personal data — a student describing what went
+        wrong, sometimes with a screenshot of their own timetable. Keeping it
+        forever has no purpose once the ticket is long closed, so the content
+        goes and the ticket row (who, when, subject, state) stays.
+
+        One tombstone row (``kind='purged'``) is left behind per ticket, because
+        a purged transcript and a ticket from before archiving existed would
+        otherwise look identical: both empty. Re-running is safe — rows of kind
+        ``purged`` are never deleted and never inserted twice.
+
+        Returns the number of tickets whose transcript was purged.
+        """
+        if pool is None:
+            return 0
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+            WITH stale AS (
+                SELECT t.id
+                  FROM support_tickets t
+                 WHERE t.state = 'closed'
+                   AND t.closed_at IS NOT NULL
+                   AND t.closed_at < now() - make_interval(days => $1::int)
+                   AND EXISTS (SELECT 1 FROM support_ticket_messages m
+                                WHERE m.ticket_id = t.id AND m.kind <> 'purged')
+            ),
+            del AS (
+                DELETE FROM support_ticket_messages m
+                 USING stale s
+                 WHERE m.ticket_id = s.id AND m.kind <> 'purged'
+                RETURNING m.ticket_id
+            )
+            INSERT INTO support_ticket_messages(ticket_id, author_id, kind, content)
+            SELECT DISTINCT d.ticket_id, 0, 'purged', $2
+              FROM del d
+             WHERE NOT EXISTS (SELECT 1 FROM support_ticket_messages p
+                                WHERE p.ticket_id = d.ticket_id AND p.kind = 'purged')
+            RETURNING ticket_id
+            """,
+                int(retention_days),
+                tombstone,
+            )
+        return len(rows)
