@@ -417,16 +417,47 @@ class WelcomeCog(commands.Cog):
 
     # ---------- events ----------
 
+    def _custom_message_active(self, kind: str) -> bool:
+        """
+        Má vlastní uvítačka/rozlučka z webu (sekce ``messages``) přebít básničku?
+
+        Bez tohohle by po zapnutí vlastní zprávy chodily do kanálu dvě uvítání
+        naráz — AI básnička odsud a nastavený embed z `messages_cog`. Přepínač
+        ``replaces_poem`` je ve výchozím stavu zapnutý, takže „zapnul jsem si
+        vlastní uvítačku“ znamená přesně jednu zprávu. Cokoli se pokazí
+        (chybějící konfigurační služba, výpadek DB) = False, tedy dnešní
+        chování; básnička je bezpečnější výchozí stav než ticho.
+        """
+        try:
+            from bot.services.bot_config_service import get_config_service
+            from bot.utils.messages_config import normalize_messages_config
+
+            service = get_config_service()
+            if service is None:
+                return False
+            section = normalize_messages_config(service.section("messages")).get(kind, {})
+            return bool(
+                section.get("enabled")
+                and section.get("channel_id")
+                and section.get("replaces_poem")
+            )
+        except Exception:
+            return False
+
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
         if member.bot:
             return
-        await self._send_welcome_embed(member)
+        if not self._custom_message_active("welcome"):
+            await self._send_welcome_embed(member)
         await self._dm_new_member(member)
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
         if member.bot:
+            return
+        if self._custom_message_active("goodbye"):
+            self._recent_bans.discard(member.id)
             return
         # If this removal is the side effect of a ban, the ban handler already
         # posted a farewell — don't post a second "odešel" message.
@@ -444,4 +475,6 @@ class WelcomeCog(commands.Cog):
         # Self-heal: drop the marker after a delay in case on_member_remove never
         # arrives (e.g. the user was not a guild member), so the set can't grow.
         asyncio.get_running_loop().call_later(30.0, self._recent_bans.discard, user.id)
+        if self._custom_message_active("goodbye"):
+            return
         await self._send_farewell_embed(guild, user, reason_label="zabanován")

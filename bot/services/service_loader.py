@@ -307,6 +307,12 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
 
         # After VSBPanelsCog: it owns _apply_role_diff and the standing panels.
         await _try_add("WebPanelsCog", lambda: WebPanelsCog(bot))
+        from bot.cogs.messages_cog import MessagesCog
+
+        # Uvítací/rozlučkové zprávy, autorole, klíčová slova a plánované zprávy.
+        # Po WelcomeCogu: sekce `messages.welcome.replaces_poem` rozhoduje, kdo
+        # z těch dvou uvítání píše, a WelcomeCog se na to ptá konfigurace.
+        await _try_add("MessagesCog", lambda: MessagesCog(bot))
         from bot.cogs.gifpool_cog import GifPoolCog
 
         await _try_add("GifPoolCog", lambda: GifPoolCog(bot))

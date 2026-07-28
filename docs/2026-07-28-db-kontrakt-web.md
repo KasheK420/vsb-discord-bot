@@ -1,10 +1,14 @@
 # Kontrakt bot ↔ web: sdílené tabulky (2026-07-28)
 
-Bot vlastní schéma `public` a všech pět tabulek níže — **vytváří je jeho
+Bot vlastní schéma `public` a všech šest tabulek níže — **vytváří je jeho
 migrační krok při startu** (stejně jako ostatní tabulky). Web do nich smí
 zapisovat jen tam, kde to kontrakt výslovně říká. Cíl: logy, moderační fronta,
-konfigurace, čítače varování a publikace panelů přestanou žít jen v paměti/na
-Discordu a web je může číst a obsluhovat.
+konfigurace, čítače varování, publikace panelů a plánované zprávy přestanou žít
+jen v paměti/na Discordu a web je může číst a obsluhovat.
+
+Obsah: §1 `bot_logs`, §2 `moderation_queue`, §3 `bot_config` (+ §3.1 `economy`,
+§3.2 `messages`), §4 `user_warning_state`, §5 `panel_publish_queue`,
+§6 proměnné v textech, §7 `scheduled_messages`, §8 rank karta.
 
 Zásady:
 - Idempotentní DDL (`CREATE TABLE IF NOT EXISTS`, `ALTER … ADD COLUMN IF NOT EXISTS`).
@@ -152,6 +156,85 @@ Pravidla, na která se web může spolehnout:
 - `factor` se aplikuje jen na základní odměnu, prémie za délku se přičítá až
   po něm. Odměna se nikdy neškáluje na nulu, dokud je základ i faktor kladný.
 - Reakce sama na sebe je ignorovaná vždy (není konfigurovatelná).
+
+### 3.2 Sekce `messages` — uvítání, rozloučení, autorole, klíčová slova
+
+Druhá sekce zaregistrovaná cogem (`bot/cogs/messages_cog.py` přes
+`register_defaults`), takže i tady platí deep-merge: stačí poslat, co měníš.
+**Všechny výchozí hodnoty jsou vypnuté a všechny seznamy prázdné** — dokud web
+nic nezapíše, bot se chová přesně jako dřív.
+
+```jsonc
+{
+  "welcome": {
+    "enabled": false,             // hlavní vypínač
+    "channel_id": 0,              // 0 = nenastaveno; bez kanálu se neposílá nic
+    "ping_user": true,            // zmínka na nováčka v `content` (kvůli notifikaci)
+    "replaces_poem": true,        // zapnutá vlastní uvítačka umlčí AI básničku
+                                  // z welcome_cog; false = pošlou se OBĚ
+    "dm": false,                  // poslat tutéž zprávu i do soukromé zprávy
+    "payload": {}                 // tvar podle §5.1, ale BEZ `components`
+  },
+  "goodbye": {
+    "enabled": false,
+    "channel_id": 0,
+    "replaces_poem": true,        // umlčí i rozlučku při odchodu i při banu
+    "payload": {}
+  },
+  "autorole": {
+    "enabled": false,
+    "role_ids": [],               // max 25 Discord id
+    "verified_only": false,       // true = role až ve chvíli, kdy člověk získá
+                                  //        některou z ověřovacích rolí
+    "verified_role_ids": [],      // prázdné = student/vyučující/erasmus/absolvent
+                                  //           podle konfigurace bota
+    "delay_sec": 0,               // 0–3600; odklad proti join-and-leave vlnám
+    "skip_bots": true
+  },
+  "keywords": {
+    "enabled": false,
+    "rules": [                    // max 50 pravidel
+      {
+        "id": "menza",            // POVINNÉ, ^[a-z0-9][a-z0-9_-]{0,39}$, unikátní
+        "enabled": true,
+        "match": "contains",      // contains | word | regex
+        "pattern": "kde je menza",// max 500 znaků
+        "case_sensitive": false,
+        "cooldown_sec": 60,       // 0–86400, per (pravidlo, kanál)
+        "channels": [],           // prázdné = všude
+        "ignore_channels": [],
+        "reply": {},              // payload podle §5.1 bez `components` (volitelné)
+        "reaction": "🍽️",         // unicode nebo "<:name:id>" (volitelné)
+        "delete_message": false,
+        "ignore_bots": true
+      }
+    ]
+  }
+}
+```
+
+Pravidla, na která se web může spolehnout:
+
+- **Payload zprávy = §5.1 minus `components`.** Tlačítko na uvítačce by
+  potřebovalo persistent view a ta má svůj život v `panel_publish_queue`;
+  payload s `components` se proto odmítne s českou hláškou. Role panel se
+  publikuje editorem panelů.
+- Payload se validuje **až při odeslání**, ne při načtení konfigurace:
+  rozepsaná uvítačka uložená z webu nesmí shodit celou sekci.
+- **Jedna zpráva spustí nejvýš jedno pravidlo** klíčových slov (první, které
+  sedí, v pořadí seznamu). Tři pravidla na tutéž větu by vypadala jako spam.
+- Pravidlo, které nic nedělá (bez `reply`, `reaction` i `delete_message`), se
+  zahodí. Stejně tak pravidlo s vadným regulárním výrazem, duplicitním `id`
+  nebo neplatným `reply` — **zbytek pravidel běží dál** a důvod je v logu.
+- `contains` a `word` se escapují, takže `c++` je hledaný text, ne regex.
+  `word` používá hranici slova, takže „ban“ nechytne „banán“.
+- Text zprávy se prohledává jen do 4000 znaků (ochrana proti regexu, který na
+  dlouhém vstupu běží exponenciálně).
+- Neznámé hodnoty se **ořezávají, nikdy neshodí bota**: `channel_id` a role id
+  musí být kladná čísla (přijímá se i text s číslicemi), `delay_sec` 0–3600,
+  `cooldown_sec` 0–86400, max 25 rolí, max 50 pravidel, max 50 kanálů v seznamu.
+- Změna se projeví do ~60 s (poll overlay), bez restartu. Pravidla se
+  překompilují při přenačtení, ne u každé zprávy.
 
 ## 4. `user_warning_state` — čítače eskalace (dnes jen v paměti)
 
@@ -314,6 +397,144 @@ Interaktivní komponenty používají `custom_id` ve tvaru
   odebrání role).
 
 Odkazová tlačítka `custom_id` nemají, takže view zůstává persistentní i s nimi.
+
+## 6. Proměnné v textech (`{user}`, `{server}`, …)
+
+Do téhle verze bot proměnné **nedosazoval** — na Discord odešel doslovný text
+`{user}`. Od teď je dosazuje jedno místo (`bot/utils/variables.py`) a platí to
+pro panely, uvítací a rozlučkové zprávy, odpovědi na klíčová slova i plánované
+zprávy.
+
+| token | co dosadí | kde má hodnotu |
+|-------|-----------|----------------|
+| `{user}` | zmínka na člověka (`<@id>`) | uvítání, rozloučení, odpověď na klíčové slovo |
+| `{server}` | název serveru | všude |
+| `{počet_členů}` | počet členů serveru, s oddělenými tisíci | všude |
+| `{role}` | role, které se zpráva týká | zatím nikde (viz níž) |
+
+Tři pravidla, na kterých web staví náhled:
+
+1. **Neznámá proměnná zůstává doslova.** `{tohle_neznám}` projde beze změny a
+   bez výjimky. Totéž platí pro proměnnou, která v daném kontextu nemá hodnotu:
+   panel je hromadná zpráva bez adresáta, takže `{user}` v panelu zůstane
+   viditelně nedosazený — a je hned jasné, že tam nepatří.
+2. **`{{` a `}}` jsou literální `{` a `}`.** Bez toho by nešlo napsat ukázku
+   JSONu ani vysvětlit, jak se proměnné píšou.
+3. **Dosazuje se AŽ po validaci** a výsledek se ořezává na limity Discordu.
+   Kdyby se dosazovalo dřív, počítal by se limit nadpisu z osmi znaků
+   „{server}“ místo z názvu serveru a zprávu by odmítl až Discord.
+
+Detaily: jméno proměnné se porovnává bez ohledu na velikost písmen, mezery
+uvnitř závorek a diakritiku, takže `{počet_členů}`, `{Počet_Členů}`
+i `{pocet_clenu}` jsou totéž. Dosazuje se do `content` a do všech **textů**
+embedu (nadpis, popis, jméno autora, patička, názvy i hodnoty polí) a do
+popisků komponent; **do adres se nedosazuje** — proměnná uvnitř URL by z ní
+udělala neplatnou adresu a Discord by odmítl celý embed.
+
+`{role}` je v seznamu proto, že ho nabízí editor; hodnotu mu zatím nikdo
+nepředává, takže se chová jako neznámá proměnná (zůstane doslova). Až bude
+existovat kontext, ve kterém „role“ něco znamená, přibude sem řádek — ne dřív.
+
+## 7. `scheduled_messages` — plánované a opakované zprávy
+
+```sql
+CREATE TABLE IF NOT EXISTS scheduled_messages (
+    id            BIGSERIAL PRIMARY KEY,
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    updated_at    timestamptz NOT NULL DEFAULT now(),
+    name          text NOT NULL,             -- lidský název pro seznam ve webu
+    channel_id    BIGINT NOT NULL,
+    payload       jsonb NOT NULL DEFAULT '{}',   -- §5.1 bez `components`
+    schedule_kind text NOT NULL DEFAULT 'once'
+                  CHECK (schedule_kind IN ('once','cron','interval')),
+    run_at        timestamptz,               -- jen pro 'once'
+    cron_expr     text,                      -- jen pro 'cron'
+    interval_min  int,                       -- jen pro 'interval'
+    enabled       boolean NOT NULL DEFAULT false,
+    last_run_at   timestamptz,
+    next_run_at   timestamptz,               -- NULL = „přepočítej“
+    last_error    text,                      -- česky, k zobrazení u řádku
+    run_count     int NOT NULL DEFAULT 0,
+    created_by    BIGINT                     -- discord id admina z webu
+);
+CREATE INDEX IF NOT EXISTS sched_msg_due_idx
+    ON scheduled_messages (next_run_at) WHERE enabled;
+CREATE INDEX IF NOT EXISTS sched_msg_updated_idx
+    ON scheduled_messages (updated_at DESC);
+```
+
+Rozdělení vlastnictví:
+
+- **Web smí** INSERT / UPDATE / DELETE nad `name`, `channel_id`, `payload`,
+  `schedule_kind`, `run_at`, `cron_expr`, `interval_min`, `enabled`,
+  `created_by`, `updated_at`.
+- **Bot vlastní** `next_run_at`, `last_run_at`, `run_count`, `last_error` a smí
+  jako jediný nastavit `enabled = false` (po odeslání jednorázové zprávy nebo
+  u neproveditelného plánu).
+- **Když web změní cokoli z plánu, nastaví `next_run_at = NULL`.** To je jediný
+  signál „přepočítej“, který mezi webem a botem existuje; bot ho při nejbližším
+  průchodu dopočítá. Bez toho by úprava cronu neměla efekt až do dalšího běhu.
+
+Smyčka bota (~30 s):
+
+1. Načte zapnuté řádky, které jsou splatné (`next_run_at <= now()`) nebo
+   nespočítané (`next_run_at IS NULL`).
+2. Řádek s `next_run_at IS NULL` se **jen naplánuje, v tomtéž průchodu se
+   neodešle** — uložení plánu ve webu nesmí být zároveň odeslání. (Výjimka:
+   jednorázová zpráva, jejíž čas už uplynul a je v toleranci, odejde hned.)
+3. Splatný řádek se odešle, doplní se `last_run_at`, `run_count` a nový
+   `next_run_at`. `once` se po odeslání vypne.
+
+Politika selhání (žádný řádek se neopakuje donekonečna):
+
+| situace | co bot udělá |
+|---------|--------------|
+| vadný payload | `last_error` + `enabled = false` (sám se neopraví) |
+| neplatný cron / nemožný termín (31. února) | `last_error` + `enabled = false` |
+| jednorázová zpráva propásla termín o víc než 24 h | `last_error` + `enabled = false` |
+| kanál neexistuje nebo do něj bot nevidí | `last_error`, `next_run_at` na další termín, plán běží dál |
+| Discord odmítl (výpadek, oprávnění) | totéž — zkusí se v dalším termínu |
+
+### 7.1 Cron: co parser umí
+
+Pět polí oddělených mezerami: `minuta hodina den měsíc den_v_týdnu`.
+
+| zápis | význam |
+|-------|--------|
+| `*` | cokoli |
+| `5` | konkrétní hodnota |
+| `1,5,9` | seznam |
+| `1-5` | rozsah |
+| `*/15` | krok přes celý rozsah |
+| `0-30/10` | krok v rozsahu |
+
+Rozsahy: minuta 0–59, hodina 0–23, den 1–31, měsíc 1–12, den v týdnu 0–6
+(neděle je 0, `7` se přijímá jako synonymum).
+
+**Neumí** jména (`MON`, `JAN`), `@daily`, `L`, `W`, `#`, vteřiny ani roky.
+Neplatný výraz vrátí českou větu, která pojmenuje pole („Pole „hodina“:
+hodnoty musí být mezi 0 a 23.“) — web ji ukáže u pole, bot podle ní plán vypne.
+
+Dvě sémantiky, na kterých záleží:
+
+- **Čas je lokální (Europe/Prague).** „Každý den v 9:00“ znamená devět ráno
+  v Ostravě. Do databáze se ukládá `timestamptz`, tedy správný okamžik.
+- **Den v měsíci a den v týdnu se SJEDNOCUJÍ**, když jsou omezené oba —
+  `0 0 13 * 5` znamená „třináctého a k tomu každý pátek“, ne „pátek
+  třináctého“. Je to překvapivé, ale dělá to tak cron všude jinde.
+
+Interval: minimálně 5 minut, maximálně 31 dní. Zmeškané časy se **přeskakují** —
+po čtyřhodinovém výpadku dorazí jedna další zpráva, ne dvacet čtyři.
+
+## 8. Rank karta
+
+Rank kartu bot **už umí** a nic se na ní nemění: `/level rank`, `/level me`
+a prefixové `!rank` / `!levels` vykreslují PNG (avatar v kroužku, jméno, level,
+pořadí, ukazatel postupu) v `bot/cogs/leveling_cog.py` přes Pillow, které je
+v `requirements.txt` a v produkčním image (`python:3.11-slim` + `fonts-dejavu-core`).
+Když Pillow nebo vykreslení selže, cog pošle textovou variantu s unicode
+ukazatelem — `render_bar()` v `leveling_queries.py`. Web tedy o rank kartě nic
+nekonfiguruje a nic nezobrazuje; je to funkce Discordu, ne administrace.
 
 ## Pořadí nasazení
 

@@ -39,6 +39,7 @@ from bot.cogs.vsb_panels_cog import _apply_role_diff
 from bot.database.database_service import database_service
 from bot.database.queries.panel_publish_queries import PanelPublishQueries
 from bot.utils.panel_payload import describe_errors, validate_payload
+from bot.utils.variables import build_context, render_spec
 
 logger = logging.getLogger(__name__)
 
@@ -286,6 +287,19 @@ class WebPanelsCog(commands.Cog):
 
         if action == "update" and not message_id:
             return None, "update vyžaduje message_id (bez něj použij action 'publish')"
+
+        # Proměnné (§6). Panel je hromadná zpráva bez adresáta, takže se dosazují
+        # jen serverové hodnoty; `{user}` a `{role}` zůstanou doslova a je na
+        # první pohled vidět, že do panelu nepatří. Dosazuje se AŽ po validaci,
+        # aby se limity Discordu počítaly z názvu serveru, ne z „{server}“.
+        guild = getattr(channel, "guild", None)
+        spec = render_spec(
+            spec,
+            build_context(
+                server=getattr(guild, "name", None),
+                member_count=getattr(guild, "member_count", None),
+            ),
+        )
 
         try:
             kwargs = build_message_kwargs(spec)

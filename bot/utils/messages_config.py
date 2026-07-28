@@ -1,0 +1,391 @@
+# bot/utils/messages_config.py
+#
+# Sekce ``messages`` v `bot_config` (kontrakt docs/2026-07-28-db-kontrakt-web.md
+# §3.2): uvítací a rozlučkové zprávy, automatické role při vstupu a reakce na
+# klíčová slova.
+#
+# STEJNÝ VZOREC JAKO `economy`
+# ---------------------------
+# Cog si sekci zaregistruje přes ``BotConfigService.register_defaults``, čímž se
+# klíč dostane do whitelistu overlay a zároveň do zrcadla `effective.*`, takže
+# web vidí, co bot doopravdy používá. Tenhle modul je čistá část: bere, co web
+# zapsal, a vrací úplnou a bezpečnou konfiguraci. Nikdy nevyhazuje výjimku a
+# nikdy nevrací poloviční slovník — volající ho může indexovat bez `.get()`.
+#
+# DEFAULTY = VŠECHNO VYPNUTÉ
+# --------------------------
+# Bot běží v produkci a tahle sekce umí posílat zprávy do veřejných kanálů a
+# rozdávat role. Kdyby cokoli bylo zapnuté „rozumně“ hned po nasazení, změnilo
+# by se chování serveru bez toho, aby o tom kdokoli rozhodl. Každý vypínač je
+# proto ``false`` a každý seznam prázdný; teprve web to zapne.
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from .panel_payload import describe_errors, validate_payload
+
+# --------------------------------------------------------------------------- #
+# Defaulty
+# --------------------------------------------------------------------------- #
+
+MESSAGES_DEFAULTS: dict[str, Any] = {
+    "welcome": {
+        "enabled": False,
+        "channel_id": 0,  # 0 = nenastaveno; bez kanálu se nic neposílá
+        "ping_user": True,  # zmínka v `content`, aby přišla notifikace
+        "replaces_poem": True,  # zapnutá vlastní uvítačka umlčí AI básničku
+        "dm": False,  # poslat i do soukromé zprávy
+        "payload": {},  # tvar podle §5.1 (bez `components`)
+    },
+    "goodbye": {
+        "enabled": False,
+        "channel_id": 0,
+        "replaces_poem": True,
+        "payload": {},
+    },
+    "autorole": {
+        "enabled": False,
+        "role_ids": [],
+        # true = role se nedávají při vstupu, ale až když člověk získá některou
+        # z ověřovacích rolí. Prázdný `verified_role_ids` znamená „ty, které
+        # bot zná z konfigurace ověřování“.
+        "verified_only": False,
+        "verified_role_ids": [],
+        "delay_sec": 0,  # 0 = hned; jinak počkat (proti join-and-leave vlnám)
+        "skip_bots": True,
+    },
+    "keywords": {
+        "enabled": False,
+        "rules": [],
+    },
+}
+
+#: Tvar jednoho pravidla pro klíčová slova — dokumentace i výchozí hodnoty.
+KEYWORD_RULE_DEFAULTS: dict[str, Any] = {
+    "id": "",
+    "enabled": True,
+    "match": "contains",  # contains | word | regex
+    "pattern": "",
+    "case_sensitive": False,
+    "cooldown_sec": 60,  # per (pravidlo, kanál)
+    "channels": [],  # prázdné = všude
+    "ignore_channels": [],
+    "reply": {},  # payload podle §5.1 (bez `components`)
+    "reaction": "",  # unicode emoji nebo <:name:id>
+    "delete_message": False,
+    "ignore_bots": True,
+}
+
+MATCH_KINDS = ("contains", "word", "regex")
+
+# Meze — špatná hodnota z webu se ořízne, nikdy neshodí bota.
+MAX_ROLE_IDS = 25
+MAX_RULES = 50
+MAX_CHANNELS = 50
+MAX_PATTERN = 500
+MAX_COOLDOWN_SEC = 86_400
+MAX_DELAY_SEC = 3_600
+#: Ochrana proti katastrofickému backtrackingu: regex se pouští na text zprávy
+#: omezený tímhle počtem znaků.
+MAX_SCAN_CHARS = 4_000
+
+_RE_RULE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+
+
+# --------------------------------------------------------------------------- #
+# Koerce
+# --------------------------------------------------------------------------- #
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("1", "true", "yes", "on", "ano"):
+            return True
+        if low in ("0", "false", "no", "off", "ne"):
+            return False
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return default
+
+
+def _as_int(value: Any, default: int, *, lo: int, hi: int) -> int:
+    try:
+        if isinstance(value, bool):
+            raise TypeError
+        out = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, out))
+
+
+def _as_snowflake(value: Any) -> int | None:
+    """Discord id z čísla i z textu (JSON přesnost). 0 a záporné = nenastaveno."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        out = int(value.strip())
+        return out if out > 0 else None
+    return None
+
+
+def _id_list(value: Any, limit: int) -> list[int]:
+    """Seznam Discord id; nesmysly se tiše zahazují, pořadí a unikátnost se drží."""
+    if not isinstance(value, list):
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in value[: limit * 4]:
+        sid = _as_snowflake(item)
+        if sid is None or sid in seen:
+            continue
+        seen.add(sid)
+        out.append(sid)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _section(raw: Any, key: str) -> dict[str, Any]:
+    sub = (raw or {}).get(key) if isinstance(raw, dict) else None
+    return sub if isinstance(sub, dict) else {}
+
+
+# --------------------------------------------------------------------------- #
+# Payload zprávy
+# --------------------------------------------------------------------------- #
+
+
+def validate_message_payload(raw: Any, *, where: str) -> tuple[dict[str, Any] | None, list[str]]:
+    """
+    Zvaliduje payload zprávy stejnými pravidly jako panely (§5.1).
+
+    Dvě odchylky proti panelu, obě záměrné:
+
+      * ``panel_id`` se nezadává — dosadí se ``where`` (např. ``msg-welcome``),
+        aby se nemusel vymýšlet a nemohl se srazit s panely;
+      * ``components`` se ODMÍTAJÍ. Tlačítko na uvítací zprávě by potřebovalo
+        persistent view a to má vlastní život v `web_panels_cog`. Role panel se
+        publikuje editorem panelů, ne uvítačkou; předstírat opak by znamenalo
+        tlačítka, která po restartu bota přestanou reagovat.
+    """
+    if not isinstance(raw, dict) or not raw:
+        return None, [f"{where}: zpráva není vyplněná."]
+    if raw.get("components"):
+        return None, [f"{where}: zpráva nesmí mít tlačítka ani menu — na to je editor panelů."]
+
+    spec, errors = validate_payload({**raw, "panel_id": where, "components": []})
+    if spec is None:
+        return None, errors
+    return spec, []
+
+
+# --------------------------------------------------------------------------- #
+# Pravidla na klíčová slova
+# --------------------------------------------------------------------------- #
+
+
+def normalize_keyword_rule(raw: Any, index: int) -> tuple[dict[str, Any] | None, str | None]:
+    """
+    Jedno pravidlo -> (normalizované pravidlo, chyba).
+
+    Chyba je česká věta do logu; pravidlo se v tom případě přeskočí a ZBYTEK
+    pravidel běží dál. Jedno zkomolené pravidlo nesmí vypnout celou funkci —
+    to je přesně ten druh selhání, který se pozná až za týden.
+    """
+    where = f"klíčová slova, pravidlo #{index + 1}"
+    if not isinstance(raw, dict):
+        return None, f"{where}: není objekt."
+
+    rule_id = str(raw.get("id") or "").strip().lower()
+    if not _RE_RULE_ID.match(rule_id):
+        return None, f"{where}: chybí platné `id` (malá písmena, číslice, pomlčka, max 40 znaků)."
+
+    match = str(raw.get("match") or "contains").strip().lower()
+    if match not in MATCH_KINDS:
+        return None, f"{where} ({rule_id}): neznámý typ shody {match!r}."
+
+    pattern = str(raw.get("pattern") or "")
+    if not pattern.strip():
+        return None, f"{where} ({rule_id}): prázdný vzor."
+    if len(pattern) > MAX_PATTERN:
+        return None, f"{where} ({rule_id}): vzor má {len(pattern)} znaků, limit je {MAX_PATTERN}."
+
+    reply_raw = raw.get("reply")
+    reaction = str(raw.get("reaction") or "").strip()
+    delete_message = _as_bool(raw.get("delete_message"), False)
+
+    reply_spec: dict[str, Any] | None = None
+    if isinstance(reply_raw, dict) and reply_raw:
+        reply_spec, errors = validate_message_payload(reply_raw, where=f"kw-{rule_id}")
+        if reply_spec is None:
+            return None, f"{where} ({rule_id}): {describe_errors(errors, limit=3)}"
+
+    if reply_spec is None and not reaction and not delete_message:
+        return None, f"{where} ({rule_id}): pravidlo nic nedělá — chybí odpověď i reakce."
+
+    return {
+        "id": rule_id,
+        "enabled": _as_bool(raw.get("enabled"), True),
+        "match": match,
+        "pattern": pattern,
+        "case_sensitive": _as_bool(raw.get("case_sensitive"), False),
+        "cooldown_sec": _as_int(raw.get("cooldown_sec"), 60, lo=0, hi=MAX_COOLDOWN_SEC),
+        "channels": _id_list(raw.get("channels"), MAX_CHANNELS),
+        "ignore_channels": _id_list(raw.get("ignore_channels"), MAX_CHANNELS),
+        "reply": reply_spec,
+        "reaction": reaction[:64],
+        "delete_message": delete_message,
+        "ignore_bots": _as_bool(raw.get("ignore_bots"), True),
+    }, None
+
+
+def compile_pattern(rule: dict[str, Any]) -> tuple[re.Pattern[str] | None, str | None]:
+    """
+    Vzor -> zkompilovaný regulární výraz (nebo chyba).
+
+    Tři typy shody, všechny nakonec regexem, aby měl běh jedno místo:
+
+      * ``contains`` — vzor se escapuje, hledá se kdekoli v textu;
+      * ``word``     — jako contains, ale ohraničené `\\b`, takže „ban“
+        nechytne „banán“ (a hlavně: „kokos“ nechytne to, co si každý domyslí);
+      * ``regex``    — vzor jak je. Chybný regex = přeskočené pravidlo a řádek
+        v logu, ne pád smyčky nad každou zprávou na serveru.
+    """
+    flags = 0 if rule.get("case_sensitive") else re.IGNORECASE
+    pattern = str(rule.get("pattern") or "")
+    kind = rule.get("match")
+    try:
+        if kind == "regex":
+            return re.compile(pattern, flags), None
+        escaped = re.escape(pattern.strip())
+        if kind == "word":
+            return re.compile(rf"(?<!\w){escaped}(?!\w)", flags), None
+        return re.compile(escaped, flags), None
+    except re.error as e:
+        return None, f"pravidlo {rule.get('id')!r}: vadný regulární výraz ({e})."
+
+
+def compile_keyword_rules(rules: Any) -> tuple[list[dict[str, Any]], list[str]]:
+    """
+    Seznam pravidel -> (použitelná pravidla se zkompilovaným vzorem, chyby).
+
+    Volá se při každém přenačtení konfigurace, ne při každé zprávě: kompilace
+    regexu je drahá a zpráv chodí tisíce denně.
+    """
+    out: list[dict[str, Any]] = []
+    problems: list[str] = []
+    seen: set[str] = set()
+
+    if not isinstance(rules, list):
+        return out, problems
+
+    for i, raw in enumerate(rules[: MAX_RULES * 2]):
+        rule, error = normalize_keyword_rule(raw, i)
+        if rule is None:
+            problems.append(error or "neznámá chyba pravidla")
+            continue
+        if rule["id"] in seen:
+            problems.append(f"pravidlo {rule['id']!r} je v seznamu dvakrát — druhé se ignoruje.")
+            continue
+        compiled, error = compile_pattern(rule)
+        if compiled is None:
+            problems.append(error or "neznámá chyba vzoru")
+            continue
+        seen.add(rule["id"])
+        out.append({**rule, "regex": compiled})
+        if len(out) >= MAX_RULES:
+            break
+    return out, problems
+
+
+def rule_applies(rule: dict[str, Any], *, channel_id: int, author_is_bot: bool) -> bool:
+    """Platí pravidlo v tomhle kanálu a pro tohohle autora? (čistá funkce)"""
+    if not rule.get("enabled", True):
+        return False
+    if author_is_bot and rule.get("ignore_bots", True):
+        return False
+    if rule.get("ignore_channels") and channel_id in rule["ignore_channels"]:
+        return False
+    allowed = rule.get("channels") or []
+    return not allowed or channel_id in allowed
+
+
+def rule_matches(rule: dict[str, Any], content: str) -> bool:
+    """
+    Sedí pravidlo na text zprávy?
+
+    Text se ořezává na :data:`MAX_SCAN_CHARS`. Regex z webu může být napsaný
+    tak, že na dlouhém vstupu běží exponenciálně dlouho; strop dělá z „bot se
+    zasekne“ nejhůř „konec dlouhé zprávy se neprohledá“.
+    """
+    regex = rule.get("regex")
+    if regex is None or not isinstance(content, str) or not content:
+        return False
+    try:
+        return regex.search(content[:MAX_SCAN_CHARS]) is not None
+    except Exception:  # pragma: no cover - re.error at match time is exotic
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# Celá sekce
+# --------------------------------------------------------------------------- #
+
+
+def normalize_messages_config(raw: Any) -> dict[str, Any]:
+    """
+    Cokoli, co web zapsal -> úplná a bezpečná sekce ``messages``.
+
+    Payloady zpráv se tady NEVALIDUJÍ na spec — jen se prochází dál jako data.
+    Validace se dělá až v okamžiku odeslání, protože do té doby se payload smí
+    rozepisovat: rozdělaná uvítačka uložená z webu nesmí shodit načtení
+    konfigurace pro všechno ostatní.
+    """
+    d = MESSAGES_DEFAULTS
+    raw = raw if isinstance(raw, dict) else {}
+
+    welcome = _section(raw, "welcome")
+    goodbye = _section(raw, "goodbye")
+    autorole = _section(raw, "autorole")
+    keywords = _section(raw, "keywords")
+
+    return {
+        "welcome": {
+            "enabled": _as_bool(welcome.get("enabled"), d["welcome"]["enabled"]),
+            "channel_id": _as_snowflake(welcome.get("channel_id")) or 0,
+            "ping_user": _as_bool(welcome.get("ping_user"), d["welcome"]["ping_user"]),
+            "replaces_poem": _as_bool(
+                welcome.get("replaces_poem"), d["welcome"]["replaces_poem"]
+            ),
+            "dm": _as_bool(welcome.get("dm"), d["welcome"]["dm"]),
+            "payload": welcome.get("payload") if isinstance(welcome.get("payload"), dict) else {},
+        },
+        "goodbye": {
+            "enabled": _as_bool(goodbye.get("enabled"), d["goodbye"]["enabled"]),
+            "channel_id": _as_snowflake(goodbye.get("channel_id")) or 0,
+            "replaces_poem": _as_bool(
+                goodbye.get("replaces_poem"), d["goodbye"]["replaces_poem"]
+            ),
+            "payload": goodbye.get("payload") if isinstance(goodbye.get("payload"), dict) else {},
+        },
+        "autorole": {
+            "enabled": _as_bool(autorole.get("enabled"), d["autorole"]["enabled"]),
+            "role_ids": _id_list(autorole.get("role_ids"), MAX_ROLE_IDS),
+            "verified_only": _as_bool(
+                autorole.get("verified_only"), d["autorole"]["verified_only"]
+            ),
+            "verified_role_ids": _id_list(autorole.get("verified_role_ids"), MAX_ROLE_IDS),
+            "delay_sec": _as_int(autorole.get("delay_sec"), 0, lo=0, hi=MAX_DELAY_SEC),
+            "skip_bots": _as_bool(autorole.get("skip_bots"), d["autorole"]["skip_bots"]),
+        },
+        "keywords": {
+            "enabled": _as_bool(keywords.get("enabled"), d["keywords"]["enabled"]),
+            "rules": keywords.get("rules") if isinstance(keywords.get("rules"), list) else [],
+        },
+    }
