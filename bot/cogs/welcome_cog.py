@@ -9,8 +9,8 @@ import random
 import discord
 from discord.ext import commands
 
+from bot.services.gif_service import GifClient
 from bot.services.logging_service import LogLevel
-from bot.services.tenor_service import TenorClient
 from bot.utils.ai_helper import get_ai_service  # uses your shared AIService accessor
 
 logger = logging.getLogger(__name__)
@@ -96,7 +96,7 @@ class WelcomeCog(commands.Cog):
 
     TODO(config): all channel ids are read via getattr() with graceful fallbacks
     (general_channel_id -> welcome_channel_id). If/when config gains dedicated
-    `welcome_channel_id` / `general_channel_id` / `tenor_api_key` fields, no code
+    `welcome_channel_id` / `general_channel_id` / `klipy_api_key` fields, no code
     change is needed here. WELCOME_POEM_MODEL is overridable via env.
     """
 
@@ -114,11 +114,11 @@ class WelcomeCog(commands.Cog):
             bot.config, "verification_channel_id", None
         )
 
-        # Tenor settings (optional). Default locale -> cs_CZ so retrieved GIFs match language where possible.
-        api_key = getattr(bot.config, "tenor_api_key", "") or ""
-        locale = getattr(bot.config, "tenor_locale", None) or "cs_CZ"
-        content_filter = getattr(bot.config, "tenor_content_filter", "medium")
-        self.tenor = TenorClient(api_key, locale=locale, content_filter=content_filter)
+        # KLIPY settings (optional). Default locale -> cs_CZ so retrieved GIFs match language where possible.
+        api_key = getattr(bot.config, "klipy_api_key", "") or ""
+        locale = getattr(bot.config, "klipy_locale", None) or "cs_CZ"
+        content_filter = getattr(bot.config, "klipy_content_filter", "medium")
+        self.gifs = GifClient(api_key, locale=locale, content_filter=content_filter)
 
         # Model for occasional AI generation in this cog
         self.poem_model = "gpt-oss-120b"
@@ -137,10 +137,10 @@ class WelcomeCog(commands.Cog):
         return ch if isinstance(ch, discord.TextChannel) else None
 
     async def _fetch_tenor_gif(self, query: str) -> str | None:
-        if not self.tenor.is_enabled:
+        if not self.gifs.is_enabled:
             return None
         try:
-            return await self.tenor.best_gif(query)
+            return await self.gifs.best_gif(query)
         except Exception as e:
             logger.debug(f"Tenor GIF fetch failed: {e}")
             return None

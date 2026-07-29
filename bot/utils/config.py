@@ -129,12 +129,16 @@ class Config:
     ai_cache_ttl_seconds: int = int(os.getenv("AI_CACHE_TTL_SECONDS", "600") or "600")
     ai_max_input_chars: int = int(os.getenv("AI_MAX_INPUT_CHARS", "4000") or "4000")
     # Chance (0..1) the bot replies to a casual mention with a random pool GIF instead of AI.
-    ai_random_gif_chance: float = float(os.getenv("AI_RANDOM_GIF_CHANCE", "0.05") or "0.05")
+    ai_random_gif_chance: float = float(os.getenv("AI_RANDOM_GIF_CHANCE", "0.10") or "0.10")
 
     # NEW: Tenor GIF integration
-    tenor_api_key: str = os.getenv("TENOR_API_KEY", "") or ""
-    tenor_locale: str = os.getenv("TENOR_LOCALE", "cs_CZ")
-    tenor_content_filter: str = os.getenv("TENOR_CONTENT_FILTER", "medium")
+    # GIFy bere KLIPY (Tenor v2 kompatibilni). Fallback na stara TENOR_* env
+    # jmena, aby nasazeni bez noveho klice nezustalo uplne bez GIFu.
+    klipy_api_key: str = os.getenv("KLIPY_API_KEY", "") or os.getenv("TENOR_API_KEY", "") or ""
+    klipy_locale: str = os.getenv("KLIPY_LOCALE", "") or os.getenv("TENOR_LOCALE", "cs_CZ")
+    klipy_content_filter: str = os.getenv("KLIPY_CONTENT_FILTER", "") or os.getenv(
+        "TENOR_CONTENT_FILTER", "medium"
+    )
 
     # Optional SMTP (for future use)
     smtp_host: str = os.getenv("SMTP_HOST", "")

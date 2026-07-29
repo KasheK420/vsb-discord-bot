@@ -34,6 +34,8 @@ PAGE_SIZE = 15
 # Hosts we accept as "looks like a GIF source" even without a .gif suffix.
 _GIF_HOSTS = (
     "tenor.com",
+    "klipy.com",
+    "static.klipy.com",
     "giphy.com",
     "media.giphy.com",
     "cdn.discordapp.com",

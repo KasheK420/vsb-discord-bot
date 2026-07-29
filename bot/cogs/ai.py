@@ -7,8 +7,8 @@ from discord import Interaction, app_commands
 from discord.ext import commands
 
 from bot.services.ai_service import BudgetExceededError, RateLimitError
+from bot.services.gif_service import GifClient
 from bot.services.search_service import search_web
-from bot.services.tenor_service import TenorClient
 from bot.utils.ai_helper import (
     ask_ai,
     explain_concept,
@@ -243,19 +243,19 @@ class AICog(commands.Cog):
                 lines.append(line)
         return "\n".join(lines)
 
-    def _build_tenor(self) -> TenorClient:
+    def _build_gif_client(self) -> GifClient:
         """
-        Build a TenorClient from config (keyless-safe). If TENOR_API_KEY is not
-        set, the client's is_enabled is False and search returns nothing — the
-        caller then sends a graceful 'nothing found' message.
+        Build a GifClient (KLIPY) from config (keyless-safe). If KLIPY_API_KEY
+        is not set, the client's is_enabled is False and search returns
+        nothing — the caller then sends a graceful 'nothing found' message.
         """
         cfg = getattr(self.bot, "config", None)
-        api_key = (getattr(cfg, "tenor_api_key", "") or "") if cfg else ""
-        locale = (getattr(cfg, "tenor_locale", None) or "cs_CZ") if cfg else "cs_CZ"
+        api_key = (getattr(cfg, "klipy_api_key", "") or "") if cfg else ""
+        locale = (getattr(cfg, "klipy_locale", None) or "cs_CZ") if cfg else "cs_CZ"
         content_filter = (
-            getattr(cfg, "tenor_content_filter", "medium") if cfg else "medium"
+            getattr(cfg, "klipy_content_filter", "medium") if cfg else "medium"
         ) or "medium"
-        return TenorClient(api_key, locale=locale, content_filter=content_filter)
+        return GifClient(api_key, locale=locale, content_filter=content_filter)
 
     async def _handle_gif_intent(self, message: discord.Message, query: str) -> bool:
         """
@@ -263,7 +263,7 @@ class AICog(commands.Cog):
         Returns True if handled (GIF sent or graceful 'nothing found' message),
         False if it should fall through to normal chat.
         """
-        tenor = self._build_tenor()
+        tenor = self._build_gif_client()
         gif_url: str | None = None
         if tenor.is_enabled:
             try:

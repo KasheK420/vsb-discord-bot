@@ -1,4 +1,4 @@
-# bot/services/tenor_service.py
+# bot/services/gif_service.py
 from __future__ import annotations
 
 import logging
@@ -10,19 +10,22 @@ import aiohttp
 
 logger = logging.getLogger(__name__)
 
-# Po 401/403 nemá smysl klíč zkoušet u každé uvítací zprávy znovu: Google
+# Po 401/403 nemá smysl klíč zkoušet u každé uvítací zprávy znovu: server
 # vrací Forbidden deterministicky, dokud někdo klíč nevymění. Šest hodin je
 # kompromis mezi „po opravě se chytne sám" a „nespamuje logy ani API".
 _AUTH_DEAD_S = 6 * 3600
 
 
-class TenorClient:
+class GifClient:
     """
-    Minimal Tenor API v2 client for GIF search.
-    Docs: https://tenor.com/gifapi/documentation
+    Minimal GIF search client for KLIPY (Tenor v2 compatible API).
+
+    KLIPY je drop-in nahrada Tenoru: stejne endpointy, parametry i tvar
+    odpovedi (results[].media_formats.gif/tinygif.url) - overeno proti
+    zivemu API 2026-07-30. Docs: https://docs.klipy.com, https://klipy.com/migrate
     """
 
-    BASE_URL = "https://tenor.googleapis.com/v2"
+    BASE_URL = "https://api.klipy.com/v2"
 
     def __init__(
         self,
@@ -81,16 +84,16 @@ class TenorClient:
             if e.status in (401, 403):
                 self._dead_until = time.monotonic() + _AUTH_DEAD_S
                 logger.warning(
-                    "Tenor API vrací %s — klíč TENOR_API_KEY je neplatný nebo nemá "
-                    "povolené Tenor API. GIFy se na 6 h vypínají; oprava = nový klíč "
-                    "v Google Cloud Console a restart bota.",
+                    "KLIPY API vrací %s — klíč KLIPY_API_KEY je neplatný. GIFy se "
+                    "na 6 h vypínají; oprava = platný klíč v Partner Panelu "
+                    "klipy.com a restart bota.",
                     e.status,
                 )
             else:
-                logger.warning("Tenor search failed for '%s': HTTP %s", query, e.status)
+                logger.warning("GIF search failed for '%s': HTTP %s", query, e.status)
             return []
         except Exception as e:
-            logger.warning(f"Tenor search failed for '{query}': {type(e).__name__}: {e}")
+            logger.warning(f"GIF search failed for '{query}': {type(e).__name__}: {e}")
             return []
 
         out: list[str] = []
@@ -111,3 +114,7 @@ class TenorClient:
     async def best_gif(self, query: str) -> str | None:
         hits = await self.search_gifs(query, limit=6, randomize=True)
         return hits[0] if hits else None
+
+
+#: Zpetna kompatibilita pro starsi importy; nove veci berou GifClient.
+TenorClient = GifClient

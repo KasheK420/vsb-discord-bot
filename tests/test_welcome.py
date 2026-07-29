@@ -228,7 +228,7 @@ async def test_poem_strips_code_fences_and_caps_six_lines(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# TenorClient — mrtvý klíč (401/403) vypne GIFy na 6 h místo spamu na každé
+# GifClient (KLIPY) — mrtvý klíč (401/403) vypne GIFy na 6 h místo spamu na každé
 # uvítání; a hláška nesmí obsahovat URL s API klíčem.
 # ---------------------------------------------------------------------------
 
@@ -237,9 +237,9 @@ async def test_poem_strips_code_fences_and_caps_six_lines(monkeypatch):
 async def test_tenor_403_trips_circuit_breaker(monkeypatch, caplog):
     import aiohttp
 
-    from bot.services.tenor_service import TenorClient
+    from bot.services.gif_service import GifClient
 
-    client = TenorClient("dead-key")
+    client = GifClient("dead-key")
     assert client.is_enabled
 
     async def _boom(path, params):

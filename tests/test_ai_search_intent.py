@@ -26,7 +26,7 @@ if ROOT not in sys.path:
 from bot.cogs.ai import _has_intent_trigger  # noqa: E402
 from bot.services import search_service  # noqa: E402
 from bot.services.ai_service import AIService  # noqa: E402
-from bot.services.tenor_service import TenorClient  # noqa: E402
+from bot.services.gif_service import GifClient as TenorClient  # noqa: E402
 
 
 @pytest.fixture
