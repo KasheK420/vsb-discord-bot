@@ -43,9 +43,11 @@ from bot.database.database_service import database_service
 from bot.database.queries.scheduled_messages_queries import ScheduledMessagesQueries
 from bot.utils.messages_config import (
     MESSAGES_DEFAULTS,
+    compile_command_rules,
     compile_keyword_rules,
     merge_legacy_autoroles,
     normalize_messages_config,
+    parse_command_invocation,
     rule_applies,
     rule_matches,
     validate_message_payload,
@@ -94,7 +96,11 @@ class MessagesCog(commands.Cog):
         # konfigurace, ne u každé zprávy.
         self._rules: list[dict[str, Any]] = []
         self._rule_problems: list[str] = []
-        # (id pravidla, id kanálu) -> kdy naposledy zabralo
+        # Vlastní příkazy: mapa jméno -> příkaz, kvůli O(1) hledání v on_message.
+        self._cmds: dict[str, dict[str, Any]] = {}
+        self._cmd_problems: list[str] = []
+        # (id pravidla, id kanálu) -> kdy naposledy zabralo. Sdílené s příkazy;
+        # klíč příkazu má předponu "cmd:", takže se prostory nepotkají.
         self._kw_cooldown: dict[tuple[str, int], float] = {}
         self._task: asyncio.Task | None = None
         self.sent = 0
@@ -124,7 +130,10 @@ class MessagesCog(commands.Cog):
             rules, problems = compile_keyword_rules(self.cfg["keywords"]["rules"])
             self._rules = rules
             self._rule_problems = problems
-            for problem in problems:
+            cmds, cmd_problems = compile_command_rules(self.cfg["commands"]["rules"])
+            self._cmds = cmds
+            self._cmd_problems = cmd_problems
+            for problem in (*problems, *cmd_problems):
                 logger.warning("[Messages] %s", problem)
             self._kw_cooldown.clear()
         except Exception as e:  # pragma: no cover - defensive
@@ -473,10 +482,16 @@ class MessagesCog(commands.Cog):
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
         self._refresh()
-        if not self.cfg["keywords"]["enabled"] or not self._rules:
-            return
         me = getattr(self.bot, "user", None)
         if message.guild is None or (me is not None and message.author.id == me.id):
+            return
+
+        # Příkazy PŘED klíčovými slovy: „!wifi heslo" je vědomé zavolání a
+        # nesmí ho přebít pravidlo, které náhodou sedí na slovo „wifi".
+        if await self._maybe_command(message):
+            return
+
+        if not self.cfg["keywords"]["enabled"] or not self._rules:
             return
 
         channel_id = message.channel.id
@@ -492,6 +507,62 @@ class MessagesCog(commands.Cog):
             # Jedna zpráva spustí nejvýš JEDNO pravidlo. Tři pravidla, která
             # sedí na tutéž větu, by jinak vypadala jako bot, co spamuje.
             break
+
+    # ------------------------------------------------------------------ #
+    # Vlastní příkazy
+    # ------------------------------------------------------------------ #
+
+    async def _maybe_command(self, message: discord.Message) -> bool:
+        """
+        Zkusí zprávu přečíst jako vlastní příkaz. True = zpráva je vyřízená
+        (i throttlovaný příkaz — klíčová slova na ní už nemají co dělat).
+        """
+        cfg = self.cfg["commands"]
+        if not cfg["enabled"] or not self._cmds:
+            return False
+        parsed = parse_command_invocation(message.content, cfg["prefix"])
+        if parsed is None:
+            return False
+        name, args = parsed
+        rule = self._cmds.get(name)
+        if rule is None:
+            # Cizí prefix-příkaz (jiný bot, překlep). Není náš — klíčová slova
+            # na něm smí běžet dál, proto False.
+            return False
+        if not rule_applies(rule, channel_id=message.channel.id, author_is_bot=message.author.bot):
+            return False
+        if not self._cooldown_ok(
+            f"cmd:{rule['id']}", message.channel.id, rule["cooldown_sec"], time.monotonic()
+        ):
+            return True
+        await self._run_command(rule, message, args)
+        return True
+
+    async def _run_command(self, rule: dict[str, Any], message: discord.Message, args: str) -> None:
+        values = self._member_values(message.author, message.guild)
+        if args:
+            # `{args}` = zbytek zprávy za jménem příkazu. Bez argumentů se
+            # NEDOSAZUJE nic a token zůstane doslova — viditelná nápověda, že
+            # příkaz něco čekal (stejná politika jako u ostatních proměnných).
+            values = {**values, "args": args}
+        spec = render_spec(rule["reply"], values)
+        kwargs = message_kwargs(spec)
+
+        if rule["delete_invocation"]:
+            with contextlib.suppress(discord.HTTPException):
+                await message.delete()
+
+        target = message.author if rule["dm"] else message.channel
+        try:
+            await target.send(allowed_mentions=_MENTIONS, **kwargs)
+            self.sent += 1
+        except discord.Forbidden:
+            # U DM běžný stav (zavřené zprávy); v kanálu chybějící právo.
+            self.failed += 1
+            logger.warning("[Messages] příkaz %s: nemám kam odpovědět (Forbidden)", rule["id"])
+        except discord.HTTPException as e:
+            self.failed += 1
+            logger.warning("[Messages] příkaz %s selhal: %s", rule["id"], e)
 
     async def _run_rule(self, rule: dict[str, Any], message: discord.Message) -> None:
         if rule.get("reaction"):
@@ -650,9 +721,12 @@ class MessagesCog(commands.Cog):
             "failed": self.failed,
             "keyword_rules": len(self._rules),
             "keyword_problems": len(self._rule_problems),
+            "command_rules": len(self._cmds),
+            "command_problems": len(self._cmd_problems),
             "welcome": bool(self.cfg["welcome"]["enabled"]),
             "goodbye": bool(self.cfg["goodbye"]["enabled"]),
             "autorole": bool(self.cfg["autorole"]["enabled"]),
+            "commands": bool(self.cfg["commands"]["enabled"]),
         }
 
 

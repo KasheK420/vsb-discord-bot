@@ -320,7 +320,7 @@ def test_defaults_are_all_off():
 def test_normalize_survives_any_junk(junk):
     cfg = normalize_messages_config(junk)
     assert cfg["welcome"]["enabled"] is False
-    assert set(cfg) == {"welcome", "goodbye", "autorole", "keywords"}
+    assert set(cfg) == {"welcome", "goodbye", "autorole", "keywords", "commands"}
 
 
 def test_channel_id_accepts_a_string_and_rejects_zero():
@@ -840,6 +840,8 @@ def make_cog(channel=None):
     cog._reloads = 0
     cog._rules = []
     cog._rule_problems = []
+    cog._cmds = {}
+    cog._cmd_problems = []
     cog._kw_cooldown = {}
     cog._task = None
     cog.sent = cog.failed = 0
@@ -1258,3 +1260,156 @@ def test_migration_survives_a_broken_database(monkeypatch):
     )
     cog = _cog_for_migration()
     assert asyncio.run(cog.migrate_legacy_autoroles(FakeConfigService())) is False
+
+
+# --------------------------------------------------------------------------- #
+# Vlastní příkazy (§7)
+# --------------------------------------------------------------------------- #
+
+from bot.utils.messages_config import (  # noqa: E402
+    compile_command_rules,
+    normalize_command_rule,
+    parse_command_invocation,
+    sanitize_command_prefix,
+)
+
+
+def test_command_prefix_falls_back_to_bang_on_garbage():
+    assert sanitize_command_prefix("!") == "!"
+    assert sanitize_command_prefix("??") == "??"
+    assert sanitize_command_prefix("") == "!"
+    assert sanitize_command_prefix("    ") == "!"
+    assert sanitize_command_prefix("!!!!") == "!"  # přes limit 3
+    assert sanitize_command_prefix("@ ") == "!"
+    assert sanitize_command_prefix("#") == "!"  # kanálová zmínka není prefix
+
+
+def test_command_rule_needs_id_name_and_reply():
+    rule, err = normalize_command_rule({"id": "wifi", "reply": {"content": "Heslo: eduroam"}}, 0)
+    assert err is None
+    assert rule["name"] == "wifi"  # jméno spadne na id
+    assert rule["reply"]["content"] == "Heslo: eduroam"
+
+    _, err = normalize_command_rule({"id": "x", "reply": {}}, 0)
+    assert "odpovědi" in err
+    _, err = normalize_command_rule({"id": "", "reply": {"content": "a"}}, 0)
+    assert "id" in err
+    _, err = normalize_command_rule(
+        {"id": "ok", "name": "Divné Jméno!", "reply": {"content": "a"}}, 0
+    )
+    assert "jméno" in err.lower()
+
+
+def test_command_rule_strips_prefix_chars_from_name():
+    rule, err = normalize_command_rule(
+        {"id": "odkazy", "name": "!Odkazy", "reply": {"content": "a"}}, 0
+    )
+    assert err is None
+    assert rule["name"] == "odkazy"
+
+
+def test_compile_command_rules_dedups_ids_and_names():
+    cmds, problems = compile_command_rules(
+        [
+            {"id": "a", "name": "wifi", "reply": {"content": "1"}},
+            {"id": "a", "name": "jine", "reply": {"content": "2"}},  # duplicitní id
+            {"id": "b", "name": "wifi", "reply": {"content": "3"}},  # duplicitní jméno
+            {"id": "c", "name": "menza", "reply": {"content": "4"}},
+        ]
+    )
+    assert set(cmds) == {"wifi", "menza"}
+    assert cmds["wifi"]["id"] == "a"
+    assert len(problems) == 2
+
+
+def test_parse_command_invocation():
+    assert parse_command_invocation("!wifi", "!") == ("wifi", "")
+    assert parse_command_invocation("  !wifi   heslo eduroam ", "!") == ("wifi", "heslo eduroam")
+    assert parse_command_invocation("!WIFI", "!") == ("wifi", "")
+    assert parse_command_invocation("wifi", "!") is None
+    assert parse_command_invocation("!", "!") is None
+    assert parse_command_invocation("!@everyone", "!") is None
+    assert parse_command_invocation(None, "!") is None
+    assert parse_command_invocation("??pomoc", "??") == ("pomoc", "")
+
+
+def _cog_with_commands(channel, rules, *, prefix="!"):
+    cog = make_cog(channel)
+    cog.cfg = normalize_messages_config(
+        {**MESSAGES_DEFAULTS, "commands": {"enabled": True, "prefix": prefix, "rules": rules}}
+    )
+    cog._cmds, cog._cmd_problems = compile_command_rules(rules)
+    return cog
+
+
+def _fake_message(channel, guild, content):
+    message = FakeMessage()
+    message.channel = channel
+    message.guild = guild
+    message.content = content
+    message.author = type("A", (), {"mention": "<@7>", "bot": False, "id": 7, "roles": []})()
+    return message
+
+
+def test_command_replies_with_args_substituted():
+    guild = FakeGuild()
+    channel = FakeChannel(guild=guild)
+    cog = _cog_with_commands(
+        channel,
+        [{"id": "hledej", "reply": {"content": "{user} hledá: {args}"}}],
+    )
+    message = _fake_message(channel, guild, "!hledej skripta z matiky")
+    handled = asyncio.run(cog._maybe_command(message))
+    assert handled is True
+    assert channel.sent[0]["content"] == "<@7> hledá: skripta z matiky"
+
+
+def test_command_without_args_keeps_the_token_visible():
+    guild = FakeGuild()
+    channel = FakeChannel(guild=guild)
+    cog = _cog_with_commands(channel, [{"id": "hledej", "reply": {"content": "Hledám: {args}"}}])
+    message = _fake_message(channel, guild, "!hledej")
+    assert asyncio.run(cog._maybe_command(message)) is True
+    assert channel.sent[0]["content"] == "Hledám: {args}"
+
+
+def test_unknown_command_is_not_handled_so_keywords_still_run():
+    guild = FakeGuild()
+    channel = FakeChannel(guild=guild)
+    cog = _cog_with_commands(channel, [{"id": "wifi", "reply": {"content": "x"}}])
+    message = _fake_message(channel, guild, "!neexistuje")
+    assert asyncio.run(cog._maybe_command(message)) is False
+    assert channel.sent == []
+
+
+def test_command_deletes_invocation_when_asked():
+    guild = FakeGuild()
+    channel = FakeChannel(guild=guild)
+    cog = _cog_with_commands(
+        channel,
+        [{"id": "anon", "reply": {"content": "ok"}, "delete_invocation": True}],
+    )
+    message = _fake_message(channel, guild, "!anon")
+    asyncio.run(cog._maybe_command(message))
+    assert message.deleted is True
+    assert channel.sent[0]["content"] == "ok"
+
+
+def test_command_cooldown_swallows_the_message_but_does_not_resend():
+    guild = FakeGuild()
+    channel = FakeChannel(guild=guild)
+    cog = _cog_with_commands(
+        channel, [{"id": "wifi", "reply": {"content": "x"}, "cooldown_sec": 60}]
+    )
+    m1 = _fake_message(channel, guild, "!wifi")
+    m2 = _fake_message(channel, guild, "!wifi")
+    assert asyncio.run(cog._maybe_command(m1)) is True
+    assert asyncio.run(cog._maybe_command(m2)) is True  # vyřízeno, ale bez odpovědi
+    assert len(channel.sent) == 1
+
+
+def test_commands_config_normalizes_prefix_and_rules():
+    cfg = normalize_messages_config({"commands": {"enabled": True, "prefix": "@x", "rules": "ne"}})
+    assert cfg["commands"]["enabled"] is True
+    assert cfg["commands"]["prefix"] == "!"
+    assert cfg["commands"]["rules"] == []

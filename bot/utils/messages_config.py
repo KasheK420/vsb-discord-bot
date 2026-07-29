@@ -63,6 +63,15 @@ MESSAGES_DEFAULTS: dict[str, Any] = {
         "enabled": False,
         "rules": [],
     },
+    # Vlastní textové příkazy („!odkazy" -> předpřipravená odpověď). Prefixové,
+    # ne slash: slash příkazy se registrují u Discordu s ratelimitem na sync,
+    # takže by se změna z webu projevovala až za hodinu a rozbitá registrace
+    # by shodila VŠECHNY příkazy bota. Prefix čte on_message okamžitě.
+    "commands": {
+        "enabled": False,
+        "prefix": "!",
+        "rules": [],
+    },
 }
 
 #: Tvar jednoho pravidla pro klíčová slova — dokumentace i výchozí hodnoty.
@@ -81,6 +90,20 @@ KEYWORD_RULE_DEFAULTS: dict[str, Any] = {
     "ignore_bots": True,
 }
 
+#: Tvar jednoho vlastního příkazu — dokumentace i výchozí hodnoty.
+COMMAND_RULE_DEFAULTS: dict[str, Any] = {
+    "id": "",
+    "enabled": True,
+    "name": "",  # slovo za prefixem; prázdné = použije se `id`
+    "reply": {},  # payload podle §5.1 (bez `components`) — povinný
+    "dm": False,  # odpověď do soukromé zprávy místo kanálu
+    "delete_invocation": False,  # smazat zprávu s příkazem
+    "channels": [],  # prázdné = všude
+    "ignore_channels": [],
+    "cooldown_sec": 5,  # per (příkaz, kanál)
+    "ignore_bots": True,
+}
+
 MATCH_KINDS = ("contains", "word", "regex")
 
 # Meze — špatná hodnota z webu se ořízne, nikdy neshodí bota.
@@ -95,6 +118,10 @@ MAX_DELAY_SEC = 3_600
 MAX_SCAN_CHARS = 4_000
 
 _RE_RULE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+#: Jméno příkazu: to, co člověk píše za prefix. Krátké a bez divočiny —
+#: `!odkazy`, `!wifi`, `!zkousky-2026`.
+_RE_COMMAND_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+MAX_COMMAND_PREFIX = 3
 
 
 # --------------------------------------------------------------------------- #
@@ -338,6 +365,127 @@ def rule_matches(rule: dict[str, Any], content: str) -> bool:
 
 
 # --------------------------------------------------------------------------- #
+# Vlastní příkazy
+# --------------------------------------------------------------------------- #
+
+
+def sanitize_command_prefix(raw: Any) -> str:
+    """
+    Prefix příkazů: 1–3 znaky, žádné mezery a žádné `@`/`#` (zmínka nebo kanál
+    na začátku zprávy nesmí být příkaz). Cokoli nepoužitelného spadne na `!` —
+    prázdný prefix by znamenal, že KAŽDÁ zpráva na serveru je pokus o příkaz.
+    """
+    text = str(raw or "").strip()
+    if not text or len(text) > MAX_COMMAND_PREFIX:
+        return "!"
+    if any(ch.isspace() for ch in text) or text[0] in ("@", "#"):
+        return "!"
+    return text
+
+
+def normalize_command_rule(raw: Any, index: int) -> tuple[dict[str, Any] | None, str | None]:
+    """
+    Jeden příkaz -> (normalizovaný příkaz, chyba). Stejná politika jako
+    u klíčových slov: vadný příkaz se přeskočí s českou větou do logu, zbytek
+    seznamu běží dál.
+    """
+    where = f"vlastní příkazy, příkaz #{index + 1}"
+    if not isinstance(raw, dict):
+        return None, f"{where}: není objekt."
+
+    rule_id = str(raw.get("id") or "").strip().lower()
+    if not _RE_RULE_ID.match(rule_id):
+        return None, f"{where}: chybí platné `id` (malá písmena, číslice, pomlčka, max 40 znaků)."
+
+    name = str(raw.get("name") or rule_id).strip().lower().lstrip("!/")
+    if not _RE_COMMAND_NAME.match(name):
+        return None, (
+            f"{where} ({rule_id}): jméno příkazu musí mít 1–32 znaků "
+            "(malá písmena, číslice, pomlčka, podtržítko)."
+        )
+
+    reply_raw = raw.get("reply")
+    if not isinstance(reply_raw, dict) or not reply_raw:
+        return None, f"{where} ({rule_id}): příkaz bez odpovědi nic nedělá — vyplň zprávu."
+    reply_spec, errors = validate_message_payload(reply_raw, where=f"cmd-{rule_id}")
+    if reply_spec is None:
+        return None, f"{where} ({rule_id}): {describe_errors(errors, limit=3)}"
+
+    return {
+        "id": rule_id,
+        "enabled": _as_bool(raw.get("enabled"), True),
+        "name": name,
+        "reply": reply_spec,
+        "dm": _as_bool(raw.get("dm"), False),
+        "delete_invocation": _as_bool(raw.get("delete_invocation"), False),
+        "channels": _id_list(raw.get("channels"), MAX_CHANNELS),
+        "ignore_channels": _id_list(raw.get("ignore_channels"), MAX_CHANNELS),
+        "cooldown_sec": _as_int(raw.get("cooldown_sec"), 5, lo=0, hi=MAX_COOLDOWN_SEC),
+        "ignore_bots": _as_bool(raw.get("ignore_bots"), True),
+    }, None
+
+
+def compile_command_rules(rules: Any) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """
+    Seznam příkazů -> (mapa jméno -> příkaz, chyby).
+
+    Mapa, ne seznam: příkaz se hledá podle prvního slova zprávy, a to se má
+    stát O(1) — on_message běží nad každou zprávou na serveru. Duplicitní
+    jméno vyhrává první výskyt; druhý by jinak tiše přebíjel první a nikdo by
+    nevěděl, který z nich vlastně odpovídá.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    problems: list[str] = []
+    seen_ids: set[str] = set()
+
+    if not isinstance(rules, list):
+        return out, problems
+
+    for i, raw in enumerate(rules[: MAX_RULES * 2]):
+        rule, error = normalize_command_rule(raw, i)
+        if rule is None:
+            problems.append(error or "neznámá chyba příkazu")
+            continue
+        if rule["id"] in seen_ids:
+            problems.append(f"příkaz {rule['id']!r} je v seznamu dvakrát — druhý se ignoruje.")
+            continue
+        if rule["name"] in out:
+            problems.append(
+                f"příkazy {out[rule['name']]['id']!r} a {rule['id']!r} mají stejné jméno "
+                f"{rule['name']!r} — druhý se ignoruje."
+            )
+            continue
+        seen_ids.add(rule["id"])
+        out[rule["name"]] = rule
+        if len(out) >= MAX_RULES:
+            break
+    return out, problems
+
+
+def parse_command_invocation(content: Any, prefix: str) -> tuple[str, str] | None:
+    """
+    Text zprávy -> (jméno příkazu, argumenty), nebo None.
+
+    Čistá funkce kvůli testům: tady se rozhoduje, co JE pokus o příkaz.
+    Argumenty jsou zbytek zprávy za jménem, s ořezanými okraji — do odpovědi
+    se dosazují jako `{args}`.
+    """
+    if not isinstance(content, str) or not prefix:
+        return None
+    text = content.strip()
+    if not text.startswith(prefix):
+        return None
+    rest = text[len(prefix) :].strip()
+    if not rest:
+        return None
+    head, _, tail = rest.partition(" ")
+    name = head.strip().lower()
+    if not _RE_COMMAND_NAME.match(name):
+        return None
+    return name, tail.strip()
+
+
+# --------------------------------------------------------------------------- #
 # Automatické role — sjednocení dvou zdrojů
 # --------------------------------------------------------------------------- #
 #
@@ -411,6 +559,7 @@ def normalize_messages_config(raw: Any) -> dict[str, Any]:
     goodbye = _section(raw, "goodbye")
     autorole = _section(raw, "autorole")
     keywords = _section(raw, "keywords")
+    commands = _section(raw, "commands")
 
     return {
         "welcome": {
@@ -441,5 +590,10 @@ def normalize_messages_config(raw: Any) -> dict[str, Any]:
         "keywords": {
             "enabled": _as_bool(keywords.get("enabled"), d["keywords"]["enabled"]),
             "rules": keywords.get("rules") if isinstance(keywords.get("rules"), list) else [],
+        },
+        "commands": {
+            "enabled": _as_bool(commands.get("enabled"), d["commands"]["enabled"]),
+            "prefix": sanitize_command_prefix(commands.get("prefix") or d["commands"]["prefix"]),
+            "rules": commands.get("rules") if isinstance(commands.get("rules"), list) else [],
         },
     }
