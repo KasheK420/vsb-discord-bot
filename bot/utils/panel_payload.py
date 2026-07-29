@@ -173,7 +173,9 @@ def _validate_embed(raw: Any, errors: list[str]) -> dict[str, Any] | None:
 
     if raw.get("url") is not None:
         if not _is_http_url(raw.get("url")):
-            errors.append("embed.url: musí být úplná http(s) adresa s doménou (např. https://vsb.cz)")
+            errors.append(
+                "embed.url: musí být úplná http(s) adresa s doménou (např. https://vsb.cz)"
+            )
         else:
             out["url"] = raw["url"]
 

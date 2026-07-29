@@ -624,16 +624,14 @@ class OAuthWebServer:
         if target is None:
             self.nudges_rejected += 1
             return web.json_response(
-                {"ok": False, "error": "očekávám {\"co\": \"actions\"|\"panels\"|\"config\"}"},
+                {"ok": False, "error": 'očekávám {"co": "actions"|"panels"|"config"}'},
                 status=400,
                 headers=build_security_headers(),
             )
         nudge(target)
         self.nudges_accepted += 1
         logger.debug("Internal nudge accepted for %s", target)
-        return web.json_response(
-            {"ok": True}, status=202, headers=build_security_headers()
-        )
+        return web.json_response({"ok": True}, status=202, headers=build_security_headers())
 
     async def handle_health(self, request: web.Request) -> web.Response:
         """Lightweight health check — always 200, never logged to Discord."""

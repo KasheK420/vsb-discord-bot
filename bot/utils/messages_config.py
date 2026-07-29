@@ -417,18 +417,14 @@ def normalize_messages_config(raw: Any) -> dict[str, Any]:
             "enabled": _as_bool(welcome.get("enabled"), d["welcome"]["enabled"]),
             "channel_id": _as_snowflake(welcome.get("channel_id")) or 0,
             "ping_user": _as_bool(welcome.get("ping_user"), d["welcome"]["ping_user"]),
-            "replaces_poem": _as_bool(
-                welcome.get("replaces_poem"), d["welcome"]["replaces_poem"]
-            ),
+            "replaces_poem": _as_bool(welcome.get("replaces_poem"), d["welcome"]["replaces_poem"]),
             "dm": _as_bool(welcome.get("dm"), d["welcome"]["dm"]),
             "payload": welcome.get("payload") if isinstance(welcome.get("payload"), dict) else {},
         },
         "goodbye": {
             "enabled": _as_bool(goodbye.get("enabled"), d["goodbye"]["enabled"]),
             "channel_id": _as_snowflake(goodbye.get("channel_id")) or 0,
-            "replaces_poem": _as_bool(
-                goodbye.get("replaces_poem"), d["goodbye"]["replaces_poem"]
-            ),
+            "replaces_poem": _as_bool(goodbye.get("replaces_poem"), d["goodbye"]["replaces_poem"]),
             "payload": goodbye.get("payload") if isinstance(goodbye.get("payload"), dict) else {},
         },
         "autorole": {

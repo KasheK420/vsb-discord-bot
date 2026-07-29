@@ -164,9 +164,7 @@ def archive_notice(retention_days: int = DEFAULT_RETENTION_DAYS) -> str:
 
 #: Zkrácená varianta do panelu, kde se ticket zakládá. Odrážka musí být krátká,
 #: ale musí padnout dřív, než člověk klikne — ne až ve vlákně.
-PANEL_NOTICE_LINE = (
-    "• Zprávy ve vlákně se **ukládají** a tým je vidí i ve webové administraci"
-)
+PANEL_NOTICE_LINE = "• Zprávy ve vlákně se **ukládají** a tým je vidí i ve webové administraci"
 
 
 def needs_archive_notice(existing_kinds: Iterable[str]) -> bool:

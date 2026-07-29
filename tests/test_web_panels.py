@@ -169,7 +169,11 @@ def test_full_payload_with_all_embed_parts():
                 "url": "https://vsb.cz",
                 "color": "#5865F2",
                 "timestamp": "2026-07-28T10:00:00Z",
-                "author": {"name": "VŠB", "url": "https://vsb.cz", "icon_url": "https://x.cz/i.png"},
+                "author": {
+                    "name": "VŠB",
+                    "url": "https://vsb.cz",
+                    "icon_url": "https://x.cz/i.png",
+                },
                 "footer": {"text": "pata", "icon_url": "https://x.cz/f.png"},
                 "image": "https://x.cz/img.png",
                 "thumbnail": {"url": "https://x.cz/t.png"},

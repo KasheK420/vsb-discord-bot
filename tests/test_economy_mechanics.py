@@ -204,14 +204,14 @@ def test_daily_reward_is_configurable_and_keeps_todays_numbers():
 
 def test_daily_cooldown_can_never_become_a_free_money_button():
     # Nula hodin = „vyber si kolikrát chceš“; minimum je proto hodina.
-    assert normalize_economy_config({"daily": {"cooldown_hours": 0}})["daily"]["cooldown_hours"] == 1
+    assert (
+        normalize_economy_config({"daily": {"cooldown_hours": 0}})["daily"]["cooldown_hours"] == 1
+    )
     assert (
         normalize_economy_config({"daily": {"cooldown_hours": -5}})["daily"]["cooldown_hours"] == 1
     )
     assert normalize_economy_config({"daily": {"base": -1}})["daily"]["base"] == 0
-    assert (
-        normalize_economy_config({"daily": {"base": 10**9}})["daily"]["base"] == 100_000
-    )
+    assert normalize_economy_config({"daily": {"base": 10**9}})["daily"]["base"] == 100_000
 
 
 def test_daily_reward_still_takes_the_deployment_env_as_its_default():

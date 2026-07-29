@@ -311,9 +311,7 @@ def _single_line(text: Any) -> str:
     return re.sub(r"\s+", " ", collapsed).strip()
 
 
-def audit_reason(
-    reason: Any, requester_name: Any, *, limit: int = AUDIT_REASON_LIMIT
-) -> str:
+def audit_reason(reason: Any, requester_name: Any, *, limit: int = AUDIT_REASON_LIMIT) -> str:
     """
     Build ``web: <důvod> (<jméno>)`` for Discord's audit log (contract rule 5).
 
@@ -393,9 +391,7 @@ def precheck(
     return None
 
 
-def hierarchy_refusal(
-    *, target_top_role: int | None, bot_top_role: int | None
-) -> str | None:
+def hierarchy_refusal(*, target_top_role: int | None, bot_top_role: int | None) -> str | None:
     """
     Contract rule 1 — the target must sit strictly below the bot.
 
@@ -429,9 +425,7 @@ WEB_LOG_SERVICE = "Manual Moderation"
 
 #: Zásahy, které někomu něco berou. Rozlišují se jen kvůli barvě embedu:
 #: trest je oranžový (musí být na první pohled vidět), technická akce zelená.
-PUNITIVE_KINDS = frozenset(
-    {"timeout", "kick", "ban", "message_delete", "ip_ban", "role_remove"}
-)
+PUNITIVE_KINDS = frozenset({"timeout", "kick", "ban", "message_delete", "ip_ban", "role_remove"})
 
 #: Stav -> co se ukáže v poli „Stav“. Odmítnutí NENÍ chyba a nesmí tak vypadat.
 STATUS_WORDS: dict[str, str] = {
@@ -566,4 +560,3 @@ def web_log_entry(
         "level": web_log_level(state, name),
         "fields": fields,
     }
-

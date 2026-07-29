@@ -280,7 +280,9 @@ def test_render_spec_keeps_role_literal_when_the_role_is_unknown():
         "panel_id": "p",
         "content": None,
         "embed": None,
-        "rows": [{"type": "buttons", "buttons": [{"kind": "button", "role_id": 99, "label": "{role}"}]}],
+        "rows": [
+            {"type": "buttons", "buttons": [{"kind": "button", "role_id": 99, "label": "{role}"}]}
+        ],
     }
     out = render_spec(spec, {"server": "VŠB"}, role_names={10: "FEI"})
     assert out["rows"][0]["buttons"][0]["label"] == "{role}"
@@ -291,7 +293,9 @@ def test_render_spec_runs_for_role_names_alone():
         "panel_id": "p",
         "content": None,
         "embed": None,
-        "rows": [{"type": "buttons", "buttons": [{"kind": "button", "role_id": 10, "label": "{role}"}]}],
+        "rows": [
+            {"type": "buttons", "buttons": [{"kind": "button", "role_id": 10, "label": "{role}"}]}
+        ],
     }
     out = render_spec(spec, None, role_names={10: "FEI"})
     assert out["rows"][0]["buttons"][0]["label"] == "FEI"
@@ -327,14 +331,15 @@ def test_channel_id_accepts_a_string_and_rejects_zero():
 
 
 def test_role_ids_drop_duplicates_and_garbage_but_keep_order():
-    cfg = normalize_messages_config(
-        {"autorole": {"role_ids": [5, "7", 5, None, "abc", 9]}}
-    )
+    cfg = normalize_messages_config({"autorole": {"role_ids": [5, "7", 5, None, "abc", 9]}})
     assert cfg["autorole"]["role_ids"] == [5, 7, 9]
 
 
 def test_delay_is_clamped():
-    assert normalize_messages_config({"autorole": {"delay_sec": 99999}})["autorole"]["delay_sec"] == 3600
+    assert (
+        normalize_messages_config({"autorole": {"delay_sec": 99999}})["autorole"]["delay_sec"]
+        == 3600
+    )
     assert normalize_messages_config({"autorole": {"delay_sec": -1}})["autorole"]["delay_sec"] == 0
 
 
@@ -412,9 +417,7 @@ def test_message_payload_rejects_an_empty_message():
 
 
 def test_message_payload_enforces_discord_limits():
-    spec, errors = validate_message_payload(
-        {"embed": {"title": "x" * 300}}, where="msg-welcome"
-    )
+    spec, errors = validate_message_payload({"embed": {"title": "x" * 300}}, where="msg-welcome")
     assert spec is None
     assert any("256" in e for e in errors)
 
@@ -671,9 +674,10 @@ def test_interval_below_the_floor_is_clamped():
 def test_plan_once_returns_the_time_and_then_nothing():
     when = prague(2026, 8, 1, 18, 0)
     assert plan_next_run(kind="once", now=prague(2026, 7, 28), run_at=when) == (when, None)
-    assert plan_next_run(
-        kind="once", now=prague(2026, 7, 28), run_at=when, last_run_at=when
-    ) == (None, None)
+    assert plan_next_run(kind="once", now=prague(2026, 7, 28), run_at=when, last_run_at=when) == (
+        None,
+        None,
+    )
 
 
 def test_plan_reports_missing_inputs_in_czech():
@@ -732,7 +736,9 @@ def test_queries_are_a_no_op_without_a_pool():
         )
         # Zápisy nesmí spadnout ani bez poolu.
         await ScheduledMessagesQueries.set_next_run(None, 1, None)
-        await ScheduledMessagesQueries.mark_sent(None, 1, sent_at=datetime.now(UTC), next_run_at=None)
+        await ScheduledMessagesQueries.mark_sent(
+            None, 1, sent_at=datetime.now(UTC), next_run_at=None
+        )
         await ScheduledMessagesQueries.mark_failed(None, 1, "chyba")
 
     asyncio.run(run())
@@ -1045,9 +1051,7 @@ def test_a_one_shot_whose_time_passed_long_ago_is_disabled(monkeypatch):
     rec.install(monkeypatch)
     cog = make_cog(FakeChannel())
     now = prague(2026, 7, 28, 12, 0)
-    row = sched_row(
-        schedule_kind="once", cron_expr=None, run_at=prague(2026, 7, 20, 12, 0)
-    )
+    row = sched_row(schedule_kind="once", cron_expr=None, run_at=prague(2026, 7, 20, 12, 0))
 
     assert asyncio.run(cog.handle_scheduled(row, now)) is False
     assert rec.failed[0][3] is True
@@ -1092,9 +1096,7 @@ def test_a_broken_payload_disables_the_row(monkeypatch):
 
 
 def test_process_due_is_a_no_op_without_a_pool(monkeypatch):
-    monkeypatch.setattr(
-        "bot.cogs.messages_cog.database_service", type("S", (), {"pool": None})()
-    )
+    monkeypatch.setattr("bot.cogs.messages_cog.database_service", type("S", (), {"pool": None})())
     cog = make_cog(FakeChannel())
     assert asyncio.run(cog.process_due()) == 0
 

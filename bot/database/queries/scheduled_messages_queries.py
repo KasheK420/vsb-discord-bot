@@ -224,14 +224,12 @@ class ScheduledMessagesQueries:
         if pool is None:
             return {}
         async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
+            row = await conn.fetchrow("""
                 SELECT count(*) AS total,
                        count(*) FILTER (WHERE enabled) AS active,
                        count(*) FILTER (WHERE last_error IS NOT NULL) AS failing
                   FROM scheduled_messages
-                """
-            )
+                """)
         if not row:
             return {}
         return {

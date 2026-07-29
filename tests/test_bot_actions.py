@@ -188,8 +188,18 @@ def test_clamp_int_accepts_a_numeric_string_with_a_decimal_point():
 
 @pytest.mark.parametrize(
     "value,expected",
-    [(123, 123), ("123", 123), (" 123 ", 123), (0, None), (-1, None), ("abc", None),
-     (None, None), (True, None), (12.0, 12), (12.5, None)],
+    [
+        (123, 123),
+        ("123", 123),
+        (" 123 ", 123),
+        (0, None),
+        (-1, None),
+        ("abc", None),
+        (None, None),
+        (True, None),
+        (12.0, 12),
+        (12.5, None),
+    ],
 )
 def test_coerce_snowflake(value, expected):
     assert coerce_snowflake(value) == expected
@@ -564,9 +574,7 @@ class FakeMember:
         self.display_name = f"user{user_id}"
         self.top_role = FakeRole(9000, "top", position=top_position)
         self.roles = list(roles or [])
-        self.timed_out_until = (
-            datetime.now(UTC) + timedelta(minutes=5) if timed_out else None
-        )
+        self.timed_out_until = datetime.now(UTC) + timedelta(minutes=5) if timed_out else None
         self.calls = []
 
     def is_timed_out(self):
@@ -885,9 +893,7 @@ def test_a_missing_role_id_is_refused():
 
 
 def test_an_unknown_role_is_refused():
-    out = run_execute(
-        make_cog(FakeGuild(FakeMember())), row("role_add", payload={"role_id": 42})
-    )
+    out = run_execute(make_cog(FakeGuild(FakeMember())), row("role_add", payload={"role_id": 42}))
     assert out.status == "refused" and "neexistuje" in out.error
 
 
@@ -1020,9 +1026,7 @@ def test_ip_ban_refuses_private_space(monkeypatch):
 
 
 def test_ip_ban_refuses_garbage(monkeypatch):
-    monkeypatch.setattr(
-        "bot.services.ip_ban_service.get_ip_ban_service", lambda: FakeIPService()
-    )
+    monkeypatch.setattr("bot.services.ip_ban_service.get_ip_ban_service", lambda: FakeIPService())
     out = run_execute(
         make_cog(FakeGuild(FakeMember())),
         row("ip_ban", target_id=None, payload={"ip": "banana"}),
@@ -1275,8 +1279,16 @@ def test_internal_token_reads_the_environment(monkeypatch):
 
 @pytest.mark.parametrize(
     "header",
-    ["X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "CF-Ray", "Via", "Forwarded",
-     "X-Forwarded-Proto", "True-Client-IP"],
+    [
+        "X-Forwarded-For",
+        "X-Real-IP",
+        "CF-Connecting-IP",
+        "CF-Ray",
+        "Via",
+        "Forwarded",
+        "X-Forwarded-Proto",
+        "True-Client-IP",
+    ],
 )
 def test_any_proxy_fingerprint_marks_the_request_as_external(header):
     assert looks_proxied(CIMultiDict({header: "1.2.3.4"})) is True
@@ -1340,7 +1352,9 @@ def _server(monkeypatch, token="s3cret"):
 
 
 def _routes(server):
-    return {getattr(r, "resource", None) and r.resource.canonical for r in server.app.router.routes()}
+    return {
+        getattr(r, "resource", None) and r.resource.canonical for r in server.app.router.routes()
+    }
 
 
 def test_without_a_token_the_endpoint_is_not_registered_at_all(monkeypatch):
@@ -1412,9 +1426,7 @@ def test_nudge_handler_rejects_an_unknown_target(monkeypatch):
 def test_nudge_handler_survives_a_malformed_body(monkeypatch):
     reset_nudges()
     server = _server(monkeypatch)
-    request = FakeRequest(
-        headers={"Authorization": "Bearer s3cret"}, body=ValueError("not json")
-    )
+    request = FakeRequest(headers={"Authorization": "Bearer s3cret"}, body=ValueError("not json"))
     response = asyncio.run(server.handle_internal_nudge(request))
     assert response.status == 400
 
@@ -1465,9 +1477,7 @@ def test_web_log_level_separates_a_refusal_from_an_outage():
 def test_result_summary_translates_the_jsonb_into_a_sentence():
     assert result_summary({}) == "—"
     assert result_summary(None) == "—"
-    assert result_summary({"noop": True, "reason": "už zabanovaný je"}).startswith(
-        "beze změny"
-    )
+    assert result_summary({"noop": True, "reason": "už zabanovaný je"}).startswith("beze změny")
     assert result_summary({"minutes": 30, "banned": True}) == "`minutes`: 30, `banned`: ano"
 
 

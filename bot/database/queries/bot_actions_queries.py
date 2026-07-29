@@ -222,9 +222,7 @@ class BotActionsQueries:
         if pool is None:
             return {}
         async with pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT status, count(*) AS c FROM bot_actions GROUP BY status"
-            )
+            rows = await conn.fetch("SELECT status, count(*) AS c FROM bot_actions GROUP BY status")
         return {str(r["status"]): int(r["c"]) for r in rows}
 
 

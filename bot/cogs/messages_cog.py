@@ -279,7 +279,9 @@ class MessagesCog(commands.Cog):
             return None, f"Discord zprávu odmítl: {e.status} {e.text or e}"[:500], False
         return message, None, False
 
-    def _member_values(self, member: discord.abc.User, guild: discord.Guild | None) -> dict[str, str]:
+    def _member_values(
+        self, member: discord.abc.User, guild: discord.Guild | None
+    ) -> dict[str, str]:
         """
         Kontext proměnných pro zprávu o konkrétním člověku.
 
@@ -329,9 +331,7 @@ class MessagesCog(commands.Cog):
             return
 
         values = self._member_values(member, member.guild)
-        prefix = (
-            member.mention if kind == "welcome" and cfg.get("ping_user") else None
-        )
+        prefix = member.mention if kind == "welcome" and cfg.get("ping_user") else None
         _, error, _fatal = await self.send_payload(
             channel,
             cfg["payload"],

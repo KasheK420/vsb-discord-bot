@@ -284,7 +284,9 @@ def unknown_names(text: Any, values: dict[str, Any] | None = None) -> list[str]:
 # --------------------------------------------------------------------------- #
 
 
-def render_embed(embed: dict[str, Any] | None, values: dict[str, Any] | None) -> dict[str, Any] | None:
+def render_embed(
+    embed: dict[str, Any] | None, values: dict[str, Any] | None
+) -> dict[str, Any] | None:
     """
     Dosadí proměnné do všech TEXTŮ embedu (ne do adres).
 
@@ -312,13 +314,15 @@ def render_embed(embed: dict[str, Any] | None, values: dict[str, Any] | None) ->
     fields = out.get("fields")
     if isinstance(fields, list):
         out["fields"] = [
-            {
-                **f,
-                "name": render(f.get("name"), values, limit=MAX_FIELD_NAME),
-                "value": render(f.get("value"), values, limit=MAX_FIELD_VALUE),
-            }
-            if isinstance(f, dict)
-            else f
+            (
+                {
+                    **f,
+                    "name": render(f.get("name"), values, limit=MAX_FIELD_NAME),
+                    "value": render(f.get("value"), values, limit=MAX_FIELD_VALUE),
+                }
+                if isinstance(f, dict)
+                else f
+            )
             for f in fields
         ]
     return out
@@ -366,9 +370,7 @@ def render_spec(
         if row.get("type") == "select":
             new_row = dict(row)
             if row.get("placeholder"):
-                new_row["placeholder"] = render(
-                    row["placeholder"], values, limit=MAX_PLACEHOLDER
-                )
+                new_row["placeholder"] = render(row["placeholder"], values, limit=MAX_PLACEHOLDER)
             options: list[Any] = []
             for o in row.get("options") or []:
                 if not isinstance(o, dict):
