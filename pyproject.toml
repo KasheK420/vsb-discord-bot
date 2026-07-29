@@ -21,7 +21,7 @@ python-dotenv = "^1.0.0"
 alembic = "^1.13.0"
 sqlalchemy = { version = "^2.0.0", extras = ["asyncio"] }
 psycopg2-binary = "^2.9.0"
-pillow = "^12.2"
+pillow = "^12.3"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^9.0.3"

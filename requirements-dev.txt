@@ -29,4 +29,4 @@ line-profiler>=4.1.0
 
 # Optional: Process management
 psutil>=5.9.5
-Pillow>=12.2
+Pillow>=12.3
