@@ -304,3 +304,36 @@ def test_prune_noop_when_all_fresh_and_under_cap():
 
 def test_prune_default_cap_constant():
     assert MAX_PENDING_AUTHS == 5000
+
+
+# ---------------------------------------------------------------------------
+# _locale_str — discord.Locale enum nesmí dotéct do asyncpg (2026-07-29:
+# pád upsertu discord_profiles strhl FK pod verification_audit i
+# discord_user_stats; tři varování, jedna příčina).
+# ---------------------------------------------------------------------------
+
+
+def test_locale_str_converts_enum_and_keeps_none():
+    import enum
+
+    from bot.services.auth_service import _locale_str
+
+    class _FakeLocale(enum.Enum):
+        czech = "cs"
+
+        def __str__(self) -> str:
+            return self.value
+
+    assert _locale_str(_FakeLocale.czech) == "cs"
+    assert _locale_str("en-US") == "en-US"
+    assert _locale_str(None) is None
+    assert _locale_str("") is None
+
+
+def test_discord_locale_enum_itself_converts():
+    """Přímo discord.Locale — kdyby knihovna změnila __str__, má to prasknout tady."""
+    import discord
+
+    from bot.services.auth_service import _locale_str
+
+    assert _locale_str(discord.Locale.czech) == "cs"

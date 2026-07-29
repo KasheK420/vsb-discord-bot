@@ -3,11 +3,17 @@ from __future__ import annotations
 
 import logging
 import random
+import time
 from typing import Any
 
 import aiohttp
 
 logger = logging.getLogger(__name__)
+
+# Po 401/403 nemá smysl klíč zkoušet u každé uvítací zprávy znovu: Google
+# vrací Forbidden deterministicky, dokud někdo klíč nevymění. Šest hodin je
+# kompromis mezi „po opravě se chytne sám" a „nespamuje logy ani API".
+_AUTH_DEAD_S = 6 * 3600
 
 
 class TenorClient:
@@ -30,10 +36,12 @@ class TenorClient:
         self.locale = locale
         self.content_filter = content_filter
         self.media_types = media_types
+        # monotonic čas, do kterého je klíč prohlášený za mrtvý (401/403).
+        self._dead_until = 0.0
 
     @property
     def is_enabled(self) -> bool:
-        return bool(self.api_key)
+        return bool(self.api_key) and time.monotonic() >= self._dead_until
 
     async def _get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.BASE_URL}{path}"
@@ -67,8 +75,22 @@ class TenorClient:
 
         try:
             data = await self._get("/search", params)
+        except aiohttp.ClientResponseError as e:
+            # Bez `e` v hlášce: aiohttp do ní dává celé URL včetně API klíče
+            # a to končilo v docker logs.
+            if e.status in (401, 403):
+                self._dead_until = time.monotonic() + _AUTH_DEAD_S
+                logger.warning(
+                    "Tenor API vrací %s — klíč TENOR_API_KEY je neplatný nebo nemá "
+                    "povolené Tenor API. GIFy se na 6 h vypínají; oprava = nový klíč "
+                    "v Google Cloud Console a restart bota.",
+                    e.status,
+                )
+            else:
+                logger.warning("Tenor search failed for '%s': HTTP %s", query, e.status)
+            return []
         except Exception as e:
-            logger.warning(f"Tenor search failed for '{query}': {e}")
+            logger.warning(f"Tenor search failed for '{query}': {type(e).__name__}: {e}")
             return []
 
         out: list[str] = []

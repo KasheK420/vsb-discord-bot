@@ -225,3 +225,35 @@ async def test_poem_strips_code_fences_and_caps_six_lines(monkeypatch):
     lines = out.splitlines()
     assert len(lines) <= 6
     assert "```" not in out
+
+
+# ---------------------------------------------------------------------------
+# TenorClient — mrtvý klíč (401/403) vypne GIFy na 6 h místo spamu na každé
+# uvítání; a hláška nesmí obsahovat URL s API klíčem.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_tenor_403_trips_circuit_breaker(monkeypatch, caplog):
+    import aiohttp
+
+    from bot.services.tenor_service import TenorClient
+
+    client = TenorClient("dead-key")
+    assert client.is_enabled
+
+    async def _boom(path, params):
+        raise aiohttp.ClientResponseError(
+            request_info=MagicMock(real_url="https://tenor/x?key=dead-key"),
+            history=(),
+            status=403,
+            message="Forbidden",
+        )
+
+    monkeypatch.setattr(client, "_get", _boom)
+    assert await client.search_gifs("vítání") == []
+    # Jistička: klient se hlásí jako vypnutý a další volání nejde do sítě.
+    assert not client.is_enabled
+    assert await client.search_gifs("vítání") == []
+    # Klíč nesmí uniknout do logu.
+    assert "dead-key" not in caplog.text

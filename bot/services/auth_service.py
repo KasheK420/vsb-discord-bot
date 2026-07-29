@@ -45,6 +45,13 @@ def _account_age_days(dt: datetime | None) -> float | None:
     return round((datetime.now(UTC) - dt).total_seconds() / 86400.0, 2)
 
 
+def _locale_str(value: Any) -> str | None:
+    """discord.Locale (nebo cokoli) → prostý string pro JSON i asyncpg."""
+    if value is None:
+        return None
+    return str(value) or None
+
+
 def _derive_country_code(cas_attrs: dict[str, Any], discord_locale: str | None) -> str | None:
     for key in ("c", "country", "schacCountryOfCitizenship", "schacHomeOrganizationCountry"):
         v = cas_attrs.get(key)
@@ -405,8 +412,12 @@ class AuthService:
                 acct_created.isoformat() if isinstance(acct_created, datetime) else None
             ),
             "account_age_days_at_auth": _account_age_days(acct_created),
-            "interaction_locale": getattr(interaction, "locale", None),
-            "guild_locale": getattr(interaction, "guild_locale", None),
+            # str(), ne enum: `interaction.locale` je discord.Locale a asyncpg
+            # ho odmítne („expected str, got _EnumValue_Locale"). Pád upsertu
+            # discord_profiles pak strhl FK i pod verification_audit a
+            # discord_user_stats — tři varování, jedna příčina (2026-07-29).
+            "interaction_locale": _locale_str(getattr(interaction, "locale", None)),
+            "guild_locale": _locale_str(getattr(interaction, "guild_locale", None)),
         }
 
         cas_login_url = self.generate_cas_login_url(user_id, extra_meta=discord_meta)
@@ -991,7 +1002,11 @@ class AuthService:
                 username=discord_meta.get("username") or (member.name if member else "unknown"),
                 global_name=discord_meta.get("global_name"),
                 discriminator=discord_meta.get("discriminator"),
-                locale=discord_meta.get("interaction_locale") or discord_meta.get("guild_locale"),
+                # _locale_str i tady: starší rozpracované stavy v paměti můžou
+                # enum pořád nést, a jeden neuložený profil = FK pád dvou tabulek.
+                locale=_locale_str(
+                    discord_meta.get("interaction_locale") or discord_meta.get("guild_locale")
+                ),
                 country_code=discord_meta.get("country_code"),
                 account_created_at=getattr(member, "created_at", None) if member else None,
                 account_age_days=discord_meta.get("account_age_days_at_auth"),
