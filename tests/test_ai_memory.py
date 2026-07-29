@@ -141,3 +141,23 @@ def test_fact_line_compact_and_marks_discontinued():
     assert "470-2110" in line and "MA1" in line
     assert "zrušený" in line
     assert len(line) < 1200  # ořezy drží
+
+
+def test_extract_person_query_needs_intent():
+    from bot.utils.vsb_katalog import extract_person_query
+
+    assert extract_person_query("kde sedí Gajdoš?") == "Gajdoš"
+    assert extract_person_query("mail na Krátkého prosím") == "Krátkého"
+    assert extract_person_query("máš email na kratkeho?") == "kratkeho"
+    # bez záměru se jméno nehledá — jinak by grounding jel na každou zprávu
+    assert extract_person_query("Gajdoš je dobrej") is None
+    assert extract_person_query("kde sedí?") is None
+
+
+def test_office_intent_regexes():
+    from bot.utils.vsb_katalog import _RE_FACULTY, _RE_OFFICE_INTENT
+
+    assert _RE_OFFICE_INTENT.search("kdy má otevřeno studijko na FEI")
+    assert _RE_OFFICE_INTENT.search("studijní oddělení EKF hodiny")
+    assert not _RE_OFFICE_INTENT.search("kdy je zkouška")
+    assert _RE_FACULTY.search("na fei").group(1).upper() == "FEI"

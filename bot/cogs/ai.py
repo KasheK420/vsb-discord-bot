@@ -1339,17 +1339,22 @@ class AICog(commands.Cog):
             kb_facts = await self._kb_grounding(effective_query)
 
             # Katalogové groundování: zmínka kódu (470-2110) nebo zkratky (MA1)
-            # předmětu přitáhne fakta z VŠB crawleru (web.subjects, read-only).
+            # předmětu, dotaz na kontakt zaměstnance („kde sedí Gajdoš") nebo
+            # na studijko přitáhne fakta z VŠB crawleru (schéma web, read-only).
             # Sdílí blok s KB — model dostane jedny „fakta ze serveru".
             try:
                 from bot.database.database_service import database_service
-                from bot.utils.vsb_katalog import subject_grounding
-
-                subject_facts = await subject_grounding(
-                    getattr(database_service, "pool", None), effective_query
+                from bot.utils.vsb_katalog import (
+                    office_hours_grounding,
+                    people_grounding,
+                    subject_grounding,
                 )
-                if subject_facts:
-                    kb_facts = f"{kb_facts}\n{subject_facts}" if kb_facts else subject_facts
+
+                pool = getattr(database_service, "pool", None)
+                for grounding in (subject_grounding, people_grounding, office_hours_grounding):
+                    facts = await grounding(pool, effective_query)
+                    if facts:
+                        kb_facts = f"{kb_facts}\n{facts}" if kb_facts else facts
             except Exception:
                 pass
 

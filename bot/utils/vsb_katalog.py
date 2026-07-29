@@ -91,6 +91,123 @@ def _fact_line(row: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# --------------------------------------------------------------------------- #
+# Lidé a studijní oddělení (web.people, web.study_office_hours — people crawler)
+# --------------------------------------------------------------------------- #
+
+#: Dotaz na člověka poznáme podle záměru, ne podle jména — jinak by se
+#: v každé zprávě hledalo cokoli s velkým písmenem.
+_RE_PERSON_INTENT = re.compile(
+    r"kde\s+sed[ií]|kancelá[řr]|mail\s+na|e-?mail\s+na|kontakt\s+na|telefon\s+na|"
+    r"číslo\s+na|cislo\s+na|jak\s+se\s+ozvat",
+    re.IGNORECASE,
+)
+
+#: „studijko/studijní oddělení na FEI" → úřední hodiny.
+_RE_OFFICE_INTENT = re.compile(r"studijk|studijn[ií]\s+odd[ěe]len[ií]", re.IGNORECASE)
+_RE_FACULTY = re.compile(r"\b(HGF|FMT|FS|EKF|FEI|FAST|FBI)\b", re.IGNORECASE)
+
+_DNY = {1: "po", 2: "út", 3: "st", 4: "čt", 5: "pá"}
+
+
+def extract_person_query(text: str) -> str | None:
+    """Poslední slova s velkým písmenem po záměrové frázi ≈ hledané příjmení."""
+    if not isinstance(text, str) or not _RE_PERSON_INTENT.search(text):
+        return None
+    # slova s velkým počátečním písmenem mimo začátek věty, nebo slovo hned
+    # za záměrovou frází („mail na krátkého" píšou studenti i malými)
+    m = _RE_PERSON_INTENT.search(text)
+    za = text[m.end() :].strip()
+    kandidat = re.split(r"[\s,.?!]+", za, maxsplit=1)[0] if za else ""
+    kandidat = kandidat.strip("„“\"'")
+    if len(kandidat) >= 3:
+        return kandidat[:60]
+    return None
+
+
+async def people_grounding(pool, text: str) -> str | None:
+    """
+    Kontakt na zaměstnance („kde sedí Gajdoš?", „mail na Krátkého?").
+
+    Fuzzy přes trigram — studenti píšou „kratky" bez diakritiky a ve 2. pádě
+    („na Krátkého"), proto similarity, ne rovnost. Bez čísla kanceláře se
+    odpovídá kontaktem, ne mlčením (má ho jen ~600 osob z 2 500).
+    """
+    if pool is None:
+        return None
+    dotaz = extract_person_query(text)
+    if not dotaz:
+        return None
+    sql = """
+        SELECT p.name, p.email, p.phone, p.office, p.agenda,
+               (SELECT string_agg(DISTINCT ou.name, ', ')
+                  FROM web.person_roles pr
+                  JOIN web.org_units ou ON ou.id = pr.org_unit_id
+                 WHERE pr.person_id = p.id) AS utvary
+          FROM web.people p
+         WHERE web.unaccent_lower(p.name) % web.unaccent_lower($1)
+         ORDER BY similarity(web.unaccent_lower(p.name), web.unaccent_lower($1)) DESC
+         LIMIT 2
+    """
+    try:
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(sql, dotaz)
+    except Exception as e:
+        logger.debug("people_grounding failed (non-fatal): %s", e)
+        return None
+    if not rows:
+        return None
+    lines = []
+    for r in rows:
+        bits = []
+        if r["office"]:
+            bits.append(f"kancelář {r['office']}")
+        if r["email"]:
+            bits.append(r["email"])
+        if r["phone"]:
+            bits.append(r["phone"])
+        if r["utvary"]:
+            bits.append(f"útvar: {r['utvary']}")
+        line = f"- {r['name']}: " + (", ".join(bits) if bits else "kontakt neuveden")
+        if not r["office"]:
+            line += " (číslo kanceláře seznam neuvádí)"
+        if r["agenda"]:
+            line += f"; agenda: {r['agenda'][:200]}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+async def office_hours_grounding(pool, text: str) -> str | None:
+    """Úřední hodiny studijního oddělení („kdy má otevřeno studijko na FEI")."""
+    if pool is None or not isinstance(text, str) or not _RE_OFFICE_INTENT.search(text):
+        return None
+    m = _RE_FACULTY.search(text)
+    if not m:
+        return None
+    fak = m.group(1).upper()
+    sql = """
+        SELECT weekday, to_char(time_from, 'HH24:MI') AS od,
+               to_char(time_to, 'HH24:MI') AS do, note
+          FROM web.study_office_hours
+         WHERE faculty_abbr = $1
+         ORDER BY weekday, time_from
+    """
+    try:
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(sql, fak)
+    except Exception as e:
+        logger.debug("office_hours_grounding failed (non-fatal): %s", e)
+        return None
+    if not rows:
+        return None
+    po_dnech: dict[int, list[str]] = {}
+    for r in rows:
+        blok = f"{r['od']}–{r['do']}" + (f" ({r['note']})" if r["note"] else "")
+        po_dnech.setdefault(int(r["weekday"]), []).append(blok)
+    rozpis = "; ".join(f"{_DNY[d]} {', '.join(b)}" for d, b in sorted(po_dnech.items()))
+    return f"- Úřední hodiny studijního oddělení {fak}: {rozpis}"
+
+
 async def subject_grounding(pool, text: str) -> str | None:
     """
     Fakta o předmětech zmíněných ve zprávě, nebo None.
