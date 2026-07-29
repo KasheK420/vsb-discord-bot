@@ -169,10 +169,10 @@ def test_full_payload_with_all_embed_parts():
                 "url": "https://vsb.cz",
                 "color": "#5865F2",
                 "timestamp": "2026-07-28T10:00:00Z",
-                "author": {"name": "VŠB", "url": "https://vsb.cz", "icon_url": "https://x/i.png"},
-                "footer": {"text": "pata", "icon_url": "https://x/f.png"},
-                "image": "https://x/img.png",
-                "thumbnail": {"url": "https://x/t.png"},
+                "author": {"name": "VŠB", "url": "https://vsb.cz", "icon_url": "https://x.cz/i.png"},
+                "footer": {"text": "pata", "icon_url": "https://x.cz/f.png"},
+                "image": "https://x.cz/img.png",
+                "thumbnail": {"url": "https://x.cz/t.png"},
                 "fields": [{"name": "A", "value": "B", "inline": True}],
             },
         }
@@ -180,8 +180,8 @@ def test_full_payload_with_all_embed_parts():
     assert errors == []
     assert spec["embed"]["color"] == 0x5865F2
     assert spec["embed"]["author"]["name"] == "VŠB"
-    assert spec["embed"]["footer"] == {"text": "pata", "icon_url": "https://x/f.png"}
-    assert spec["embed"]["image"] == {"url": "https://x/img.png"}
+    assert spec["embed"]["footer"] == {"text": "pata", "icon_url": "https://x.cz/f.png"}
+    assert spec["embed"]["image"] == {"url": "https://x.cz/img.png"}
     assert spec["embed"]["fields"][0]["inline"] is True
 
 
@@ -245,12 +245,33 @@ def test_row_type_is_inferred_from_options_when_omitted():
         ({"description": "d", "url": "javascript:alert(1)"}, "embed.url"),
         ({"description": "d", "image": "ftp://x/y.png"}, "embed.image"),
         ({"description": "d", "color": "modrá"}, "embed.color"),
+        # Discord vrací URL_TYPE_INVALID_URL (ověřeno proti API 2026-07-29):
+        # hostitel musí být tečkovaná doména bez podtržítek a mezer.
+        ({"description": "d", "url": "HTTP://ASDSAD"}, "embed.url"),
+        ({"description": "d", "url": "http://asdsad"}, "embed.url"),
+        ({"description": "d", "url": "http://as_d.cz"}, "embed.url"),
+        ({"description": "d", "url": "https://a.cz/x y"}, "embed.url"),
     ],
 )
 def test_embed_limits_are_rejected_with_a_readable_message(embed, fragment):
     spec, errors = validate_payload(minimal_payload(embed=embed))
     assert spec is None
     assert any(fragment in e for e in errors), errors
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://asdsad.cz",
+        "HTTP://ASDSAD.CZ",  # velikost písmen Discordu nevadí (ověřeno proti API)
+        "https://vsb.cz:8443/cesta?q=1",
+        "https://vsb-discord.cz/č",  # diakritika v cestě projde, v doméně by ne
+    ],
+)
+def test_embed_urls_discord_accepts_are_accepted(url):
+    spec, errors = validate_payload(minimal_payload(embed={"description": "d", "url": url}))
+    assert errors == []
+    assert spec["embed"]["url"] == url
 
 
 def test_embed_total_character_budget_is_enforced():

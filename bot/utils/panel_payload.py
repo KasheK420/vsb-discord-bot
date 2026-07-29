@@ -50,6 +50,11 @@ SELECT_ACTIONS = ("set_roles",)
 _RE_PANEL_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _RE_KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _RE_HEX_COLOR = re.compile(r"^#?([0-9a-fA-F]{6})$")
+# Discord's own URL validator (URL_TYPE_INVALID_URL, ověřeno proti API
+# 2026-07-29): scheme http/https v libovolné velikosti písmen, ale hostitel
+# MUSÍ být tečkovaná doména z labelů [a-z0-9-] — ``http://asdsad`` i
+# ``http://as_d.cz`` vrací 400. Diakritika v cestě projde, v doméně ne.
+_RE_HOSTNAME = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$", re.IGNORECASE)
 
 
 # --------------------------------------------------------------------------- #
@@ -87,7 +92,28 @@ def _text(value: Any) -> str:
 
 
 def _is_http_url(value: Any) -> bool:
-    return isinstance(value, str) and value.lower().startswith(("http://", "https://"))
+    """Jen to, co vezme i Discord — prefix ``http(s)://`` nestačí.
+
+    Kontrola prefixem pustila ``HTTP://ASDSAD`` až do API a publikace skončila
+    anglickým 400 ve frontě místo české věty u pole. Proto se tu ověřuje totéž,
+    co Discord: žádné mezery a hostitel ve tvaru domény (viz _RE_HOSTNAME).
+    """
+    if not isinstance(value, str):
+        return False
+    value = value.strip()
+    if not value.lower().startswith(("http://", "https://")):
+        return False
+    if any(ch.isspace() for ch in value):
+        return False
+    host = value.split("://", 1)[1]
+    for sep in ("/", "?", "#"):
+        host = host.split(sep, 1)[0]
+    host = host.rsplit("@", 1)[-1]  # user:pass@ před hostitelem
+    if ":" in host:
+        host, _, port = host.partition(":")
+        if not port.isdigit():
+            return False
+    return bool(_RE_HOSTNAME.match(host))
 
 
 def _snowflake(value: Any) -> int | None:
@@ -147,7 +173,7 @@ def _validate_embed(raw: Any, errors: list[str]) -> dict[str, Any] | None:
 
     if raw.get("url") is not None:
         if not _is_http_url(raw.get("url")):
-            errors.append("embed.url: musí být http(s) odkaz")
+            errors.append("embed.url: musí být úplná http(s) adresa s doménou (např. https://vsb.cz)")
         else:
             out["url"] = raw["url"]
 
@@ -174,7 +200,9 @@ def _validate_embed(raw: Any, errors: list[str]) -> dict[str, Any] | None:
                     if _is_http_url(author.get(key)):
                         node[key] = author[key]
                     else:
-                        errors.append(f"embed.author.{key}: musí být http(s) odkaz")
+                        errors.append(
+                            f"embed.author.{key}: musí být úplná http(s) adresa s doménou"
+                        )
             out["author"] = node
     elif author is not None:
         errors.append("embed.author: musí být objekt")
@@ -191,7 +219,7 @@ def _validate_embed(raw: Any, errors: list[str]) -> dict[str, Any] | None:
                 if _is_http_url(footer.get("icon_url")):
                     node["icon_url"] = footer["icon_url"]
                 else:
-                    errors.append("embed.footer.icon_url: musí být http(s) odkaz")
+                    errors.append("embed.footer.icon_url: musí být úplná http(s) adresa s doménou")
             out["footer"] = node
     elif isinstance(footer, str) and footer:
         if len(footer) > MAX_FOOTER:
@@ -209,7 +237,7 @@ def _validate_embed(raw: Any, errors: list[str]) -> dict[str, Any] | None:
         if _is_http_url(url):
             out[key] = {"url": url}
         else:
-            errors.append(f"embed.{key}: musí být http(s) odkaz")
+            errors.append(f"embed.{key}: musí být úplná http(s) adresa s doménou")
 
     fields = raw.get("fields")
     if fields is not None:
@@ -277,7 +305,7 @@ def _validate_button(
     # Link button — no custom_id, no interaction, no persistence problem.
     if raw.get("url") is not None or raw.get("style") == "link":
         if not _is_http_url(raw.get("url")):
-            errors.append(f"{where}.url: musí být http(s) odkaz")
+            errors.append(f"{where}.url: musí být úplná http(s) adresa s doménou")
             return None
         return {
             "kind": "link",
