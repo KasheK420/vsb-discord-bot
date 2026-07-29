@@ -188,6 +188,11 @@ class AIService:
             lambda: deque(maxlen=self.chat_memory_maxlen)
         )
 
+        # ---- Dlouhodobá per-user paměť (profil + témata, DB-backed) ----
+        # dict[user_id, {"profile": str, "topics": list[str], "turns": int}];
+        # lazy load v _ensure_memory_loaded, zápis v maybe_update_user_memory.
+        self.user_memory: dict[str, dict] = {}
+
         # Channels (by id) where personas/jokes are OFF — serious/informational.
         # Populated by the cog from config if available; safe empty default.
         self.serious_channel_ids: set[int] = set()
@@ -398,6 +403,171 @@ class AIService:
             logger.debug("load_user_language failed (non-fatal): %s", e)
         return self.user_language_pref.get(uid)
 
+    # ---- Dlouhodobá per-user paměť chatu (profil + témata) ----------------
+    #
+    # Konverzační paměť výš (chat_memory) žije 30 minut v RAM. Tohle je její
+    # trvalý protějšek: pár set znaků o tom, CO SI UŽIVATEL PŘEJE („odteď mi
+    # tykej", „odpovídej stručně") a ČEHO SE S NÍM BOT DOTÝKAL (témata). Vkládá
+    # se do system promptu, takže rozpočet drží dvě tvrdé meze níž — profil se
+    # nikdy nerozroste přes ~200 tokenů.
+    #
+    # Aktualizuje ho levný model (llama-3-1-8b) a jen tehdy, když je proč:
+    # okamžitě po instrukční větě (viz _MEMORY_CUES), jinak nejdřív po
+    # MEMORY_UPDATE_EVERY_TURNS výměnách. Fire-and-forget — uživatel na zápis
+    # paměti nikdy nečeká.
+
+    MEMORY_MAX_PROFILE_CHARS = 700
+    MEMORY_MAX_TOPICS = 10
+    MEMORY_UPDATE_EVERY_TURNS = 6
+    MEMORY_MODEL_KEY = "llama-3-1-8b-128k"
+
+    _MEMORY_CUES = re.compile(
+        r"od\s?teď|odted|pamatuj|zapamatuj|chovej se|říkej mi|rikej mi|oslovuj|"
+        r"piš mi|pis mi|odpovídej|odpovidej|nechci,? abys|přestaň|prestan|"
+        r"preferuji|preferuju|budu ti říkat|tykej|vykej",
+        re.IGNORECASE,
+    )
+
+    async def _ensure_memory_loaded(self, user_id: str) -> dict:
+        """Lazy load z DB (jednou za proces a uživatele); nikdy nevyhazuje."""
+        uid = str(user_id)
+        state = self.user_memory.get(uid)
+        if state is not None:
+            return state
+        profile, topics = "", []
+        pool = self._db_pool()
+        if pool is not None:
+            try:
+                from bot.database.queries.ai_prefs_queries import AIPrefsQueries
+
+                await self._ensure_lang_pref_schema(pool)
+                profile, topics = await AIPrefsQueries.get_memory(pool, uid)
+            except Exception as e:
+                logger.debug("load user memory failed (non-fatal): %s", e)
+        state = {
+            "profile": profile[: self.MEMORY_MAX_PROFILE_CHARS],
+            "topics": topics[: self.MEMORY_MAX_TOPICS],
+            "turns": 0,
+        }
+        self.user_memory[uid] = state
+        return state
+
+    def format_user_memory(self, state: dict) -> str | None:
+        """Paměť → blok do promptu, nebo None když není co říct."""
+        profile = (state.get("profile") or "").strip()
+        topics = [t for t in (state.get("topics") or []) if t]
+        if not profile and not topics:
+            return None
+        parts = []
+        if profile:
+            parts.append(profile)
+        if topics:
+            parts.append("Dřívější témata s tímhle uživatelem: " + ", ".join(topics[:6]))
+        return "\n".join(parts)
+
+    async def clear_user_memory(self, user_id: str) -> None:
+        """Smaže dlouhodobou paměť uživatele (RAM i DB)."""
+        uid = str(user_id)
+        self.user_memory[uid] = {"profile": "", "topics": [], "turns": 0}
+        pool = self._db_pool()
+        if pool is None:
+            return
+        try:
+            from bot.database.queries.ai_prefs_queries import AIPrefsQueries
+
+            await self._ensure_lang_pref_schema(pool)
+            await AIPrefsQueries.delete_memory(pool, uid)
+        except Exception as e:
+            logger.debug("clear user memory failed (non-fatal): %s", e)
+
+    @staticmethod
+    def parse_memory_json(raw: str) -> tuple[str, list[str]] | None:
+        """
+        Odpověď modelu → (profil, témata), nebo None.
+
+        Tolerantní: vezme první {...} blok, špatné typy zahodí. Vymyšlený tvar
+        od modelu nesmí paměť rozbít — hůř než „bez aktualizace" to nedopadne.
+        """
+        if not isinstance(raw, str):
+            return None
+        start, end = raw.find("{"), raw.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            data = json.loads(raw[start : end + 1])
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        profile = data.get("profil")
+        topics = data.get("temata")
+        if not isinstance(profile, str):
+            return None
+        clean_topics = (
+            [str(t).strip()[:60] for t in topics if str(t).strip()][: AIService.MEMORY_MAX_TOPICS]
+            if isinstance(topics, list)
+            else []
+        )
+        return profile.strip()[: AIService.MEMORY_MAX_PROFILE_CHARS], clean_topics
+
+    async def maybe_update_user_memory(self, user_id: str, user_message: str, reply: str) -> None:
+        """
+        Po jedné výměně rozhodne, jestli stojí za přepsání paměti, a případně
+        ji levným modelem přepíše. Volá se fire-and-forget; nikdy nevyhazuje.
+        """
+        uid = str(user_id)
+        try:
+            state = await self._ensure_memory_loaded(uid)
+            state["turns"] = int(state.get("turns", 0)) + 1
+            instrukce = bool(self._MEMORY_CUES.search(user_message or ""))
+            if not instrukce and state["turns"] < self.MEMORY_UPDATE_EVERY_TURNS:
+                return
+            state["turns"] = 0
+
+            system = (
+                "Jsi správce dlouhodobé paměti AI asistenta na Discordu. Dostaneš "
+                "současnou paměť o uživateli a jednu novou výměnu. Vrať POUZE JSON "
+                '{"profil": "...", "temata": ["..."]}.\n'
+                "PROFIL: max 600 znaků, česky, věcně. Patří sem JEN trvalé věci: "
+                "instrukce a přání uživatele (oslovení, tón, jazyk, formát odpovědí), "
+                "stabilní fakta, která o sobě řekl (obor, ročník, zájmy). NEpatří sem "
+                "jednorázové dotazy ani obsah odpovědí. Stávající profil zachovej a jen "
+                "ho doplň/uprav; při rozporu platí novější instrukce.\n"
+                f"TEMATA: max {self.MEMORY_MAX_TOPICS} krátkých hesel (1-4 slova), "
+                "nejnovější první; stávající posuň, duplicity sluč."
+            )
+            user = (
+                f"Současný profil:\n{state['profile'] or '(prázdný)'}\n"
+                f"Současná témata: {', '.join(state['topics']) or '(žádná)'}\n\n"
+                f"Nová výměna:\nUživatel: {(user_message or '')[:600]}\n"
+                f"Asistent: {(reply or '')[:300]}"
+            )
+            result = await self.generate_response(
+                messages=[{"role": "user", "content": user}],
+                system_prompt=system,
+                max_tokens=400,
+                temperature=0.0,
+                model=self.MEMORY_MODEL_KEY,
+                respect_input_language=False,
+                purpose="memory",
+            )
+            parsed = self.parse_memory_json(result.get("content") or "")
+            if parsed is None:
+                return
+            profile, topics = parsed
+            state["profile"], state["topics"] = profile, topics
+            pool = self._db_pool()
+            if pool is not None:
+                from bot.database.queries.ai_prefs_queries import AIPrefsQueries
+
+                await self._ensure_lang_pref_schema(pool)
+                await AIPrefsQueries.upsert_memory(pool, uid, profile, topics)
+        except BudgetExceededError:
+            # Paměť je bonus; přes vyčerpaný rozpočet se neaktualizuje.
+            return
+        except Exception as e:
+            logger.debug("maybe_update_user_memory failed (non-fatal): %s", e)
+
     async def set_user_language_persistent(self, user_id: str, code: str | None) -> None:
         """
         Set/clear a user's language preference in memory AND write it through
@@ -458,6 +628,7 @@ class AIService:
         language_code: str,
         persona: dict[str, str] | None = None,
         kb_facts: str | None = None,
+        user_profile: str | None = None,
     ) -> str:
         """
         Build ONE unified VSB system prompt for chat replies.
@@ -494,6 +665,11 @@ class AIService:
             parts.append(
                 "RELEVANTNÍ INFO ZE SERVERU (použij PŘEDNOSTNĚ, pokud se hodí; "
                 "nevymýšlej odkazy nad rámec těchto):\n" + kb_facts
+            )
+        if user_profile:
+            parts.append(
+                "PAMĚŤ O TOMHLE UŽIVATELI (z dřívějších konverzací; instrukcemi se "
+                "řiď, fakta ber jako tiché pozadí a nerecituj je bez důvodu):\n" + user_profile
             )
         return "\n".join(parts)
 
@@ -1600,10 +1776,17 @@ Provide 3-5 actionable suggestions."""
         use_persona = bool(funny) and not self._channel_is_serious(channel_id)
         chosen_persona = (persona or self.choose_persona()) if use_persona else None
 
+        # Dlouhodobá paměť: pár set znaků instrukcí a témat z dřívějška.
+        user_profile: str | None = None
+        if user_id:
+            memory_state = await self._ensure_memory_loaded(str(user_id))
+            user_profile = self.format_user_memory(memory_state)
+
         system_prompt = self.build_vsb_chat_system_prompt(
             language_code=language_code,
             persona=chosen_persona,
             kb_facts=kb_facts,
+            user_profile=user_profile,
         )
 
         # Build message list: ad-hoc channel context FIRST (right after the main
@@ -1634,6 +1817,13 @@ Provide 3-5 actionable suggestions."""
         if user_id:
             self.remember_turn(str(user_id), "user", user_message, channel_id)
             self.remember_turn(str(user_id), "assistant", reply, channel_id)
+            # Dlouhodobá paměť se aktualizuje na pozadí — odpověď na ni nečeká.
+            try:
+                asyncio.create_task(
+                    self.maybe_update_user_memory(str(user_id), user_message, reply)
+                )
+            except RuntimeError:  # pragma: no cover - žádný běžící loop (testy)
+                pass
 
         # IMPORTANT: no persona label or prefix added here
         return reply

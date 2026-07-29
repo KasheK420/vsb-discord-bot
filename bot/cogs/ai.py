@@ -965,6 +965,41 @@ class AICog(commands.Cog):
             ephemeral=True,
         )
 
+    @ai.command(name="pamet", description="Co si o tobě AI dlouhodobě pamatuje (a smazání).")
+    @app_commands.describe(smazat="Smazat celou uloženou paměť")
+    async def ai_pamet(self, interaction: Interaction, smazat: bool = False):
+        """
+        Průhlednost paměti: každý vidí přesně to, co se vkládá do jeho promptu,
+        a jedním klikem to smaže. Ephemeral — je to jeho paměť, ne kanálu.
+        """
+        ai_service = get_ai_service()
+        if not ai_service:
+            return await interaction.response.send_message(
+                "❌ AI služba není dostupná.", ephemeral=True
+            )
+        uid = str(interaction.user.id)
+        if smazat:
+            await ai_service.clear_user_memory(uid)
+            return await interaction.response.send_message(
+                "🧹 Smazáno. AI o tobě začíná s čistým štítem — paměť se znovu "
+                "začne skládat z dalších konverzací.",
+                ephemeral=True,
+            )
+        state = await ai_service._ensure_memory_loaded(uid)
+        blok = ai_service.format_user_memory(state)
+        if not blok:
+            return await interaction.response.send_message(
+                "🗒️ Zatím si o tobě nic dlouhodobého nepamatuju. Paměť vzniká "
+                "z instrukcí typu „odteď mi tykej“ a z témat, která spolu řešíme.",
+                ephemeral=True,
+            )
+        await interaction.response.send_message(
+            "🗒️ **Tohle si o tobě dlouhodobě pamatuju** (vkládá se to do každé "
+            f"naší konverzace):\n>>> {blok[:1700]}\n\n"
+            "Smazat to jde přes `/ai pamet smazat:True`.",
+            ephemeral=True,
+        )
+
     # Context Menu (Right-click) Commands on a Message
     async def _ctx_ai_reply(self, interaction: Interaction, message: discord.Message):
         """Generate a short reply to the selected message."""
@@ -1302,6 +1337,21 @@ class AICog(commands.Cog):
 
             # Optional KB grounding: pull a couple of relevant server facts.
             kb_facts = await self._kb_grounding(effective_query)
+
+            # Katalogové groundování: zmínka kódu (470-2110) nebo zkratky (MA1)
+            # předmětu přitáhne fakta z VŠB crawleru (web.subjects, read-only).
+            # Sdílí blok s KB — model dostane jedny „fakta ze serveru".
+            try:
+                from bot.database.database_service import database_service
+                from bot.utils.vsb_katalog import subject_grounding
+
+                subject_facts = await subject_grounding(
+                    getattr(database_service, "pool", None), effective_query
+                )
+                if subject_facts:
+                    kb_facts = f"{kb_facts}\n{subject_facts}" if kb_facts else subject_facts
+            except Exception:
+                pass
 
             # Personas only when enabled AND neither message nor channel is serious.
             use_persona = personas_enabled and not is_serious and not channel_is_serious

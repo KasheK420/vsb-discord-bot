@@ -23,16 +23,35 @@ import asyncpg
 class AIPrefsQueries:
     @staticmethod
     async def ensure_schema(pool: asyncpg.Pool | None) -> None:
-        """Create the ai_user_prefs table if it does not exist. No-op without a pool."""
+        """Create/upgrade the ai_user_prefs table. No-op without a pool.
+
+        2026-07-30: tabulka nese i dlouhodobou per-user paměť AI chatu
+        (``profile`` = trvalé instrukce a preference, ``topics`` = poslední
+        témata). ``language`` proto přestává být NOT NULL — řádek může vzniknout
+        kvůli paměti dřív, než si člověk nastaví jazyk.
+        """
         if pool is None:
             return
         async with pool.acquire() as conn:
             await conn.execute("""
             CREATE TABLE IF NOT EXISTS ai_user_prefs(
               user_id  TEXT PRIMARY KEY,
-              language TEXT NOT NULL
+              language TEXT
             );
             """)
+            await conn.execute("ALTER TABLE ai_user_prefs ALTER COLUMN language DROP NOT NULL;")
+            await conn.execute(
+                "ALTER TABLE ai_user_prefs "
+                "ADD COLUMN IF NOT EXISTS profile TEXT NOT NULL DEFAULT '';"
+            )
+            await conn.execute(
+                "ALTER TABLE ai_user_prefs "
+                "ADD COLUMN IF NOT EXISTS topics JSONB NOT NULL DEFAULT '[]'::jsonb;"
+            )
+            await conn.execute(
+                "ALTER TABLE ai_user_prefs "
+                "ADD COLUMN IF NOT EXISTS profile_updated_at TIMESTAMPTZ;"
+            )
 
     @staticmethod
     async def get_language(pool: asyncpg.Pool | None, user_id: str) -> str | None:
@@ -64,8 +83,76 @@ class AIPrefsQueries:
 
     @staticmethod
     async def delete_language(pool: asyncpg.Pool | None, user_id: str) -> None:
-        """Remove a user's stored preference (back to auto/config default)."""
+        """Clear a user's language preference (back to auto/config default).
+
+        UPDATE, ne DELETE: v řádku od 2026-07-30 bydlí i paměť chatu a smazání
+        jazyka ji nesmí vzít s sebou.
+        """
         if pool is None:
             return
         async with pool.acquire() as conn:
-            await conn.execute("DELETE FROM ai_user_prefs WHERE user_id=$1", str(user_id))
+            await conn.execute(
+                "UPDATE ai_user_prefs SET language = NULL WHERE user_id=$1", str(user_id)
+            )
+
+    # ---- dlouhodobá paměť chatu (profil + témata) ----
+
+    @staticmethod
+    async def get_memory(pool: asyncpg.Pool | None, user_id: str) -> tuple[str, list[str]]:
+        """(profil, témata) uživatele; prázdné hodnoty, když nic není."""
+        if pool is None:
+            return "", []
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT profile, topics FROM ai_user_prefs WHERE user_id=$1", str(user_id)
+            )
+        if row is None:
+            return "", []
+        import json
+
+        topics_raw = row["topics"]
+        if isinstance(topics_raw, str):
+            try:
+                topics_raw = json.loads(topics_raw)
+            except Exception:
+                topics_raw = []
+        topics = (
+            [str(t) for t in topics_raw if str(t).strip()] if isinstance(topics_raw, list) else []
+        )
+        return str(row["profile"] or ""), topics
+
+    @staticmethod
+    async def upsert_memory(
+        pool: asyncpg.Pool | None, user_id: str, profile: str, topics: list[str]
+    ) -> None:
+        """Zapíše profil a témata; jazyk řádku nechává být."""
+        if pool is None:
+            return
+        import json
+
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+            INSERT INTO ai_user_prefs(user_id, profile, topics, profile_updated_at)
+            VALUES ($1, $2, $3::jsonb, now())
+            ON CONFLICT (user_id) DO UPDATE
+              SET profile = EXCLUDED.profile,
+                  topics = EXCLUDED.topics,
+                  profile_updated_at = now()
+            """,
+                str(user_id),
+                str(profile),
+                json.dumps(list(topics)),
+            )
+
+    @staticmethod
+    async def delete_memory(pool: asyncpg.Pool | None, user_id: str) -> None:
+        """Vymaže paměť (profil i témata); jazykovou preferenci nechává."""
+        if pool is None:
+            return
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE ai_user_prefs SET profile = '', topics = '[]'::jsonb, "
+                "profile_updated_at = now() WHERE user_id=$1",
+                str(user_id),
+            )

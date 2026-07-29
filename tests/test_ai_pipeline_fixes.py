@@ -298,6 +298,11 @@ class _FakePrefConn:
     async def execute(self, q, *args):
         if "INSERT INTO ai_user_prefs" in q:
             self.store[str(args[0])] = str(args[1])
+        elif "SET language = NULL" in q:
+            # Od 2026-07-30 se jazyk cisti UPDATEm, ne DELETE - v radku bydli
+            # i dlouhodoba pamet chatu a ta smazani jazyka prezit MUSI.
+            if str(args[0]) in self.store:
+                self.store[str(args[0])] = None
         elif "DELETE FROM ai_user_prefs" in q:
             self.store.pop(str(args[0]), None)
         return ""
@@ -334,10 +339,11 @@ async def test_set_user_language_persistent_writes_through(svc):
     assert svc.get_user_language("u1") == "en"
     assert store == {"u1": "en"}
 
-    # 'auto' clears both memory and DB row.
+    # 'auto' clears memory and NULLs the DB column (row survives - it also
+    # carries the long-term chat memory since 2026-07-30).
     await svc.set_user_language_persistent("u1", "auto")
     assert svc.get_user_language("u1") is None
-    assert store == {}
+    assert store == {"u1": None}
 
 
 @pytest.mark.asyncio
