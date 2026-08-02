@@ -187,13 +187,16 @@ class VerificationCog(commands.Cog):
             )
             return
 
-        if not user_is_active(row):
-            await interaction.response.send_message(
-                "Nejprve se musíš ověřit, než si můžeš nárokovat speciální role.\n"
-                "You must be verified first before claiming special roles.",
-                ephemeral=True,
-            )
-            return
+        # Dřív tu byla podmínka `user_is_active(row)`, tedy `activity == 1`.
+        # Zablokovala příkaz přesně těm, pro které je určený: po re-verifikační
+        # kampani má člověk `activity = 0`, takže si roli Host/Absolvent nemohl
+        # vzít — a to je jediná zbývající cesta pro někoho, kdo už nestuduje.
+        # Po srpnu 2026 se to týkalo 3 063 lidí. Tlačítko ve verifikačním kanálu
+        # tu podmínku nikdy nemělo, takže se to dalo obejít — jen o tom nikdo
+        # nevěděl. Dvě cesty k téže věci se musí chovat stejně.
+        #
+        # `row` se dál používá jen k tomu, aby se rozlišilo, komu se co napíše.
+        byl_overen = user_is_active(row)
 
         # Resolve the requested role
         if role_type == "host":
@@ -226,10 +229,28 @@ class VerificationCog(commands.Cog):
             return
 
         if role in interaction.user.roles:
-            await interaction.response.send_message(
-                f"Roli {role_name} už máš. / You already have the {role_name} role.",
-                ephemeral=True,
-            )
+            # Roli sice má, ale může mu pořád chybět zbytek jeho rolí — kampaň
+            # mu je vzala a on si Host vzal dřív, než obnova existovala.
+            # Dřív se tady jen odpovědělo „už ji máš" a skončilo, takže se
+            # k vlastním rolím neměl jak dostat. Tlačítko to obcházelo dvěma
+            # kliky (odebrat, přidat), což vypadalo jako chyba, ne jako řešení.
+            auth_cog_ = self.bot.get_cog(AuthManagementCog.__name__)
+            dodatecne: list[str] = []
+            if auth_cog_ is not None:
+                dodatecne = await auth_cog_.restore_user_roles(
+                    interaction.user, via="claim", exclude_sso=True
+                )
+            if dodatecne:
+                await interaction.response.send_message(
+                    f"Roli **{role_name}** už máš — ale našel jsem {len(dodatecne)} "
+                    f"tvých rolí, které ti chyběly, a vrátil je: {', '.join(dodatecne)}.",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.response.send_message(
+                    f"Roli {role_name} už máš. / You already have the {role_name} role.",
+                    ephemeral=True,
+                )
             return
 
         await interaction.response.defer(ephemeral=True)
@@ -277,10 +298,19 @@ class VerificationCog(commands.Cog):
                 "tvých původních rolí. Studentskou roli ti vrátí až nové ověření.\n"
                 f"Assigned **{role_name}** and restored {len(restored)} of your own role(s)."
             )
-        else:
+        elif byl_overen:
             msg = (
                 f"✅ Byla ti přiřazena role **{role_name}**.\n"
                 f"You have been assigned the **{role_name}** role."
+            )
+        else:
+            # Neověřený člověk si bere Host/Absolvent — typicky někdo, komu
+            # kampaň sebrala ověření a už nestuduje. Ať ví, že se dá vrátit.
+            msg = (
+                f"✅ Byla ti přiřazena role **{role_name}**.\n"
+                "Kdyby ses někdy chtěl ověřit znovu jako student, stačí "
+                "tlačítko v ověřovacím kanálu — tahle role ti v tom nebrání.\n"
+                f"*Assigned **{role_name}**. You can still verify as a student later.*"
             )
         await interaction.followup.send(msg, ephemeral=True)
 

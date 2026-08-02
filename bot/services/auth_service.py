@@ -379,6 +379,49 @@ class AuthService:
         try:
             existing_user = await self.user_queries.get_user_by_id(int(user_id))
             if existing_user and existing_user.activity == 1:
+                # Databáze říká „ověřený" — ale má ten člověk roli doopravdy?
+                #
+                # Dřív se tady bez ptaní odpovědělo „Již jsi ověřený!" a skončilo.
+                # To zabetonovalo dvě situace, ze kterých se člověk nemohl dostat
+                # vlastními silami:
+                #   1. Odešel ze serveru a vrátil se. Discord mu role při odchodu
+                #      smazal, `users.activity` zůstalo 1 — takže neměl roli
+                #      a jediné tlačítko, kterým ji šlo získat, ho odmítalo.
+                #   2. Ověření kdysi „prošlo", ale `assign_discord_role` selhal
+                #      (chybějící oprávnění, studená cache členů). Ta funkce
+                #      výjimky polykala, takže se to tvářilo jako úspěch.
+                # V obou případech pomohl jedině admin. Teď si to spravíme sami.
+                member = interaction.guild.get_member(int(user_id)) if interaction.guild else None
+                if member is not None and not self.member_has_sso_role(member):
+                    obnoveno = await self.assign_discord_role(
+                        str(user_id), int(getattr(existing_user, "type", 0) or 0)
+                    )
+                    await interaction.response.send_message(
+                        (
+                            "✅ Ověření máš pořád platné — jen ti chyběla role, tak jsem ti ji vrátil.\n"
+                            "*You were still verified, only the role was missing. Restored.*"
+                            if obnoveno
+                            else "⚠️ Ověření máš platné, ale roli se mi nepodařilo vrátit. "
+                            "Napiš prosím moderátorům.\n"
+                            "*You are verified but the role could not be restored. "
+                            "Please contact the moderators.*"
+                        ),
+                        ephemeral=True,
+                    )
+                    if self.embed_logger:
+                        await self.embed_logger.log_custom(
+                            service="Authentication",
+                            title="Role vrácena ověřenému bez role",
+                            description=(
+                                f"<@{user_id}> byl v databázi ověřený, ale roli neměl "
+                                "(nejspíš odešel a vrátil se). "
+                                + ("Role vrácena." if obnoveno else "Vrácení SELHALO.")
+                            ),
+                            level=LogLevel.SUCCESS if obnoveno else LogLevel.ERROR,
+                            fields={"Uživatel": f"<@{user_id}>", "Login": existing_user.login},
+                        )
+                    return
+
                 await interaction.response.send_message(
                     "Již jsi ověřený! / You are already verified!", ephemeral=True
                 )
@@ -966,7 +1009,17 @@ class AuthService:
                     raise
 
         # Assign Discord role (API calls are happy with string IDs)
-        await self.assign_discord_role(str(discord_user_id_int), user_type)
+        role_ok = await self.assign_discord_role(str(discord_user_id_int), user_type)
+        if not role_ok:
+            # Ověření v databázi platí, ale role nedorazila. Musí to být hlasité —
+            # jinak má člověk „úspěšné" ověření a nulový přístup.
+            logger.error("Ověření %s uloženo, ale roli se nepodařilo přiřadit", discord_user_id_int)
+            if self.embed_logger:
+                await self.embed_logger.log_error(
+                    service="Authentication",
+                    error=Exception("Role se nepodařilo přiřadit po úspěšném ověření"),
+                    context=f"discord_id={discord_user_id_int} login={login}",
+                )
 
         # Re-verifikace: vrátit role, které kampaň odebrala. Po opravě z
         # 2026-08 je to většinou no-op (odebírá se jen Student/Teacher, které
@@ -1093,8 +1146,17 @@ class AuthService:
             )
         return user_type
 
-    async def assign_discord_role(self, discord_user_id: str, user_type: int):
-        """Assign appropriate Discord role to user."""
+    async def assign_discord_role(self, discord_user_id: str, user_type: int) -> bool:
+        """Přiřadí uživateli roli podle typu. Vrací, jestli se to povedlo.
+
+        Návratová hodnota je podstatná: dřív tahle funkce **polykala všechny
+        výjimky** a nic nevracela, takže `verify_user` doběhl jako úspěch i
+        tehdy, když člověk roli nedostal (chybějící oprávnění, studená cache
+        členů). Uživateli přišlo „ověření proběhlo", v databázi měl
+        `activity = 1`, ale na serveru nikam neviděl — a další pokus mu
+        tlačítko odmítlo hláškou „Již jsi ověřený!". Bez admina se z toho
+        nedostal.
+        """
         try:
             gid = int(self.config.guild_id)
         except:
@@ -1137,8 +1199,28 @@ class AuthService:
                 )
         except discord.Forbidden:
             logger.error("Missing permission to assign role")
+            return False
         except Exception as e:
             logger.error(f"Failed to assign role: {e}")
+            return False
+        return True
+
+    def member_has_sso_role(self, member: discord.Member) -> bool:
+        """Má člen fyzicky roli, kterou ověření uděluje?
+
+        Zdrojem pravdy o ověření je řádek v `users`, ale zdrojem pravdy o
+        **přístupu** je Discord. Když se ty dva rozejdou, vyhrává Discord —
+        člověk bez role prostě nikam nevidí, ať si databáze myslí cokoli.
+        """
+        try:
+            managed = {
+                int(getattr(self.config, "student_role_id", 0) or 0),
+                int(getattr(self.config, "teacher_role_id", 0) or 0),
+            }
+            managed.discard(0)
+            return any(r.id in managed for r in getattr(member, "roles", []))
+        except Exception:  # radši nabídnout opravu než ji omylem zablokovat
+            return False
 
     def generate_verification_code(self) -> str:
         """Generate random verification code."""

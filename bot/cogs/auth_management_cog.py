@@ -1148,10 +1148,22 @@ class AuthManagementCog(commands.Cog):
                 return
 
             if not await self.remove_verification(user):
+                # Rozlišit dva zcela různé důvody, proč vyšlo False. Dřív se
+                # v obou případech tvrdilo „role mu zůstaly, zkontroluj
+                # hierarchii" — což u člověka, který žádnou SSO roli nemá,
+                # posílalo admina řešit problém, který neexistuje.
+                managed = sso_managed_role_ids(self.config)
+                nema_co_odebrat = not any(r.id in managed for r in user.roles)
                 await interaction.followup.send(
-                    f"❌ Ověření se uživateli {user.mention} nepodařilo odebrat — "
-                    "role mu zůstaly. Zkontroluj hierarchii rolí a dostupnost databáze; "
-                    "podrobnosti jsou v admin logu.",
+                    (
+                        f"ℹ️ {user.mention} žádnou roli z ověření nemá, není co odebírat. "
+                        "V databázi mu ale ověření zůstalo — pokud ho chceš zneplatnit, "
+                        "řekni a doplním na to příkaz."
+                        if nema_co_odebrat
+                        else f"❌ Ověření se uživateli {user.mention} nepodařilo odebrat — "
+                        "role mu zůstaly. Zkontroluj hierarchii rolí a dostupnost databáze; "
+                        "podrobnosti jsou v admin logu."
+                    ),
                     ephemeral=True,
                 )
                 return
@@ -1297,6 +1309,21 @@ class AuthManagementCog(commands.Cog):
             return
 
         restored = await self.restore_user_roles(user, via="staff")
+
+        # Když staff vrátil i roli udělovanou ověřením, musí se srovnat i
+        # databáze. Jinak vznikne trvalý rozpor: člověk má roli Student, ale
+        # `activity = 0` — takže mu `/verify status` ukáže ❌ a hlavně ho
+        # **příští kampaň nikdy nezařadí do fronty** (`WHERE activity = 1`),
+        # takže si tu roli nechá napořád, mimo jakoukoli kontrolu.
+        managed = sso_managed_role_ids(self.config)
+        vratil_sso_roli = any(r.id in managed for r in user.roles)
+        if vratil_sso_roli and self.db_pool is not None:
+            try:
+                async with self.db_pool.acquire() as conn:
+                    await conn.execute("UPDATE users SET activity = 1 WHERE id = $1", user.id)
+            except Exception as e:
+                logger.error(f"restore_roles: activity se nepodařilo srovnat pro {user.id}: {e}")
+
         if restored:
             await interaction.followup.send(
                 f"Vráceno {len(restored)} rolí uživateli {user.mention}: " f"{', '.join(restored)}",
