@@ -77,6 +77,32 @@ def _first_ip_from_headers(headers: dict | None) -> str | None:
     return None
 
 
+class VerificationFailure(Exception):
+    """Selhání ověření, o kterém má člověk dostat srozumitelnou zprávu.
+
+    Nese `ref` — krátký kód, který uvidí uživatel na chybové stránce a který
+    je zároveň v automaticky založeném tiketu. Díky němu si člověk nemusí
+    pamatovat nic jiného: zkopíruje kód, pošle ho moderátorům a ti podle něj
+    najdou přesně jeho případ.
+    """
+
+    def __init__(self, message: str, *, ref: str, ticket_url: str | None = None):
+        super().__init__(message)
+        self.ref = ref
+        self.ticket_url = ticket_url
+
+
+def failure_ref() -> str:
+    """Krátký kód pro jedno konkrétní selhání.
+
+    Záměrně náhodný, ne otisk chyby: uživatele nezajímá, kolik lidí má stejný
+    problém, ale jak najít **ten svůj**. Bez matoucích znaků (0/O, 1/I/l), aby
+    šel opsat z mobilu.
+    """
+    abeceda = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    return "VSB-" + "".join(secrets.choice(abeceda) for _ in range(6))
+
+
 # Default TTL for a pending CAS auth state (minutes). VŠB CAS tickets are
 # short-lived; 15 minutes is plenty for a user to complete the SSO login.
 CAS_STATE_TTL_MINUTES = 15
@@ -677,6 +703,75 @@ class AuthService:
         except Exception as e:
             logger.warning(f"cleanup_expired_states_db failed: {e}")
 
+    # Kanál, kam se zakládají tikety k selhanému ověření. Prázdné = vypnuto.
+    VERIFY_TICKET_CHANNEL_ID = int(os.getenv("VERIFY_TICKET_CHANNEL_ID", "0") or "0")
+
+    async def _open_failure_ticket(
+        self,
+        *,
+        ref: str,
+        discord_user_id: str,
+        error: BaseException,
+        login: str | None,
+        client_ip: str | None,
+    ) -> str | None:
+        """Založí privátní vlákno k selhanému ověření. Vrací odkaz, nebo None.
+
+        Zakládá se **jen u skutečných problémů** — tedy tam, kde už víme, o koho
+        jde. Prošlý odkaz, znovupoužitý ticket ani požadavek od crawleru sem
+        nikdy nedojdou: ty selžou dřív, než se stav vyřeší, takže nemají
+        discord_id a tahle metoda se pro ně nezavolá. To je záměr, ne náhoda —
+        jinak by kanál zaplavil šum.
+
+        Nikdy nevyhodí výjimku: tiket je pomoc navíc, ne součást ověření.
+        """
+        if not self.VERIFY_TICKET_CHANNEL_ID:
+            return None
+        try:
+            channel = self.bot.get_channel(
+                self.VERIFY_TICKET_CHANNEL_ID
+            ) or await self.bot.fetch_channel(self.VERIFY_TICKET_CHANNEL_ID)
+            if channel is None:
+                return None
+
+            thread = await channel.create_thread(
+                name=f"Ověření selhalo — {ref}",
+                type=discord.ChannelType.private_thread,
+                invitable=False,
+                auto_archive_duration=10080,
+            )
+
+            embed = discord.Embed(
+                title=f"🔧 Ověření selhalo — `{ref}`",
+                description=(
+                    "Tenhle tiket vznikl sám, protože se někomu nepodařilo ověřit "
+                    "z důvodu, který **není na jeho straně**."
+                ),
+                color=discord.Color.orange(),
+                timestamp=datetime.now(UTC),
+            )
+            embed.add_field(name="Uživatel", value=f"<@{discord_user_id}>", inline=True)
+            embed.add_field(name="Kód", value=f"`{ref}`", inline=True)
+            embed.add_field(name="VŠB login", value=f"`{login or 'neznámý'}`", inline=True)
+            embed.add_field(name="Typ chyby", value=f"`{type(error).__name__}`", inline=False)
+            embed.add_field(name="Chyba", value=f"```{str(error)[:900]}```", inline=False)
+            # IP jen zkrácená — na korelaci v logu stačí, celou sem tahat nemusíme.
+            if client_ip:
+                embed.add_field(
+                    name="IP (zkrácená)", value=f"`{client_ip.rsplit('.', 1)[0]}.x`", inline=True
+                )
+
+            await thread.send(
+                content=f"<@{discord_user_id}>",
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
+            logger.info("Založen tiket %s k selhanému ověření uživatele %s", ref, discord_user_id)
+            return thread.jump_url
+        except Exception as e:
+            logger.warning("Tiket k selhanému ověření (%s) se nepodařilo založit: %s", ref, e)
+            return None
+
     async def process_cas_callback(
         self,
         ticket: str,
@@ -801,6 +896,19 @@ class AuthService:
             # Failure path: keep state for safe retry; do NOT add ticket to used_tickets.
             logger.error(f"Auth processing failed: {e}")
 
+            # Sem se dostane jen skutečný problém: stav už je vyřešený, takže
+            # **víme, o koho jde**. Prošlý odkaz, znovupoužitý ticket i požadavek
+            # od crawleru selžou dřív a nikdy sem nedojdou — proto tady tiket
+            # zakládat můžeme, aniž by kanál zaplavil šum.
+            ref = failure_ref()
+            ticket_url = await self._open_failure_ticket(
+                ref=ref,
+                discord_user_id=str(discord_user_id),
+                error=e,
+                login=(locals().get("user_info") or {}).get("uid"),
+                client_ip=login_ip,
+            )
+
             # Audit: failure
             try:
                 v_audit = VerificationAuditQueries(self.db_pool)
@@ -816,7 +924,9 @@ class AuthService:
             except Exception:
                 pass
 
-            raise
+            # Přebalit, aby si chybová stránka mohla vzít kód i odkaz na tiket.
+            # Původní výjimka zůstává jako příčina, takže se nic neztratí.
+            raise VerificationFailure(str(e), ref=ref, ticket_url=ticket_url) from e
 
     async def validate_cas_ticket(self, ticket: str, state: str) -> dict:
         """Validate CAS ticket and parse user info."""

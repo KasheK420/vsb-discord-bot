@@ -160,6 +160,96 @@ def is_bot_user_agent(user_agent: str | None) -> bool:
     return any(marker in ua for marker in _BOT_UA_MARKERS)
 
 
+def _failure_reference_block(ref: str, ticket_url: str | None = None) -> str:
+    """Blok s kódem chyby, který jde označit a zkopírovat.
+
+    Smysl: člověk, kterému ověření selhalo z našeho důvodu, nemá co řešit sám.
+    Potřebuje jedinou věc — něco, co pošle moderátorům, aby to našli. Kód je
+    zároveň v automaticky založeném tiketu, takže admin nemusí nic dohledávat.
+
+    `user-select: all` znamená, že jedno kliknutí označí celý kód; na mobilu
+    je to rozdíl mezi „zkopíruju" a „přepíšu s překlepem".
+    """
+    odkaz = ""
+    if ticket_url:
+        odkaz = (
+            f'<br><a href="{html.escape(ticket_url)}" '
+            'style="color:#5865F2;font-weight:600">Otevřít vlákno na Discordu</a>'
+        )
+    return (
+        '<div style="margin-top:1.5rem;padding:1rem;background:#f8f9fa;'
+        'border-radius:10px;border:1px solid #e3e6ea">'
+        '<div style="font-size:.85rem;color:#666;margin-bottom:.4rem">'
+        "Kód pro moderátory / Reference code</div>"
+        f'<code style="font-size:1.4rem;font-weight:700;letter-spacing:.05em;'
+        f'user-select:all;-webkit-user-select:all;color:#2c3e50">{html.escape(ref)}</code>'
+        '<div style="font-size:.85rem;color:#666;margin-top:.6rem">'
+        "Pošli tenhle kód moderátorům — vlákno už jim založil bot, takže hned "
+        "uvidí, co se stalo.<br>"
+        "<em>Send this code to the moderators; a thread with the details is "
+        "already waiting for them.</em>"
+        f"{odkaz}</div></div>"
+    )
+
+
+def classify_callback_failure(exc: BaseException) -> tuple[str, str, int]:
+    """Podle výjimky vybere nadpis, text a HTTP kód. Čistá funkce.
+
+    Cílem je, aby člověk poznal **jestli je chyba u něj, u školy, nebo u nás**
+    a co má dělat dál. To je jediná otázka, kterou v tu chvíli řeší.
+    """
+    zprava = str(exc)
+
+    if "already used" in zprava:
+        return (
+            "Tenhle odkaz už byl použitý",
+            "Každý ověřovací odkaz jde použít jen jednou. "
+            "<strong>Pokud ses právě ověřil, je všechno v pořádku</strong> — "
+            "zkontroluj si role na Discordu. Když roli nemáš, vrať se do Discordu "
+            "a zmáčkni <strong>Ověřit se</strong> znovu.<br><br>"
+            "<em>This link was already used. If you just verified, everything is "
+            "fine — check your roles on Discord.</em>",
+            400,
+        )
+
+    if "Invalid state" in zprava:
+        return (
+            "Odkaz už neplatí",
+            "Ověřovací odkaz platí <strong>15 minut</strong> a tenhle už vypršel. "
+            "Nic se nepokazilo, jen se to musí rozjet znovu.<br><br>"
+            "Vrať se do Discordu, zmáčkni <strong>Ověřit se</strong> a použij "
+            "nový odkaz.<br><br>"
+            "<em>This link expired — they are valid for 15 minutes. Go back to "
+            "Discord, press Ověřit se / Verify and use the fresh link.</em>",
+            400,
+        )
+
+    # Chyby, které vrací samo VŠB CAS (`raise Exception(f"{code}: {msg}")`).
+    if any(k in zprava for k in ("INVALID_TICKET", "INVALID_SERVICE", "INVALID_REQUEST")):
+        return (
+            "VŠB SSO nepotvrdilo přihlášení",
+            "Přihlásil ses, ale škola nám nepotvrdila tvoji identitu. "
+            "<strong>Chyba není u tebe</strong> a heslo máš správně.<br><br>"
+            "Zkus to za pár minut znovu z Discordu. Když to nepůjde ani "
+            "napodruhé, napiš moderátorům — může být výpadek na "
+            "<code>sso.vsb.cz</code>.<br><br>"
+            "<em>VŠB SSO did not confirm your identity. This is not your fault. "
+            "Try again in a few minutes.</em>",
+            502,
+        )
+
+    return (
+        "Něco se pokazilo na naší straně",
+        "<strong>Chyba není u tebe</strong> a tvoje přihlášení na VŠB je "
+        "v pořádku. Máme o problému záznam.<br><br>"
+        "Zkus to prosím za pár minut znovu z Discordu; kdyby to trvalo, "
+        "napiš moderátorům.<br><br>"
+        "<em>Something broke on our side — not your fault. Your VŠB login is "
+        "fine. Please try again in a few minutes.</em>",
+        500,
+    )
+
+
 def valid_callback_params(ticket, state) -> bool:
     """True only when both CAS callback params are present, string, non-blank.
 
@@ -623,18 +713,28 @@ class OAuthWebServer:
                 headers=build_security_headers({"Content-Type": "text/html; charset=utf-8"}),
             )
         except Exception as e:
-            # Genuine processing failure. File log + count. We do NOT spam the
-            # admin channel for every failed/expired ticket (scanners replay
-            # these); auth_service already logs real security-relevant failures.
-            logger.info("CAS callback processing failed: %s", e)
-            self._note_request(request, 500)
+            # Rozlišit příčinu. Dřív padalo VŠECHNO do jedné anglické stránky
+            # s HTTP 500 a větou „Authentication could not be completed" —
+            # z čehož člověk nepoznal, jestli je chyba u něj, u školy, nebo
+            # u nás. Jedna z nabízených příčin („your VSB credentials are
+            # invalid") navíc nemohla nikdy nastat: špatné heslo řeší CAS na
+            # svojí straně a ticket by vůbec nevydal. Posílali jsme tak lidi
+            # kontrolovat heslo, které bylo správně.
+            #
+            # HTTP kód je taky podstatný: 500 znamená „chyba u nás" a riskuje,
+            # že Cloudflare podstrčí vlastní chybovou stránku místo téhle.
+            nadpis, telo, status = classify_callback_failure(e)
+            ref = getattr(e, "ref", None)
+            ticket_url = getattr(e, "ticket_url", None)
+            if ref:
+                telo += _failure_reference_block(ref, ticket_url)
+            logger.info("CAS callback selhal (%s): %s", status, e)
+            self._note_request(request, status)
             self.stats.record_callback(False)
-            html_content = self.generate_error_page(
-                "Authentication could not be completed. Please try again from Discord."
-            )
+            html_content = self.generate_error_page("", title=nadpis, body_html=telo)
             return web.Response(
                 text=html_content,
-                status=500,
+                status=status,
                 headers=build_security_headers({"Content-Type": "text/html; charset=utf-8"}),
             )
 
@@ -783,11 +883,11 @@ class OAuthWebServer:
         linked_at = html.escape(str(user_info.get("linked_at", "Just now")))
         return f"""
 <!DOCTYPE html>
-<html lang="en">
+<html lang="cs">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Authentication Successful - VSB Discord</title>
+    <title>Hotovo — VŠB Discord</title>
     <style>
         * {{
             margin: 0;
@@ -876,10 +976,13 @@ class OAuthWebServer:
             ✅
         </div>
 
-        <h1 class="success-title">Authentication Successful!</h1>
+        <h1 class="success-title">Hotovo! 🎓</h1>
 
         <div class="success-message">
-            Your VSB account has been successfully linked to Discord. You now have access to all verified features in the VSB Discord server.
+            Tvůj VŠB účet je propojený s Discordem a roli <strong>Student</strong> už máš.<br>
+            Kdyby ti do minuty nenaskočila, napiš moderátorům — ověřovat se znovu nemusíš.<br><br>
+            <em>Your VŠB account is linked and the Student role is assigned. If it does not
+            show up within a minute, ping the moderators — no need to verify again.</em>
         </div>
 
         <div class="user-info">
@@ -901,18 +1004,33 @@ class OAuthWebServer:
 </html>
         """
 
-    def generate_error_page(self, error_message: str) -> str:
-        """Generate beautiful error page"""
-        # Defense-in-depth: callers currently pass static strings, but escape
-        # anyway so a future str(e) message can never inject markup.
-        error_message = html.escape(str(error_message))
+    def generate_error_page(
+        self,
+        error_message: str,
+        title: str = "Ověření se nepovedlo",
+        *,
+        body_html: str | None = None,
+    ) -> str:
+        """Chybová stránka.
+
+        `error_message` se **vždy escapuje** — je to výchozí, bezpečná cesta.
+        Vlastní formátování (odkazy, tučné) se předává výhradně přes
+        `body_html`, což je explicitní přiznání „tohle HTML je moje, ne od
+        uživatele". Nikdy tam nesmí jít `str(e)`.
+
+        Rozdělené schválně: kdyby escapování zmizelo z výchozí cesty, byla by
+        injekce jen otázkou toho, kdo příště zavolá tuhle funkci s cizím
+        textem.
+        """
+        title = html.escape(str(title))
+        error_message = body_html if body_html is not None else html.escape(str(error_message))
         return f"""
 <!DOCTYPE html>
-<html lang="en">
+<html lang="cs">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Authentication Error - VSB Discord</title>
+    <title>Ověření — VŠB Discord</title>
     <style>
         * {{
             margin: 0;
@@ -998,26 +1116,15 @@ class OAuthWebServer:
             ❌
         </div>
 
-        <h1 class="error-title">Authentication Failed</h1>
+        <h1 class="error-title">{title}</h1>
 
         <div class="error-message">
             {error_message}
         </div>
 
-        <div class="help-text">
-            This error typically occurs when:<br>
-            • The authentication link has expired<br>
-            • Your VSB account credentials are invalid<br>
-            • There was a temporary server issue
-        </div>
-
-        <div class="contact-info">
-            <strong>Need help?</strong><br>
-            Contact the Discord server administrators or try the authentication process again.
-        </div>
-
         <p class="retry-instruction">
-            You can close this window and try linking your account again from Discord.
+            Tuhle stránku můžeš zavřít a vrátit se do Discordu.<br>
+            <em>You can close this window and return to Discord.</em>
         </p>
     </div>
 </body>

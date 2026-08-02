@@ -608,6 +608,31 @@ class AuthManagementCog(commands.Cog):
         embed.set_footer(text="VŠB Discord")
         return embed
 
+    def _reverify_view(self) -> discord.ui.View | None:
+        """Tlačítko rovnou do ověřovacího kanálu.
+
+        Bez něj musí člověk kanál hledat sám. U zprávy, která jde tisícům lidí,
+        je jedno kliknutí navíc měřitelný rozdíl v tom, kolik se jich vrátí.
+        """
+        try:
+            guild_id = int(self.config.guild_id)
+            channel_id = int(self.config.verification_channel_id)
+            if not guild_id or not channel_id:
+                return None
+            view = discord.ui.View()
+            view.add_item(
+                discord.ui.Button(
+                    label="Přejít k ověření / Go verify",
+                    style=discord.ButtonStyle.link,
+                    url=f"https://discord.com/channels/{guild_id}/{channel_id}",
+                    emoji="🔐",
+                )
+            )
+            return view
+        except Exception as e:
+            logger.debug("Tlačítko k ověření se nepodařilo sestavit: %s", e)
+            return None
+
     async def notify_user(
         self, user_id: int, embed: discord.Embed, *, campaign: str | None = None
     ) -> str:
@@ -625,7 +650,8 @@ class AuthManagementCog(commands.Cog):
 
         try:
             user = self.bot.get_user(int(user_id)) or await self.bot.fetch_user(int(user_id))
-            await user.send(embed=embed)
+            view = self._reverify_view()
+            await user.send(embed=embed, view=view) if view else await user.send(embed=embed)
             method = "dm"
             logger.info(f"Výzva k re-verifikaci odeslána do DM uživateli {user_id}")
         except discord.Forbidden:
