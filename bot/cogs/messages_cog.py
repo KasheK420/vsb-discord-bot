@@ -467,8 +467,14 @@ class MessagesCog(commands.Cog):
         if cooldown <= 0:
             return True
         key = (rule_id, channel_id)
-        last = self._kw_cooldown.get(key, 0.0)
-        if now - last < cooldown:
+        # Sentinel musí být None, ne 0.0. `now` je `time.monotonic()`, jehož
+        # počátek je libovolný — na Linuxu je to čas od startu stroje. Krátce po
+        # bootu je tedy `now` menší než cooldown a porovnání `now - 0.0 <
+        # cooldown` vyjde True i pro pravidlo, které se nikdy nepoužilo: bot by
+        # prvních 60 s po startu hostitele tiše polykal všechny příkazy.
+        # (Odhaleno 2026-08-02 na čerstvě nabootovaném CI runneru.)
+        last = self._kw_cooldown.get(key)
+        if last is not None and now - last < cooldown:
             return False
         self._kw_cooldown[key] = now
         # Slovník je omezený počtem pravidel krát počtem kanálů; kdyby přesto narostl,

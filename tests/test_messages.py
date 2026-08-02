@@ -1413,3 +1413,26 @@ def test_commands_config_normalizes_prefix_and_rules():
     assert cfg["commands"]["enabled"] is True
     assert cfg["commands"]["prefix"] == "!"
     assert cfg["commands"]["rules"] == []
+
+
+def test_cooldown_does_not_swallow_right_after_host_boot():
+    """Regrese: cooldown nesmí platit pro pravidlo, které se nikdy nepoužilo.
+
+    `_cooldown_ok` porovnává `time.monotonic()` proti sentinelu. Když byl
+    sentinel `0.0`, tak krátce po startu stroje (kdy `monotonic()` vrací malé
+    číslo, protože na Linuxu počítá od bootu) vyšlo `now - 0.0 < cooldown` jako
+    „cooldown běží" i pro první použití — bot by prvních 60 s po restartu
+    hostitele tiše polykal všechny příkazy.
+
+    Odhaleno na čerstvě nabootovaném CI runneru, kde `monotonic()` byl < 60.
+    """
+    guild = FakeGuild()
+    channel = FakeChannel(guild=guild)
+    cog = _cog_with_commands(channel, [{"id": "wifi", "reply": {"content": "x"}}])
+
+    # now = 3 sekundy od bootu, cooldown 60 s, pravidlo nikdy nepoužité
+    assert cog._cooldown_ok("cmd:wifi", channel.id, 60, 3.0) is True
+    # a hned podruhé už cooldown platit má
+    assert cog._cooldown_ok("cmd:wifi", channel.id, 60, 4.0) is False
+    # po uplynutí zase projde
+    assert cog._cooldown_ok("cmd:wifi", channel.id, 60, 70.0) is True
