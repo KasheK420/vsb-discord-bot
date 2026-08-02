@@ -73,6 +73,21 @@ class ReverificationQueries:
                 updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
             );
             """)
+            # Vlny (přidáno 2026-08-02, po vyhodnocení srpnové kampaně).
+            # ALTER ... IF NOT EXISTS, protože tabulka už v produkci existuje —
+            # CREATE TABLE IF NOT EXISTS výše by ji jen tiše přeskočil.
+            for ddl in (
+                "ALTER TABLE reverification_state ADD COLUMN IF NOT EXISTS "
+                "wave_index INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE reverification_state ADD COLUMN IF NOT EXISTS "
+                "wave_remaining INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE reverification_state ADD COLUMN IF NOT EXISTS "
+                "wave_started_at TIMESTAMPTZ",
+                "ALTER TABLE reverification_state ADD COLUMN IF NOT EXISTS "
+                "paused BOOLEAN NOT NULL DEFAULT false",
+            ):
+                await conn.execute(ddl)
+
             await conn.execute("""
             CREATE TABLE IF NOT EXISTS reverification_notices (
                 discord_id  BIGINT      NOT NULL,
@@ -225,8 +240,16 @@ class ReverificationQueries:
         processed: int | None = None,
         started: bool = False,
         finished: bool = False,
+        wave_index: int | None = None,
+        wave_remaining: int | None = None,
+        paused: bool | None = None,
+        wave_started: bool = False,
     ) -> None:
-        """Zapíše stav fronty. ``started``/``finished`` razítkují časy."""
+        """Zapíše stav fronty. ``started``/``finished``/``wave_started`` razítkují časy.
+
+        Sloupce vln jsou volitelné (``None`` = nesahat), aby běžný zápis
+        průběhu dávky nepřepsal stav vlny nebo pauzu.
+        """
         if pool is None:
             return
         async with pool.acquire() as conn:
@@ -234,11 +257,14 @@ class ReverificationQueries:
                 """
                 INSERT INTO reverification_state
                     (id, campaign, in_progress, queue, total, processed,
-                     started_at, finished_at, updated_at)
+                     started_at, finished_at, updated_at,
+                     wave_index, wave_remaining, paused, wave_started_at)
                 VALUES (1, $1, $2, $3, $4, $5,
                         CASE WHEN $6 THEN now() END,
                         CASE WHEN $7 THEN now() END,
-                        now())
+                        now(),
+                        COALESCE($8, 0), COALESCE($9, 0), COALESCE($10, false),
+                        CASE WHEN $11 THEN now() END)
                 ON CONFLICT (id) DO UPDATE SET
                     campaign    = EXCLUDED.campaign,
                     in_progress = EXCLUDED.in_progress,
@@ -247,7 +273,12 @@ class ReverificationQueries:
                     processed   = COALESCE(EXCLUDED.processed, reverification_state.processed),
                     started_at  = CASE WHEN $6 THEN now() ELSE reverification_state.started_at END,
                     finished_at = CASE WHEN $7 THEN now() ELSE reverification_state.finished_at END,
-                    updated_at  = now()
+                    updated_at  = now(),
+                    wave_index     = COALESCE($8, reverification_state.wave_index),
+                    wave_remaining = COALESCE($9, reverification_state.wave_remaining),
+                    paused         = COALESCE($10, reverification_state.paused),
+                    wave_started_at = CASE
+                        WHEN $11 THEN now() ELSE reverification_state.wave_started_at END
                 """,
                 campaign,
                 bool(in_progress),
@@ -256,6 +287,10 @@ class ReverificationQueries:
                 processed,
                 bool(started),
                 bool(finished),
+                wave_index,
+                wave_remaining,
+                paused,
+                bool(wave_started),
             )
 
     # ------------------------------------------------------------------ #

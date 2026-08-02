@@ -36,7 +36,9 @@ from bot.services.logging_service import LogLevel
 
 logger = logging.getLogger(__name__)
 
-# Kolik lidí zpracovat v jedné dávce a jak často dávky jezdí.
+# Kolik lidí zpracovat v jedné dávce a jak často dávky jezdí. Tohle chrání
+# Discord API (rate limity), NE lidi — frontu to vyprázdní v kuse, jen pomaleji.
+# Blast radius řeší vlny níž.
 BATCH_SIZE = 100
 BATCH_INTERVAL_MINUTES = 5
 # Rozestup mezi jednotlivými DM. Discord otevření DM kanálu limituje tvrdě;
@@ -44,6 +46,60 @@ BATCH_INTERVAL_MINUTES = 5
 DM_DELAY_S = 1.2
 # Kolik zmínek se vejde do jedné veřejné připomínky.
 MENTIONS_PER_MESSAGE = 40
+
+# --- Vlny ------------------------------------------------------------------ #
+# Srpnová kampaň sebrala ověření 3 083 lidem během jedné noci. Než se ráno
+# přišlo na to, že bere i role, které ověření nikdy neudělilo, bylo hotovo.
+# Kampaň proto jede po vlnách s odstupem: mezi vlnami je čas si všimnout, že je
+# něco špatně, a zastavit to.
+#
+# První vlna je **pilotní** a menší. Po ní se kampaň sama pozastaví a čeká na
+# `/auth campaign akce:pokracovat`. Z neodvolatelné akce se tím stane akce
+# s kontrolním bodem — a to je celý smysl.
+WAVE_SIZE = int(os.getenv("REVERIFY_WAVE_SIZE", "250") or "250")
+PILOT_WAVE_SIZE = int(os.getenv("REVERIFY_PILOT_SIZE", "50") or "50")
+WAVE_INTERVAL_HOURS = float(os.getenv("REVERIFY_WAVE_INTERVAL_HOURS", "24") or "24")
+
+
+def wave_size_for(
+    wave_index: int, *, pilot_size: int = PILOT_WAVE_SIZE, size: int = WAVE_SIZE
+) -> int:
+    """Kolik lidí má být v dané vlně. Čistá funkce.
+
+    Nultá vlna je pilotní a menší — když je něco špatně, doplatí na to padesát
+    lidí místo tří tisíc.
+    """
+    return max(1, pilot_size if wave_index <= 0 else size)
+
+
+def next_wave_action(
+    now: datetime,
+    *,
+    paused: bool,
+    queue_len: int,
+    wave_remaining: int,
+    wave_started_at: datetime | None,
+    interval_hours: float = WAVE_INTERVAL_HOURS,
+) -> str:
+    """Co má kampaň teď dělat. Čistá funkce, aby šla otestovat bez Discordu.
+
+    Vrací:
+      * ``paused``    — někdo ji zastavil (nebo doběhla pilotní vlna)
+      * ``done``      — fronta je prázdná
+      * ``continue``  — běžící vlna má ještě lidi
+      * ``start``     — je čas na další vlnu
+      * ``wait``      — odstup mezi vlnami ještě neuplynul
+    """
+    if paused:
+        return "paused"
+    if queue_len <= 0:
+        return "done"
+    if wave_remaining > 0:
+        return "continue"
+    if wave_started_at is None:
+        return "start"
+    elapsed_h = (now - wave_started_at).total_seconds() / 3600.0
+    return "start" if elapsed_h >= interval_hours else "wait"
 
 
 def _clean_role_id_set(*role_ids) -> set[int]:
@@ -158,6 +214,11 @@ class AuthManagementCog(commands.Cog):
         self.purge_in_progress = False
         self.purge_queue: list[int] = []
         self.campaign: str = current_campaign()
+        # Stav vlny — viz next_wave_action / wave_size_for.
+        self.wave_index: int = 0
+        self.wave_remaining: int = 0
+        self.wave_started_at: datetime | None = None
+        self.paused: bool = False
         self.protected_roles: set[int] = set()
         self._schema_ready = False
 
@@ -227,13 +288,24 @@ class AuthManagementCog(commands.Cog):
                 self.purge_in_progress = bool(state.get("in_progress"))
                 self.purge_queue = [int(u) for u in (state.get("queue") or [])]
                 self.campaign = state.get("campaign") or self.campaign
+                self.wave_index = int(state.get("wave_index") or 0)
+                self.wave_remaining = int(state.get("wave_remaining") or 0)
+                self.wave_started_at = state.get("wave_started_at")
+                self.paused = bool(state.get("paused"))
         except Exception as e:
             logger.error(f"ensure_ready: stav kampaně se nepodařilo načíst: {e}")
             return
 
         self._schema_ready = True
 
-    async def _persist_state(self, *, started: bool = False, finished: bool = False) -> None:
+    async def _persist_state(
+        self,
+        *,
+        started: bool = False,
+        finished: bool = False,
+        wave_started: bool = False,
+        persist_wave: bool = False,
+    ) -> None:
         try:
             await ReverificationQueries.save_state(
                 self.db_pool,
@@ -242,6 +314,12 @@ class AuthManagementCog(commands.Cog):
                 queue=self.purge_queue,
                 started=started,
                 finished=finished,
+                wave_started=wave_started,
+                # Sloupce vln se zapisují jen když o ně jde — běžný průběh
+                # dávky nemá co přepisovat pauzu nebo číslo vlny.
+                wave_index=self.wave_index if persist_wave else None,
+                wave_remaining=self.wave_remaining if persist_wave else None,
+                paused=self.paused if persist_wave else None,
             )
         except Exception as e:
             logger.error(f"Stav kampaně se nepodařilo uložit: {e}")
@@ -593,9 +671,78 @@ class AuthManagementCog(commands.Cog):
         if now.month == 7 and now.day == 1:
             await self.send_reverification_warnings()
 
+    async def _begin_wave(self) -> None:
+        """Otevře další vlnu a ohlásí to."""
+        size = wave_size_for(self.wave_index)
+        self.wave_remaining = min(size, len(self.purge_queue))
+        self.wave_started_at = datetime.now(UTC)
+        await self._persist_state(wave_started=True, persist_wave=True)
+
+        pilot = self.wave_index == 0
+        await self._log_admin(
+            f"Re-verifikace: {'pilotní vlna' if pilot else f'vlna {self.wave_index + 1}'} začíná",
+            (
+                f"Oslovujeme **{self.wave_remaining}** lidí"
+                + (
+                    ". Po pilotní vlně se kampaň **sama zastaví** a počká na "
+                    "`/auth campaign akce:pokracovat`."
+                    if pilot
+                    else f", ve frontě jich zbývá {len(self.purge_queue)}."
+                )
+            ),
+            LogLevel.WARNING,
+            {
+                "Kampaň": self.campaign,
+                "Vlna": str(self.wave_index + 1),
+                "Velikost vlny": str(self.wave_remaining),
+                "Zbývá ve frontě": str(len(self.purge_queue)),
+                "Další vlna": f"za {WAVE_INTERVAL_HOURS:g} h",
+            },
+        )
+
+    async def _finish_wave(self) -> None:
+        """Uzavře vlnu. Po pilotní vlně kampaň pozastaví.
+
+        Tohle je celý smysl vln: mezi vlnami je čas si všimnout, že je něco
+        špatně. V srpnu 2026 se na chybu přišlo ráno, kdy už bylo odbaveno
+        3 083 lidí — s pilotní vlnou by jich bylo padesát.
+        """
+        pilot = self.wave_index == 0
+        stats = await ReverificationQueries.notice_stats(self.db_pool, self.campaign)
+        restores = await ReverificationQueries.restore_stats(self.db_pool, self.campaign)
+
+        self.wave_index += 1
+        if pilot:
+            self.paused = True
+        await self._persist_state(persist_wave=True)
+
+        await self._log_admin(
+            (
+                "Re-verifikace: pilotní vlna dokončena — ČEKÁM NA POKYN"
+                if pilot
+                else f"Re-verifikace: vlna {self.wave_index} dokončena"
+            ),
+            (
+                "Zkontroluj, že lidem zůstaly ostatní role a že jim výzva došla. "
+                "Pokračuje se příkazem `/auth campaign akce:pokracovat`, "
+                "ukončí `/auth campaign akce:ukoncit`."
+                if pilot
+                else f"Další vlna za {WAVE_INTERVAL_HOURS:g} h. "
+                f"Ve frontě zbývá {len(self.purge_queue)} lidí."
+            ),
+            LogLevel.CRITICAL if pilot else LogLevel.INFO,
+            {
+                "Kampaň": self.campaign,
+                "Zbývá ve frontě": str(len(self.purge_queue)),
+                "DM doručeno": str(stats.get("dm", 0)),
+                "Nedoručitelných": str(stats.get("unreachable", 0)),
+                "Už se vrátilo": str(restores.get("sso", 0)),
+            },
+        )
+
     @tasks.loop(minutes=BATCH_INTERVAL_MINUTES)
     async def purge_processor(self):
-        """Zpracovává frontu po dávkách."""
+        """Zpracovává frontu po dávkách, v rámci právě běžící vlny."""
         if self.db_pool is None:
             return
         await self.ensure_ready()
@@ -607,8 +754,25 @@ class AuthManagementCog(commands.Cog):
         if not guild:
             return
 
-        batch = self.purge_queue[:BATCH_SIZE]
-        self.purge_queue = self.purge_queue[BATCH_SIZE:]
+        action = next_wave_action(
+            datetime.now(UTC),
+            paused=self.paused,
+            queue_len=len(self.purge_queue),
+            wave_remaining=self.wave_remaining,
+            wave_started_at=self.wave_started_at,
+        )
+        if action in ("paused", "wait", "done"):
+            return
+        if action == "start":
+            await self._begin_wave()
+
+        # V rámci vlny se jede po dávkách kvůli rate limitům.
+        take = min(BATCH_SIZE, self.wave_remaining, len(self.purge_queue))
+        if take <= 0:
+            return
+        batch = self.purge_queue[:take]
+        self.purge_queue = self.purge_queue[take:]
+        self.wave_remaining -= len(batch)
         remaining = len(self.purge_queue)
 
         embed = self._reverify_embed()
@@ -629,12 +793,13 @@ class AuthManagementCog(commands.Cog):
                 stats["failed"] += 1
                 logger.error(f"Chyba při zpracování {user_id}: {e}")
 
-        await self._persist_state()
+        await self._persist_state(persist_wave=True)
 
         # Průběh do admin logu — dřív tam nešlo nic mezi startem a koncem.
         await self._log_admin(
             "Re-verifikace: dávka zpracována",
-            f"Zbývá **{remaining}** lidí (~{estimate_purge_minutes(remaining)} min).",
+            f"Vlna {self.wave_index + 1}: ve vlně zbývá **{self.wave_remaining}**, "
+            f"v celé frontě **{remaining}** lidí.",
             LogLevel.INFO,
             {
                 "Kampaň": self.campaign,
@@ -643,9 +808,13 @@ class AuthManagementCog(commands.Cog):
                 "Nedoručitelných": str(stats["unreachable"]),
                 "Přeskočeno": str(stats["skipped"]),
                 "Chyb": str(stats["failed"]),
-                "Zbývá": str(remaining),
+                "Zbývá celkem": str(remaining),
             },
         )
+
+        # Konec vlny (fronta ještě není prázdná) — shrnutí a případná pauza.
+        if self.wave_remaining <= 0 and self.purge_queue:
+            await self._finish_wave()
 
         if not self.purge_queue:
             self.purge_in_progress = False
@@ -706,7 +875,12 @@ class AuthManagementCog(commands.Cog):
                 self.purge_queue.append(int(row["id"]))
 
         self.purge_in_progress = True
-        await self._persist_state(started=True)
+        # Nová kampaň začíná vždy pilotní vlnou a bez zděděné pauzy.
+        self.wave_index = 0
+        self.wave_remaining = 0
+        self.wave_started_at = None
+        self.paused = False
+        await self._persist_state(started=True, persist_wave=True)
         try:
             await ReverificationQueries.save_state(
                 self.db_pool,
@@ -1023,13 +1197,33 @@ class AuthManagementCog(commands.Cog):
             color=discord.Color.orange() if self.purge_in_progress else discord.Color.green(),
             timestamp=datetime.now(UTC),
         )
-        embed.add_field(
-            name="Stav",
-            value="🔄 Probíhá" if self.purge_in_progress else "✅ Nečinná",
-            inline=True,
-        )
+        if not self.purge_in_progress:
+            stav = "✅ Nečinná"
+        elif self.paused:
+            stav = "⏸️ Pozastavená"
+        else:
+            stav = "🔄 Probíhá"
+        embed.add_field(name="Stav", value=stav, inline=True)
         embed.add_field(name="Kampaň", value=self.campaign, inline=True)
         embed.add_field(name="Ve frontě", value=str(len(self.purge_queue)), inline=True)
+
+        if self.purge_in_progress:
+            embed.add_field(
+                name="Vlna",
+                value=(
+                    f"č. **{self.wave_index + 1}**"
+                    + (" (pilotní)" if self.wave_index == 0 else "")
+                    + f"\nve vlně zbývá **{self.wave_remaining}**"
+                    + f"\ndalší po **{WAVE_INTERVAL_HOURS:g} h**"
+                ),
+                inline=True,
+            )
+            if self.paused:
+                embed.add_field(
+                    name="Čeká na tebe",
+                    value="`/auth campaign akce:pokracovat`\nnebo `akce:ukoncit`",
+                    inline=True,
+                )
 
         if self.db_pool is not None:
             try:
@@ -1072,6 +1266,82 @@ class AuthManagementCog(commands.Cog):
             )
 
         await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @auth.command(name="campaign", description="Pozastavit, obnovit nebo ukončit re-verifikaci")
+    @app_commands.describe(akce="Co udělat s běžící kampaní")
+    @app_commands.choices(
+        akce=[
+            app_commands.Choice(name="pozastavit", value="pause"),
+            app_commands.Choice(name="pokracovat", value="resume"),
+            app_commands.Choice(name="ukoncit", value="stop"),
+        ]
+    )
+    async def campaign_control(self, interaction: discord.Interaction, akce: str):
+        """Ovládání běžící kampaně.
+
+        Existuje kvůli tomu, že re-verifikace je jediná operace bota, která
+        naráz sáhne na tisíce lidí. Bez brzdy je to neodvolatelná akce.
+        """
+        if not self.is_admin(interaction.user):
+            await interaction.response.send_message(
+                "❌ Nemáš oprávnění k tomuto příkazu.", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        await self.ensure_ready()
+
+        if not self.purge_in_progress:
+            await interaction.followup.send(
+                "Žádná kampaň teď neběží — není co ovládat.", ephemeral=True
+            )
+            return
+
+        if akce == "pause":
+            self.paused = True
+            await self._persist_state(persist_wave=True)
+            msg = (
+                f"⏸️ Kampaň pozastavena. Ve frontě zůstává **{len(self.purge_queue)}** lidí, "
+                "nikomu dalšímu se nic neodebere."
+            )
+            level, title = LogLevel.WARNING, "Re-verifikace pozastavena"
+
+        elif akce == "resume":
+            self.paused = False
+            # Odstup se počítá od poslední vlny; ruční pokračování ho přeskočí.
+            self.wave_started_at = None
+            await self._persist_state(persist_wave=True)
+            msg = (
+                f"▶️ Kampaň pokračuje. Další vlna: **{wave_size_for(self.wave_index)}** lidí "
+                f"z **{len(self.purge_queue)}** zbývajících."
+            )
+            level, title = LogLevel.WARNING, "Re-verifikace obnovena"
+
+        else:  # stop
+            zbylo = len(self.purge_queue)
+            self.purge_in_progress = False
+            self.purge_queue = []
+            self.wave_remaining = 0
+            self.paused = False
+            await self._persist_state(finished=True, persist_wave=True)
+            msg = (
+                f"🛑 Kampaň ukončena. **{zbylo}** lidí ve frontě už osloveno nebude "
+                "a ověření jim zůstává."
+            )
+            level, title = LogLevel.CRITICAL, "Re-verifikace ukončena"
+
+        await interaction.followup.send(msg, ephemeral=True)
+        await self._log_admin(
+            title,
+            f"<@{interaction.user.id}> — {msg}",
+            level,
+            {
+                "Kampaň": self.campaign,
+                "Provedl": f"<@{interaction.user.id}>",
+                "Vlna": str(self.wave_index + 1),
+                "Zbývá ve frontě": str(len(self.purge_queue)),
+            },
+        )
 
     @auth.command(
         name="remind_unreachable",

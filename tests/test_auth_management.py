@@ -225,6 +225,7 @@ def test_auth_group_has_all_staff_subcommands():
         "user_cas_info",
         "purge_status",
         "remind_unreachable",
+        "campaign",
         "setup",
     }
 

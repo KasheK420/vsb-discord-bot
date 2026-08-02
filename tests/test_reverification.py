@@ -10,6 +10,8 @@ test, aby se nemohl vrátit:
   * `should_start_campaign` — kampaň se nesmí rozjet podruhé po restartu bota
                               v tentýž den; jinak znovu oholí ty, kdo se to
                               ráno zrovna ověřili.
+  * `next_wave_action`      — kampaň jede po vlnách s odstupem a po pilotní
+                              vlně se sama zastaví; celá nesmí projet za noc.
   * `discord_log_policy`    — co má jít do Discordu a co stačí na web.
   * `IncidentTracker`       — incident až při opakování, ne při první chybě.
 
@@ -21,7 +23,7 @@ Spouštět z kořene repa:
 
 import os
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import ClassVar
 
 import pytest
@@ -30,7 +32,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.auth_management_cog import should_start_campaign, sso_managed_role_ids  # noqa: E402
+from bot.cogs.auth_management_cog import (  # noqa: E402
+    next_wave_action,
+    should_start_campaign,
+    sso_managed_role_ids,
+    wave_size_for,
+)
 from bot.database.queries.reverification_queries import current_campaign  # noqa: E402
 from bot.services.incident_service import IncidentTracker, fingerprint  # noqa: E402
 from bot.services.logging_service import LogCategory, LogLevel, discord_log_policy  # noqa: E402
@@ -288,3 +295,133 @@ def test_fingerprint_separates_different_errors():
     b = fingerprint("Auth", "TimeoutError", "user not found")
     c = fingerprint("Economy", "KeyError", "user not found")
     assert len({a, b, c}) == 3
+
+
+# --------------------------------------------------------------------------- #
+# Vlny — omezení blast radiusu
+# --------------------------------------------------------------------------- #
+
+WAVE_T0 = datetime(2026, 8, 1, 0, 0, tzinfo=UTC)
+
+
+def test_pilot_wave_is_smaller_than_the_rest():
+    """Nultá vlna je pilotní.
+
+    Kdyby byla stejně velká jako ostatní, ztratil by kontrolní bod smysl —
+    smyslem je, aby na pripadnou chybu doplatilo padesat lidi, ne tri tisice.
+    """
+    assert wave_size_for(0, pilot_size=50, size=250) == 50
+    assert wave_size_for(1, pilot_size=50, size=250) == 250
+    assert wave_size_for(7, pilot_size=50, size=250) == 250
+
+
+def test_wave_size_never_zero():
+    """Nula by znamenala vlnu, která nikoho neosloví a kampaň by stála."""
+    assert wave_size_for(0, pilot_size=0, size=0) == 1
+
+
+def test_paused_campaign_does_nothing():
+    """Pauza má přednost před vším ostatním."""
+    assert (
+        next_wave_action(
+            WAVE_T0,
+            paused=True,
+            queue_len=500,
+            wave_remaining=100,
+            wave_started_at=None,
+        )
+        == "paused"
+    )
+
+
+def test_empty_queue_is_done():
+    assert (
+        next_wave_action(WAVE_T0, paused=False, queue_len=0, wave_remaining=0, wave_started_at=None)
+        == "done"
+    )
+
+
+def test_running_wave_continues():
+    assert (
+        next_wave_action(
+            WAVE_T0, paused=False, queue_len=500, wave_remaining=40, wave_started_at=WAVE_T0
+        )
+        == "continue"
+    )
+
+
+def test_first_wave_starts_immediately():
+    assert (
+        next_wave_action(
+            WAVE_T0, paused=False, queue_len=500, wave_remaining=0, wave_started_at=None
+        )
+        == "start"
+    )
+
+
+def test_next_wave_waits_for_the_interval():
+    """Mezi vlnami musí být odstup — to je ten čas na všimnutí si problému."""
+    later = WAVE_T0 + timedelta(hours=5)
+    assert (
+        next_wave_action(
+            later,
+            paused=False,
+            queue_len=500,
+            wave_remaining=0,
+            wave_started_at=WAVE_T0,
+            interval_hours=24,
+        )
+        == "wait"
+    )
+
+
+def test_next_wave_starts_after_the_interval():
+    later = WAVE_T0 + timedelta(hours=24, minutes=1)
+    assert (
+        next_wave_action(
+            later,
+            paused=False,
+            queue_len=500,
+            wave_remaining=0,
+            wave_started_at=WAVE_T0,
+            interval_hours=24,
+        )
+        == "start"
+    )
+
+
+def test_whole_campaign_cannot_run_in_one_night():
+    """Regrese na srpen 2026: 3 083 lidí za jednu noc.
+
+    Simuluje běh vln nad frontou a kontroluje, že se za prvních 24 hodin
+    osloví jen pilotní vlna — a že se pak čeká.
+    """
+    queue = 3083
+    wave_remaining = 0
+    started = None
+    osloveno = 0
+    now = WAVE_T0
+
+    for _ in range(500):  # dost iterací na celý den po pěti minutách
+        action = next_wave_action(
+            now,
+            paused=False,
+            queue_len=queue,
+            wave_remaining=wave_remaining,
+            wave_started_at=started,
+            interval_hours=24,
+        )
+        if action == "start":
+            wave_remaining = min(wave_size_for(0, pilot_size=50, size=250), queue)
+            started = now
+        elif action == "continue":
+            take = min(100, wave_remaining, queue)
+            queue -= take
+            wave_remaining -= take
+            osloveno += take
+        now += timedelta(minutes=5)
+        if (now - WAVE_T0) >= timedelta(hours=23):
+            break
+
+    assert osloveno == 50, f"za prvni den melo byt osloveno 50 lidi, bylo {osloveno}"
+    assert queue == 3033
