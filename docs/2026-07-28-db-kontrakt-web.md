@@ -1,6 +1,6 @@
 # Kontrakt bot ↔ web: sdílené tabulky (2026-07-28)
 
-Bot vlastní schéma `public` a všech šest tabulek níže — **vytváří je jeho
+Bot vlastní schéma `public` a všechny tabulky níže — **vytváří je jeho
 migrační krok při startu** (stejně jako ostatní tabulky). Web do nich smí
 zapisovat jen tam, kde to kontrakt výslovně říká. Cíl: logy, moderační fronta,
 konfigurace, čítače varování, publikace panelů a plánované zprávy přestanou žít
@@ -9,7 +9,8 @@ jen v paměti/na Discordu a web je může číst a obsluhovat.
 Obsah: §1 `bot_logs`, §2 `moderation_queue`, §3 `bot_config` (+ §3.1 `economy`,
 §3.2 `messages`, §3.3 `tickets`), §4 `user_warning_state`,
 §5 `panel_publish_queue`, §6 proměnné v textech, §7 `scheduled_messages`,
-§8 rank karta, §9 přepis ticketů.
+§8 rank karta, §9 přepis ticketů, §10 re-verifikační kampaň,
+§11 `bot_incidents`.
 
 Zásady:
 - Idempotentní DDL (`CREATE TABLE IF NOT EXISTS`, `ALTER … ADD COLUMN IF NOT EXISTS`).
@@ -757,6 +758,75 @@ vlákna — název si smí kdokoli s právem spravovat vlákna přejmenovat.
 - Obsah zpráv je text od uživatelů. React ho escapuje sám; vkládání syrového
   HTML (`dangerously…InnerHTML`) se na něj nesmí použít, ani na odkazy
   z příloh.
+
+## 10. Re-verifikační kampaň (od 2. 8. 2026)
+
+Roční kampaň, která odebírá ověření a vyzývá lidi, aby se ověřili znovu. Do
+srpna 2026 žil celý její stav v JSON souborech uvnitř kontejneru, který nemá
+mountnutý `/app/data` — první update přes Watchtower by zálohy rolí 2 939 lidí
+tiše zahodil. Proto je stav v databázi a proto ho vidí i web.
+
+**Web tyhle tabulky jen ČTE.** Kampaň smí ovládat jen staff přes Discord
+(`/auth campaign`), protože jde o jedinou operaci bota, která naráz sáhne na
+tisíce lidí, a mít pro ni dvě ovládací místa je způsob, jak ji spustit omylem.
+
+### `reverification_backups` — co komu bylo odebráno
+
+| sloupec | typ | význam |
+|---|---|---|
+| `discord_id` | BIGINT PK | uživatel |
+| `role_ids` | BIGINT[] | odebrané role |
+| `campaign` | TEXT | označení kampaně, `YYYY-MM` |
+| `removed_at` | timestamptz | kdy se odebralo |
+| `restored_at` | timestamptz | NULL = pořád čeká na vrácení |
+| `restored_via` | TEXT | `sso` \| `claim` \| `staff` |
+
+Řádky s `restored_at IS NULL` jsou lidé, kteří pořád nemají své role zpět.
+Pro web je to nejužitečnější číslo z celé kampaně.
+
+### `reverification_state` — stav běhu (jediný řádek, `id = 1`)
+
+`campaign`, `in_progress`, `queue` (BIGINT[] zbývajících), `total`,
+`processed`, `started_at`, `finished_at`, a od 2. 8. sloupce vln:
+`wave_index`, `wave_remaining`, `wave_started_at`, `paused`.
+
+Kampaň jede po vlnách: první je pilotní (50 lidí) a po ní se `paused` samo
+přepne na `true` — čeká se na lidské potvrzení. Web má tenhle stav zobrazit
+výrazně, protože „pozastaveno" znamená, že se čeká na člověka.
+
+### `reverification_notices` — komu výzva došla
+
+PK `(discord_id, campaign)`, sloupce `method` (`dm` \| `unreachable`), `error`,
+`attempts`, `notified_at`. `method <> 'dm'` jsou lidé, které se nepodařilo
+zastihnout — v srpnu 2026 jich bylo 1 123 z 3 298.
+
+### `reverification_optouts` — kdo místo ověření zvolil Host/Absolvent
+
+PK `(discord_id, campaign)`, sloupec `role` (`host` \| `absolvent`).
+
+## 11. `bot_incidents` — opakované chyby
+
+`EmbedLogger.log_error` označuje každou chybu jako CRITICAL, takže upozorňovat
+na jednotlivé chyby nedává smysl. Incident vzniká až při **opakování** téhož
+otisku (výchozí práh 5× za 10 minut, pak hodina ticha).
+
+| sloupec | typ | význam |
+|---|---|---|
+| `fingerprint` | TEXT PK | md5 z (služba, typ výjimky, normalizovaná zpráva), 12 znaků |
+| `service`, `error_type`, `message`, `context` | TEXT | co se stalo |
+| `occurrences` | INTEGER | kolikrát celkem |
+| `alerts` | INTEGER | kolikrát se upozorňovalo |
+| `status` | TEXT | `open` \| `ack` \| `closed` |
+| `first_seen`, `last_seen` | timestamptz | |
+
+Otisk je md5, **ne** `hash()` — vestavěný hash je mezi procesy náhodný
+(PYTHONHASHSEED), takže by stejná chyba měla po každém restartu jiné ID.
+Stejné `fingerprint` se objevuje i jako „Error ID" v Discord embedu, takže
+podle něj jde dohledat konkrétní incident.
+
+Web smí `status` **zapisovat** (odbavení incidentu z administrace) — jako
+jediné pole v této tabulce. Zbytek vlastní bot. Když se uzavřený incident
+znovu objeví, bot ho sám vrátí na `open`.
 
 ## Pořadí nasazení
 
