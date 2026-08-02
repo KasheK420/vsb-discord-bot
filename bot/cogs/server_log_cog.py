@@ -56,6 +56,23 @@ def truncate(text: str | None, limit: int = 1024) -> str:
     return text[: limit - 1] + "…"
 
 
+# Události, které nejdou do Discordu, se posílají sem — `bot_log_sink` je
+# odveze do `bot_logs` a web (`/administrace/logy`) je ukáže. Bez tohohle by
+# vypnutý přepínač znamenal, že se událost ztratí úplně: handler se ukončil
+# hned na začátku a do databáze nikdy nic nezapsal. Komentář u přepínačů přitom
+# sliboval, že „historie je celá na webu" — což bez tohohle nebyla pravda.
+_db_only_logger = logging.getLogger("bot.log.web_only")
+
+
+def _log_db_only(kind: str, **fields) -> None:
+    """Zapíše serverovou událost jen do databáze (ne do Discordu)."""
+    try:
+        parts = " ".join(f"{k}={v}" for k, v in fields.items() if v not in (None, ""))
+        _db_only_logger.info("[ServerLog] %s %s", kind, parts)
+    except Exception:  # logování nesmí shodit handler události
+        pass
+
+
 def _env_flag(name: str, default: bool = True) -> bool:
     """Přečte boolean přepínač z env (``1/0/true/false/yes/no``)."""
     raw = os.getenv(name)
@@ -191,7 +208,16 @@ class ServerLogCog(commands.Cog):
     @commands.Cog.listener()
     async def on_message_delete(self, message: discord.Message) -> None:
         try:
-            if not self._log_messages or message.guild is None or self._is_bot_author(message):
+            if message.guild is None or self._is_bot_author(message):
+                return
+            if not self._log_messages:
+                _log_db_only(
+                    "zprava-smazana",
+                    autor=getattr(message.author, "id", None),
+                    kanal=getattr(message.channel, "id", None),
+                    obsah=truncate(message.content or "", 500),
+                    priloh=len(message.attachments or []),
+                )
                 return
             # Prázdné smazání (jen embed/příloha, žádný text a žádné přílohy) přeskoč.
             if not message.content and not message.attachments:
@@ -217,7 +243,17 @@ class ServerLogCog(commands.Cog):
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
         try:
-            if not self._log_messages or after.guild is None or self._is_bot_author(after):
+            if after.guild is None or self._is_bot_author(after):
+                return
+            if not self._log_messages:
+                if (before.content or "") != (after.content or ""):
+                    _log_db_only(
+                        "zprava-upravena",
+                        autor=getattr(after.author, "id", None),
+                        kanal=getattr(after.channel, "id", None),
+                        pred=truncate(before.content or "", 300),
+                        po=truncate(after.content or "", 300),
+                    )
                 return
             # Ignoruj falešné edity (embed unfurl bez změny obsahu).
             if before.content == after.content:
@@ -243,7 +279,15 @@ class ServerLogCog(commands.Cog):
         """Hromadné smazání (purge / mod nástroj) — jeden souhrnný embed,
         ať se log kanál nezahltí jednotlivými ``on_message_delete``."""
         try:
-            if not self._log_messages or not messages:
+            if not messages:
+                return
+            if not self._log_messages:
+                first = messages[0]
+                _log_db_only(
+                    "hromadne-smazani",
+                    kanal=getattr(getattr(first, "channel", None), "id", None),
+                    pocet=len(messages),
+                )
                 return
             first = messages[0]
             if getattr(first, "guild", None) is None:
@@ -372,7 +416,15 @@ class ServerLogCog(commands.Cog):
         after: discord.VoiceState,
     ) -> None:
         try:
-            if not self._log_voice or member.bot:
+            if member.bot:
+                return
+            if not self._log_voice:
+                _log_db_only(
+                    "voice",
+                    uzivatel=member.id,
+                    z=getattr(getattr(before, "channel", None), "id", None),
+                    do=getattr(getattr(after, "channel", None), "id", None),
+                )
                 return
             bchan = before.channel
             achan = after.channel

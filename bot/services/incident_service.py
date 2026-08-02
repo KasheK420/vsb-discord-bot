@@ -32,6 +32,10 @@ DEFAULT_THRESHOLD = 5
 DEFAULT_WINDOW_S = 600.0
 # Jak dlouho po upozornění mlčet o stejném otisku.
 DEFAULT_COOLDOWN_S = 3600.0
+# Jak dlouho čekat na spojení z poolu při zápisu incidentu. Viz komentář
+# v `IncidentQueries.touch` — tohle běží při každé chybě, tedy i tehdy, když je
+# databáze zrovna to, co je rozbité.
+ACQUIRE_TIMEOUT_S = 2.0
 
 # Čísla, hexy a UUID ve zprávách jsou skoro vždy proměnlivá část (ID uživatele,
 # port, timestamp). Bez jejich setření by každý výskyt měl jiný otisk a práh by
@@ -157,7 +161,13 @@ class IncidentQueries:
         if pool is None:
             return
         try:
-            async with pool.acquire() as conn:
+            # Timeout na acquire je tu podstatný. Tohle běží při KAŽDÉ chybě
+            # bota, a chyby přicházejí ve vlnách právě když je databáze
+            # přetížená nebo je vyčerpaný pool. `acquire()` bez timeoutu čeká
+            # neomezeně, takže by diagnostika visela v okamžiku, který má
+            # diagnostikovat, a blokovala by volajícího uvnitř `log_error`.
+            # Nezapsaný incident je přijatelná ztráta; zaseknutý bot ne.
+            async with pool.acquire(timeout=ACQUIRE_TIMEOUT_S) as conn:
                 await conn.execute(
                     """
                     INSERT INTO bot_incidents

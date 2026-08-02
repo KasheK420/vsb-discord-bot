@@ -425,3 +425,52 @@ def test_whole_campaign_cannot_run_in_one_night():
 
     assert osloveno == 50, f"za prvni den melo byt osloveno 50 lidi, bylo {osloveno}"
     assert queue == 3033
+
+
+# --------------------------------------------------------------------------- #
+# Mines — bezrizikové první políčko
+# --------------------------------------------------------------------------- #
+
+
+def test_mines_prvni_pole_nevyplaci():
+    """Regrese: první odhalení v Mines je zadarmo, takže za něj nesmí být výhra.
+
+    Miny se rozmisťují až PO prvním kliknutí a právě kliknuté pole vynechávají,
+    takže první tah je se 100% jistotou bezpečný. Původní vzorec ale počítal
+    survival přes všech 25 polí a vyplácel (1-edge)*25/(25-mines). Při 8 minách
+    to bylo 1,41: vsadit 1 000, kliknout jednou a vybrat 1 411 — garantovaný
+    zisk bez rizika, opakovatelný donekonečna.
+    """
+    from bot.cogs.casino_cog import MinesView
+
+    for mines in (1, 2, 3, 5, 8):
+        view = MinesView.__new__(MinesView)
+        view.SIZE = 5
+        view.mines = mines
+        view.safe_count = 1
+        assert view._multiplier() == 1.0, f"mines={mines}: první pole nesmí vydělávat"
+
+
+def test_mines_ma_zapornou_ev_pro_hrace():
+    """Kasino musí mít marži — jinak je hra nekonečný zdroj bodů.
+
+    Pro každý počet min a každý počet odhalených polí platí:
+    EV = P(přežití) × výplata <= sázka.
+    """
+    from bot.cogs.casino_cog import MinesView
+
+    for mines in (1, 2, 3, 5, 8):
+        for safe in range(1, 25 - mines):
+            view = MinesView.__new__(MinesView)
+            view.SIZE = 5
+            view.mines = mines
+            view.safe_count = safe
+
+            # Skutečná pravděpodobnost, že se hráč dostal na `safe` polí:
+            # první je zadarmo, riziko začíná druhým polem z 24 neznámých.
+            survival = 1.0
+            for i in range(safe - 1):
+                survival *= (24 - mines - i) / (24 - i)
+
+            ev = survival * view._multiplier()
+            assert ev <= 1.0 + 1e-9, f"mines={mines} safe={safe}: EV={ev:.4f} > 1.0"

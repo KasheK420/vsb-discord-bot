@@ -1054,13 +1054,23 @@ class MinesView(_SafeView):
         when nothing safe has been revealed yet (so a 0-reveal cashout is just a
         refund, never disabled — but see cashout()).
         """
-        if self.safe_count <= 0:
-            return 1.0  # nothing revealed yet -> cashout would just refund
-        total = self.SIZE * self.SIZE  # 25
-        safe_tiles = total - self.mines
+        # POZOR na první políčko: miny se rozmisťují až PO prvním kliknutí a
+        # právě kliknuté pole vynechávají (viz `pick`), takže první odhalení je
+        # se 100% jistotou bezpečné. Původní vzorec ale počítal survival přes
+        # všech 25 polí, jako by i první tah byl riziko — a vyplácel za něj
+        # (1-edge)*25/(25-mines). Při 8 minách to je 1,41: hráč vsadil 1 000,
+        # kliknul jednou na garantovaně bezpečné pole, vybral 1 411 a mohl to
+        # opakovat donekonečna. Bezrizikový nekonečný zdroj bodů.
+        #
+        # Správně: první odhalení nic nevydělává (je zadarmo), riziko začíná až
+        # druhým polem — a tehdy je neznámých polí 24, ne 25.
+        if self.safe_count <= 1:
+            return 1.0  # nic vyhraného -> cashout je čistá vratka sázky
+        unknown = self.SIZE * self.SIZE - 1  # 24 polí po prvním odhalení
+        safe_unknown = unknown - self.mines
         survival = 1.0
-        for i in range(self.safe_count):
-            survival *= (safe_tiles - i) / (total - i)
+        for i in range(self.safe_count - 1):  # jen riziková odhalení
+            survival *= (safe_unknown - i) / (unknown - i)
         if survival <= 0:
             return 1.0
         return (1.0 - CRASH_HOUSE_EDGE) / survival

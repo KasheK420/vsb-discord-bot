@@ -407,8 +407,15 @@ class AuthManagementCog(commands.Cog):
         await ReverificationQueries.mark_restored(self.db_pool, member.id, via)
         return restored
 
-    async def remove_verification(self, member: discord.Member, backup_roles: bool = True):
-        """Odebere ověření — tedy role, které ověření udělilo, a nic víc."""
+    async def remove_verification(self, member: discord.Member, backup_roles: bool = True) -> bool:
+        """Odebere ověření — tedy role, které ověření udělilo, a nic víc.
+
+        Vrací ``True`` jen když se odebrání opravdu povedlo. Dřív se selhání
+        (chybějící oprávnění, nedostupná databáze při ukládání zálohy) řešilo
+        tichým ``return`` a volající to bral jako úspěch: člověk, kterému role
+        ZŮSTALY, dostal DM „ověření vypršelo" a v admin logu se počítal jako
+        odbavený. Tedy přesně ta observabilita, kvůli které se to psalo, lhala.
+        """
         managed = sso_managed_role_ids(self.config)
         roles_to_remove = [
             r
@@ -429,7 +436,7 @@ class AuthManagementCog(commands.Cog):
             except Exception as e:
                 # Bez zálohy role neodebíráme — jinak není co vracet.
                 logger.error(f"Záloha rolí pro {member.id} selhala, ověření ponecháno: {e}")
-                return
+                return False
 
         if roles_to_remove:
             try:
@@ -442,21 +449,23 @@ class AuthManagementCog(commands.Cog):
                     LogLevel.WARNING,
                     {"Uživatel": f"<@{member.id}>"},
                 )
-                return
+                return False
             except Exception as e:
                 logger.error(f"Odebrání rolí uživateli {member.id} selhalo: {e}")
-                return
+                return False
 
         if self.db_pool is None:
             logger.warning(
                 f"remove_verification: db_pool je None, DB update pro {member.id} přeskočen"
             )
-            return
+            return False
         try:
             async with self.db_pool.acquire() as conn:
                 await conn.execute("UPDATE users SET activity = 0 WHERE id = $1", member.id)
         except Exception as e:
             logger.error(f"remove_verification: DB update pro {member.id} selhal: {e}")
+            return False
+        return True
 
     def is_protected(self, member: discord.Member) -> bool:
         return any(role.id in self.protected_roles for role in member.roles)
@@ -778,13 +787,39 @@ class AuthManagementCog(commands.Cog):
         embed = self._reverify_embed()
         stats = {"removed": 0, "dm": 0, "unreachable": 0, "skipped": 0, "failed": 0}
 
-        for user_id in batch:
+        for idx, user_id in enumerate(batch):
+            # Brzda uvnitř dávky. Bez téhle kontroly `/auth campaign
+            # akce:pozastavit` ani `akce:ukoncit` nezastaví rozpracovanou dávku:
+            # `batch` je lokální seznam a smyčka obsahuje `await`, takže se
+            # slash příkaz provede mezi dvěma uživateli, ohlásí „nikomu dalšímu
+            # se nic neodebere" — a zbylým až 100 lidem se ověření stejně vezme.
+            # Přesně to, co měl kontrolní bod znemožnit.
+            if self.paused or not self.purge_in_progress:
+                # Nezpracované vrátíme na začátek fronty, ať o ně nepřijdeme.
+                if self.purge_in_progress:
+                    self.purge_queue = list(batch[idx:]) + self.purge_queue
+                    self.wave_remaining += len(batch) - idx
+                logger.info(
+                    "[Reverifikace] dávka zastavena na %d/%d (pauza=%s)",
+                    idx,
+                    len(batch),
+                    self.paused,
+                )
+                stats["skipped"] += len(batch) - idx
+                break
+
             try:
                 member = guild.get_member(int(user_id))
                 if not member or self.is_protected(member):
                     stats["skipped"] += 1
                     continue
-                await self.remove_verification(member)
+                if not await self.remove_verification(member):
+                    # Odebrání selhalo (chybí práva, nešla uložit záloha).
+                    # Role uživateli ZŮSTALY, takže mu nesmíme poslat výzvu
+                    # „ověření vypršelo" ani ho počítat jako odbaveného —
+                    # jinak dostane matoucí DM a statistika lže.
+                    stats["failed"] += 1
+                    continue
                 stats["removed"] += 1
                 method = await self.notify_user(int(user_id), embed)
                 stats[method if method in stats else "unreachable"] += 1
@@ -813,10 +848,16 @@ class AuthManagementCog(commands.Cog):
         )
 
         # Konec vlny (fronta ještě není prázdná) — shrnutí a případná pauza.
-        if self.wave_remaining <= 0 and self.purge_queue:
+        if self.wave_remaining <= 0 and self.purge_queue and not self.paused:
             await self._finish_wave()
 
-        if not self.purge_queue:
+        # `purge_in_progress` v podmínce je podstatné: `/auth campaign
+        # akce:ukoncit` vyprázdní frontu, a bez téhle kontroly by to doběhnutá
+        # dávka vyhodnotila jako řádné dokončení kampaně — poslala by do admin
+        # logu „Re-verifikace dokončena" hned vedle „Re-verifikace ukončena"
+        # a hlavně spustila `announce_unreachable()`, tedy veřejné zmínky lidí
+        # v kanálu. Přesně ve chvíli, kdy chtěl admin kampaň potichu zastavit.
+        if not self.purge_queue and self.purge_in_progress:
             self.purge_in_progress = False
             await self._persist_state(finished=True)
             logger.info("Roční re-verifikační kampaň dokončena")
@@ -1023,7 +1064,15 @@ class AuthManagementCog(commands.Cog):
                 )
                 return
 
-            await self.remove_verification(user)
+            if not await self.remove_verification(user):
+                await interaction.followup.send(
+                    f"❌ Ověření se uživateli {user.mention} nepodařilo odebrat — "
+                    "role mu zůstaly. Zkontroluj hierarchii rolí a dostupnost databáze; "
+                    "podrobnosti jsou v admin logu.",
+                    ephemeral=True,
+                )
+                return
+
             method = await self.notify_user(user.id, self._reverify_embed(forced_by_staff=True))
             hint = (
                 "Výzva doručena do DM."

@@ -425,23 +425,29 @@ def test_mines_multiplier_monotonic_and_edged():
     v.bet = 100
     v.mines = 3
 
-    # multiplier strictly increases with each safe reveal
-    prev = 0.0
-    mults = []
-    for k in range(0, 10):
+    # První odhalení je ZADARMO: miny se rozmisťují až po prvním kliknutí a
+    # kliknuté pole vynechávají (`pick`), takže tam mina být nemůže. Násobitel
+    # za něj proto musí zůstat 1.0 — jinak jde o výhru bez rizika.
+    #
+    # Tenhle test dřív tvrdil opak: požadoval (1-edge) * 25/22 už pro první
+    # pole, tedy přesně ten exploit. Při 8 minách vycházel násobitel 1,41 a hráč
+    # mohl vsadit 1 000, jednou kliknout a vybrat 1 411 — opakovatelně.
+    for k in (0, 1):
+        v.safe_count = k
+        assert v._multiplier() == 1.0
+
+    # Od druhého pole riziko začíná a násobitel roste.
+    prev = 1.0
+    for k in range(2, 10):
         v.safe_count = k
         m = v._multiplier()
-        mults.append(m)
-        if k == 0:
-            assert m == 1.0
-        else:
-            assert m > prev
+        assert m > prev
         prev = m
 
-    # House edge: the fair (zero-edge) multiplier for the first safe reveal is
-    # total/safe = 25/22; ours must be (1-edge) * that.
-    v.safe_count = 1
-    fair = 25 / 22
+    # Marže kasina: po prvním rizikovém odhalení je férový násobitel 24/21
+    # (z 24 neznámých polí je 21 bezpečných), náš musí být (1-edge) krát tolik.
+    v.safe_count = 2
+    fair = 24 / 21
     assert abs(v._multiplier() - (1 - CRASH_HOUSE_EDGE) * fair) < 1e-9
 
 

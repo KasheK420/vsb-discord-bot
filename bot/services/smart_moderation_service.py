@@ -85,6 +85,34 @@ _DURATION_UNIT_SECONDS = {
 }
 
 
+# Unicode bloky, ve kterých skutečně leží emoji. Diakritika (Latin-1
+# Supplement, Latin Extended-A/B) do žádného z nich nespadá — a právě o to jde.
+_EMOJI_RANGES: tuple[tuple[int, int], ...] = (
+    (0x1F300, 0x1FAFF),  # symboly a piktogramy, emotikony, doplňky
+    (0x1F000, 0x1F0FF),  # mahjong, karty
+    (0x2600, 0x27BF),  # různé symboly + dingbats
+    (0x2B00, 0x2BFF),  # šipky a geometrie
+    (0xFE0F, 0xFE0F),  # variation selector-16 (emoji prezentace)
+    (0x1F1E6, 0x1F1FF),  # regionální indikátory (vlajky)
+)
+
+
+_CUSTOM_EMOJI_RE = re.compile(r"<a?:\w+:\d+>")
+
+
+def _count_emoji(content: str) -> int:
+    """Počet emoji v textu. Čistá funkce.
+
+    Záměrně **ne** `ord(c) > 127`: to na českém serveru počítá jako emoji
+    každé á, č, ř, š, ž. Viz komentář u `emoji_spam` v `_analyze_message_content`.
+
+    Vlastní Discord emoji (`<:jmeno:123>`) se počítají zvlášť — v textu jsou to
+    ASCII znaky, takže by je žádný rozsah nezachytil.
+    """
+    count = sum(1 for ch in content for lo, hi in _EMOJI_RANGES if lo <= ord(ch) <= hi)
+    return count + len(_CUSTOM_EMOJI_RE.findall(content))
+
+
 def parse_duration(text: str | int | None) -> int | None:
     """
     Parse a human moderation duration into seconds.
@@ -441,6 +469,7 @@ class SmartModerationService:
 
         # připojíme event listenery jistým způsobem
         self.bot.add_listener(self.on_message, "on_message")
+        self.bot.add_listener(self.on_message_edit, "on_message_edit")
         self.bot.add_listener(self.on_member_join, "on_member_join")
         self.bot.add_listener(self.on_reaction_add, "on_reaction_add")
 
@@ -592,6 +621,25 @@ class SmartModerationService:
         # Check for spam
         if len(self.user_reaction_limits[user_id]) > max_reactions:
             await self._handle_reaction_spam(user, reaction.message.channel)
+
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        """Editovaná zpráva projde moderací znovu.
+
+        Bez tohohle listeneru šlo celou pipeline obejít triviálně: poslat
+        neškodnou zprávu, počkat, až projde, a pak ji editací přepsat na cokoli.
+        Regex, hard-slur detekce, AI i eskalace se totiž spouštěly výhradně
+        z ``on_message``. Editovaný obsah tak nikdo nikdy neviděl.
+
+        Kontroluje se jen skutečná změna textu — Discord posílá ``on_message_edit``
+        i při rozbalení náhledu odkazu nebo připnutí, kde se obsah nemění a
+        přeposlat to do moderace by znamenalo AI volání navíc za nic.
+        """
+        try:
+            if before.content == after.content:
+                return
+            await self.on_message(after)
+        except Exception as e:
+            logger.error("[Moderation] on_message_edit selhalo: %s", e)
 
     async def on_message(self, message: discord.Message):
         """
@@ -1148,8 +1196,16 @@ class SmartModerationService:
         if mention_count > limits.get("max_mentions_per_message", 5):
             violations.append("mention_spam")
 
-        # Emoji analysis (rough count)
-        emoji_count = len([c for c in content if ord(c) > 127])
+        # Emoji analysis
+        #
+        # Dřív se počítalo `ord(c) > 127`, což je na ČESKÉM serveru vyloženě
+        # špatně: á(225), č(269), ř(345), š(353), ž(382) — všechna diakritika
+        # padne nad 127. Delší česká věta tak překročila limit 20 „emoji“,
+        # dostala skóre podezření, stala se kandidátem a **spálila jedno z 500
+        # denních AI volání**. Až rozpočet došel, skutečné přestupky už AI
+        # neposoudila a šly jen do fronty. Jazyk serveru tím degradoval
+        # moderaci.
+        emoji_count = _count_emoji(content)
         if emoji_count > limits.get("max_emojis_per_message", 20):
             violations.append("emoji_spam")
 
@@ -2208,27 +2264,61 @@ class SmartModerationService:
             await self._log_moderation_incident(message, warning, action)
 
     async def _handle_reaction_spam(self, user: discord.User, channel: discord.TextChannel):
-        """Handle reaction spam"""
+        """Handle reaction spam.
+
+        Tahle cesta jako jediná v celé službě trestala bez výjimek a bez ohledu
+        na dry-run: `on_reaction_add` kontroloval jen `user.bot` a rovnou se
+        mutovalo. Admin nebo moderátor, který při hlasování odreaguje 25 zpráv
+        za minutu — což je běžné — dostal dvouminutový timeout, přestože je ze
+        všech ostatních částí pipeline vyňatý. A při zapnutém `/dryrun` se
+        trestalo doopravdy.
+        """
         try:
             member = channel.guild.get_member(user.id)
-            if member:
-                await member.timeout(
-                    datetime.now(UTC) + timedelta(minutes=2), reason="Reaction spam"
-                )
+            if not member:
+                return
 
+            # Stejné výjimky jako u zpráv (`_should_moderate_message`): Discord
+            # admini, whitelistované role, důvěryhodní uživatelé.
+            perms = getattr(member, "guild_permissions", None)
+            if (
+                (perms and perms.administrator)
+                or await self._has_whitelisted_role(member)
+                or await self._is_trusted_user(member)
+            ):
+                logger.debug("[Moderation] reaction-spam skip (exempt): user=%s", member.id)
+                return
+
+            if self._is_dry_run():
+                logger.info(
+                    "[Moderation] DRY-RUN reaction-spam: user=%s by=%s",
+                    member.id,
+                    getattr(channel, "name", "?"),
+                )
                 if self.embed_logger:
                     await self.embed_logger.log_custom(
                         service="Smart Moderation",
-                        title="Reaction Spam Detected",
-                        description=f"<@{user.id}> exceeded reaction rate limits",
-                        level=LogLevel.WARNING,
-                        fields={
-                            "User": f"<@{user.id}>",
-                            "Violation": "Reaction rate limit exceeded",
-                            "Action": "2-minute timeout",
-                            "Channel": channel.mention,
-                        },
+                        title="Reaction Spam (dry-run)",
+                        description=f"<@{user.id}> překročil limit reakcí — netrestáno (dry-run)",
+                        level=LogLevel.INFO,
+                        fields={"User": f"<@{user.id}>", "Channel": channel.mention},
                     )
+                return
+
+            await member.timeout(datetime.now(UTC) + timedelta(minutes=2), reason="Reaction spam")
+            if self.embed_logger:
+                await self.embed_logger.log_custom(
+                    service="Smart Moderation",
+                    title="Reaction Spam Detected",
+                    description=f"<@{user.id}> exceeded reaction rate limits",
+                    level=LogLevel.WARNING,
+                    fields={
+                        "User": f"<@{user.id}>",
+                        "Violation": "Reaction rate limit exceeded",
+                        "Action": "2-minute timeout",
+                        "Channel": channel.mention,
+                    },
+                )
         except discord.Forbidden:
             if self.embed_logger:
                 await self.embed_logger.log_error(

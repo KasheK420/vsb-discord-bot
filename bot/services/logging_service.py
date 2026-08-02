@@ -1214,6 +1214,16 @@ class EmbedLogger:
                         await self.flush_summary(category, key, title)
                     except Exception as e:
                         logger.debug(f"EmbedLogger: flush job {key} failed: {e}")
+                # Úklid otisků incidentů. `IncidentTracker.prune()` existoval
+                # přesně kvůli tomuhle, ale nikdo ho nevolal — každý unikátní
+                # otisk chyby by tak zůstal v paměti navždy. Pomalý, ale reálný
+                # únik paměti u procesu, který běží měsíce.
+                try:
+                    dropped = self._incidents.prune()
+                    if dropped:
+                        logger.debug("EmbedLogger: uklizeno %d starých otisků incidentů", dropped)
+                except Exception as e:
+                    logger.debug(f"EmbedLogger: incident prune failed: {e}")
         except asyncio.CancelledError:
             # Final flush on shutdown (best effort).
             for category, key, title in list(self._flush_jobs):

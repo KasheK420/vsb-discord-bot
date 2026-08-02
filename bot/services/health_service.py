@@ -164,21 +164,34 @@ class HealthMonitorService:
             return
         chan = self.bot.get_channel(self.channel_id)
         if not chan:
+            except_channel_gone = (discord.NotFound, discord.Forbidden)
             try:
                 chan = await self.bot.fetch_channel(self.channel_id)
-            except Exception:
-                # Nedosažitelný kanál je konfigurační chyba, ne přechodný stav —
-                # opakovat ji každou minutu znamená utopit skutečné chyby v šumu
-                # (5 400 identických ERROR řádků za týden). Řekneme to jednou a
-                # službu vypneme; napraví se restartem po opravě configu.
+            except except_channel_gone:
+                # Kanál opravdu neexistuje nebo do něj nesmíme — to je
+                # konfigurační chyba, ne přechodný stav. Opakovat ji každou
+                # minutu znamená utopit skutečné chyby v šumu (5 400 identických
+                # ERROR za týden). Řekneme to jednou a službu vypneme; napraví
+                # se restartem po opravě configu.
                 if not getattr(self, "_channel_missing_reported", False):
                     self._channel_missing_reported = True
                     logger.error(
-                        "[Health] Kanál %s nenalezen — health panel se vypíná. "
-                        "Zkontroluj HEALTH_CHANNEL_ID.",
+                        "[Health] Kanál %s nenalezen nebo nepřístupný — health "
+                        "panel se vypíná. Zkontroluj HEALTH_CHANNEL_ID.",
                         self.channel_id,
                     )
                 self.channel_id = 0
+                return
+            except Exception as e:
+                # Rate limit, 5xx, výpadek sítě — přechodné. Vypnout se kvůli
+                # nim natrvalo by znamenalo, že nástroj na hlášení výpadků sám
+                # umlkne při prvním výpadku sítě a do restartu bota se
+                # neprobere. Zkusíme to zas za tik.
+                logger.warning(
+                    "[Health] Kanál %s se teď nepodařilo načíst (%s) — zkusím znovu.",
+                    self.channel_id,
+                    e,
+                )
                 return
 
         # try to reuse stored message id (so we don’t post duplicates on restarts)
