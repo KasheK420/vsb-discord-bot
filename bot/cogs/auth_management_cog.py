@@ -370,11 +370,17 @@ class AuthManagementCog(commands.Cog):
         restored: list[str] = []
         to_add: list[discord.Role] = []
 
+        unresolved: list[int] = []
         for role_id in pending:
             if exclude_sso and role_id in managed:
                 continue
             role = guild.get_role(role_id)
-            if role and role not in member.roles:
+            if role is None:
+                # Roli se nepodařilo najít — buď byla smazána, nebo je cache
+                # studená. To druhé je dočasné a zálohu kvůli němu zavřít nesmíme.
+                unresolved.append(role_id)
+                continue
+            if role not in member.roles:
                 to_add.append(role)
 
         # Jedno volání API místo N — méně 429 a atomické z pohledu Discordu.
@@ -404,6 +410,30 @@ class AuthManagementCog(commands.Cog):
         if restored:
             logger.info(f"Vráceny role uživateli {member.id}: {', '.join(restored)}")
 
+        # Zálohu zavřít jen když je opravdu vyřízená. Dřív se `mark_restored`
+        # volalo bezpodmínečně — takže když se roli nepodařilo dohledat
+        # (smazaná role, studený cache po restartu), záloha se natrvalo uzavřela
+        # a člověk už neměl jak role získat: `get_pending` vrací None a
+        # `/auth restore_roles` odpoví „žádná záloha neexistuje". U 2 938 lidí,
+        # kteří na vrácení pořád čekají, by to byla tichá a nevratná ztráta.
+        # Volá se to automaticky při každém SSO ověření, obalené `except`, který
+        # jen warnuje — nikdo by si toho nevšiml.
+        if unresolved:
+            logger.warning(
+                "Záloha pro %s zůstává otevřená — nedohledané role: %s",
+                member.id,
+                unresolved,
+            )
+            await self._log_admin(
+                "Role se nepodařilo dohledat",
+                f"<@{member.id}> — {len(unresolved)} rolí ze zálohy neexistuje "
+                "nebo je Discord nevrátil. Záloha zůstává otevřená, "
+                "zkusí se znovu příště.",
+                LogLevel.WARNING,
+                {"Uživatel": f"<@{member.id}>", "ID rolí": str(unresolved)[:900]},
+            )
+            return restored
+
         await ReverificationQueries.mark_restored(self.db_pool, member.id, via)
         return restored
 
@@ -424,6 +454,19 @@ class AuthManagementCog(commands.Cog):
             and r.id not in self.protected_roles
             and r != member.guild.default_role
         ]
+
+        # Nemá-li člověk žádnou roli z ověření, není co odebírat — a hlavně
+        # není co zálohovat. Zápis `activity = 0` bez zálohy je právě ta
+        # situace, před kterou se níž chráníme: kdyby byla STUDENT_ROLE_ID nebo
+        # TEACHER_ROLE_ID špatně, `roles_to_remove` by bylo prázdné u všech a
+        # kampaň by odověřila celou databázi, aniž by sáhla na jedinou roli —
+        # bez čehokoli, podle čeho to vrátit.
+        if not roles_to_remove:
+            logger.info(
+                "remove_verification: %s nemá žádnou roli z ověření, přeskočeno",
+                member.id,
+            )
+            return False
 
         if backup_roles and roles_to_remove:
             try:
@@ -468,7 +511,22 @@ class AuthManagementCog(commands.Cog):
         return True
 
     def is_protected(self, member: discord.Member) -> bool:
-        return any(role.id in self.protected_roles for role in member.roles)
+        """Je člen chráněný před odebráním ověření?
+
+        Fallback na Discord oprávnění `administrator` je tu podstatný:
+        `MODERATOR_ROLE_ID` i `VIP_ROLE_ID` mají v configu default ``"0"`` a
+        `_clean_role_id_set` nulu zahodí. Na serveru, kde ty role nejsou
+        nastavené — což je stav produkčního `.env` — tedy `protected_roles`
+        obsahuje jen admin/host/absolvent a **každý moderátor, VIP i admin bez
+        nakonfigurované role by skončil ve frontě na odebrání ověření**.
+        `is_admin` ten fallback má; sem se zapomněl přenést.
+        """
+        if any(role.id in self.protected_roles for role in member.roles):
+            return True
+        perms = getattr(member, "guild_permissions", None)
+        if perms and (perms.administrator or perms.manage_guild or perms.ban_members):
+            return True
+        return False
 
     def _admin_role_ids(self) -> set[int]:
         """Role, které dávají přístup ke správě (admin + moderátor), bez 0."""
@@ -827,6 +885,31 @@ class AuthManagementCog(commands.Cog):
             except Exception as e:
                 stats["failed"] += 1
                 logger.error(f"Chyba při zpracování {user_id}: {e}")
+
+        # Pojistka proti špatné konfiguraci rolí. Když celá dávka neodebrala
+        # ověření vůbec nikomu, není to normální provoz — nejpravděpodobnější
+        # příčina je špatné STUDENT_ROLE_ID / TEACHER_ROLE_ID, kdy
+        # `roles_to_remove` vyjde prázdné úplně u všech. Bez téhle brzdy by
+        # kampaň tiše projela celou frontou „bez práce" a nikdo by si nevšiml,
+        # že se nestalo nic — nebo hůř, že se dělo něco jiného, než mělo.
+        if stats["removed"] == 0 and (stats["failed"] + stats["skipped"]) == len(batch) and batch:
+            self.paused = True
+            await self._persist_state(persist_wave=True)
+            await self._log_admin(
+                "Re-verifikace POZASTAVENA — dávka neodebrala nikomu nic",
+                f"Celá dávka ({len(batch)} lidí) skončila bez jediného odebrání. "
+                "To bývá špatně nastavené `STUDENT_ROLE_ID` / `TEACHER_ROLE_ID`, "
+                "chybějící oprávnění bota, nebo nedostupná databáze. "
+                "Kampaň jsem zastavil, než se prožene zbytkem fronty naprázdno.",
+                LogLevel.CRITICAL,
+                {
+                    "Kampaň": self.campaign,
+                    "Přeskočeno": str(stats["skipped"]),
+                    "Chyb": str(stats["failed"]),
+                    "Zbývá ve frontě": str(len(self.purge_queue)),
+                    "Pokračovat": "`/auth campaign akce:pokracovat`",
+                },
+            )
 
         await self._persist_state(persist_wave=True)
 

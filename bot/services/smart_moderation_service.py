@@ -2155,7 +2155,33 @@ class SmartModerationService:
                 )
 
     async def _handle_message_spam(self, message: discord.Message):
-        """Handle message rate limit violation"""
+        """Handle message rate limit violation.
+
+        Dry-run gate tu chyběl. `MOD_DRY_RUN` má default ``True`` a
+        `/modconfig` hlásí `dry_run_effective=True`, ale tahle cesta — zdaleka
+        nejčastěji spouštěná — mazala zprávy a dávala skutečné pětiminutové
+        muty. Shadow mode tedy u rate-limitu nikdy neplatil a hlášený stav
+        neodpovídal tomu, co bot dělal.
+        """
+        if self._is_dry_run():
+            logger.info(
+                "[Moderation] DRY-RUN message-spam: author=%s channel=%s",
+                message.author.id,
+                getattr(message.channel, "name", "?"),
+            )
+            if self.embed_logger:
+                await self.embed_logger.log_custom(
+                    service="Smart Moderation",
+                    title="Message Spam (dry-run)",
+                    description=f"<@{message.author.id}> překročil limit zpráv — netrestáno",
+                    level=LogLevel.INFO,
+                    fields={
+                        "User": f"<@{message.author.id}>",
+                        "Channel": getattr(message.channel, "mention", "?"),
+                    },
+                )
+            return
+
         try:
             await message.delete()
         except Exception:

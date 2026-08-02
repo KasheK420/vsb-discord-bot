@@ -474,3 +474,68 @@ def test_mines_ma_zapornou_ev_pro_hrace():
 
             ev = survival * view._multiplier()
             assert ev <= 1.0 + 1e-9, f"mines={mines} safe={safe}: EV={ev:.4f} > 1.0"
+
+
+# --------------------------------------------------------------------------- #
+# Ochrana zálohy a rozsahu — regrese z revize 2026-08-02
+# --------------------------------------------------------------------------- #
+
+
+class FakeRole:
+    def __init__(self, rid, name="role"):
+        self.id = rid
+        self.name = name
+
+
+class FakePerms:
+    def __init__(self, administrator=False, manage_guild=False, ban_members=False):
+        self.administrator = administrator
+        self.manage_guild = manage_guild
+        self.ban_members = ban_members
+
+
+class FakeMember:
+    def __init__(self, roles=(), perms=None):
+        self.id = 42
+        self.roles = list(roles)
+        self.guild_permissions = perms or FakePerms()
+
+
+def _cog_with_protected(protected):
+    """AuthManagementCog bez konstruktoru — jen s tím, co `is_protected` čte."""
+    from bot.cogs.auth_management_cog import AuthManagementCog
+
+    cog = AuthManagementCog.__new__(AuthManagementCog)
+    cog.protected_roles = set(protected)
+    return cog
+
+
+def test_moderator_bez_nakonfigurovane_role_je_chraneny():
+    """Regrese: MODERATOR_ROLE_ID i VIP_ROLE_ID mají v configu default "0".
+
+    `_clean_role_id_set` nulu zahodí, takže na produkčním configu obsahovalo
+    `protected_roles` jen admin/host/absolvent — a každý moderátor i VIP bez
+    nakonfigurované role by skončil ve frontě na odebrání ověření.
+    `is_admin` fallback na Discord oprávnění měl, `is_protected` ne.
+    """
+    cog = _cog_with_protected({111})
+    moderator = FakeMember(roles=[FakeRole(999)], perms=FakePerms(ban_members=True))
+    assert cog.is_protected(moderator) is True
+
+
+def test_admin_bez_role_je_chraneny():
+    cog = _cog_with_protected({111})
+    admin = FakeMember(roles=[FakeRole(999)], perms=FakePerms(administrator=True))
+    assert cog.is_protected(admin) is True
+
+
+def test_bezny_clen_chraneny_neni():
+    """Pojistka nesmí chránit všechny — to by kampaň zrušila úplně."""
+    cog = _cog_with_protected({111})
+    clen = FakeMember(roles=[FakeRole(999)], perms=FakePerms())
+    assert cog.is_protected(clen) is False
+
+
+def test_clen_s_chranenou_roli_je_chraneny():
+    cog = _cog_with_protected({111})
+    assert cog.is_protected(FakeMember(roles=[FakeRole(111)])) is True
