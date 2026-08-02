@@ -115,6 +115,51 @@ def resolve_client_ip(remote: str | None, headers) -> str | None:
     return remote
 
 
+# Roboti, kteří si sami od sebe stahují adresy, na které narazí. Callback je
+# jednorázový, takže robot, který ho načte dřív než člověk, mu ověření sebere.
+# Seznam je záměrně široký a hledá se v něm podřetězec — falešně pozitivní
+# robot přijde nanejvýš o neutrální 200, falešně negativní člověk přijde
+# o ověření.
+_BOT_UA_MARKERS = (
+    "google-read-aloud",
+    "googlebot",
+    "bingbot",
+    "yandexbot",
+    "duckduckbot",
+    "baiduspider",
+    "applebot",
+    "discordbot",
+    "twitterbot",
+    "facebookexternalhit",
+    "slackbot",
+    "telegrambot",
+    "whatsapp",
+    "linkedinbot",
+    "petalbot",
+    "ahrefsbot",
+    "semrushbot",
+    "python-urllib",
+    "python-requests",
+    "curl/",
+    "wget/",
+    "headlesschrome",
+    "bot;",
+    "crawler",
+    "spider",
+    "preview",
+)
+
+
+def is_bot_user_agent(user_agent: str | None) -> bool:
+    """Je to robot, kterému se callback zpracovávat nemá? Čistá funkce."""
+    if not user_agent:
+        # Prohlížeč se vždy představí. Prázdný User-Agent u callbacku je
+        # skript nebo skener, ne student.
+        return True
+    ua = user_agent.lower()
+    return any(marker in ua for marker in _BOT_UA_MARKERS)
+
+
 def valid_callback_params(ticket, state) -> bool:
     """True only when both CAS callback params are present, string, non-blank.
 
@@ -533,6 +578,25 @@ class OAuthWebServer:
             return web.Response(
                 text="Bad Request",
                 status=400,
+                headers=build_security_headers({"Content-Type": "text/plain"}),
+            )
+
+        # Roboti nesmí ověření spotřebovat. Callback je jednorázový: kdo ho
+        # načte první, spálí CAS ticket. Změřeno 2026-08-02: Google Read Aloud
+        # (služba, která na Androidu předčítá stránky) si adresu stáhne pár
+        # vteřin po uživateli — 87 požadavků, z toho jeden **prošel jako první**
+        # a ticket spotřeboval. Ten člověk se ověřil, ale ve svém prohlížeči
+        # uviděl „Authentication Failed". Zbylých 86 vyrobilo červený poplach
+        # v admin logu za něco, co byla jen fungující ochrana proti replay.
+        #
+        # Roboti tedy dostanou neutrální 200 a callback se vůbec nezpracuje.
+        ua = request.headers.get("User-Agent", "")
+        if is_bot_user_agent(ua):
+            self._note_request(request, 200)
+            logger.debug("Callback od robota (%s) ignorován", ua[:60])
+            return web.Response(
+                text="OK",
+                status=200,
                 headers=build_security_headers({"Content-Type": "text/plain"}),
             )
 
