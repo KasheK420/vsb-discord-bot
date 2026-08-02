@@ -481,43 +481,38 @@ class OAuthWebServer:
     # Handlers
     # ----------------------------------------------------------------- #
     async def handle_root(self, request: web.Request) -> web.Response:
-        """Root endpoint.
+        """Root endpoint — vždy neutrální 200, nikdy nezahajuje ověření.
 
-        Neutral by default: scanners and Uptime-Kuma probes get a bare 200 "OK"
-        with NO Discord logging and NO auth-callback processing. Only when a
-        real verification flow passes the Discord id (?_=<id>) do we initiate a
-        CAS redirect — the legitimate entry point — still without spamming
-        Discord (that's auth_service's job on success).
+        Dřív tu byla větev, která z query stringu vzala `?_=<discord_id>` a
+        rovnou pro to ID vygenerovala CAS login URL. Bylo to **obejití celého
+        ověřování**: endpoint je veřejný na `sso.vsb-discord.cz` a to ID
+        nikdo neověřoval. Kdokoli mohl poslat odkaz
+
+            https://sso.vsb-discord.cz/?_=<cizí discord id>
+
+        libovolnému studentovi VŠB. Ten viděl jen legitimní `sso.vsb.cz`,
+        přihlásil se svými skutečnými údaji — a bot přiřadil jeho identitu
+        a studentskou roli **tomu Discord účtu, který si zvolil útočník**.
+        V kombinaci s `ON CONFLICT (login) DO UPDATE` ve `verify_user` šlo
+        takhle i přepsat ověřovací záznam už ověřeného člověka.
+
+        Ověření smí zahájit jedině `handle_auth_button`, kde `discord_id`
+        pochází z kryptograficky podepsané Discord interakce
+        (`interaction.user.id`) a nedá se podvrhnout. Odtud si uživatel odnáší
+        hotový odkaz rovnou na CAS — tenhle endpoint v tom toku nikdy nefiguroval
+        a nikde v repu se negeneroval; byl to mrtvý kód s dírou.
         """
-        discord_id = request.query.get("_")
-        client_ip = self._client_ip(request)
-
-        if not discord_id:
-            # Routine probe / scanner — file log only, neutral 200.
-            self._note_request(request, 200)
-            logger.debug(
-                "Root probe from %s ua=%s", client_ip, request.headers.get("User-Agent", "")[:80]
-            )
-            return web.Response(
-                text="OK",
-                status=200,
-                headers=build_security_headers({"Content-Type": "text/plain"}),
-            )
-
-        # Legitimate CAS login initiation.
-        self._note_request(request, 302)
-        try:
-            cas_login_url = self.auth_service.generate_cas_login_url(str(discord_id))
-        except Exception as exc:
-            logger.debug("CAS login URL generation failed: %s", exc)
-            return web.Response(
-                text="OK",
-                status=200,
-                headers=build_security_headers({"Content-Type": "text/plain"}),
-            )
-        logger.info("CAS redirect initiated for discord_id=%s", discord_id)
-        headers = build_security_headers({"Location": cas_login_url})
-        return web.Response(status=302, headers=headers)
+        self._note_request(request, 200)
+        logger.debug(
+            "Root probe from %s ua=%s",
+            self._client_ip(request),
+            request.headers.get("User-Agent", "")[:80],
+        )
+        return web.Response(
+            text="OK",
+            status=200,
+            headers=build_security_headers({"Content-Type": "text/plain"}),
+        )
 
     async def handle_callback(self, request: web.Request) -> web.Response:
         """Handle CAS callback. Auth flow preserved; routine 4xx stay silent."""
