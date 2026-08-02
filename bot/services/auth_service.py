@@ -451,10 +451,16 @@ class AuthService:
         Only the SHA-256 hash of the state is persisted; the plaintext lives only
         in the CAS service URL handed to the user.
         """
-        # Opportunistic housekeeping: cleanup_expired_auths is not scheduled
-        # anywhere, so prune expired entries (and cap the dict) here to keep
-        # pending_auths bounded.
+        # Opportunistic housekeeping. `prune_pending_auths` uklidí slovník
+        # v paměti, ale **tabulku `cas_auth_state` v databázi neuklízel nikdo**:
+        # `cleanup_expired_auths()` sice existuje, ale nikde se nevolala, takže
+        # se prošlé řádky (s Discord metadaty přihlašujícího) hromadily —
+        # v produkci jich bylo 514 z 515 a ležely tam od června.
+        #
+        # Neschovává se za to nová smyčka: úklid se spustí odsud, ale nejvýš
+        # jednou za hodinu, aby každé přihlášení nespouštělo DELETE.
         prune_pending_auths(self.pending_auths)
+        self._maybe_schedule_state_cleanup()
 
         state = secrets.token_urlsafe(32)
         now = datetime.now(UTC)
@@ -1137,6 +1143,29 @@ class AuthService:
     def generate_verification_code(self) -> str:
         """Generate random verification code."""
         return secrets.token_urlsafe(8)[:8]
+
+    # Jak často nejvýš spustit úklid prošlých stavů v databázi.
+    STATE_CLEANUP_INTERVAL_S = 3600.0
+
+    def _maybe_schedule_state_cleanup(self) -> None:
+        """Spustí úklid `cas_auth_state`, když od posledního uplynula hodina.
+
+        Fire-and-forget s uloženou referencí — bez ní může GC task uklidit
+        uprostřed práce. Nikdy nevyhodí výjimku do přihlašovací cesty:
+        neuklizené řádky jsou nepříjemnost, neúspěšné přihlášení je chyba.
+        """
+        try:
+            now = time.monotonic()
+            last = getattr(self, "_last_state_cleanup", None)
+            # `None` (ne 0.0) jako sentinel: `time.monotonic()` počítá na Linuxu
+            # od startu stroje, takže krátce po bootu je malé číslo a porovnání
+            # proti nule by úklid první hodinu po restartu vždy přeskočilo.
+            if last is not None and (now - last) < self.STATE_CLEANUP_INTERVAL_S:
+                return
+            self._last_state_cleanup = now
+            self._state_cleanup_task = asyncio.create_task(self.cleanup_expired_states_db())
+        except Exception as e:
+            logger.debug("Úklid cas_auth_state se nepodařilo naplánovat: %s", e)
 
     async def cleanup_expired_auths(self):
         """Clean up expired authentication attempts (older than 1 hour).
