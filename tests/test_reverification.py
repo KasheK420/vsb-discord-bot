@@ -30,17 +30,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.auth_management_cog import (  # noqa: E402
-    should_start_campaign,
-    sso_managed_role_ids,
-)
+from bot.cogs.auth_management_cog import should_start_campaign, sso_managed_role_ids  # noqa: E402
 from bot.database.queries.reverification_queries import current_campaign  # noqa: E402
 from bot.services.incident_service import IncidentTracker, fingerprint  # noqa: E402
-from bot.services.logging_service import (  # noqa: E402
-    LogCategory,
-    LogLevel,
-    discord_log_policy,
-)
+from bot.services.logging_service import LogCategory, LogLevel, discord_log_policy  # noqa: E402
 
 
 class FakeConfig:

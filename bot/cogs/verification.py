@@ -5,10 +5,7 @@ import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
 
-from bot.database.queries.reverification_queries import (
-    ReverificationQueries,
-    current_campaign,
-)
+from bot.database.queries.reverification_queries import ReverificationQueries, current_campaign
 from bot.services.onboarding_service import OnboardingService
 
 from ..services.logging_service import LogLevel

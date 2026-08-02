@@ -31,10 +31,7 @@ def _env_flag(name: str, default: bool = True) -> bool:
     return raw in ("1", "true", "yes", "on", "ano", "y")
 
 
-from bot.services.incident_service import (  # noqa: E402
-    IncidentQueries,
-    IncidentTracker,
-)
+from bot.services.incident_service import IncidentQueries, IncidentTracker  # noqa: E402
 from bot.services.incident_service import fingerprint as incident_fingerprint  # noqa: E402
 
 # Samostatný logger pro události, které se do Discordu nepustí. Vlastní jméno

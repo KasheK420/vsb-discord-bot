@@ -27,11 +27,7 @@ if ROOT not in sys.path:
 
 import discord  # noqa: E402
 
-from bot.cogs.web_panels_cog import (  # noqa: E402
-    WebPanelsCog,
-    WebPanelView,
-    build_message_kwargs,
-)
+from bot.cogs.web_panels_cog import WebPanelsCog, WebPanelView, build_message_kwargs  # noqa: E402
 from bot.database.queries.panel_publish_queries import (  # noqa: E402
     VALID_ACTIONS,
     VALID_STATUS,

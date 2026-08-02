@@ -43,11 +43,7 @@ from bot.services.bot_config_service import (  # noqa: E402
     deep_merge,
     filter_overlay,
 )
-from bot.services.bot_log_sink import (  # noqa: E402
-    COLLAPSE_WINDOW_S,
-    DBLogHandler,
-    level_name,
-)
+from bot.services.bot_log_sink import COLLAPSE_WINDOW_S, DBLogHandler, level_name  # noqa: E402
 from bot.services.smart_moderation_service import SmartModerationService  # noqa: E402
 
 # --------------------------------------------------------------------------- #

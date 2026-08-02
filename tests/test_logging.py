@@ -35,10 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.services.incident_service import (  # noqa: E402
-    IncidentTracker,
-    fingerprint,
-)
+from bot.services.incident_service import IncidentTracker, fingerprint  # noqa: E402
 from bot.services.logging_service import (  # noqa: E402
     DEFAULT_DEDUP_TTL,
     EmbedLogger,

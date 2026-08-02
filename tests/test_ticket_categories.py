@@ -16,11 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.ticket_cog import (  # noqa: E402
-    CATEGORIES_BY_KEY,
-    PANEL_MARKER,
-    TICKET_CATEGORIES,
-)
+from bot.cogs.ticket_cog import CATEGORIES_BY_KEY, PANEL_MARKER, TICKET_CATEGORIES  # noqa: E402
 
 # Discord's documented limits for the components these feed.
 MAX_SELECT_OPTIONS = 25

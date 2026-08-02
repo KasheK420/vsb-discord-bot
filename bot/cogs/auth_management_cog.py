@@ -31,10 +31,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from bot.database.queries.reverification_queries import (
-    ReverificationQueries,
-    current_campaign,
-)
+from bot.database.queries.reverification_queries import ReverificationQueries, current_campaign
 from bot.services.logging_service import LogLevel
 
 logger = logging.getLogger(__name__)
