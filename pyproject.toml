@@ -91,3 +91,11 @@ plugins = []
 # connectivity check with a bare `async def test_connection`) and must not be
 # auto-collected, or they fail collection without a running database.
 testpaths = ["tests"]
+
+# Integrační testy (tests/integration/) potřebují běžící PostgreSQL přes
+# TEST_DATABASE_URL. Z výchozího běhu jsou vyloučené, aby `pytest` zůstal na
+# ~3 sekundách. Spuštění: `pytest -m integration` (CLI -m přebije addopts).
+markers = [
+    "integration: vyžaduje skutečný PostgreSQL přes TEST_DATABASE_URL (viz tests/conftest.py)",
+]
+addopts = "-m 'not integration'"

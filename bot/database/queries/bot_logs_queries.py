@@ -10,10 +10,16 @@
 # to produce another log line that would be stored (infinite loop).
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any
 
 import asyncpg
+
+# Pozor: tenhle logger je v `_SELF_LOGGERS` v bot_log_sink.py, takže se jeho
+# záznamy do `bot_logs` nezapisují — což je přesně správně, když hlásíme, že
+# zápis do `bot_logs` nefunguje. Jde do stdout a do souboru.
+logger = logging.getLogger(__name__)
 
 # Levels accepted by the CHECK constraint. Anything else is coerced to INFO by
 # the handler before it ever reaches the database.
@@ -67,6 +73,47 @@ class BotLogsQueries:
                 "CREATE INDEX IF NOT EXISTS bot_logs_level_idx "
                 "ON bot_logs (level, created_at DESC);"
             )
+            await BotLogsQueries._warn_on_schema_drift(conn)
+
+    # Sloupce, bez kterých `insert_batch` neprojde.
+    _REQUIRED_COLUMNS = ("created_at", "level", "source", "message", "meta", "repeat_count")
+
+    @staticmethod
+    async def _warn_on_schema_drift(conn) -> None:
+        """Zakřič, když `bot_logs` existuje, ale nemá sloupce, které čekáme.
+
+        ``CREATE TABLE IF NOT EXISTS`` je idempotentní, ale **není konvergentní**:
+        když tabulka existuje s jiným schématem, tiše se přeskočí a nikdo se to
+        nedozví. Přesně tak se v červenci 2026 ztrácely logy — v databázi ležela
+        stará `bot_logs` (se sloupci `bot_name`/`message` a bez `source`
+        a `repeat_count`), zápisy padaly na chybějící sloupec a `BotLogSink`
+        je podle svého kontraktu „drop, never retry" mlčky zahazoval. Trvalo
+        to, než si toho někdo všiml, protože chybí ta zpráva o chybějícím logu.
+
+        Tady se z tiché ztráty stává hlasitá chyba. Tabulku **záměrně
+        nepřejmenováváme ani nemigrujeme automaticky** — přerovnávat produkční
+        tabulku při startu je přesně ten druh chytré automatiky, která způsobí
+        další incident. Řešení je ruční a je popsané v hlášce.
+        """
+        try:
+            rows = await conn.fetch(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = 'bot_logs'"
+            )
+            present = {r["column_name"] for r in rows}
+            missing = [c for c in BotLogsQueries._REQUIRED_COLUMNS if c not in present]
+            if missing:
+                logger.critical(
+                    "[bot_logs] Tabulka existuje se starým schématem — chybí %s. "
+                    "Zápis logů do databáze NEBUDE fungovat a web neuvidí nic. "
+                    "Oprava: přejmenuj starou tabulku "
+                    "(ALTER TABLE bot_logs RENAME TO bot_logs_legacy_<datum>) "
+                    "a restartuj bota, který si založí novou.",
+                    ", ".join(missing),
+                )
+        except Exception as e:
+            # Diagnostika nesmí shodit start bota.
+            logger.debug("[bot_logs] kontrolu schématu se nepodařilo provést: %s", e)
 
     @staticmethod
     async def insert_batch(

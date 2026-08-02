@@ -1173,6 +1173,9 @@ class RouletteView(_SafeView):
         self.balance_hint = balance
         # bets: list of dicts {"type":..., "value":..., "amt":...}
         self.bets: list[dict] = []
+        # Zmrazená kopie sázek z okamžiku, kdy se strhly body (viz `_spin`).
+        # Vyhodnocuje se výhradně tahle kopie, nikdy živý `self.bets`.
+        self.locked_bets: list[dict] = []
         self.spun = False
         self._processing = False
 
@@ -1256,6 +1259,13 @@ class RouletteView(_SafeView):
         async def on_select(itx: Interaction):
             if not await self._guard(itx):
                 return
+            # Select má vlastní callback, takže obchází router — musí mít
+            # stejný zámek, jinak by Straight zůstal průchozí i po roztočení
+            # (a Straight platí 36×, tedy nejdražší varianta exploitu).
+            if self.spun or self._processing:
+                return await self._safe_send(
+                    itx, "Kolo už se točí — sázky jsou uzavřené.", ephemeral=True
+                )
             n = int(sel.values[0])
             self.bets.append({"type": "STRAIGHT", "value": n, "amt": self.unit})
             await self._safe_edit(itx, embed=self.build_embed(), view=self)
@@ -1312,6 +1322,18 @@ class RouletteView(_SafeView):
     async def interaction_check_and_route(self, itx: Interaction, cid: str):
         if not await self._guard(itx):
             return
+        # POZOR: sázkový router musel dostat stejný zámek, jaký má `_spin`.
+        # Kontroloval totiž jen ID uživatele — a `_spin` po stržení bodů čeká
+        # `asyncio.sleep(1.2)` kvůli animaci. Během té 1,2 s šlo naklikat
+        # Red + Black + Odd + Even + tucty; sázky se přidaly do živého
+        # `self.bets`, který se teprve pak vyhodnocoval, takže se **vyplatily,
+        # ale nikdy nestrhly** (tři z těch šesti šancí vyhrají pokaždé, kdykoli
+        # nepadne nula). Tenhle guard + zmrazený `locked_bets` v `_spin` jsou
+        # dvě nezávislé pojistky proti témuž — nerušit ani jednu.
+        if self.spun or self._processing:
+            return await self._safe_send(
+                itx, "Kolo už se točí — sázky jsou uzavřené.", ephemeral=True
+            )
         if cid == "ru_dec":
             self.unit = max(1, self.unit - 10)
         elif cid == "ru_inc":
@@ -1357,6 +1379,12 @@ class RouletteView(_SafeView):
             if total <= 0:
                 return await self._safe_send(itx, "Žádné sázky.", ephemeral=True)
 
+            # Zmrazit přesně tu množinu sázek, za kterou se teď strhnou body.
+            # Vyhodnocení běží až po animaci, takže iterovat živý `self.bets`
+            # znamenalo vyplácet i sázky přidané mezitím (viz komentář v
+            # `interaction_check_and_route`).
+            self.locked_bets = [dict(b) for b in self.bets]
+
             # check balance fresh
             bal = await _get_points(itx.user.id)
             if bal < total:
@@ -1385,7 +1413,7 @@ class RouletteView(_SafeView):
             outcome = f"{color} **{n}**"
             win_total = 0
 
-            for b in self.bets:
+            for b in self.locked_bets:  # NIKDY ne self.bets — viz zámek výše
                 amt = b["amt"]
                 kind = b["type"]
                 val = b["value"]
@@ -1691,14 +1719,19 @@ class CrashView(_SafeView):
 
 # ================= HIGHER / LOWER VIEW =================
 class HigherLowerView(_SafeView):
+    DECKS = 4  # kolik balíčků jde do hry (52 * DECKS karet)
+
     def __init__(self, cog: CasinoCog, user_id: int, bet: int):
         super().__init__(timeout=180)
         self.cog = cog
         self.user_id = user_id
         self.bet = bet
-        self.deck = _draw_deck(4)
+        self.deck = _draw_deck(self.DECKS)
         self.current: str | None = None
-        self.mult = 1.0  # grows by 1.2× per correct guess
+        # Násobitel roste o `_step_mult()`, tedy podle SKUTEČNÉ šance daného
+        # tipu — ne o pevnou konstantu (viz komentář u `_step_mult`).
+        self.mult = 1.0
+        self.guesses = 0  # kolikrát hráč skutečně tipoval (kvůli cashoutu)
         self.ended = False
         self._processing = False
 
@@ -1719,6 +1752,40 @@ class HigherLowerView(_SafeView):
         order = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
         return order.index(r)
 
+    def _win_prob(self, higher: bool) -> float:
+        """Šance, že tip vyjde — počítaná ze skutečně zbývajících karet.
+
+        Aktuální karta je z balíčku už vytažená, takže `self.deck` je přesně ta
+        množina, ze které se losuje další. Shoda hodnot prohrává (to je zdroj
+        house edge u krajních karet), proto se počítají jen ostře vyšší/nižší.
+        """
+        if self.current is None or not self.deck:
+            return 0.0
+        cur = self._rank_val(self.current)
+        if higher:
+            good = sum(1 for c in self.deck if self._rank_val(c) > cur)
+        else:
+            good = sum(1 for c in self.deck if self._rank_val(c) < cur)
+        return good / len(self.deck)
+
+    def _step_mult(self, higher: bool) -> float:
+        """Násobitel za jeden správný tip = (1 - edge) / P(tip vyjde).
+
+        POZOR, tady byl exploit: dřív se násobilo pevných 1,2× bez ohledu na to,
+        jaká karta leží. Reálná šance ale kolísá mezi ~46 % (sedmička) a ~92 %
+        (eso), takže EV jednoho kroku šlo od −44 % po **+11 %**. Strategie
+        „tipuj jen na esu/králi, jinak hned cashout" tím měla kladné EV a kasino
+        se dalo dojit donekonečna. Odvození ze skutečné pravděpodobnosti drží
+        EV kroku na konstantních (1 - edge) pro každou kartu — stejný princip,
+        jaký používá Mines (`MinesView._multiplier`) i Crash (`_crash_point`).
+        """
+        p = self._win_prob(higher)
+        if p <= 0.0:
+            # Tip nemůže vyjít (např. Higher na králi) — hráč stejně prohraje,
+            # násobitel je bezpředmětný. Hlavně nedělit nulou.
+            return 1.0
+        return (1.0 - CRASH_HOUSE_EDGE) / p
+
     def new_round(self):
         self.current = self.deck.pop()
 
@@ -1728,6 +1795,19 @@ class HigherLowerView(_SafeView):
         emb.add_field(name="Aktuální karta", value=cur)
         emb.add_field(name="Multiplikátor", value=f"{self.mult:.2f}×")
         emb.add_field(name="Sázka", value=str(self.bet))
+        if self.current and self.deck and not self.ended:
+            # Kurzy ukazujeme otevřeně — hráč vidí, že za jistější tip dostane
+            # míň, takže „hraj jen na eso" už není skrytá výhoda.
+            emb.add_field(
+                name="Kurz dalšího tipu",
+                value=(
+                    f"⬆️ Higher **{self._step_mult(True):.2f}×** "
+                    f"({self._win_prob(True) * 100:.0f} %)\n"
+                    f"⬇️ Lower **{self._step_mult(False):.2f}×** "
+                    f"({self._win_prob(False) * 100:.0f} %)"
+                ),
+                inline=False,
+            )
         if note:
             emb.add_field(name="Info", value=note, inline=False)
         return emb
@@ -1741,11 +1821,19 @@ class HigherLowerView(_SafeView):
     async def _resolve(self, itx: Interaction, *, higher: bool):
         if self.ended or self._processing:
             return
+        if not self.deck:
+            return await self._safe_send(
+                itx, "Balíček došel — vyber výhru tlačítkem Cash Out.", ephemeral=True
+            )
         self._processing = True
         try:
+            # Kurz se MUSÍ spočítat před vytažením karty — jinak by se počítal
+            # z balíčku, ze kterého už je vylosovaný výsledek pryč.
+            step = self._step_mult(higher)
             # draw next
             nxt = self.deck.pop()
             assert self.current is not None
+            self.guesses += 1
             ok = (
                 (self._rank_val(nxt) > self._rank_val(self.current))
                 if higher
@@ -1753,7 +1841,7 @@ class HigherLowerView(_SafeView):
             )
 
             if ok:
-                self.mult *= 1.2
+                self.mult *= step
                 self.current = nxt
                 await self._safe_edit(
                     itx,
@@ -1761,7 +1849,9 @@ class HigherLowerView(_SafeView):
                     view=self,
                 )
             else:
-                # lose (ties also lose — that's the house edge)
+                # Prohra. Shoda hodnot prohrává taky — což už je zohledněné
+                # v `_win_prob` (nepočítá se do příznivých karet), takže se
+                # za to hráči platí férově; marži kasina dělá CRASH_HOUSE_EDGE.
                 self.ended = True
                 for b in self.children:
                     if isinstance(b, discord.ui.Button):
@@ -1777,6 +1867,14 @@ class HigherLowerView(_SafeView):
     async def cashout(self, itx: Interaction):
         if self.ended or self._processing:
             return
+        # Cashout bez jediného tipu = plná vratka sázky, tj. bezriziková
+        # prohlídka první karty. V kombinaci s pevným násobitelem to tvořilo
+        # celou strategii „koukni na kartu; když je krajní, tipuj, jinak vyber
+        # zpátky". Stejný strážce má i MinesView.cashout (`safe_count <= 0`).
+        if self.guesses <= 0:
+            return await self._safe_send(
+                itx, "Nejdřív aspoň jednou tipni (Higher/Lower).", ephemeral=True
+            )
         self._processing = True
         self.ended = True
         try:

@@ -13,6 +13,16 @@
 #   2nd post -> kick
 #   3rd post -> ban
 #
+# Escalation steps are additionally rate-limited in time (see
+# ESCALATION_COOLDOWN_SECONDS). The per-user asyncio.Lock only serialises
+# processing — it does nothing about *speed*, so three messages pasted within a
+# second used to walk mute -> kick -> ban before the victim had even received
+# the DM. Since the ban is irreversible and the bot otherwise never bans on its
+# own (smart_moderation_service only recommends bans to staff), the honeypot has
+# to make sure each step lands with enough delay for a human to react. Messages
+# arriving inside the cooldown are still deleted and logged, they just do not
+# advance the counter.
+#
 # The purge relies on RecentMessageIndex, not on scanning channel history —
 # Discord has no "messages by user since T" endpoint, and scanning dozens of
 # channels while an account is actively spamming is the worst possible moment
@@ -22,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import time
 from datetime import timedelta
 from typing import Any
@@ -55,6 +66,40 @@ BULK_DELETE_CHUNK = 100
 WARNING_MARKER = "vsb-honeypot-warning-v1"
 
 
+def _env_seconds(name: str, default: int) -> float:
+    """Read a non-negative number of seconds from the environment, forgivingly."""
+    try:
+        value = float(os.getenv(name, "") or default)
+    except ValueError:
+        logger.warning("[Honeypot] %s is not a number, using %s", name, default)
+        return float(default)
+    return value if value >= 0 else float(default)
+
+
+# Minimum gap between two *counted* offences of the same user.
+#
+# 60 s by default. The first offence already timeouts the account for 24 hours,
+# so a genuinely compromised account is silenced immediately and loses nothing
+# by escalating a minute slower; what the delay buys is that an accidental
+# triple paste, or a client that retries a send, can no longer walk someone from
+# nothing to a permanent ban inside a few seconds. A minute is also roughly the
+# time it takes a real person to notice the timeout and read the DM.
+ESCALATION_COOLDOWN_SECONDS = _env_seconds("HONEYPOT_ESCALATION_COOLDOWN_SECONDS", 60)
+
+# Permissions that mark someone as staff even when no staff role is configured.
+# MODERATOR_ROLE_ID defaults to "0" and the producer drops zeros, so on the
+# production .env the moderator role contributes nothing — without this fallback
+# a moderator posting in the trap would be punished like anyone else.
+STAFF_PERMISSION_FLAGS = (
+    "administrator",
+    "manage_guild",
+    "moderate_members",
+    "ban_members",
+    "kick_members",
+    "manage_messages",
+)
+
+
 # --------------------------------------------------------------------------- #
 # Pure helpers (Discord-free — unit tested in tests/test_honeypot.py)
 # --------------------------------------------------------------------------- #
@@ -80,13 +125,55 @@ def decide_action(offense_count: int) -> str:
     return "ban"
 
 
+def should_count_offense(
+    last_offense_at: float | None,
+    now: float,
+    cooldown_seconds: float = ESCALATION_COOLDOWN_SECONDS,
+) -> bool:
+    """
+    May this hit advance the escalation ladder?
+
+    False while the previous counted offence is still inside the cooldown. The
+    message is deleted and logged either way — only the step to kick/ban is
+    withheld, because that step is the irreversible one.
+    """
+    if last_offense_at is None:
+        return True
+    return (now - last_offense_at) >= cooldown_seconds
+
+
+def cooldown_remaining(
+    last_offense_at: float | None,
+    now: float,
+    cooldown_seconds: float = ESCALATION_COOLDOWN_SECONDS,
+) -> float:
+    """Seconds left before the next hit counts again (0 when it already does)."""
+    if last_offense_at is None:
+        return 0.0
+    return max(0.0, cooldown_seconds - (now - last_offense_at))
+
+
+def has_staff_permissions(permissions: Any) -> bool:
+    """
+    True when these Discord permissions belong to somebody who moderates.
+
+    Mirrors ``AuthManagementCog.is_admin``: role IDs are the primary signal, but
+    a misconfigured or unset role ID must not be able to lock real staff out of
+    their own immunity. ``getattr`` with a default keeps this usable with any
+    permissions-shaped object, including test doubles.
+    """
+    if permissions is None:
+        return False
+    return any(bool(getattr(permissions, flag, False)) for flag in STAFF_PERMISSION_FLAGS)
+
+
 def is_immune(
     *,
     is_bot: bool,
     is_webhook: bool,
     member_role_ids: set[int],
     privileged_role_ids: set[int],
-    has_admin_permission: bool,
+    has_staff_permission: bool,
 ) -> bool:
     """
     True when the author must not be punished.
@@ -97,7 +184,7 @@ def is_immune(
     """
     if is_bot or is_webhook:
         return True
-    if has_admin_permission:
+    if has_staff_permission:
         return True
     return bool(member_role_ids & privileged_role_ids)
 
@@ -258,6 +345,10 @@ class HoneypotCog(commands.Cog):
         # Guards against two messages from the same user racing through the
         # escalation path and both reading offence count 1.
         self._locks: dict[int, asyncio.Lock] = {}
+        # When each user's last *counted* offence happened. The lock serialises
+        # but does not slow anything down; this is what keeps a burst of
+        # messages from walking mute -> kick -> ban in a couple of seconds.
+        self._last_offense_at: dict[int, float] = {}
 
     # ---------------- lifecycle ----------------
 
@@ -276,11 +367,24 @@ class HoneypotCog(commands.Cog):
         while True:
             try:
                 await asyncio.sleep(300)
-                self.index.prune(now=time.time())
+                now = time.time()
+                self.index.prune(now=now)
+                self.prune_cooldowns(now=now)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 logger.warning("[Honeypot] prune loop: %s", e)
+
+    def prune_cooldowns(self, *, now: float) -> None:
+        """Drop cooldown stamps nobody can still be inside — memory stays flat."""
+        stale = [
+            user_id
+            for user_id, stamp in self._last_offense_at.items()
+            if now - stamp > ESCALATION_COOLDOWN_SECONDS
+        ]
+        for user_id in stale:
+            self._last_offense_at.pop(user_id, None)
+            self._locks.pop(user_id, None)
 
     @property
     def channel_id(self) -> int:
@@ -294,6 +398,25 @@ class HoneypotCog(commands.Cog):
         }
         ids.discard(0)
         return ids
+
+    def member_is_immune(self, message: discord.Message, member: discord.Member | None) -> bool:
+        """
+        Immunity decision for a concrete message — the producer of the sets that
+        ``is_immune`` compares.
+
+        Kept as its own method (rather than inline in ``on_message``) so it can
+        be tested with a real config object: the role IDs it derives are exactly
+        where the moderator-immunity bug lived.
+        """
+        return is_immune(
+            is_bot=bool(message.author.bot),
+            is_webhook=message.webhook_id is not None,
+            member_role_ids={r.id for r in getattr(member, "roles", [])} if member else set(),
+            privileged_role_ids=self._privileged_role_ids(),
+            has_staff_permission=has_staff_permissions(
+                getattr(member, "guild_permissions", None) if member else None
+            ),
+        )
 
     # ---------------- the trap ----------------
 
@@ -318,14 +441,7 @@ class HoneypotCog(commands.Cog):
             return
 
         member = message.author if isinstance(message.author, discord.Member) else None
-        immune = is_immune(
-            is_bot=bool(message.author.bot),
-            is_webhook=message.webhook_id is not None,
-            member_role_ids={r.id for r in member.roles} if member else set(),
-            privileged_role_ids=self._privileged_role_ids(),
-            has_admin_permission=bool(member and member.guild_permissions.administrator),
-        )
-        if immune:
+        if self.member_is_immune(message, member):
             await self._log_immune_hit(message)
             return
 
@@ -333,9 +449,24 @@ class HoneypotCog(commands.Cog):
         async with lock:
             await self._handle_trap_hit(message, member)
 
-    async def _handle_trap_hit(self, message: discord.Message, member: discord.Member | None):
+    async def _handle_trap_hit(
+        self,
+        message: discord.Message,
+        member: discord.Member | None,
+        *,
+        now: float | None = None,
+    ):
         guild = message.guild
         assert guild is not None
+        now = time.time() if now is None else now
+
+        last_offense_at = self._last_offense_at.get(message.author.id)
+        if not should_count_offense(last_offense_at, now, ESCALATION_COOLDOWN_SECONDS):
+            await self._handle_cooldown_hit(message, last_offense_at, now)
+            return
+        # Stamp before doing anything slow: everything below awaits, and the
+        # whole point is that the *next* message must not find a stale stamp.
+        self._last_offense_at[message.author.id] = now
 
         count = await HoneypotQueries.record_offense(
             database_service.pool,
@@ -370,6 +501,45 @@ class HoneypotCog(commands.Cog):
             await self._ban(message, member, guild, count)
 
         await self._report_to_shame(message, action, count, offending_content)
+
+    async def _handle_cooldown_hit(
+        self, message: discord.Message, last_offense_at: float | None, now: float
+    ) -> None:
+        """
+        A hit that arrived too soon after the previous one.
+
+        The message still goes away — leaving spam standing in the trap would
+        defeat the point — but the counter does not move, so a burst cannot
+        reach the ban.
+        """
+        remaining = cooldown_remaining(last_offense_at, now, ESCALATION_COOLDOWN_SECONDS)
+        logger.warning(
+            "[Honeypot] %s (%s) hit the trap again after %.1fs — inside the "
+            "%.0fs cooldown, deleting without escalating (%.0fs left)",
+            message.author,
+            message.author.id,
+            now - (last_offense_at or now),
+            ESCALATION_COOLDOWN_SECONDS,
+            remaining,
+        )
+        try:
+            await message.delete()
+        except discord.HTTPException as e:
+            logger.debug("[Honeypot] could not delete cooled-down message: %s", e)
+
+        await self._log_incident(
+            title="🍯 Honeypot — zpráva v ochranné prodlevě",
+            level=LogLevel.WARNING,
+            author=message.author,
+            fields={
+                "Akce": "Zpráva smazána, trest NEZVÝŠEN",
+                "Důvod": (
+                    f"Předchozí prohapšek byl před {now - (last_offense_at or now):.0f} s; "
+                    f"eskalace je zamčená ještě {remaining:.0f} s."
+                ),
+                "Obsah": (message.content or "_(bez textu)_")[:300],
+            },
+        )
 
     async def _report_to_shame(
         self, message: discord.Message, action: str, count: int, content: str
@@ -666,6 +836,10 @@ class HoneypotCog(commands.Cog):
         embed.add_field(name="Index zpráv", value=str(stats["messages"]))
         embed.add_field(name="Sledovaných uživatelů", value=str(stats["users"]))
         embed.add_field(name="Okno promazání", value=f"{PURGE_WINDOW_SECONDS // 60} min")
+        embed.add_field(
+            name="Prodleva mezi tresty",
+            value=f"{ESCALATION_COOLDOWN_SECONDS:.0f} s",
+        )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @honeypot.command(name="setup", description="Publikovat/aktualizovat varovný embed")

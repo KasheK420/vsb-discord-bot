@@ -818,6 +818,32 @@ def test_ban_trims_delete_days_and_works_for_a_non_member():
     assert guild.calls[0][0] == "ban"
 
 
+def test_ban_refuses_a_member_ranked_above_the_bot():
+    """The only hierarchy guard a ban has is the `member is not None` branch.
+
+    precheck() calls validate_mod_target with require_role_hierarchy=False, so
+    those three lines in _do_ban are all that stops the web panel from banning a
+    moderator or the server owner. Every other ban test uses FakeGuild(None)
+    (target already left), which skips the branch entirely — this one takes it.
+    """
+    member = FakeMember(top_position=99)
+    guild = FakeGuild(member, bot_top=50)
+    out = run_execute(make_cog(guild), row("ban"))
+    assert out.status == "refused"
+    assert "vyšší" in out.error
+    assert guild.calls == [], "no ban may reach Discord"
+    assert TARGET_ID not in guild._banned
+
+
+def test_ban_still_works_for_a_member_ranked_below_the_bot():
+    """Counterpart: the guard must not refuse a legitimate ban of a member."""
+    member = FakeMember(top_position=1)
+    guild = FakeGuild(member, bot_top=50)
+    out = run_execute(make_cog(guild), row("ban"))
+    assert out.status == "done" and out.result["banned"] is True
+    assert guild.calls[0][0] == "ban"
+
+
 def test_banning_an_already_banned_user_is_an_idempotent_success():
     guild = FakeGuild(None, banned={TARGET_ID})
     out = run_execute(make_cog(guild), row("ban"))

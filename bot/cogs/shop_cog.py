@@ -8,8 +8,12 @@ from discord import Interaction, app_commands
 from discord.ext import commands
 
 from bot.database.database_service import database_service
-from bot.database.queries.economy_queries import EconomyQueries
-from bot.database.queries.shop_queries import ShopQueries
+from bot.database.queries.shop_queries import (
+    InsufficientPoints,
+    InsufficientStock,
+    ItemNotFound,
+    ShopQueries,
+)
 from bot.services.logging_service import LogLevel
 
 logger = logging.getLogger(__name__)
@@ -54,35 +58,39 @@ class ShopCog(commands.Cog):
         await itx.response.defer(ephemeral=True)
         if qty <= 0:
             return await itx.followup.send("Množství musí být kladné.", ephemeral=True)
-        # Validate item
-        item = await ShopQueries.get_item(database_service.pool, item_id)
-        if not item:
+
+        # Jeden atomický krok: platba i objednávka jsou v jedné transakci uvnitř
+        # ShopQueries.purchase. Žádný refund tu proto není — když cokoli selže,
+        # transakce se vrátí zpět a body se vůbec nestrhly. (Kompenzační refund
+        # byl dřív pastí: selhal-li nákup kvůli výpadku DB, selhal i refund.)
+        try:
+            order = await ShopQueries.purchase(
+                database_service.pool,
+                itx.user.id,
+                item_id,
+                qty,
+                meta=f"shop:buy:item#{item_id}x{qty}",
+            )
+        except ItemNotFound:
             return await itx.followup.send("Položka nenalezena.", ephemeral=True)
-        if item["stock"] < qty:
+        except InsufficientStock:
             return await itx.followup.send("Nedostatečná zásoba.", ephemeral=True)
-
-        total = int(item["price"]) * qty
-        # Check and spend points
-        try:
-            await EconomyQueries.spend_points(
-                database_service.pool, itx.user.id, total, meta=f"shop:buy:item#{item_id}x{qty}"
-            )
-        except Exception:
+        except InsufficientPoints:
             return await itx.followup.send("Nedostatek bodů.", ephemeral=True)
-
-        # Reserve/record purchase
-        try:
-            order = await ShopQueries.purchase(database_service.pool, itx.user.id, item_id, qty)
-        except Exception as e:
-            # refund in case of race error
-            await EconomyQueries.award_points(
-                database_service.pool, itx.user.id, total, meta="shop:refund"
+        except Exception:
+            logger.exception(
+                "Shop purchase failed (user=%s item=%s qty=%s)", itx.user.id, item_id, qty
             )
-            return await itx.followup.send(f"Objednávka se nezdařila: {e}", ephemeral=True)
+            return await itx.followup.send(
+                "Objednávka se nezdařila, žádné body ti nebyly strženy. Zkus to prosím znovu.",
+                ephemeral=True,
+            )
 
+        item = order["item"]
+        total = order["total"]
         await itx.followup.send(
             f"✅ Objednávka **#{order['order_id']}** — {item['name']} ×{qty} • zaplaceno **{total}** bodů.\n"
-            f"Administrátoři budou informováni.",
+            f"Zůstatek: **{order['points_left']}** bodů. Administrátoři budou informováni.",
             ephemeral=True,
         )
 

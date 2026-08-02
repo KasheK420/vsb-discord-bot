@@ -12,6 +12,7 @@ Run from repo root:
 
 import os
 import sys
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -547,11 +548,20 @@ class _FakePerms:
 
 
 class _FakeAuthor:
+    """Stand-in for a discord.Member.
+
+    ``calls`` records every enforcement primitive the service invokes on the
+    member (timeout / kick / ban). Tests that let a call travel all the way
+    through _execute_action assert on this list instead of on an action string.
+    """
+
     bot = False
 
     def __init__(self, uid=286560250578862080, admin=False, top_pos=1, name="Pepa#1234"):
         self.id = uid
         self._name = name
+        self.name = name.split("#")[0]
+        self.discriminator = name.split("#")[-1] if "#" in name else "0000"
         self.guild_permissions = _FakePerms(administrator=admin)
         self.top_role = _FakeRole("member", top_pos)
         self.roles = [self.top_role]
@@ -559,9 +569,19 @@ class _FakeAuthor:
         self.created_at = None
         self.joined_at = None
         self.mention = f"<@{uid}>"
+        self.calls = []
 
     def __str__(self):
         return self._name
+
+    async def timeout(self, until, reason=None):
+        self.calls.append(("timeout", until, reason))
+
+    async def kick(self, reason=None):
+        self.calls.append(("kick", reason))
+
+    async def ban(self, reason=None, delete_message_days=0):
+        self.calls.append(("ban", reason, delete_message_days))
 
 
 class _FakeChannel:
@@ -569,6 +589,11 @@ class _FakeChannel:
         self.id = cid
         self.name = name
         self.mention = f"<#{cid}>"
+        self.sent = []
+
+    async def send(self, content=None, **kwargs):
+        self.sent.append(content)
+        return _FakeMessage(content or "", channel=self, mid=10_000 + len(self.sent))
 
 
 class _FakeGuildMe:
@@ -632,10 +657,16 @@ def _set_ai_verdict(
 
 
 def _fresh_service():
-    """A service instance with a capturing logger and dry-run forced off-path.
+    """A service instance with a capturing logger and a RECORDING executor.
 
-    We don't exercise real Discord enforcement here; we patch _execute_action to
-    just record that it was called so we can assert action-vs-skip behaviour.
+    _execute_action is replaced by a recorder, so every ``s.executed`` assertion
+    below is about the DECISION (which action string on_message picked), never
+    about Discord. That is deliberate — the decision logic is what these tests
+    are for — but it means they prove nothing about what _execute_action then
+    does with that string.
+
+    The enforcement half is covered separately by _enforcing_service() below,
+    which keeps the real executor and asserts on the fake member/channel.
     """
     s = SmartModerationService()
     s.embed_logger = _CapturingLogger()
@@ -646,6 +677,145 @@ def _fresh_service():
 
     s._execute_action = _fake_execute  # type: ignore[assignment]
     return s
+
+
+# --------------------------------------------------------------------------- #
+# Real enforcement: the action string actually reaching (or not reaching)
+# Discord. These use the REAL _execute_action.
+#
+# Not covered here, and worth knowing: SmartModerationService._ban_user and
+# ._kick_user have NO callers anywhere in bot/ — _execute_action routes "ban"
+# and "kick" to _request_human_action, and the actual ban/kick then happens in
+# _StaffActionView.confirm (a button callback needing a real Interaction).
+# So there is nothing to assert about those two methods beyond the fact that
+# the automatic path never reaches them, which is what the tests below check.
+# --------------------------------------------------------------------------- #
+
+
+def _enforcing_service():
+    """A service with the REAL _execute_action wired up.
+
+    self.bot stays None, so _get_mod_log_channel() resolves to None and the
+    human-in-the-loop path falls back to the capturing embed logger — which is
+    exactly the signal we assert on.
+    """
+    s = SmartModerationService()
+    s.embed_logger = _CapturingLogger()
+    return s
+
+
+def _warning(**over):
+    w = {
+        "violations": ["hate_detected", "toxicity_detected"],
+        "severity": "high",
+        "suspicion_score": 50,
+        "source": "ai",
+        "message_content": "ty seš negr",
+    }
+    w.update(over)
+    return w
+
+
+def test_timeout_action_reaches_discord_with_the_requested_duration(monkeypatch):
+    """timeout:<seconds> must become a real member.timeout() of that length."""
+    import asyncio
+
+    import bot.services.smart_moderation_service as mod
+
+    async def _ask(**kwargs):
+        return "Porušil jsi pravidla."
+
+    monkeypatch.setattr(mod, "ask_ai", _ask)
+
+    s = _enforcing_service()
+    s.set_dry_run(False)
+    author = _FakeAuthor(uid=606_000_001)
+    channel = _FakeChannel(cid=606_060, name="general")
+    msg = _FakeMessage("ty seš negr", author=author, channel=channel, mid=6001)
+
+    asyncio.run(s._execute_action(msg, "timeout:900", _warning()))
+
+    assert msg.deleted is True, "the offending message must be deleted"
+    assert [c[0] for c in author.calls] == ["timeout"]
+    _, until, reason = author.calls[0]
+    minutes = (until - datetime.now(UTC)).total_seconds() / 60
+    assert 14.5 < minutes < 15.5, f"expected a 15-minute timeout, got {minutes}"
+    assert "hate_detected" in reason
+    assert any("timed out" in (t or "").lower() for t in channel.sent)
+
+
+def test_timeout_duration_is_clamped_to_discords_maximum(monkeypatch):
+    """An absurd duration must be clamped before it reaches Discord (28 days)."""
+    import asyncio
+
+    import bot.services.smart_moderation_service as mod
+
+    async def _ask(**kwargs):
+        return "x"
+
+    monkeypatch.setattr(mod, "ask_ai", _ask)
+
+    s = _enforcing_service()
+    s.set_dry_run(False)
+    author = _FakeAuthor(uid=606_000_002)
+    msg = _FakeMessage("ty seš negr", author=author, channel=_FakeChannel(), mid=6002)
+
+    asyncio.run(s._execute_action(msg, "timeout:999999999", _warning()))
+
+    _, until, _reason = author.calls[0]
+    assert until - datetime.now(UTC) <= timedelta(seconds=mod.MAX_TIMEOUT_SECONDS)
+    assert until - datetime.now(UTC) > timedelta(days=27)
+
+
+def test_ban_action_never_bans_autonomously_and_asks_a_human(monkeypatch):
+    """A 'ban' verdict must NOT ban — it must raise a staff confirmation."""
+    import asyncio
+
+    s = _enforcing_service()
+    s.set_dry_run(False)
+    author = _FakeAuthor(uid=606_000_003)
+    channel = _FakeChannel(cid=606_061, name="general")
+    msg = _FakeMessage("ty seš negr", author=author, channel=channel, mid=6003)
+
+    asyncio.run(s._execute_action(msg, "ban", _warning()))
+
+    assert author.calls == [], "the bot must never ban/kick on its own"
+    titles = [c.get("title", "") for c in s.embed_logger.calls]
+    assert any("manual ban review" in t.lower() for t in titles), titles
+
+
+def test_kick_action_never_kicks_autonomously_and_asks_a_human():
+    import asyncio
+
+    s = _enforcing_service()
+    s.set_dry_run(False)
+    author = _FakeAuthor(uid=606_000_004)
+    msg = _FakeMessage("ty seš negr", author=author, channel=_FakeChannel(), mid=6004)
+
+    asyncio.run(s._execute_action(msg, "kick", _warning()))
+
+    assert author.calls == []
+    titles = [c.get("title", "") for c in s.embed_logger.calls]
+    assert any("manual kick review" in t.lower() for t in titles), titles
+
+
+def test_dry_run_blocks_the_whole_enforcement_gate():
+    """In shadow mode _execute_action must delete nothing and mute nobody."""
+    import asyncio
+
+    s = _enforcing_service()
+    s.set_dry_run(True)
+    author = _FakeAuthor(uid=606_000_005)
+    channel = _FakeChannel(cid=606_062, name="general")
+    msg = _FakeMessage("ty seš negr", author=author, channel=channel, mid=6005)
+
+    asyncio.run(s._execute_action(msg, "timeout:900", _warning()))
+
+    assert msg.deleted is False
+    assert author.calls == []
+    assert channel.sent == []
+    titles = [c.get("title", "") for c in s.embed_logger.calls]
+    assert any("dry-run" in t.lower() for t in titles), titles
 
 
 def test_slur_confirmed_by_ai_acts_and_logs_rich(monkeypatch):
@@ -845,10 +1015,41 @@ def test_hard_slur_in_whitelisted_channel_is_audited_with_skip_reason(monkeypatc
     assert "whitelisted kanál" in f["Akce"].lower()
 
 
-def test_behavioural_spam_stays_rule_based_no_ai(monkeypatch):
-    # Cross-channel/duplicate spam is an objective signal -> rule action, NO AI.
+def _spam_burst(service, *, author, channel, count=None, base_mid=900):
+    """Drive `count` distinct messages from one author through on_message.
+
+    Messages are >= min_message_length and all different, so neither the
+    duplicate-spam nor the cross-channel path can steal the trigger — only the
+    10-second rate limiter can fire. Returns the list of sent messages.
+    """
     import asyncio
 
+    if count is None:
+        count = service.config["limits"]["max_messages_per_10s"] + 1
+    sent = []
+    for i in range(count):
+        msg = _FakeMessage(
+            f"zprava cislo {i} o vcerejsim cviceni",
+            author=author,
+            channel=channel,
+            mid=base_mid + i,
+        )
+        asyncio.run(service.on_message(msg))
+        sent.append(msg)
+    return sent
+
+
+def test_real_rate_limiter_trips_on_a_burst_and_punishes(monkeypatch):
+    """The REAL _check_rate_limiting must trip on a real burst and enforce.
+
+    This is the enforcement half of the pair; the dry-run test below asserts
+    that the very same burst does nothing when shadow mode is on. Without this
+    test, "nothing happened in dry-run" would prove nothing at all.
+
+    Note the rate-limit path deliberately bypasses _execute_action (it acts
+    inline in _handle_message_spam), so s.executed stays empty here — the
+    assertions are on the Discord fakes.
+    """
     called = {"ai": False}
     import bot.services.smart_moderation_service as mod
 
@@ -867,19 +1068,66 @@ def test_behavioural_spam_stays_rule_based_no_ai(monkeypatch):
     monkeypatch.setattr(mod, "moderate_message", _fake)
 
     s = _fresh_service()
+    s.set_dry_run(False)
+    author = _FakeAuthor(uid=555_000_001)
+    channel = _FakeChannel(cid=424_242, name="general")
 
-    # Force the behavioural fast-path to trip immediately (objective rule signal).
-    async def _always_spam(message):
-        s.executed.append("rule_spam")
-        return True
+    sent = _spam_burst(s, author=author, channel=channel)
 
-    s._check_rate_limiting = _always_spam  # type: ignore[assignment]
-
-    msg = _FakeMessage("naprosto neškodná zpráva o ničem", mid=901)
-    asyncio.run(s.on_message(msg))
-
-    assert "rule_spam" in s.executed
+    timeouts = [c for c in author.calls if c[0] == "timeout"]
+    assert timeouts, "the real rate limiter must time the spammer out"
+    until = timeouts[0][1]
+    minutes = (until - datetime.now(UTC)).total_seconds() / 60
+    assert 4.5 < minutes < 5.5, f"spam timeout should be ~5 minutes, got {minutes}"
+    assert sent[-1].deleted is True, "the offending message must be deleted"
+    assert any("slow down" in (t or "").lower() for t in channel.sent)
+    # Messages below the limit must not be touched.
+    assert not any(m.deleted for m in sent[:-1])
     assert called["ai"] is False, "behavioural spam must NOT spend an AI call"
+
+
+def test_message_spam_in_dry_run_deletes_nothing_and_mutes_nobody(monkeypatch):
+    """Shadow mode must actually be shadow mode on the rate-limit path.
+
+    The dry-run gate in _handle_message_spam was missing: /modconfig reported
+    dry_run_effective=True while this path — by far the most frequently hit —
+    still deleted messages and handed out real 5-minute mutes. This test locks
+    the gate in place.
+    """
+    import bot.services.smart_moderation_service as mod
+
+    async def _fake(content):  # pragma: no cover - must never be reached
+        raise AssertionError("AI must not be called for behavioural spam")
+
+    monkeypatch.setattr(mod, "moderate_message", _fake)
+
+    s = _fresh_service()
+    s.set_dry_run(True)
+    author = _FakeAuthor(uid=555_000_002)
+    channel = _FakeChannel(cid=424_243, name="general")
+
+    sent = _spam_burst(s, author=author, channel=channel, base_mid=950)
+
+    assert author.calls == [], "dry-run must not timeout anyone"
+    assert not any(m.deleted for m in sent), "dry-run must not delete messages"
+    assert channel.sent == [], "dry-run must not nag the channel either"
+    # ...but the detection is still reported, flagged as dry-run.
+    titles = [c.get("title", "") for c in s.embed_logger.calls]
+    assert any("dry-run" in t.lower() for t in titles), titles
+
+
+def test_rate_limiter_stays_quiet_below_the_limit():
+    """A burst that stops one message short of the limit must not punish."""
+    s = _fresh_service()
+    s.set_dry_run(False)
+    author = _FakeAuthor(uid=555_000_003)
+    channel = _FakeChannel(cid=424_244, name="general")
+    limit = s.config["limits"]["max_messages_per_10s"]
+
+    sent = _spam_burst(s, author=author, channel=channel, count=limit, base_mid=980)
+
+    assert author.calls == []
+    assert not any(m.deleted for m in sent)
 
 
 # --------------------------------------------------------------------------- #

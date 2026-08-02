@@ -1,9 +1,39 @@
 # bot/database/queries/shop_queries.py
+#
+# Nákup je JEDNA transakce: zamkni položku -> zamkni peněženku -> strhni body ->
+# sniž sklad -> zapiš objednávku. Dřív se body strhávaly zvlášť v cogu
+# (EconomyQueries.spend_points) a objednávka se zakládala druhým, nezávislým
+# příkazem; když ten druhý krok selhal (výpadek DB, restart bota), uživatel
+# přišel o body a nedostal nic — a kompenzační "refund" v cogu selhal ze stejného
+# důvodu jako krok, který měl napravit. Proto je odečet bodů tady, uvnitř
+# transakce, která už stejně drží zámek na položce.
 from __future__ import annotations
 
 from typing import Any
 
 import asyncpg
+
+from bot.database.queries.economy_queries import EconomyQueries
+
+
+class ShopError(ValueError):
+    """Základ pro očekávaná (uživatelská) selhání nákupu.
+
+    Dědí z ValueError, aby volající, kteří dosud chytali ValueError, fungovali
+    dál; konkrétní podtřídy umožňují cogu poslat srozumitelnou hlášku místo
+    generické chyby."""
+
+
+class ItemNotFound(ShopError):
+    pass
+
+
+class InsufficientStock(ShopError):
+    pass
+
+
+class InsufficientPoints(ShopError):
+    pass
 
 
 class ShopQueries:
@@ -80,8 +110,32 @@ class ShopQueries:
 
     @staticmethod
     async def purchase(
-        pool: asyncpg.Pool | None, user_id: int, item_id: int, qty: int
+        pool: asyncpg.Pool | None,
+        user_id: int,
+        item_id: int,
+        qty: int,
+        *,
+        meta: str | None = None,
     ) -> dict[str, Any]:
+        """Atomicky zaplať body a založ objednávku — buď obojí, nebo nic.
+
+        V jedné transakci:
+          1. ``SELECT ... FOR UPDATE`` na položce — cena i sklad se čtou pod
+             zámkem, takže dva souběžní kupci nemůžou prodat stejný kus dvakrát
+             ani zaplatit podle mezitím změněné ceny,
+          2. ``SELECT points ... FOR UPDATE`` na peněžence — kontrola zůstatku a
+             jeho stržení se nedají proložit druhým nákupem (žádné double-spend),
+          3. odečet bodů + zápis do ``xp_events``,
+          4. snížení skladu a INSERT objednávky.
+
+        Zámky se berou vždy v pořadí položka -> peněženka, takže se dva souběžné
+        nákupy nemůžou zaklínit. Selže-li kterýkoli krok, transakce se vrátí zpět
+        a uživatel má body i sklad přesně jako před pokusem — není co refundovat.
+
+        Vyhazuje ``ItemNotFound`` / ``InsufficientStock`` / ``InsufficientPoints``
+        (vše podtřídy ``ValueError``) pro očekávaná selhání, ``RuntimeError``
+        když DB není dostupná.
+        """
         if qty <= 0:
             raise ValueError("qty must be > 0")
         if pool is None:
@@ -91,17 +145,40 @@ class ShopQueries:
                 "SELECT id,name,price,stock FROM shop_items WHERE id=$1 FOR UPDATE", item_id
             )
             if not item:
-                raise ValueError("Item not found")
+                raise ItemNotFound("Item not found")
             if item["stock"] < qty:
-                raise ValueError("Insufficient stock")
+                raise InsufficientStock("Insufficient stock")
             total = int(item["price"]) * qty
-            # reduce stock
+
+            # --- platba (dřív samostatná transakce v cogu) ---
+            await EconomyQueries._ensure_row(conn, user_id)
+            wallet = await conn.fetchrow(
+                "SELECT points FROM xp_stats WHERE user_id=$1 FOR UPDATE", user_id
+            )
+            balance = int(wallet["points"]) if wallet else 0
+            if balance < total:
+                raise InsufficientPoints("Insufficient points")
+            await conn.execute(
+                "UPDATE xp_stats SET points = points - $2, last_updated = now() WHERE user_id=$1",
+                user_id,
+                total,
+            )
+            await conn.execute(
+                """
+                INSERT INTO xp_events(user_id, kind, delta_xp, delta_points, meta)
+                VALUES ($1,'shop_buy',0,$2,$3)
+                """,
+                user_id,
+                -total,
+                meta or f"shop:buy:item#{item_id}x{qty}",
+            )
+
+            # --- zboží ---
             await conn.execute(
                 "UPDATE shop_items SET stock = stock - $2, updated_at=now() WHERE id=$1",
                 item_id,
                 qty,
             )
-            # record order
             row = await conn.fetchrow(
                 """
                 INSERT INTO shop_orders(user_id,item_id,qty,total_price)
@@ -113,4 +190,10 @@ class ShopQueries:
                 total,
             )
             order_id = int(row["id"])
-            return {"order_id": order_id, "item": dict(item), "qty": qty, "total": total}
+            return {
+                "order_id": order_id,
+                "item": dict(item),
+                "qty": qty,
+                "total": total,
+                "points_left": balance - total,
+            }
