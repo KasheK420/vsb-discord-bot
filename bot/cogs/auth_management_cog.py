@@ -41,9 +41,18 @@ logger = logging.getLogger(__name__)
 # Blast radius řeší vlny níž.
 BATCH_SIZE = 100
 BATCH_INTERVAL_MINUTES = 5
-# Rozestup mezi jednotlivými DM. Discord otevření DM kanálu limituje tvrdě;
-# 0.5 s z puvodni verze vyrobilo 112x HTTP 429 a část výzev se ztratila.
-DM_DELAY_S = 1.2
+# Rozestup mezi jednotlivými DM.
+#
+# Historie téhle konstanty je poučná. Původních 0,5 s vyrobilo 112× HTTP 429.
+# Zvýšení na 1,2 s ty rate limity odstranilo — ale to byl jen ten menší
+# problém. Ten větší se ukázal až 2026-08-03: po zhruba 1 830 rozeslaných DM
+# **Discord bota zavřel do karantény za spam** (chyba 20026) a od 3. hodiny
+# ranní neprošla ani jedna zpráva. Rate limit se dá přečkat; flag za spam ne.
+#
+# 5 s tedy není opatrnost kvůli 429, ale kvůli tomu, aby bot vůbec směl psát.
+# Ve spojení s vlnou 100 lidí denně to znamená ~8 minut souvislého odesílání
+# za den — hluboko pod čímkoli, co vypadá jako hromadná rozesílka.
+DM_DELAY_S = float(os.getenv("REVERIFY_DM_DELAY_S", "5") or "5")
 # Kolik zmínek se vejde do jedné veřejné připomínky.
 MENTIONS_PER_MESSAGE = 40
 
@@ -56,8 +65,13 @@ MENTIONS_PER_MESSAGE = 40
 # První vlna je **pilotní** a menší. Po ní se kampaň sama pozastaví a čeká na
 # `/auth campaign akce:pokracovat`. Z neodvolatelné akce se tím stane akce
 # s kontrolním bodem — a to je celý smysl.
-WAVE_SIZE = int(os.getenv("REVERIFY_WAVE_SIZE", "250") or "250")
-PILOT_WAVE_SIZE = int(os.getenv("REVERIFY_PILOT_SIZE", "50") or "50")
+# Sníženo 2026-08-03 po karanténě od Discordu (viz DM_DELAY_S). Sto lidí denně
+# znamená, že kampaň nad 3 000 lidmi potrvá měsíc — což je u roční záležitosti
+# naprosto v pohodě a nestojí za riziko druhého flagu. Pilotní vlna je po
+# karanténě záměrně ještě menší: první, co po odblokování chceme vědět, je
+# jestli DM vůbec zase procházejí.
+WAVE_SIZE = int(os.getenv("REVERIFY_WAVE_SIZE", "100") or "100")
+PILOT_WAVE_SIZE = int(os.getenv("REVERIFY_PILOT_SIZE", "25") or "25")
 WAVE_INTERVAL_HOURS = float(os.getenv("REVERIFY_WAVE_INTERVAL_HOURS", "24") or "24")
 
 

@@ -539,3 +539,33 @@ def test_bezny_clen_chraneny_neni():
 def test_clen_s_chranenou_roli_je_chraneny():
     cog = _cog_with_protected({111})
     assert cog.is_protected(FakeMember(roles=[FakeRole(111)])) is True
+
+
+# --------------------------------------------------------------------------- #
+# Tempo rozesílání — po karanténě od Discordu (2026-08-03)
+# --------------------------------------------------------------------------- #
+
+
+def test_tempo_je_pod_hranici_hromadne_rozesilky():
+    """Regrese na to nejdražší, co se dnes stalo.
+
+    Srpnová kampaň rozeslala 3 298 DM za čtyři hodiny. Po zhruba 1 830 z nich
+    **Discord bota zavřel do karantény za spam** (chyba 20026) a od 3. hodiny
+    ranní neprošla ani jedna zpráva — z toho 1 123 lidí, o kterých jsme si
+    mysleli, že mají zavřené DM.
+
+    Test hlídá strop, ne konkrétní čísla: kdyby někdo v budoucnu vlnu zvětšil
+    nebo rozestup zkrátil, musí to být vědomé rozhodnutí, ne překlep.
+    """
+    import bot.cogs.auth_management_cog as mod
+
+    dm_za_den = mod.WAVE_SIZE * (24.0 / mod.WAVE_INTERVAL_HOURS)
+    assert dm_za_den <= 150, f"{dm_za_den:.0f} DM/den je moc — srpen shořel na 3 298 za noc"
+    assert mod.DM_DELAY_S >= 3.0, "rozestup pod 3 s už vypadá jako hromadná rozesílka"
+    assert mod.PILOT_WAVE_SIZE <= mod.WAVE_SIZE
+
+
+def test_pilotni_vlna_je_mensi_nez_bezna():
+    import bot.cogs.auth_management_cog as mod
+
+    assert wave_size_for(0) < wave_size_for(1)
