@@ -6,6 +6,7 @@ Enhanced with comprehensive logging
 
 import asyncio
 import logging
+import signal
 import sys
 from pathlib import Path
 
@@ -600,6 +601,28 @@ async def main():
     logger.info("=" * 60)
 
     bot = VSBBot(config)
+
+    # Obsluha SIGTERM. Bez ní se `finally` níž při běžném `docker stop` NIKDY
+    # nespustí: výchozí chování SIGTERM je okamžité ukončení procesu jádrem,
+    # takže se `VSBBot.close()` (shutdown embed, doflushnutí `BotLogSink`,
+    # zastavení služeb, uzavření DB poolu) přeskočí celý. Na tomhle serveru to
+    # není okrajový případ — Watchtower kontejner restartuje při každé nové
+    # verzi, takže se pokaždé tiše ztratila poslední dávka logů (až 50 řádků
+    # nebo 2 s) a nikdy nedorazilo oznámení o vypnutí.
+    #
+    # `add_signal_handler` na Windows pro SIGTERM neexistuje — proto try/except,
+    # aby lokální vývoj nespadl. V kontejneru běží Linux, kde funguje.
+    loop = asyncio.get_running_loop()
+
+    def _request_stop(signame: str) -> None:
+        logger.info("Přijat %s — ukončuji se korektně…", signame)
+        loop.create_task(bot.close())
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _request_stop, sig.name)
+        except (NotImplementedError, AttributeError, RuntimeError):
+            logger.debug("Obsluha %s není na téhle platformě dostupná", sig)
 
     try:
         await bot.start(config.bot_token)
