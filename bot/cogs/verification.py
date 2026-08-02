@@ -5,6 +5,10 @@ import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
 
+from bot.database.queries.reverification_queries import (
+    ReverificationQueries,
+    current_campaign,
+)
 from bot.services.onboarding_service import OnboardingService
 
 from ..services.logging_service import LogLevel
@@ -250,17 +254,31 @@ class VerificationCog(commands.Cog):
             )
             return
 
-        # Restore other roles if user had them backed up. Role backups/restore
-        # are owned by AuthManagementCog; resolve it lazily (may be absent).
+        # Vrátit vlastní role, o které člověk přišel při re-verifikaci — ale
+        # NE role udělované ověřením (Student/Teacher). Kdo si bere Host nebo
+        # Absolvent, tím říká, že studentem už není; vrátit mu studentskou
+        # roli by z re-verifikace udělalo formalitu.
         auth_cog = self.bot.get_cog(AuthManagementCog.__name__)
         restored: list[str] = []
-        if auth_cog is not None and user_id in auth_cog.role_backups:
-            restored = await auth_cog.restore_user_roles(interaction.user)
+        if auth_cog is not None:
+            try:
+                await ReverificationQueries.record_optout(
+                    self.db_pool,
+                    interaction.user.id,
+                    campaign=getattr(auth_cog, "campaign", None) or current_campaign(),
+                    role=role_type,
+                )
+            except Exception as e:
+                logger.warning(f"claim_role: opt-out pro {user_id} se nezapsal: {e}")
+            restored = await auth_cog.restore_user_roles(
+                interaction.user, via="claim", exclude_sso=True
+            )
 
         if restored:
             msg = (
-                f"✅ Byla ti přiřazena role **{role_name}** a obnoveno {len(restored)} dalších rolí.\n"
-                f"Assigned **{role_name}** and restored {len(restored)} other role(s)."
+                f"✅ Byla ti přiřazena role **{role_name}** a vráceno {len(restored)} "
+                "tvých původních rolí. Studentskou roli ti vrátí až nové ověření.\n"
+                f"Assigned **{role_name}** and restored {len(restored)} of your own role(s)."
             )
         else:
             msg = (

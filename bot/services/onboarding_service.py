@@ -342,10 +342,21 @@ class OnboardingService:
                 action = "removed"
             else:
                 await member.add_roles(role, reason=f"Onboarding assign: {role_type}")
-                await self._respond_ephemeral(
-                    interaction, f"✅ Přiřazena role **{role.name}**.", mention=False
-                )
                 action = "assigned"
+                restored = await self._restore_after_optout(interaction.client, member, role_type)
+                if restored:
+                    await self._respond_ephemeral(
+                        interaction,
+                        f"✅ Přiřazena role **{role.name}** a vráceno "
+                        f"{len(restored)} tvých původních rolí: "
+                        f"{', '.join(restored)}.\n"
+                        "*Studentskou roli ti vrátí až nové ověření.*",
+                        mention=False,
+                    )
+                else:
+                    await self._respond_ephemeral(
+                        interaction, f"✅ Přiřazena role **{role.name}**.", mention=False
+                    )
 
             logger.info("Onboarding %s role '%s' to %s", action, role.name, member)
 
@@ -386,6 +397,46 @@ class OnboardingService:
                     error=e,
                     context=f"Assign role '{role.name}' unexpected error",
                 )
+
+    async def _restore_after_optout(
+        self, bot: Any, member: discord.Member, role_type: str
+    ) -> list[str]:
+        """Vrátí vlastní role člověku, který místo ověření zvolil Host/Absolvent.
+
+        Srpnová kampaň 2026 odebrala i role, které ověření nikdy neudělilo —
+        herní role, 18+, fakultu, ročník. Kdo se rozhodl znovu neověřovat a vzal
+        si Host nebo Absolvent, neměl se k nim jak dostat: obnovu volala jen SSO
+        cesta. Tady se mu proto vrátí všechno **kromě** rolí navázaných na
+        ověření (Student/Teacher) — ty si musí zasloužit ověřením.
+
+        Zároveň se rozhodnutí zapíše, aby bylo v reportu vidět, kolik lidí
+        kampaň takhle „opustilo“. Nikdy nevyhodí výjimku — přiřazení role
+        Host/Absolvent musí projít i při výpadku databáze.
+        """
+        try:
+            from bot.cogs.auth_management_cog import AuthManagementCog
+            from bot.database.queries.reverification_queries import (
+                ReverificationQueries,
+                current_campaign,
+            )
+
+            get_cog = getattr(bot, "get_cog", None)
+            cog = get_cog(AuthManagementCog.__name__) if get_cog else None
+            if cog is None:
+                return []
+
+            campaign = getattr(cog, "campaign", None) or current_campaign()
+            try:
+                await ReverificationQueries.record_optout(
+                    cog.db_pool, member.id, campaign=campaign, role=role_type
+                )
+            except Exception as e:
+                logger.warning("Opt-out pro %s se nepodařilo zapsat: %s", member.id, e)
+
+            return await cog.restore_user_roles(member, via="claim", exclude_sso=True)
+        except Exception as e:
+            logger.warning("Obnova rolí po volbě %s pro %s selhala: %s", role_type, member.id, e)
+            return []
 
     async def _respond_ephemeral(
         self, interaction: discord.Interaction, message: str, mention: bool = False

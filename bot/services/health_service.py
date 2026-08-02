@@ -160,12 +160,25 @@ class HealthMonitorService:
     # ---------- Message management ----------
 
     async def _ensure_message(self):
+        if not self.channel_id:
+            return
         chan = self.bot.get_channel(self.channel_id)
         if not chan:
             try:
                 chan = await self.bot.fetch_channel(self.channel_id)
             except Exception:
-                logger.error("[Health] Channel %s not found", self.channel_id)
+                # Nedosažitelný kanál je konfigurační chyba, ne přechodný stav —
+                # opakovat ji každou minutu znamená utopit skutečné chyby v šumu
+                # (5 400 identických ERROR řádků za týden). Řekneme to jednou a
+                # službu vypneme; napraví se restartem po opravě configu.
+                if not getattr(self, "_channel_missing_reported", False):
+                    self._channel_missing_reported = True
+                    logger.error(
+                        "[Health] Kanál %s nenalezen — health panel se vypíná. "
+                        "Zkontroluj HEALTH_CHANNEL_ID.",
+                        self.channel_id,
+                    )
+                self.channel_id = 0
                 return
 
         # try to reuse stored message id (so we don’t post duplicates on restarts)

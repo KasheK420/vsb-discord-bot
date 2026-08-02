@@ -75,6 +75,15 @@ class ShameQueries:
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_shame_user_at ON shame_events(user_id, at desc);"
             )
+            # Starší schéma navěsilo `shame_stats.user_id` cizím klíčem na
+            # `users(id)`. Tabulka už existuje, takže CREATE TABLE výše se
+            # přeskočí a omezení tiše přežívá — moderace pak selže u každého,
+            # kdo není ověřený přes SSO, tedy přesně u těch, kvůli kterým
+            # moderace existuje. Navíc ON DELETE CASCADE mazal historii
+            # přestupků spolu se záznamem uživatele.
+            await conn.execute(
+                "ALTER TABLE shame_stats DROP CONSTRAINT IF EXISTS shame_stats_user_id_fkey;"
+            )
 
     @staticmethod
     async def _ensure_row(conn: asyncpg.Connection, user_id: int) -> None:

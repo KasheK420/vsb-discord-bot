@@ -104,10 +104,17 @@ class ServerLogCog(commands.Cog):
         self._recent_sends: deque[float] = deque()
 
         # Konfigurovatelné: co všechno logovat (env přepínače, výchozí zapnuto).
-        self._log_messages = _env_flag("SERVER_LOG_MESSAGES")
+        # Výchozí hodnoty se 2026-08 obrátily u dvou nejobjemnějších kategorií.
+        # Do Discordu tekl každý smazaný a upravený příspěvek a každý přesun
+        # mezi voice kanály — odtud 112 × HTTP 429 za týden, tedy zahozené
+        # embedy včetně těch, na kterých záleží. Obojí je navíc citlivé: obsah
+        # smazaných zpráv končil v kanálu, kam vidí celý server.
+        # Historie je celá na webu (`/administrace/logy`); kdo ji chce i
+        # v Discordu, zapne si SERVER_LOG_MESSAGES=1 / SERVER_LOG_VOICE=1.
+        self._log_messages = _env_flag("SERVER_LOG_MESSAGES", default=False)
         self._log_members = _env_flag("SERVER_LOG_MEMBERS")
         self._log_roles = _env_flag("SERVER_LOG_ROLES")
-        self._log_voice = _env_flag("SERVER_LOG_VOICE")
+        self._log_voice = _env_flag("SERVER_LOG_VOICE", default=False)
 
     # --------------------------------------------------------------- helpers #
     def _rate_ok(self) -> bool:

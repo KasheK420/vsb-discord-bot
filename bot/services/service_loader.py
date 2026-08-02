@@ -131,9 +131,22 @@ async def init_core_services(bot: discord.Client, config):
         await UserWarningStateQueries.ensure_schema(pool)
         await PanelPublishQueries.ensure_schema(pool)
         await BotActionsQueries.ensure_schema(pool)
+
+        # Stav re-verifikační kampaně. Dřív žil v JSON souborech uvnitř
+        # kontejneru, který nemá mountnuté `/app/data` — první update přes
+        # Watchtower by zálohy rolí tisíců lidí tiše zahodil.
+        from bot.database.queries.reverification_queries import ReverificationQueries
+
+        await ReverificationQueries.ensure_schema(pool)
+
+        # Incidenty z opakovaných chyb (bot_incidents).
+        from bot.services.incident_service import IncidentQueries
+
+        await IncidentQueries.ensure_schema(pool)
+
         logger.info(
             "Web-contract schema ready (moderation_queue, bot_config, "
-            "user_warning_state, panel_publish_queue, bot_actions)"
+            "user_warning_state, panel_publish_queue, bot_actions, reverification_*)"
         )
     except Exception as e:
         logger.error(f"Failed to ensure web-contract schema (non-fatal): {e}")

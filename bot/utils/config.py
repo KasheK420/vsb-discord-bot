@@ -70,9 +70,12 @@ class Config:
     honeypot_channel_id: int = int(os.getenv("HONEYPOT_CHANNEL_ID", "1530954116191490098"))
 
     # Health Monitor
-    health_channel_id: int = int(
-        os.getenv("HEALTH_CHANNEL_ID", "1333178032327753779") or "1333178032327753779"
-    )
+    # Bez explicitního nastavení je health panel VYPNUTÝ. Dřív tu byl natvrdo
+    # zapsaný kanál z úplně jiného serveru; na VŠB Discordu neexistuje, takže
+    # ho health služba hledala každou minutu a pokaždé zalogovala ERROR —
+    # 5 400 z 5 414 chyb za týden byla jen tahle jedna. Alerting na ERROR se
+    # tím stal nepoužitelným.
+    health_channel_id: int = int(os.getenv("HEALTH_CHANNEL_ID", "0") or "0")
     health_update_interval_s: int = int(os.getenv("HEALTH_UPDATE_INTERVAL_S", "60") or "60")
     # Optional: scrape Prometheus Node Exporter on the host for real host stats
     # node_exporter_url: str = os.getenv("NODE_EXPORTER_URL", "")  # e.g. http://host.docker.internal:9100/metrics

@@ -35,6 +35,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from bot.services.incident_service import (  # noqa: E402
+    IncidentTracker,
+    fingerprint,
+)
 from bot.services.logging_service import (  # noqa: E402
     DEFAULT_DEDUP_TTL,
     EmbedLogger,
@@ -44,6 +48,7 @@ from bot.services.logging_service import (  # noqa: E402
     _DedupCache,
     _env_flag,
     compute_dedup_key,
+    discord_log_policy,
     infer_category,
 )
 
@@ -379,6 +384,12 @@ def _make_logger(channel, use_threads=True, monkeypatch=None):
     el._flush_task = None
     el._flush_interval = 0.0
     el._flush_jobs = []
+    # Tyhle testy zkoumají SMĚROVÁNÍ (thready, dedup), ne filtrační politiku.
+    # S výchozím profilem `essential` by se informativní záznamy do Discordu
+    # vůbec nedostaly a testy by měřily něco jiného, než mají. Politika má
+    # vlastní testy níž.
+    el.log_profile = "full"
+    el._incidents = IncidentTracker(threshold=10**6)
     return el
 
 

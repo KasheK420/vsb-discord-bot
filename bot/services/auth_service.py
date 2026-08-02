@@ -962,7 +962,10 @@ class AuthService:
         # Assign Discord role (API calls are happy with string IDs)
         await self.assign_discord_role(str(discord_user_id_int), user_type)
 
-        # Try to restore previous roles if re-verifying
+        # Re-verifikace: vrátit role, které kampaň odebrala. Po opravě z
+        # 2026-08 je to většinou no-op (odebírá se jen Student/Teacher, které
+        # `assign_discord_role` výše právě vrátil), ale zálohy z původní
+        # kampaně obsahují i všechny ostatní role — ty se musí vrátit celé.
         try:
             from bot.cogs.auth_management_cog import AuthManagementCog
 
@@ -970,29 +973,28 @@ class AuthService:
             if guild:
                 member = guild.get_member(discord_user_id_int)
                 if member:
-                    for cog in self.bot.cogs.values():
-                        if isinstance(cog, AuthManagementCog):
-                            if str(discord_user_id_int) in cog.role_backups:
-                                await cog.restore_user_roles(member)
-                                logger.info(
-                                    f"Restored roles for {discord_user_id_int} after re-verification"
+                    cog = self.bot.get_cog(AuthManagementCog.__name__)
+                    if cog is not None:
+                        restored = await cog.restore_user_roles(member, via="sso")
+                        if restored:
+                            logger.info(
+                                f"Vráceny role uživateli {discord_user_id_int} "
+                                f"po re-verifikaci: {', '.join(restored)}"
+                            )
+                            if self.embed_logger:
+                                await self.embed_logger.log_custom(
+                                    service="Authentication",
+                                    title="Role vráceny",
+                                    description="Po úspěšné re-verifikaci byly vráceny role",
+                                    level=LogLevel.SUCCESS,
+                                    fields={
+                                        "Uživatel": f"<@{discord_user_id_int}>",
+                                        "Login": user_info.get("uid", "unknown"),
+                                        "Role": ", ".join(restored)[:1024],
+                                    },
                                 )
-
-                                if self.embed_logger:
-                                    await self.embed_logger.log_custom(
-                                        service="Authentication",
-                                        title="Roles Restored",
-                                        description="User's previous roles restored after re-verification",
-                                        level=LogLevel.SUCCESS,
-                                        fields={
-                                            "User": f"<@{discord_user_id_int}>",
-                                            "Login": user_info.get("uid", "unknown"),
-                                            "Status": "✅ Roles restored",
-                                        },
-                                    )
-                            break
         except Exception as e:
-            logger.warning(f"Failed to check/restore roles for {discord_user_id_int}: {e}")
+            logger.warning(f"Kontrola/vrácení rolí pro {discord_user_id_int} selhalo: {e}")
 
         # Upsert discord_profiles (discord_id: BIGINT)
         try:

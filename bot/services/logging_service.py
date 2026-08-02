@@ -31,6 +31,17 @@ def _env_flag(name: str, default: bool = True) -> bool:
     return raw in ("1", "true", "yes", "on", "ano", "y")
 
 
+from bot.services.incident_service import (  # noqa: E402
+    IncidentQueries,
+    IncidentTracker,
+)
+from bot.services.incident_service import fingerprint as incident_fingerprint  # noqa: E402
+
+# Samostatný logger pro události, které se do Discordu nepustí. Vlastní jméno
+# proto, aby je web uměl ve `bot_logs` odfiltrovat jako „to, co dřív chodilo
+# do Discordu“.
+_web_only_logger = logging.getLogger("bot.log.web_only")
+
 # Default TTL (seconds) for the dedup window.
 DEFAULT_DEDUP_TTL = 30.0
 # Default interval (seconds) for the periodic aggregation flush loop.
@@ -88,6 +99,52 @@ class LogCategory(Enum):
 # --------------------------------------------------------------------------- #
 # Pure helper logic (no Discord / async) — fully unit-testable.
 # --------------------------------------------------------------------------- #
+
+
+# --------------------------------------------------------------------------- #
+# Co patří do Discordu a co stačí na web
+# --------------------------------------------------------------------------- #
+
+# Úrovně, které si žádají lidskou pozornost teď hned — ty jdou do Discordu vždy.
+ATTENTION_LEVELS = frozenset({"WARNING", "ERROR", "CRITICAL", "SECURITY"})
+
+# Kategorie, kde i informativní záznam patří lidem před oči: zásahy moderace,
+# správa ověření, bezpečnost a start bota. Objem je malý, hodnota vysoká.
+ATTENTION_CATEGORIES = frozenset({"SECURITY", "MODERATION", "AUTH", "STARTUP", "ERROR"})
+
+# Profily. `full` = chování do 2026-08 (všechno do Discordu).
+LOG_PROFILES = ("full", "essential", "minimal")
+
+
+def discord_log_policy(category: "LogCategory", level: "LogLevel", profile: str) -> bool:
+    """Má tenhle záznam jít do Discordu? Čistá funkce, plně testovatelná.
+
+    Od doby, co web (`/administrace/logy`) čte `bot_logs` přímo z Postgresu, je
+    Discord druhotné úložiště — a to nejdražší, jaké máme: má rate limity a
+    dohledávat v něm cokoli je utrpení. Do Discordu proto patří jen to, na co
+    má někdo *reagovat*; historie a hledání patří na web.
+
+    * ``full``      — všechno (původní chování)
+    * ``essential`` — výchozí: varování a výš + kategorie vyžadující pozornost
+    * ``minimal``   — jen chyby a bezpečnost
+
+    Co se sem nedostane, není ztracené: volající to zaloguje přes ``logging``,
+    odkud to sink odveze do `bot_logs` a web ukáže.
+    """
+    prof = (profile or "essential").strip().lower()
+    if prof not in LOG_PROFILES:
+        prof = "essential"
+
+    level_name = getattr(level, "name", str(level))
+    category_name = getattr(category, "name", str(category))
+
+    if prof == "full":
+        return True
+
+    if prof == "minimal":
+        return level_name in {"ERROR", "CRITICAL", "SECURITY"}
+
+    return level_name in ATTENTION_LEVELS or category_name in ATTENTION_CATEGORIES
 
 
 def infer_category(service: str | None) -> LogCategory:
@@ -287,6 +344,108 @@ class EmbedLogger:
         self._flush_interval: float = float(os.getenv("LOG_FLUSH_INTERVAL", DEFAULT_FLUSH_INTERVAL))
         # Registered periodic flush jobs: list of (category, key, title).
         self._flush_jobs: list[tuple[LogCategory, str, str]] = []
+        # Kolik toho do Discordu pustíme — viz discord_log_policy.
+        self.log_profile: str = os.getenv("DISCORD_LOG_PROFILE", "essential")
+        # Sledování opakovaných chyb → automatické incidenty.
+        self._incidents = IncidentTracker(
+            threshold=int(os.getenv("INCIDENT_THRESHOLD", "5") or "5"),
+            window_s=float(os.getenv("INCIDENT_WINDOW_S", "600") or "600"),
+            cooldown_s=float(os.getenv("INCIDENT_COOLDOWN_S", "3600") or "3600"),
+        )
+
+    def _db_pool(self):
+        """Pool z database_service, nebo None. Import je líný kvůli cyklům."""
+        try:
+            from bot.database.database_service import database_service
+
+            return database_service.pool
+        except Exception:
+            return None
+
+    async def _persist_incident(
+        self,
+        fp: str,
+        *,
+        service: str,
+        error_type: str,
+        message: str,
+        context: str | None,
+        alerted: bool,
+    ) -> None:
+        try:
+            await IncidentQueries.touch(
+                self._db_pool(),
+                fp,
+                service=service,
+                error_type=error_type,
+                message=message,
+                context=context,
+                alerted=alerted,
+            )
+        except Exception as e:
+            logger.debug("Incident %s se nezapsal: %s", fp, e)
+
+    async def _raise_incident(self, fp: str, service: str, error_type: str, error_msg: str) -> None:
+        """Upozorní na opakovanou chybu — s pingem na adminy.
+
+        Volá se až po překročení prahu, takže ping není spam. Nikdy nevyhodí
+        výjimku: incident je diagnostika, ne funkce, kvůli které smí bot spadnout.
+        """
+        try:
+            embed = self._create_base_embed(
+                title="🎫 Incident: chyba se opakuje",
+                description=(
+                    f"**{service}** hlásí `{error_type}` opakovaně "
+                    f"({self._incidents.threshold}× za "
+                    f"{int(self._incidents.window_s // 60)} min). "
+                    "Tohle už není náhoda."
+                ),
+                level=LogLevel.CRITICAL,
+            )
+            self._add_fields_to_embed(
+                embed,
+                {
+                    "Incident": f"`{fp}`",
+                    "Služba": service,
+                    "Typ": f"`{error_type}`",
+                    "Chyba": f"```{error_msg[:400]}```",
+                    "Ticho do": f"{int(self._incidents.cooldown_s // 60)} min",
+                },
+            )
+
+            admin_role_id = getattr(getattr(self.bot, "config", None), "admin_role_id", 0)
+            content = f"<@&{admin_role_id}>" if admin_role_id else None
+
+            target = await self._target_for_async(LogCategory.ERROR)
+            if target is None:
+                return
+            await target.send(
+                content=content,
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(roles=True),
+            )
+            logger.warning("Založen incident %s (%s / %s)", fp, service, error_type)
+        except Exception as e:
+            logger.debug("Upozornění na incident %s se neodeslalo: %s", fp, e)
+
+    def _allowed_in_discord(
+        self, category: LogCategory, level: LogLevel, title: str, description: str
+    ) -> bool:
+        """Projde záznam do Discordu? Když ne, přesměruje ho do `bot_logs`.
+
+        Zahozený záznam se přepošle přes standardní ``logging``, odkud ho
+        ``bot_log_sink`` uloží do databáze a web ukáže. „Nejde do Discordu"
+        tedy nikdy neznamená „zmizelo".
+        """
+        if discord_log_policy(category, level, self.log_profile):
+            return True
+        _web_only_logger.info(
+            "[%s] %s — %s",
+            getattr(category, "value", category),
+            title,
+            (description or "").replace("\n", " ")[:500],
+        )
+        return False
 
     async def _resolve_channel(self) -> discord.TextChannel | discord.Thread | None:
         """Resolve the admin channel reliably via API with cache fallback."""
@@ -936,6 +1095,9 @@ class EmbedLogger:
 
         Returns the sent message, or None if it was deduped/dropped.
         """
+        if not self._allowed_in_discord(category, level, title, description):
+            return None
+
         embed = self._create_base_embed(title, description, level)
         self._add_fields_to_embed(embed, fields)
         embed.set_footer(text=f"{category.value} • Category Log")
@@ -1383,15 +1545,33 @@ class EmbedLogger:
         error_type = type(error).__name__
         error_msg = str(error)[:1000]  # Limit error message length
 
+        # Otisk místo `hash()`: vestavěný hash je mezi procesy náhodný
+        # (PYTHONHASHSEED), takže stará „Error ID“ byla po každém restartu jiná
+        # a nešlo podle ní nic dohledat. Tohle ID je stabilní a je zároveň
+        # klíčem incidentu v `bot_incidents`.
+        fp = incident_fingerprint(service, error_type, str(error))
+        alerted = self._incidents.record(fp)
+
         self._add_fields_to_embed(
             embed,
             {
                 "Service": service,
                 "Error Type": f"`{error_type}`",
                 "Timestamp": datetime.utcnow().strftime("%H:%M:%S UTC"),
-                "Error ID": f"`{hash(str(error)) % 10000:04d}`",  # Simple error ID for tracking
+                "Error ID": f"`{fp}`",
             },
         )
+
+        await self._persist_incident(
+            fp,
+            service=service,
+            error_type=error_type,
+            message=str(error),
+            context=context,
+            alerted=alerted,
+        )
+        if alerted:
+            await self._raise_incident(fp, service, error_type, error_msg)
 
         embed.add_field(name="Error Message", value=f"```python\n{error_msg}\n```", inline=False)
 
@@ -1579,6 +1759,9 @@ class EmbedLogger:
         self.stats["logs_by_service"][service] += 1
 
         category = infer_category(service)
+
+        if not self._allowed_in_discord(category, level, f"[{service}] {title}", description):
+            return
 
         embed = self._create_base_embed(
             title=f"[{service}] {title}", description=description, level=level
