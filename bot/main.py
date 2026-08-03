@@ -22,6 +22,7 @@ from bot.services.auth_service import AuthService
 from bot.services.logging_service import EmbedLogger, LogLevel
 from bot.utils.config import Config
 from bot.utils.logging_config import setup_logging
+from bot.utils.mention_guard import SAFE_MENTIONS
 from bot.utils.webserver import OAuthWebServer
 
 # Cog imports kept at bottom to avoid circular imports
@@ -36,7 +37,16 @@ class VSBBot(commands.Bot):
         intents.members = True
         intents.guilds = True
         intents.reactions = True
-        super().__init__(command_prefix=config.command_prefix, intents=intents)
+        # Výchozí povolení zmínek pro celého bota. Bez něj platí pro každé
+        # odeslání bez explicitní hodnoty Discordí default, tedy „pingej co
+        # chceš" — a ``AllowedMentions(users=True)`` u volajícího ho nezachrání,
+        # protože v discord.py taky znamená [everyone, users, roles].
+        # Viz bot/utils/mention_guard.py.
+        super().__init__(
+            command_prefix=config.command_prefix,
+            intents=intents,
+            allowed_mentions=SAFE_MENTIONS,
+        )
         self.config = config
         self.db_service = database_service
         self.embed_logger: EmbedLogger | None = None
