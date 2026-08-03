@@ -1,6 +1,6 @@
 # bot/cogs/daily18_cog.py
 #
-# Denní příspěvky do 18+ místností: holka dne, kluk dne, vtip dne a anime.
+# Denní příspěvky do 18+ místností: holka dne, kluk dne, sranda dne a anime.
 #
 # Čtyři pojistky, každá proti jinému způsobu, jak by to mohlo dopadnout špatně
 # ------------------------------------------------------------------------------
@@ -75,7 +75,7 @@ class Krmivo:
     def __init__(self, klic: str, kanal_id: int, druh: str, nadpis: str):
         self.klic = klic
         self.kanal_id = kanal_id
-        self.druh = druh  # anime | redgifs | vtip
+        self.druh = druh  # anime | redgifs
         self.nadpis = nadpis
 
 
@@ -95,10 +95,10 @@ def _krmiva() -> list[Krmivo]:
             "🕺 Kluk dne",
         ),
         Krmivo(
-            "vtip",
-            _env_int("DAILY18_CHANNEL_JOKE", 878010477215633478),
-            "vtip",
-            "😏 Sprostý vtip dne",
+            "sranda",
+            _env_int("DAILY18_CHANNEL_FUN", 878010477215633478),
+            "redgifs",
+            "😂 Sranda dne",
         ),
         Krmivo(
             "anime",
@@ -119,6 +119,25 @@ def _krmiva() -> list[Krmivo]:
 TAGY_HOLKA = _env_seznam("DAILY18_TAGS_GIRL") or ["Boobs", "Babe", "Cute", "Girlfriend"]
 TAGY_KLUK = _env_seznam("DAILY18_TAGS_BOY") or ["Twink", "Muscle", "Gay", "Male"]
 
+#: Kategorie pro srandičky.
+#:
+#: `Funny Porn` je na RedGifs skutečná kategorie a mezi tagy jejích výsledků se
+#: opakuje `r/NSFWFunny` — je to obsah z toho subredditu zrcadlený sem, tedy
+#: přesně ten žánr, jen dostupný bez Redditu (28 z 59 ověřených, naměřeno
+#: 2026-08-03). `Silly` má lepší podíl ověřených (44 z 57), ale jeho výsledky
+#: mají jen obecné tagy, takže vtipné být nemusí — proto je až za nimi.
+TAGY_SRANDA = _env_seznam("DAILY18_TAGS_FUN") or ["Funny Porn", "Funny", "Silly"]
+
+#: Který seznam kategorií patří ke kterému krmivu.
+#:
+#: Slovník, a ne řetěz podmínek: přidání dalšího krmiva je pak jeden řádek
+#: a nedá se zapomenout na jedno ze dvou míst, kde se to dřív rozhodovalo.
+TAGY_PODLE_KRMIVA = {
+    "holka": TAGY_HOLKA,
+    "kluk": TAGY_KLUK,
+    "sranda": TAGY_SRANDA,
+}
+
 #: Posílat jen od tvůrců s ověřenou totožností.
 #:
 #: Tohle je u obsahu se skutečnými lidmi jediná kontrola, která něco znamená —
@@ -136,7 +155,7 @@ class Daily18Cog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.embed_logger = getattr(bot, "embed_logger", None)
-        self.service = Daily18Service(ai_service=getattr(bot, "ai_service", None))
+        self.service = Daily18Service()
 
     async def cog_load(self):
         await Daily18Queries.ensure_schema(database_service.pool)
@@ -203,7 +222,7 @@ class Daily18Cog(commands.Cog):
             return {"embed": emb}, p["klic"]
 
         if krmivo.druh == "redgifs":
-            tagy = TAGY_HOLKA if krmivo.klic == "holka" else TAGY_KLUK
+            tagy = TAGY_PODLE_KRMIVA.get(krmivo.klic, [])
             p = await self.service.redgifs_video(
                 tagy=tagy, uz_videne=videne, jen_overene=JEN_OVERENI
             )
@@ -241,13 +260,8 @@ class Daily18Cog(commands.Cog):
             emb.description = f"▶️ [Přehrát na RedGifs]({p['odkaz']})"
             return {"embed": emb}, p["klic"]
 
-        text = await self.service.vtip()
-        if not text:
-            return None, None
-        emb = discord.Embed(title=krmivo.nadpis, description=text, color=discord.Color.orange())
-        emb.set_footer(text="Vygenerováno AI • /daily18")
-        # Vtip se negeneruje ze seznamu, takže není co deduplikovat.
-        return {"embed": emb}, None
+        logger.warning("[Daily18] neznámý druh krmiva %r", krmivo.druh)
+        return None, None
 
     async def posli(self, krmivo: Krmivo, *, rucne: bool = False) -> str:
         """Pošle jeden příspěvek. Vrací větu o tom, co se stalo (jde do /daily18)."""
@@ -256,7 +270,7 @@ class Daily18Cog(commands.Cog):
             return "kanál není dostupný nebo není označený 18+"
 
         if krmivo.druh == "redgifs":
-            tagy = TAGY_HOLKA if krmivo.klic == "holka" else TAGY_KLUK
+            tagy = TAGY_PODLE_KRMIVA.get(krmivo.klic, [])
             if not tagy:
                 return "nenastavené kategorie (DAILY18_TAGS_*)"
 
@@ -351,7 +365,7 @@ class Daily18Cog(commands.Cog):
                 f"Stav: {'⏸️ pozastaveno' if pauza else '▶️ běží'}",
             ]
             if krmivo.druh == "redgifs":
-                tagy = TAGY_HOLKA if krmivo.klic == "holka" else TAGY_KLUK
+                tagy = TAGY_PODLE_KRMIVA.get(krmivo.klic, [])
                 radky.append(f"Kategorie: {', '.join(tagy) if tagy else '⚠️ nenastavené'}")
             emb.add_field(name=krmivo.nadpis, value="\n".join(radky), inline=False)
         await interaction.followup.send(embed=emb, ephemeral=True)
@@ -362,7 +376,7 @@ class Daily18Cog(commands.Cog):
         feed=[
             app_commands.Choice(name="holka", value="holka"),
             app_commands.Choice(name="kluk", value="kluk"),
-            app_commands.Choice(name="vtip", value="vtip"),
+            app_commands.Choice(name="sranda", value="sranda"),
             app_commands.Choice(name="anime", value="anime"),
         ]
     )
@@ -380,7 +394,7 @@ class Daily18Cog(commands.Cog):
         feed=[
             app_commands.Choice(name="holka", value="holka"),
             app_commands.Choice(name="kluk", value="kluk"),
-            app_commands.Choice(name="vtip", value="vtip"),
+            app_commands.Choice(name="sranda", value="sranda"),
             app_commands.Choice(name="anime", value="anime"),
         ]
     )

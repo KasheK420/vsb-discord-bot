@@ -110,10 +110,9 @@ ZDROJE = [
 
 
 class Daily18Service:
-    """Shání obrázky a vtipy pro denní příspěvky. Nikdy nevyhazuje ven."""
+    """Shání obrázky a videa pro denní příspěvky. Nikdy nevyhazuje ven."""
 
-    def __init__(self, ai_service=None):
-        self.ai_service = ai_service
+    def __init__(self):
         self._session: aiohttp.ClientSession | None = None
 
     async def _sess(self) -> aiohttp.ClientSession:
@@ -351,53 +350,3 @@ class Daily18Service:
                 logger.warning("[Daily18] stažení videa selhalo: %s", e)
                 continue
         return None
-
-    # ----------------------------------------------------------------- #
-    # Vtip dne
-    # ----------------------------------------------------------------- #
-
-    async def vtip(self) -> str | None:
-        """Sexuální vtip česky přes Groq.
-
-        Scraping se sem nehodí: české vtipy tohohle druhu nikde ve strojově
-        čitelné podobě nejsou a překlad z angličtiny zní jako překlad
-        z angličtiny. Model, který už platíme, je levnější i lepší.
-        """
-        # AI se shání až tady, ne při vytvoření služby.
-        #
-        # Cogy se načítají dřív, než doběhne inicializace AI, takže hodnota
-        # zapamatovaná v konstruktoru je spolehlivě `None` — což se navenek
-        # projeví jako „zdroj nevrátil nic použitelného" a vypadá to jako
-        # výpadek Groqu, ne jako chyba zapojení. (Přesně tak to 2026-08-03
-        # spadlo hned při prvním ostrém běhu.)
-        ai = self.ai_service
-        if ai is None:
-            from bot.utils.ai_helper import get_ai_service
-
-            ai = get_ai_service()
-        if ai is None:
-            logger.warning("[Daily18] vtip: AI služba není dostupná")
-            return None
-        try:
-            text = await ai.quick_prompt(
-                (
-                    "Vymysli jeden krátký sprostý vtip česky. Má být vulgární a "
-                    "sexuální, protože jde do místnosti pro dospělé, ale nesmí "
-                    "být o dětech, o skutečných lidech ani o žádné konkrétní "
-                    "menšině. Vrať jen ten vtip, nic víc, bez uvozovek a bez "
-                    "úvodu."
-                ),
-                system_prompt=(
-                    "Jsi bavič v soukromém Discordu pro vysokoškoláky. Píšeš "
-                    "přirozenou hovorovou češtinou, ne překladem z angličtiny."
-                ),
-                max_tokens=220,
-                temperature=1.0,
-                purpose="chat",
-                use_cache=False,
-            )
-        except Exception as e:
-            logger.warning("[Daily18] vtip se nepovedl: %s", e)
-            return None
-        text = (text or "").strip()
-        return text[:1500] or None

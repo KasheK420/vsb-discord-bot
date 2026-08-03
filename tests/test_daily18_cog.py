@@ -100,12 +100,12 @@ async def test_bez_kategorii_se_nic_neposila():
 
     kanal = _FakeKanal(nsfw=True)
     cog = _cog(kanal)
-    puvodni = modul.TAGY_HOLKA
-    modul.TAGY_HOLKA = []
+    puvodni = modul.TAGY_PODLE_KRMIVA["holka"]
+    modul.TAGY_PODLE_KRMIVA["holka"] = []
     try:
         vysledek = await cog.posli(Krmivo("holka", KANAL, "redgifs", "Holka dne"))
     finally:
-        modul.TAGY_HOLKA = puvodni
+        modul.TAGY_PODLE_KRMIVA["holka"] = puvodni
 
     assert "kategorie" in vysledek
     assert kanal.poslano == []
@@ -223,3 +223,28 @@ async def test_embed_uvadi_tvurce_i_kategorii():
     assert pole["Kategorie"] == "Boobs"
     assert "nekdo" in pole["Tvůrce"]
     assert "ověřený" in payload["embed"].footer.text
+
+
+def test_kazde_krmivo_ma_sve_kategorie():
+    """
+    Pojistka proti tichému selhání. Krmivo bez kategorií se nikdy nepošle a
+    v logu o tom nic nebude — jen ta místnost prostě zůstane prázdná a nikdo
+    to týdny nespojí s tím, že někdo přejmenoval klíč.
+    """
+    import bot.cogs.daily18_cog as modul
+
+    for krmivo in modul._krmiva():
+        if krmivo.druh != "redgifs":
+            continue
+        assert modul.TAGY_PODLE_KRMIVA.get(krmivo.klic), f"krmivo {krmivo.klic!r} nemá kategorie"
+
+
+def test_srandicky_miri_na_humorne_kategorie():
+    """
+    RedGifs má `Funny Porn` jako skutečnou kategorii a mezi tagy jejích
+    výsledků se opakuje `r/NSFWFunny`. Kdyby se odsud vytratila, kanál by
+    dostával obyčejné porno a nikdo by nepoznal, že se změnilo zadání.
+    """
+    import bot.cogs.daily18_cog as modul
+
+    assert "Funny Porn" in modul.TAGY_PODLE_KRMIVA["sranda"]
