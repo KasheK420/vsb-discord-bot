@@ -36,7 +36,7 @@ from typing import Any
 
 import aiohttp
 
-from bot.utils.daily18_logic import dedup_klic, je_pouzitelny
+from bot.utils.daily18_logic import dedup_klic, je_fakt_vhodny, je_pouzitelny
 
 logger = logging.getLogger(__name__)
 
@@ -297,56 +297,73 @@ class Daily18Service:
         logger.info("[Daily18] RedGifs %r: nic nového mezi ověřenými", tag)
         return None
 
-    async def stahni_video(self, p: dict[str, Any], limit_mb: float) -> bytes | None:
-        """Stáhne video, aby šlo poslat jako příloha. ``None`` = nepovedlo se.
+    # ----------------------------------------------------------------- #
+    # Zajímavost k příspěvku
+    # ----------------------------------------------------------------- #
+    #
+    # České API na fakty ani vtipy neexistuje (ověřeno 2026-08-03):
+    #
+    #   uselessfacts.jsph.pl  umí `en` a `de`; u `language=cs` tiše vrátí
+    #                         anglický text a v poli `language` má `en`
+    #   v2.jokeapi.dev        česky umí, ale má **dva** české vtipy — na denní
+    #                         příspěvek nepoužitelné, opakovalo by se to obden
+    #   numbersapi.com        přes https nevrací nic (je jen na http)
+    #
+    # Fakt se proto bere anglicky a překládá. Překlad je něco jiného než
+    # vymýšlení: obsah je skutečný a model jen mění jazyk, což zvládá
+    # spolehlivě. Když překlad selže, pošle se anglický originál — pořád je to
+    # pravdivá věta, jen v cizím jazyce.
 
-        Příloha se posílá kvůli vzhledu: odkaz na `.mp4` v textu Discord sice
-        přehraje, ale zpráva pak vypadá jako holý odkaz. Nahrané video se
-        vykreslí jako přehrávač a dá se k němu přidat embed s popisem, takže
-        výsledek vypadá stejně jako u anime.
-        --
-        Velikost se ověřuje předem přes HEAD a při překročení se sáhne po
-        mobilní verzi. Videa jsou od 4 do 50 MB (naměřeno) a stahovat padesát
-        megabajtů kvůli tomu, aby se pak upload odmítl, nemá smysl.
+    FAKT_URL = "https://uselessfacts.jsph.pl/api/v2/facts/random?language=en"
 
-        Když cokoli selže, vrací ``None`` a volající pošle jen odkaz — to je
-        pořád lepší než nic.
+    async def fakt(self) -> str | None:
+        """Jedna zajímavost česky, nebo ``None``.
+
+        ``None`` znamená, že se řádek se zajímavostí prostě neukáže. Příspěvek
+        kvůli tomu nepadá — je to ozdoba, ne obsah.
         """
-        limit_b = int(limit_mb * 1024 * 1024)
-        sess = await self._sess()
-
-        for url in (p.get("video"), p.get("video_sd")):
-            if not url:
-                continue
+        # Několik pokusů: API vrací i pochmurná témata (vraždy, nemoci) a ta
+        # se pod vtipné porno nehodí. Zajímavost je ozdoba, takže zahodit devět
+        # z deseti nic nestojí — a když se netrefí ani jednou, řádek se prostě
+        # neukáže.
+        text = ""
+        for _ in range(5):
             try:
-                async with sess.head(url) as r:
-                    velikost = int(r.headers.get("Content-Length") or 0)
-                if velikost and velikost > limit_b:
-                    logger.info(
-                        "[Daily18] %s má %.1f MB (limit %.0f) — zkouším menší verzi",
-                        url.rsplit("/", 1)[-1],
-                        velikost / 1048576,
-                        limit_mb,
-                    )
-                    continue
-                async with sess.get(url) as r:
+                sess = await self._sess()
+                async with sess.get(self.FAKT_URL) as r:
                     if r.status != 200:
-                        continue
-                    # Po kusech, ne `content.read(n)`: ta metoda vrací **až** n
-                    # bajtů, ne přesně n — vrátí, co má zrovna v bufferu. Při
-                    # prvním pokusu takhle z pětimegového videa přišlo 20 kB
-                    # a Discord by dostal useknutý soubor, který se netváří
-                    # jako chyba, jen se nepřehraje.
-                    kusy = bytearray()
-                    async for kus in r.content.iter_chunked(64 * 1024):
-                        kusy.extend(kus)
-                        if len(kusy) > limit_b:
-                            break
-                if len(kusy) > limit_b:
-                    logger.info("[Daily18] video přes limit i po stažení, zkouším menší")
-                    continue
-                return bytes(kusy)
+                        return None
+                    kandidat = (((await r.json(content_type=None)) or {}).get("text") or "").strip()
             except (TimeoutError, aiohttp.ClientError, ValueError) as e:
-                logger.warning("[Daily18] stažení videa selhalo: %s", e)
-                continue
-        return None
+                logger.debug("[Daily18] fakt se nestáhl: %s", e)
+                return None
+            if je_fakt_vhodny(kandidat):
+                text = kandidat
+                break
+            logger.debug("[Daily18] zajímavost zahozena jako nevhodná: %r", kandidat[:60])
+
+        if not text:
+            return None
+
+        from bot.utils.ai_helper import get_ai_service
+
+        ai = get_ai_service()
+        if ai is None:
+            return text[:400]
+        try:
+            cesky = await ai.quick_prompt(
+                f"Přelož do češtiny. Vrať jen překlad, nic jiného:\n\n{text}",
+                system_prompt=(
+                    "Jsi překladatel. Překládáš přesně a přirozenou češtinou. "
+                    "Nepřidáváš komentáře ani uvozovky."
+                ),
+                max_tokens=200,
+                temperature=0.2,
+                purpose="chat",
+                respect_input_language=False,
+            )
+        except Exception as e:
+            logger.debug("[Daily18] překlad faktu selhal: %s", e)
+            return text[:400]
+        cesky = (cesky or "").strip()
+        return (cesky or text)[:400]

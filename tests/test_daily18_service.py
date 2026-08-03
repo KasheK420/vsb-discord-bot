@@ -72,35 +72,3 @@ def _p(**kw):
     }
     base.update(kw)
     return base
-
-
-@pytest.mark.asyncio
-async def test_stahne_se_cele_video_ne_jen_prvni_kus():
-    """
-    Regrese na konkrétní chybu. Data chodí po 1 kB kusech; kdyby se čtlo přes
-    `content.read()`, vrátil by se jen první kus a nikdo by si toho nevšiml,
-    protože useknuté mp4 má pořád platnou hlavičku.
-    """
-    data = bytes(range(256)) * 4000  # ~1 MB, po 1 kB kusech
-    got = await _sluzba(data).stahni_video(_p(), 25.0)
-    assert got is not None
-    assert len(got) == len(data)
-    assert got == data
-
-
-@pytest.mark.asyncio
-async def test_prilis_velke_video_se_nestahuje():
-    """Velikost se ověřuje předem přes HEAD — stahovat 50 MB nazmar nemá smysl."""
-    velke = b"x" * (3 * 1024 * 1024)
-    assert await _sluzba(velke).stahni_video(_p(), 1.0) is None
-
-
-@pytest.mark.asyncio
-async def test_chyba_serveru_vrati_none():
-    """``None`` znamená „pošli aspoň odkaz", ne pád."""
-    assert await _sluzba(b"data", status=500).stahni_video(_p(), 25.0) is None
-
-
-@pytest.mark.asyncio
-async def test_bez_url_se_nic_nedeje():
-    assert await _sluzba(b"data").stahni_video({}, 25.0) is None

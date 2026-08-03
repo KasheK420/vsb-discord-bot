@@ -147,21 +147,18 @@ async def _prazdno():
 # --------------------------------------------------------------------------- #
 # Podoba příspěvku
 #
-# Vzhled se testuje proto, že se na něj přišlo stěžovat: první verze posílala
-# holý odkaz na .mp4, protože video do embedu nejde. Řešení je embed + video
-# jako příloha. Tyhle testy hlídají, že se to nezvrhne zpátky.
+# Testuje se, protože se na to přišlo stěžovat dvakrát. Nejdřív se posílal holý
+# odkaz na .mp4, pak video jako příloha — a to Discord vykreslí VEDLE zprávy,
+# ne uvnitř embedu. Funguje až odkaz na stránku videa, ze kterého si Discord
+# přes OpenGraph poskládá vlastní embed s přehrávačem.
 # --------------------------------------------------------------------------- #
 
 
 class _SluzbaSVideem:
-    def __init__(self, data: bytes | None):
-        self._data = data
-
     async def redgifs_video(self, **_kw):
         return {
             "id": "abc123",
             "video": "https://media.redgifs.com/Abc.mp4",
-            "video_sd": "https://media.redgifs.com/Abc-mobile.mp4",
             "nahled": "https://media.redgifs.com/Abc-poster.jpg",
             "autor": "nekdo",
             "tag": "Boobs",
@@ -170,59 +167,74 @@ class _SluzbaSVideem:
             "klic": "redgifs:abc123",
         }
 
-    async def stahni_video(self, _p, _limit):
-        return self._data
+    async def fakt(self):
+        return "Lidské oko nikdy neroste."
+
+
+async def _priprav_a_ozdob(cog, krmivo):
+    payload, klic = await cog._priprav(krmivo, set())
+    await cog._ozdob(payload, krmivo, None)
+    return payload, klic
 
 
 @pytest.mark.asyncio
-async def test_video_jde_jako_priloha_s_embedem():
+async def test_posila_se_odkaz_na_stranku_ne_na_soubor():
     """
-    Kvůli tomuhle to vzniklo: holý odkaz vypadá jako holý odkaz. Embed dává
-    popis a příloha se v kanálu vykreslí jako přehrávač.
-    """
-    cog = _cog(_FakeKanal(nsfw=True))
-    cog.service = _SluzbaSVideem(b"\x00" * 100)
-
-    payload, klic = await cog._priprav(Krmivo("holka", KANAL, "redgifs", "Holka dne"), set())
-
-    assert "embed" in payload
-    assert "file" in payload
-    assert payload["file"].filename == "abc123.mp4"
-    assert klic == "redgifs:abc123"
-    # Žádný holý odkaz v textu — od toho je embed.
-    assert "content" not in payload
-
-
-@pytest.mark.asyncio
-async def test_kdyz_se_video_nestahne_zbyde_hezky_embed():
-    """
-    Velké video nebo výpadek nesmí znamenat ošklivou zprávu. Náhradou je embed
-    s náhledovým obrázkem a odkazem — pořád to vypadá jako u anime, jen se to
-    nepřehraje na místě.
+    Jádro problému. `media.redgifs.com/X.mp4` je soubor — Discord ho pověsí
+    vedle zprávy jako přílohu. `redgifs.com/watch/X` je stránka s OpenGraph
+    tagy, ze které Discord udělá embed s přehrávačem uvnitř.
     """
     cog = _cog(_FakeKanal(nsfw=True))
-    cog.service = _SluzbaSVideem(None)
+    cog.service = _SluzbaSVideem()
 
-    payload, _ = await cog._priprav(Krmivo("holka", KANAL, "redgifs", "Holka dne"), set())
+    payload, klic = await _priprav_a_ozdob(cog, Krmivo("holka", KANAL, "redgifs", "Holka dne"))
 
+    assert "https://www.redgifs.com/watch/abc123" in payload["content"]
+    assert ".mp4" not in payload["content"]
     assert "file" not in payload
-    emb = payload["embed"]
-    assert emb.image.url == "https://media.redgifs.com/Abc-poster.jpg"
-    assert "Přehrát" in (emb.description or "")
+    assert klic == "redgifs:abc123"
 
 
 @pytest.mark.asyncio
-async def test_embed_uvadi_tvurce_i_kategorii():
-    """Kdo a z čeho — bez toho je z příspěvku anonymní obrázek."""
+async def test_zadny_vlastni_embed_u_videa():
+    """
+    Vlastní embed vedle rozbaleného odkazu by znamenal dva embedy pod sebou.
+    Popisky proto jdou textem.
+    """
     cog = _cog(_FakeKanal(nsfw=True))
-    cog.service = _SluzbaSVideem(b"x")
+    cog.service = _SluzbaSVideem()
 
-    payload, _ = await cog._priprav(Krmivo("holka", KANAL, "redgifs", "Holka dne"), set())
-    pole = {f.name: f.value for f in payload["embed"].fields}
+    payload, _ = await _priprav_a_ozdob(cog, Krmivo("holka", KANAL, "redgifs", "Holka dne"))
+    assert "embed" not in payload
 
-    assert pole["Kategorie"] == "Boobs"
-    assert "nekdo" in pole["Tvůrce"]
-    assert "ověřený" in payload["embed"].footer.text
+
+@pytest.mark.asyncio
+async def test_prispevek_uvadi_kategorii_tvurce_i_zajimavost():
+    cog = _cog(_FakeKanal(nsfw=True))
+    cog.service = _SluzbaSVideem()
+
+    payload, _ = await _priprav_a_ozdob(cog, Krmivo("holka", KANAL, "redgifs", "Holka dne"))
+    text = payload["content"]
+
+    assert "Holka dne" in text
+    assert "Boobs" in text
+    assert "nekdo" in text
+    assert "ověřený tvůrce" in text
+    assert "Lidské oko nikdy neroste." in text
+
+
+@pytest.mark.asyncio
+async def test_bez_databaze_se_cislo_nevymysli():
+    """
+    Bez DB vrací `dalsi_poradi` nulu. Vymyslet si číslo by bylo horší než ho
+    neuvést — dvakrát stejné číslo mate víc než žádné.
+    """
+    cog = _cog(_FakeKanal(nsfw=True))
+    cog.service = _SluzbaSVideem()
+
+    payload, _ = await _priprav_a_ozdob(cog, Krmivo("holka", KANAL, "redgifs", "Holka dne"))
+    prvni_radek = payload["content"].splitlines()[0]
+    assert "#" not in prvni_radek.replace("##", "")
 
 
 def test_kazde_krmivo_ma_sve_kategorie():

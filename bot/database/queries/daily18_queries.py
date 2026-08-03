@@ -42,6 +42,13 @@ class Daily18Queries:
               updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
             );
             """)
+            # Pořadové číslo příspěvku. Přidává se zvlášť přes ALTER, protože
+            # `CREATE TABLE IF NOT EXISTS` na existující tabulce nic neudělá —
+            # je idempotentní, ale ne konvergentní, takže nový sloupec by se
+            # na běžícím serveru nikdy neobjevil.
+            await conn.execute(
+                "ALTER TABLE daily18_state ADD COLUMN IF NOT EXISTS poradi INT NOT NULL DEFAULT 0;"
+            )
             await conn.execute("""
             CREATE TABLE IF NOT EXISTS daily18_seen(
               feed     TEXT NOT NULL,
@@ -81,6 +88,32 @@ class Daily18Queries:
                 feed,
                 den,
             )
+
+    @staticmethod
+    async def dalsi_poradi(pool: asyncpg.Pool | None, feed: str) -> int:
+        """Zvýší a vrátí pořadové číslo příspěvku.
+
+        Číslo se zvyšuje **jen při skutečném odeslání**, ne při pokusu — jinak
+        by v kanálu chyběla čísla po každém dni, kdy zdroj nic nevrátil, a
+        vypadalo by to, že se příspěvky ztrácejí.
+
+        Bez databáze vrací 0, což volající pozná a číslo neukáže. Vymyslet si ho
+        by bylo horší než ho neuvést: dvakrát stejné číslo je matoucí víc než
+        žádné.
+        """
+        if pool is None:
+            return 0
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO daily18_state(feed, poradi) VALUES ($1, 1)
+                ON CONFLICT (feed) DO UPDATE
+                  SET poradi = daily18_state.poradi + 1, updated_at = now()
+                RETURNING poradi
+                """,
+                feed,
+            )
+        return int(row["poradi"]) if row else 0
 
     @staticmethod
     async def nastav_pauzu(pool: asyncpg.Pool | None, feed: str, pauza: bool) -> None:

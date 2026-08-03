@@ -24,7 +24,6 @@
 # místnosti vždycky levnější než omyl.
 from __future__ import annotations
 
-import io
 import logging
 import os
 from datetime import datetime
@@ -62,11 +61,6 @@ def _env_seznam(jmeno: str) -> list[str]:
 # Není to přesný čas odeslání — smyčka běží po čtvrthodinách a pošle při prvním
 # průchodu po téhle hodině (viz `ma_se_poslat`).
 HODINA = _env_int("DAILY18_HOUR", 8)
-
-# Strop pro nahrávané video. Server je boost tier 3, takže Discord pustí až
-# 100 MB, ale videa mají 4 až 50 MB (naměřeno) a stahovat denně padesát
-# megabajtů tam a zpátky nemá smysl. Co se nevejde, jde přes odkaz.
-LIMIT_MB = float(os.getenv("DAILY18_MAX_UPLOAD_MB", "25") or "25")
 
 # Jak často se kontroluje, jestli už je čas. Čtvrthodina stačí: příspěvek dne
 # nikoho netlačí na minuty a řidší smyčka znamená méně dotazů do DB.
@@ -232,40 +226,51 @@ class Daily18Cog(commands.Cog):
             )
             if not p:
                 return None, None
-
-            emb = discord.Embed(title=krmivo.nadpis, url=p["odkaz"], color=discord.Color.dark_red())
-            emb.add_field(name="Kategorie", value=p["tag"], inline=True)
-            emb.add_field(
-                name="Tvůrce",
-                value=f"[{p['autor']}]({p['odkaz']})" + (" ✅" if JEN_OVERENI else ""),
-                inline=True,
-            )
-            if p.get("tagy"):
-                emb.add_field(name="Tagy", value=", ".join(p["tagy"][:6]), inline=False)
-            emb.set_footer(
-                text=(
-                    "RedGifs • ověřený tvůrce • /daily18" if JEN_OVERENI else "RedGifs • /daily18"
-                )
-            )
-
-            # Video jako příloha, ne odkaz: Discord odkaz na .mp4 sice přehraje,
-            # ale zpráva pak vypadá jako holý link. Nahrané video se vykreslí
-            # jako přehrávač pod embedem, takže výsledek je stejně vypiplaný
-            # jako u anime — jen se navíc hýbe.
-            data = await self.service.stahni_video(p, LIMIT_MB)
-            if data:
-                soubor = discord.File(io.BytesIO(data), filename=f"{p['id']}.mp4")
-                return {"embed": emb, "file": soubor}, p["klic"]
-
-            # Nepovedlo se stáhnout (velké, výpadek) — embed s náhledem a
-            # odkazem. Pořád to vypadá dobře, jen se to nepřehraje na místě.
-            if p.get("nahled"):
-                emb.set_image(url=p["nahled"])
-            emb.description = f"▶️ [Přehrát na RedGifs]({p['odkaz']})"
-            return {"embed": emb}, p["klic"]
+            # Metadata si nese payload s sebou; text složí `_ozdob`, až bude
+            # znát pořadové číslo a zajímavost.
+            return {"_meta": p, "_krmivo": krmivo}, p["klic"]
 
         logger.warning("[Daily18] neznámý druh krmiva %r", krmivo.druh)
         return None, None
+
+    async def _ozdob(self, payload: dict, krmivo: Krmivo, pool) -> None:
+        """Doplní pořadové číslo a zajímavost a dorovná payload do finální podoby.
+
+        U RedGifs se posílá **odkaz na stránku videa**, ne na soubor .mp4.
+        Rozdíl je zásadní a stál dvě verze: soubor Discord vykreslí jako holou
+        přílohu vedle zprávy, kdežto ze stránky si přes OpenGraph poskládá
+        vlastní embed s přehrávačem (ověřeno — `type: video`, `provider:
+        RedGIFs`). Video je pak uvnitř embedu, ne vedle něj.
+
+        Vlastní embed se k tomu přidat nedá: Discord by ukázal dva. Popisky
+        proto jdou textem nad odkaz.
+        """
+        poradi = await Daily18Queries.dalsi_poradi(pool, krmivo.klic)
+        cislo = f" #{poradi}" if poradi else ""
+        fakt = await self.service.fakt()
+
+        meta = payload.pop("_meta", None)
+        payload.pop("_krmivo", None)
+
+        if meta is not None:
+            odznak = " ✅ ověřený tvůrce" if JEN_OVERENI else ""
+            radky = [
+                f"## {krmivo.nadpis}{cislo}",
+                f"**{meta['tag']}** · [{meta['autor']}]({meta['odkaz']}){odznak}",
+            ]
+            if fakt:
+                radky.append(f"-# 💡 **Věděli jste?** {fakt}")
+            radky.append(meta["odkaz"])
+            payload["content"] = "\n".join(radky)
+            return
+
+        # Anime: obrázek do embedu patří, tam se nic přepisovat nemusí.
+        emb = payload.get("embed")
+        if emb is not None:
+            if cislo:
+                emb.title = f"{emb.title}{cislo}"
+            if fakt:
+                emb.add_field(name="💡 Věděli jste?", value=fakt, inline=False)
 
     async def posli(self, krmivo: Krmivo, *, rucne: bool = False) -> str:
         """Pošle jeden příspěvek. Vrací větu o tom, co se stalo (jde do /daily18)."""
@@ -283,6 +288,13 @@ class Daily18Cog(commands.Cog):
         payload, klic = await self._priprav(krmivo, videne)
         if payload is None:
             return "zdroj nevrátil nic použitelného"
+
+        # Číslo a zajímavost až tady, po úspěšné přípravě.
+        #
+        # Číslo se přiděluje až ve chvíli, kdy je co poslat — kdyby se bralo
+        # dřív, každý den bez použitelného obsahu by v číselné řadě udělal díru
+        # a v kanálu by to vypadalo, že se příspěvky ztrácejí.
+        await self._ozdob(payload, krmivo, pool)
 
         try:
             await kanal.send(**payload)

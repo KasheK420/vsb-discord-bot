@@ -202,3 +202,94 @@ def dedup_klic(zdroj: str, ident: str | int) -> str:
     druhý.
     """
     return f"{zdroj}:{ident}"
+
+
+# --------------------------------------------------------------------------- #
+# Zajímavost pod příspěvkem
+# --------------------------------------------------------------------------- #
+
+#: Témata, která se do zábavného kanálu nehodí.
+#:
+#: API na „zajímavosti" vrací i věci jako „98 % vražd a znásilnění spáchá blízký
+#: člen rodiny" — vedle vtipného porna nevkusné až urážlivé (a přesně tohle
+#: přišlo při první ostré zkoušce 2026-08-03). Zajímavost je ozdoba, takže když
+#: se netrefí, prostě se zkusí jiná; zahodit jich devět z deseti nic nestojí.
+#:
+#: Dvě skupiny, protože jedno pravidlo na obojí nestačí. Slova níž jsou krátká
+#: a schovávají se v neškodných výrazech — `dead` v `deadline`, `war` v `warm`,
+#: `kill` v `skill`. Ta se hledají jako **celé slovo**.
+POCHMURNA_SLOVA = frozenset(
+    {
+        "kill",
+        "kills",
+        "killed",
+        "killing",
+        "killer",
+        "killers",
+        "dead",
+        "death",
+        "deaths",
+        "die",
+        "died",
+        "dies",
+        "dying",
+        "war",
+        "wars",
+        "warfare",
+        "abuse",
+        "abused",
+        "abusive",
+        "assault",
+        "assaulted",
+        "victim",
+        "victims",
+        "disease",
+        "diseases",
+        "corpse",
+        "corpses",
+        "bomb",
+        "bombs",
+        "bombing",
+    }
+)
+
+#: Tyhle jsou naopak jednoznačné — nic neškodného jimi nezačíná, takže stačí
+#: shoda na začátku slova a pokryje se tím i množné číslo a odvozeniny.
+POCHMURNE_PREFIXY = (
+    "murder",
+    "rape",
+    "rapist",
+    "suicid",
+    "genocid",
+    "holocaust",
+    "massacr",
+    "tortur",
+    "terroris",
+    "cancer",
+    "starvation",
+    "execution",
+    "drown",
+    "slaver",
+    "nazi",
+    "pedophil",
+    "molest",
+)
+
+
+def je_fakt_vhodny(text: str) -> bool:
+    """Hodí se tahle zajímavost pod zábavný příspěvek?
+
+    Hledá se v angličtině, protože filtr běží **před** překladem — v tu chvíli
+    je text ještě v originále a filtrovat až překlad by přidalo další způsob,
+    jak se minout.
+    """
+    if not text or not text.strip():
+        return False
+    slova = [w for w in re.split(r"[^a-z]+", text.lower()) if w]
+    for slovo in slova:
+        if slovo in POCHMURNA_SLOVA:
+            return False
+        for prefix in POCHMURNE_PREFIXY:
+            if slovo.startswith(prefix):
+                return False
+    return True
