@@ -128,6 +128,46 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
 }
 
 # Friendly key of the model used whenever a caller does not name one.
+# --- Odstupňování modelu podle vyčerpaného rozpočtu ------------------------- #
+#
+# Dokud je rozpočet volný, chatuje se na dražším modelu s lepší češtinou;
+# po překročení prahu se přepne na levnější, aby se neutratil celý měsíc.
+# Skutečné ceny na typický chat (1 800 vstupních + 350 výstupních tokenů):
+#
+#   llama-3.3-70b   0,134 ct/volání   →   8 965 volání za $12
+#   gpt-oss-120b    0,053 ct/volání   →  22 535 volání za $12
+#
+# Při současném provozu (~120 chatů měsíčně) se k prahu nikdo nepřiblíží;
+# je to pojistka pro případ, že se bot chytne, ne úspora pro dnešek.
+CHAT_MODEL_PREMIUM = os.getenv("AI_CHAT_MODEL_PREMIUM", "llama-3-3-70b-128k")
+CHAT_MODEL_ECONOMY = os.getenv("AI_CHAT_MODEL_ECONOMY", "gpt-oss-120b")
+try:
+    BUDGET_DOWNGRADE_AT = float(os.getenv("AI_BUDGET_DOWNGRADE_AT", "0.7") or "0.7")
+except ValueError:
+    BUDGET_DOWNGRADE_AT = 0.7
+
+
+def pick_chat_model(
+    usage_fraction: float,
+    *,
+    premium: str = CHAT_MODEL_PREMIUM,
+    economy: str = CHAT_MODEL_ECONOMY,
+    threshold: float = BUDGET_DOWNGRADE_AT,
+) -> str:
+    """Který model použít na chat podle vyčerpaného rozpočtu. Čistá funkce.
+
+    Zápornou nebo nesmyslnou hodnotu bere jako „nevím" a volí levnější —
+    u rozpočtu je bezpečnější chyba ta opatrná.
+    """
+    try:
+        frac = float(usage_fraction)
+    except (TypeError, ValueError):
+        return economy
+    if frac != frac or frac < 0:  # NaN nebo záporná hodnota
+        return economy
+    return premium if frac < threshold else economy
+
+
 DEFAULT_MODEL_KEY = "gpt-oss-120b"
 
 # Ordered degradation path used when the requested model is not served.
@@ -1017,6 +1057,34 @@ class AIService:
         ev["week"].append(now)
         return True, {"hour": len(ev["hour"]), "day": len(ev["day"]), "week": len(ev["week"])}
 
+    def seconds_until_slot_free(self, user_id: str) -> int:
+        """Za kolik sekund se uživateli uvolní další volání.
+
+        Okna jsou klouzavá, takže „zkus to později" je zbytečně mlhavé —
+        přesný čas se dá spočítat: nejstarší záznam v naplněném okně z něj
+        vypadne po uplynutí délky okna. Vrací nejbližší takový okamžik.
+
+        Nula znamená, že limit nebrání (nebo že se to nedá určit) — volající
+        pak řekne jen „zkus to za chvíli".
+        """
+        ev = self.user_events.get(user_id)
+        if not ev:
+            return 0
+        now = datetime.now(UTC).timestamp()
+        cekani = []
+        for okno, delka in (("hour", 3600), ("day", 86400), ("week", 7 * 86400)):
+            zaznamy = ev.get(okno) or []
+            if (
+                len(zaznamy)
+                >= self.user_limits[
+                    okno.replace("hour", "per_hour")
+                    .replace("day", "per_day")
+                    .replace("week", "per_week")
+                ]
+            ):
+                cekani.append(max(0, int(zaznamy[0] + delka - now)))
+        return min(cekani) if cekani else 0
+
     def rollback_user_count(self, user_id: str) -> None:
         """
         Undo the slot consumed by check_and_count_user — used when the AI call
@@ -1855,6 +1923,18 @@ Provide 3-5 actionable suggestions."""
         if user_id:
             msgs.extend(self.get_chat_history(str(user_id), channel_id))
         msgs.append({"role": "user", "content": user_message})
+
+        # Model podle zbývajícího rozpočtu, pokud si volající neurčil vlastní.
+        # Dokud je rozpočet volný, jede se na dražším modelu s lepší češtinou;
+        # po překročení prahu se přepne na levnější, aby konec měsíce nezůstal
+        # úplně bez AI. Selhání téhle úvahy nesmí shodit odpověď — při jakékoli
+        # potíži se prostě nechá `model=None` a použije se výchozí.
+        if model is None:
+            try:
+                frac = await self.usage_service.usage_fraction() if self.usage_service else 0.0
+                model = pick_chat_model(frac)
+            except Exception as e:
+                logger.debug("Volba modelu podle rozpočtu selhala: %s", e)
 
         # respect_input_language=False because the unified prompt already encodes
         # the language directive (no separate/duplicate language message).

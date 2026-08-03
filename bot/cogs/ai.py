@@ -73,8 +73,43 @@ _SERIOUS_KEYWORDS = (
 # Cheap heuristic gate: only run the (paid) intent classifier when the message
 # contains one of these trigger words. Anything else goes straight to normal
 # chat with no extra AI call. Matched as substrings on the lowercased text.
+# Slova, po kterých má smysl utratit jedno levné AI volání na rozpoznání
+# záměru. Brána je schválně **širší než seznam přesných frází**: propustit
+# zprávu navíc stojí zlomek centu (klasifikace jede na llama-3.1-8b, za srpen
+# stálo všech 17 volání $0,0003), zatímco nepropustit ji znamená, že člověk
+# GIF prostě nedostane a myslí si, že to nefunguje.
+#
+# Rozšířeno 2026-08-03: původní seznam vyžadoval doslova slovo „gif“, takže
+# „pošli něco vtipnýho“, „meme prosím“ ani „hoď sem nějakou reakci“ se
+# k rozpoznání záměru vůbec nedostaly. Bot GIFy uměl celou dobu — jen ho o ně
+# skoro nikdo nedokázal požádat.
 _INTENT_TRIGGERS = (
+    # GIF / obrázek — česky
     "gif",
+    "meme",
+    "mem ",
+    "memečko",
+    "memecko",
+    "obrázek",
+    "obrazek",
+    "obrázky",
+    "obrazky",
+    "animace",
+    "animaci",
+    "reakce",
+    "reakci",
+    "vtipn",  # vtipný/vtipnou/vtipnýho/vtipné
+    "srandovn",
+    "sranda",
+    "nálepka",
+    "nalepka",
+    # GIF / obrázek — anglicky
+    "sticker",
+    "funny",
+    "picture",
+    "image",
+    "reaction",
+    # vyhledávání
     "najdi",
     "najít",
     "najit",
@@ -86,11 +121,31 @@ _INTENT_TRIGGERS = (
     "kdo je",
     "co znamená",
     "co znamena",
-    "pošli gif",
-    "posli gif",
-    "hoď gif",
-    "hod gif",
 )
+
+
+def _limit_message(ai_service, user_id: str) -> str:
+    """Hláška při vyčerpaném osobním limitu — česky a s konkrétním časem.
+
+    „Try again later" je k ničemu: člověk neví, jestli za minutu nebo za den,
+    tak to zkouší dokola. Okna jsou klouzavá, takže přesný čas spočítat jde.
+    """
+    try:
+        za = ai_service.seconds_until_slot_free(str(user_id))
+    except Exception:
+        za = 0
+    if za >= 3600:
+        kdy = f"za {round(za / 3600)} h"
+    elif za >= 60:
+        kdy = f"za {round(za / 60)} min"
+    elif za > 0:
+        kdy = "za chvilku"
+    else:
+        kdy = "za chvíli"
+    return (
+        f"⏳ Vyčerpal jsi svůj limit AI dotazů. Zkus to prosím **{kdy}**.\n"
+        f"*You have used up your AI quota — try again in {kdy}.*"
+    )
 
 
 def _has_intent_trigger(text: str) -> bool:
@@ -500,7 +555,7 @@ class AICog(commands.Cog):
                     },
                 )
             return await interaction.followup.send(
-                "⏳ You’ve reached your AI usage limit. Please try again later.", ephemeral=True
+                _limit_message(ai_service, interaction.user.id), ephemeral=True
             )
 
         # Build minimal conversation context (last few human messages before the target)
@@ -1023,7 +1078,7 @@ class AICog(commands.Cog):
                     },
                 )
             return await interaction.followup.send(
-                "⏳ You’ve reached your AI usage limit. Please try again later.", ephemeral=True
+                _limit_message(ai_service, interaction.user.id), ephemeral=True
             )
 
         try:
@@ -1125,7 +1180,7 @@ class AICog(commands.Cog):
                     },
                 )
             return await interaction.followup.send(
-                "⏳ You’ve reached your AI usage limit. Please try again later.", ephemeral=True
+                _limit_message(ai_service, interaction.user.id), ephemeral=True
             )
 
         try:
@@ -1257,6 +1312,23 @@ class AICog(commands.Cog):
                             "Channel": f"{message.channel.mention}",
                         },
                     )
+                # Dosud se tady jen `return`-lo: člověk botovi napsal a nedostal
+                # NIC. Jediný, kdo se o limitu dozvěděl, byl admin log.
+                #
+                # Ephemeral odpověď u obyčejné zprávy neexistuje (je jen
+                # u interakcí) a DM jsou kvůli karanténě od Discordu zablokované,
+                # takže zbývá krátká odpověď, která po chvíli zmizí. Člověk se
+                # na obrazovku dívá — právě něco napsal — takže ji uvidí,
+                # a kanál po sobě neušpiní.
+                try:
+                    await message.reply(
+                        content=_limit_message(ai_service, message.author.id),
+                        mention_author=False,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                        delete_after=25,
+                    )
+                except Exception:
+                    pass
                 return
 
             # Build the effective query: the user's text, or (if they only pinged
@@ -1424,6 +1496,37 @@ class AICog(commands.Cog):
                         error=e,
                         context=f"Mention reply generation failed in #{message.channel.id}",
                     )
+                return
+
+            # Prázdná odpověď od modelu není chyba Discordu, ale naše.
+            #
+            # `generate_chat_reply` může vrátit prázdný řetězec, aniž by cokoli
+            # vyhodila — model prostě nic nenapíše (stane se to u divných vstupů
+            # nebo když se odpověď celá vyfiltruje). Poslat to dál znamenalo
+            # `400 (50006): Cannot send an empty message`: člověk botovi napsal
+            # a **nedostal vůbec nic**, a v admin logu se to tvářilo jako chyba
+            # Discordu. Dnes 10 výskytů mezi 14:31 a 16:46.
+            #
+            # Slot se vrací zpátky — uživatel za nulovou odpověď platit nemá.
+            if not (reply_text or "").strip():
+                ai_service.rollback_user_count(str(message.author.id))
+                logger.info(
+                    "Prázdná odpověď modelu na zmínku v #%s od %s",
+                    getattr(message.channel, "id", "?"),
+                    message.author.id,
+                )
+                try:
+                    await message.reply(
+                        content=(
+                            "Na tohle mi nic rozumného nevyšlo. Zkus to prosím "
+                            "říct jinak, nebo se zeptej znovu.\n"
+                            "*I could not come up with a reply — try rephrasing.*"
+                        ),
+                        mention_author=False,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except Exception:
+                    pass
                 return
 
             # Post publicly as a reply. Use a reference with fail_if_not_exists=False
