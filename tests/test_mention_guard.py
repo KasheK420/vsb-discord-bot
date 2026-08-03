@@ -62,6 +62,20 @@ def test_vychozi_nastaveni_neprebiji_prisnejsi_volani():
     assert SAFE_MENTIONS.merge(discord.AllowedMentions.none()).to_dict()["parse"] == []
 
 
+def test_kdo_ping_role_potrebuje_ho_dostane():
+    """
+    Druhá strana mince. Zákaz rolí ve výchozím stavu umlčí i legitimní
+    upozornění — objednávku v obchodě, nový ticket, incident v logu. Ta místa
+    proto musí povolení napsat, a tenhle test hlídá, že napsané povolení
+    opravdu projde. Bez něj by se přísnější default zdál v pořádku, dokud by si
+    někdo nevšiml, že adminům nechodí pingy.
+    """
+    vyslovne = SAFE_MENTIONS.merge(discord.AllowedMentions(roles=True)).to_dict()
+    assert "roles" in vyslovne["parse"]
+    # @everyone ani tak ne — to nepotřebuje nikdo.
+    assert "everyone" not in vyslovne["parse"]
+
+
 # --------------------------------------------------------------------------- #
 # Neutralizace textu
 # --------------------------------------------------------------------------- #

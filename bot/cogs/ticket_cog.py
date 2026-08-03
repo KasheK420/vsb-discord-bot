@@ -707,10 +707,15 @@ class TicketCog(commands.Cog):
         embed.set_thumbnail(url=interaction.user.display_avatar.url)
         embed.set_footer(text=f"VŠB Discord • Ticket #{row['id']}")
         try:
+            # Ping personálu musí být napsaný explicitně — zmínky rolí jsou od
+            # 2026-08-03 ve výchozím stavu zakázané (bot/utils/mention_guard.py).
+            # Bez toho by se nový ticket založil, panel by dorazil, a nikoho by
+            # to neupozornilo; člověk čekající na pomoc by se to nedozvěděl.
             await thread.send(
                 content=staff_mentions or None,
                 embed=embed,
                 view=TicketControlView(self),
+                allowed_mentions=discord.AllowedMentions(roles=True),
             )
         except discord.HTTPException as e:
             logger.warning(f"Ticket control panel send failed: {e}")

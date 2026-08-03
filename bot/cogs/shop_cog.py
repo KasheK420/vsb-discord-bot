@@ -109,7 +109,15 @@ class ShopCog(commands.Cog):
             )
             emb.add_field(name="Cena", value=f"{total} bodů", inline=True)
             emb.add_field(name="Objednávka", value=f"#{order['order_id']}", inline=True)
-            await ch.send(content=admin_ping, embed=emb)
+            # Ping role musí být napsaný, ne odvozený: bot má od 2026-08-03
+            # zmínky rolí ve výchozím stavu zakázané (bot/utils/mention_guard.py),
+            # takže bez tohohle by objednávka adminům přišla bez upozornění a
+            # nikdo by si toho nevšiml — zpráva by dorazila, jen by tiše nepingla.
+            await ch.send(
+                content=admin_ping,
+                embed=emb,
+                allowed_mentions=discord.AllowedMentions(roles=True),
+            )
 
         if self.embed_logger:
             await self.embed_logger.log_custom(
