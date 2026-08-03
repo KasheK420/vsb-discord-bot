@@ -285,6 +285,8 @@ class Daily18Service:
                 "zdroj": "redgifs",
                 "id": g.get("id"),
                 "video": video,
+                # `sd` je mobilní verze — menší soubor, když se HD nevejde.
+                "video_sd": urls.get("sd"),
                 "nahled": nahled,
                 "autor": g.get("userName") or "?",
                 "tag": tag,
@@ -294,6 +296,60 @@ class Daily18Service:
             }
 
         logger.info("[Daily18] RedGifs %r: nic nového mezi ověřenými", tag)
+        return None
+
+    async def stahni_video(self, p: dict[str, Any], limit_mb: float) -> bytes | None:
+        """Stáhne video, aby šlo poslat jako příloha. ``None`` = nepovedlo se.
+
+        Příloha se posílá kvůli vzhledu: odkaz na `.mp4` v textu Discord sice
+        přehraje, ale zpráva pak vypadá jako holý odkaz. Nahrané video se
+        vykreslí jako přehrávač a dá se k němu přidat embed s popisem, takže
+        výsledek vypadá stejně jako u anime.
+        --
+        Velikost se ověřuje předem přes HEAD a při překročení se sáhne po
+        mobilní verzi. Videa jsou od 4 do 50 MB (naměřeno) a stahovat padesát
+        megabajtů kvůli tomu, aby se pak upload odmítl, nemá smysl.
+
+        Když cokoli selže, vrací ``None`` a volající pošle jen odkaz — to je
+        pořád lepší než nic.
+        """
+        limit_b = int(limit_mb * 1024 * 1024)
+        sess = await self._sess()
+
+        for url in (p.get("video"), p.get("video_sd")):
+            if not url:
+                continue
+            try:
+                async with sess.head(url) as r:
+                    velikost = int(r.headers.get("Content-Length") or 0)
+                if velikost and velikost > limit_b:
+                    logger.info(
+                        "[Daily18] %s má %.1f MB (limit %.0f) — zkouším menší verzi",
+                        url.rsplit("/", 1)[-1],
+                        velikost / 1048576,
+                        limit_mb,
+                    )
+                    continue
+                async with sess.get(url) as r:
+                    if r.status != 200:
+                        continue
+                    # Po kusech, ne `content.read(n)`: ta metoda vrací **až** n
+                    # bajtů, ne přesně n — vrátí, co má zrovna v bufferu. Při
+                    # prvním pokusu takhle z pětimegového videa přišlo 20 kB
+                    # a Discord by dostal useknutý soubor, který se netváří
+                    # jako chyba, jen se nepřehraje.
+                    kusy = bytearray()
+                    async for kus in r.content.iter_chunked(64 * 1024):
+                        kusy.extend(kus)
+                        if len(kusy) > limit_b:
+                            break
+                if len(kusy) > limit_b:
+                    logger.info("[Daily18] video přes limit i po stažení, zkouším menší")
+                    continue
+                return bytes(kusy)
+            except (TimeoutError, aiohttp.ClientError, ValueError) as e:
+                logger.warning("[Daily18] stažení videa selhalo: %s", e)
+                continue
         return None
 
     # ----------------------------------------------------------------- #

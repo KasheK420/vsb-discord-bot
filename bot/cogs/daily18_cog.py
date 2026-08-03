@@ -24,6 +24,7 @@
 # místnosti vždycky levnější než omyl.
 from __future__ import annotations
 
+import io
 import logging
 import os
 from datetime import datetime
@@ -57,6 +58,11 @@ def _env_seznam(jmeno: str) -> list[str]:
 # Hodina (0-23), kdy se posílá. Jedna pro všechny kanály — víc nastavení by
 # znamenalo víc věcí, které jdou nastavit špatně.
 HODINA = _env_int("DAILY18_HOUR", 18)
+
+# Strop pro nahrávané video. Server je boost tier 3, takže Discord pustí až
+# 100 MB, ale videa mají 4 až 50 MB (naměřeno) a stahovat denně padesát
+# megabajtů tam a zpátky nemá smysl. Co se nevejde, jde přes odkaz.
+LIMIT_MB = float(os.getenv("DAILY18_MAX_UPLOAD_MB", "25") or "25")
 
 # Jak často se kontroluje, jestli už je čas. Čtvrthodina stačí: příspěvek dne
 # nikoho netlačí na minuty a řidší smyčka znamená méně dotazů do DB.
@@ -181,11 +187,10 @@ class Daily18Cog(commands.Cog):
     async def _priprav(self, krmivo: Krmivo, videne: set[str]):
         """(argumenty pro ``send``, klíč k zapamatování) nebo ``(None, None)``.
 
-        Vrací se rovnou kwargs, a ne embed: RedGifs dává video jako `.mp4` a to
-        se do `set_image` nedá — Discord obrázky v embedu přehrávat neumí.
-        Video se proto posílá jako odkaz v textu, kde ho Discord vyrenderuje
-        jako přehrávatelné. U anime jde o statický obrázek, takže tam embed
-        zůstává.
+        Vrací se rovnou kwargs, a ne embed: u RedGifs se kromě embedu posílá
+        i video jako příloha, a to se do jednoho embedu nevejde. Do embedu se
+        `.mp4` dát nedá vůbec — `set_image` umí jen obrázky. U anime jde
+        o statický obrázek, takže tam stačí embed samotný.
         """
         if krmivo.druh == "anime":
             p = await self.service.anime_obrazek(videne)
@@ -204,13 +209,37 @@ class Daily18Cog(commands.Cog):
             )
             if not p:
                 return None, None
-            odznak = "✅ ověřený tvůrce" if JEN_OVERENI else "⚠️ neověřený zdroj"
-            text = (
-                f"## {krmivo.nadpis}\n"
-                f"{p['video']}\n"
-                f"-# kategorie **{p['tag']}** · [{p['autor']}]({p['odkaz']}) · {odznak}"
+
+            emb = discord.Embed(title=krmivo.nadpis, url=p["odkaz"], color=discord.Color.dark_red())
+            emb.add_field(name="Kategorie", value=p["tag"], inline=True)
+            emb.add_field(
+                name="Tvůrce",
+                value=f"[{p['autor']}]({p['odkaz']})" + (" ✅" if JEN_OVERENI else ""),
+                inline=True,
             )
-            return {"content": text}, p["klic"]
+            if p.get("tagy"):
+                emb.add_field(name="Tagy", value=", ".join(p["tagy"][:6]), inline=False)
+            emb.set_footer(
+                text=(
+                    "RedGifs • ověřený tvůrce • /daily18" if JEN_OVERENI else "RedGifs • /daily18"
+                )
+            )
+
+            # Video jako příloha, ne odkaz: Discord odkaz na .mp4 sice přehraje,
+            # ale zpráva pak vypadá jako holý link. Nahrané video se vykreslí
+            # jako přehrávač pod embedem, takže výsledek je stejně vypiplaný
+            # jako u anime — jen se navíc hýbe.
+            data = await self.service.stahni_video(p, LIMIT_MB)
+            if data:
+                soubor = discord.File(io.BytesIO(data), filename=f"{p['id']}.mp4")
+                return {"embed": emb, "file": soubor}, p["klic"]
+
+            # Nepovedlo se stáhnout (velké, výpadek) — embed s náhledem a
+            # odkazem. Pořád to vypadá dobře, jen se to nepřehraje na místě.
+            if p.get("nahled"):
+                emb.set_image(url=p["nahled"])
+            emb.description = f"▶️ [Přehrát na RedGifs]({p['odkaz']})"
+            return {"embed": emb}, p["klic"]
 
         text = await self.service.vtip()
         if not text:

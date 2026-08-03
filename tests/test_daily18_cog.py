@@ -142,3 +142,84 @@ async def test_selhani_zdroje_neposle_nic(monkeypatch):
 
 async def _prazdno():
     return set()
+
+
+# --------------------------------------------------------------------------- #
+# Podoba příspěvku
+#
+# Vzhled se testuje proto, že se na něj přišlo stěžovat: první verze posílala
+# holý odkaz na .mp4, protože video do embedu nejde. Řešení je embed + video
+# jako příloha. Tyhle testy hlídají, že se to nezvrhne zpátky.
+# --------------------------------------------------------------------------- #
+
+
+class _SluzbaSVideem:
+    def __init__(self, data: bytes | None):
+        self._data = data
+
+    async def redgifs_video(self, **_kw):
+        return {
+            "id": "abc123",
+            "video": "https://media.redgifs.com/Abc.mp4",
+            "video_sd": "https://media.redgifs.com/Abc-mobile.mp4",
+            "nahled": "https://media.redgifs.com/Abc-poster.jpg",
+            "autor": "nekdo",
+            "tag": "Boobs",
+            "tagy": ["Amateur", "Cute"],
+            "odkaz": "https://www.redgifs.com/watch/abc123",
+            "klic": "redgifs:abc123",
+        }
+
+    async def stahni_video(self, _p, _limit):
+        return self._data
+
+
+@pytest.mark.asyncio
+async def test_video_jde_jako_priloha_s_embedem():
+    """
+    Kvůli tomuhle to vzniklo: holý odkaz vypadá jako holý odkaz. Embed dává
+    popis a příloha se v kanálu vykreslí jako přehrávač.
+    """
+    cog = _cog(_FakeKanal(nsfw=True))
+    cog.service = _SluzbaSVideem(b"\x00" * 100)
+
+    payload, klic = await cog._priprav(Krmivo("holka", KANAL, "redgifs", "Holka dne"), set())
+
+    assert "embed" in payload
+    assert "file" in payload
+    assert payload["file"].filename == "abc123.mp4"
+    assert klic == "redgifs:abc123"
+    # Žádný holý odkaz v textu — od toho je embed.
+    assert "content" not in payload
+
+
+@pytest.mark.asyncio
+async def test_kdyz_se_video_nestahne_zbyde_hezky_embed():
+    """
+    Velké video nebo výpadek nesmí znamenat ošklivou zprávu. Náhradou je embed
+    s náhledovým obrázkem a odkazem — pořád to vypadá jako u anime, jen se to
+    nepřehraje na místě.
+    """
+    cog = _cog(_FakeKanal(nsfw=True))
+    cog.service = _SluzbaSVideem(None)
+
+    payload, _ = await cog._priprav(Krmivo("holka", KANAL, "redgifs", "Holka dne"), set())
+
+    assert "file" not in payload
+    emb = payload["embed"]
+    assert emb.image.url == "https://media.redgifs.com/Abc-poster.jpg"
+    assert "Přehrát" in (emb.description or "")
+
+
+@pytest.mark.asyncio
+async def test_embed_uvadi_tvurce_i_kategorii():
+    """Kdo a z čeho — bez toho je z příspěvku anonymní obrázek."""
+    cog = _cog(_FakeKanal(nsfw=True))
+    cog.service = _SluzbaSVideem(b"x")
+
+    payload, _ = await cog._priprav(Krmivo("holka", KANAL, "redgifs", "Holka dne"), set())
+    pole = {f.name: f.value for f in payload["embed"].fields}
+
+    assert pole["Kategorie"] == "Boobs"
+    assert "nekdo" in pole["Tvůrce"]
+    assert "ověřený" in payload["embed"].footer.text
