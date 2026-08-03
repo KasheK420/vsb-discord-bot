@@ -24,6 +24,7 @@
 # místnosti vždycky levnější než omyl.
 from __future__ import annotations
 
+import io
 import logging
 import os
 from datetime import datetime
@@ -253,15 +254,46 @@ class Daily18Cog(commands.Cog):
         payload.pop("_krmivo", None)
 
         if meta is not None:
-            odznak = " ✅ ověřený tvůrce" if JEN_OVERENI else ""
-            radky = [
-                f"## {krmivo.nadpis}{cislo}",
-                f"**{meta['tag']}** · [{meta['autor']}]({meta['odkaz']}){odznak}",
-            ]
+            odznak = " ✅" if JEN_OVERENI else ""
+            emb = discord.Embed(
+                title=f"{krmivo.nadpis}{cislo}",
+                url=meta["odkaz"],
+                color=discord.Color.dark_red(),
+            )
+            emb.add_field(name="Kategorie", value=meta["tag"], inline=True)
+            emb.add_field(
+                name="Tvůrce", value=f"[{meta['autor']}]({meta['odkaz']}){odznak}", inline=True
+            )
             if fakt:
-                radky.append(f"-# 💡 **Věděli jste?** {fakt}")
-            radky.append(meta["odkaz"])
-            payload["content"] = "\n".join(radky)
+                emb.add_field(name="💡 Věděli jste?", value=fakt, inline=False)
+            emb.set_footer(
+                text="RedGifs • ověřený tvůrce • /daily18" if JEN_OVERENI else "RedGifs • /daily18"
+            )
+
+            # Video jako GIF přímo v embedu.
+            #
+            # Discord botovi nedovolí vložit do embedu video — pole `video`
+            # ze zprávy zahodí (ověřeno). GIF je ale obrázek, a ten do embedu
+            # patří, takže tudy se pohyb dovnitř dostane. Platí se kvalitou
+            # a zvukem; za to je všechno v jednom rámečku s číslem, kategorií
+            # a zajímavostí.
+            gif = None
+            mp4 = await self.service.stahni(meta["video"])
+            if mp4:
+                gif = await self.service.video_na_gif(mp4)
+
+            if gif:
+                emb.set_image(url="attachment://sranda.gif")
+                payload["embed"] = emb
+                payload["file"] = discord.File(io.BytesIO(gif), filename="sranda.gif")
+                return
+
+            # Převod se nepovedl (velké video, výpadek, ffmpeg) — statický
+            # náhled a odkaz. Rámeček vypadá stejně, jen se nehýbe.
+            if meta.get("nahled"):
+                emb.set_image(url=meta["nahled"])
+            emb.description = f"▶️ **[Přehrát video]({meta['odkaz']})**"
+            payload["embed"] = emb
             return
 
         # Anime: obrázek do embedu patří, tam se nic přepisovat nemusí.

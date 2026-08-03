@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -367,3 +368,131 @@ class Daily18Service:
             return text[:400]
         cesky = (cesky or "").strip()
         return (cesky or text)[:400]
+
+    # ----------------------------------------------------------------- #
+    # Video → GIF
+    # ----------------------------------------------------------------- #
+    #
+    # Proč vůbec převádět, když máme video
+    # ------------------------------------
+    # Discord **nedovolí botovi vložit video do embedu**. Není to o hledání
+    # správného pole — server ho zahodí: embed odeslaný s vyplněným `video`
+    # se vrátí zpátky jen s `title`, `color` a `type` (ověřeno 2026-08-03).
+    #
+    # Cesty jsou tedy jen dvě: buď Discordí vlastní embed z odkazu (video hraje,
+    # ale nejde do něj nic dopsat), nebo vlastní embed s **obrázkem** — a GIF je
+    # obrázek, který se hýbe. Odtud tenhle převod.
+    #
+    # Platí se za to kvalitou: GIF má 256 barev, žádný zvuk a jen prvních pár
+    # vteřin. Za to se dá do rámečku s číslem, kategorií, tvůrcem a zajímavostí.
+
+    #: Postupně horší nastavení. Zkouší se odshora, dokud se výsledek nevejde.
+    #:
+    #: Naměřeno na skutečném třináctimegovém videu: 6 s / 400 px / 12 fps dá
+    #: 9,5 MB, 6 s / 320 px / 10 fps dá 5,2 MB. Delší GIF nemá smysl — deset
+    #: vteřin už bylo přes 15 MB a pro pointu stačí začátek.
+    GIF_VARIANTY = (
+        (6, 400, 12),
+        (6, 320, 10),
+        (4, 280, 10),
+    )
+
+    #: Strop pro hotový GIF. Server unese 100 MB, ale desetimegový GIF se na
+    #: mobilu načítá nepříjemně dlouho a kvalitu už to nevrátí.
+    GIF_MAX_MB = 9.0
+
+    async def stahni(self, url: str, limit_mb: float = 40.0) -> bytes | None:
+        """Stáhne soubor do paměti. ``None``, když se to nepovede nebo je moc velký.
+
+        Čte se po kusech, ne přes ``content.read(n)``: ta metoda vrací **až** n
+        bajtů, ne přesně n, a při prvním pokusu takhle z devatenáctimegového
+        videa přišlo 20 kB. Nic nespadlo, jen by se výsledek nedal přehrát.
+        """
+        limit_b = int(limit_mb * 1024 * 1024)
+        try:
+            sess = await self._sess()
+            async with sess.head(url) as r:
+                velikost = int(r.headers.get("Content-Length") or 0)
+            if velikost and velikost > limit_b:
+                logger.info("[Daily18] %.1f MB je nad limit %.0f MB", velikost / 1048576, limit_mb)
+                return None
+            async with sess.get(url) as r:
+                if r.status != 200:
+                    return None
+                kusy = bytearray()
+                async for kus in r.content.iter_chunked(64 * 1024):
+                    kusy.extend(kus)
+                    if len(kusy) > limit_b:
+                        return None
+            return bytes(kusy)
+        except (TimeoutError, aiohttp.ClientError, ValueError) as e:
+            logger.warning("[Daily18] stažení selhalo: %s", e)
+            return None
+
+    def _preved(self, mp4: Path, vteriny: int, sirka: int, fps: int) -> bytes | None:
+        """Jedno kolo převodu. Blokující — volá se přes vlákno."""
+        import subprocess
+
+        import imageio_ffmpeg
+
+        gif = mp4.with_suffix(f".{sirka}.gif")
+        # Dvouprůchodová paleta: bez `palettegen`/`paletteuse` vypadá GIF
+        # z barevného videa jako z devadesátek. Stojí to jeden průchod navíc,
+        # což u dvou příspěvků denně nikoho netrápí.
+        filtr = (
+            f"fps={fps},scale={sirka}:-1:flags=lanczos,"
+            "split[a][b];[a]palettegen[p];[b][p]paletteuse"
+        )
+        try:
+            subprocess.run(
+                [
+                    imageio_ffmpeg.get_ffmpeg_exe(),
+                    "-y",
+                    "-t",
+                    str(vteriny),
+                    "-i",
+                    str(mp4),
+                    "-vf",
+                    filtr,
+                    "-loop",
+                    "0",
+                    str(gif),
+                ],
+                capture_output=True,
+                check=True,
+                timeout=120,
+            )
+        except Exception as e:
+            logger.warning("[Daily18] ffmpeg selhal (%ss/%spx): %s", vteriny, sirka, e)
+            return None
+        if not gif.exists():
+            return None
+        data = gif.read_bytes()
+        gif.unlink(missing_ok=True)
+        return data
+
+    async def video_na_gif(self, mp4_data: bytes) -> bytes | None:
+        """Video → animovaný GIF, nebo ``None``.
+
+        Zkouší postupně horší nastavení, dokud se výsledek nevejde do
+        ``GIF_MAX_MB``. Když se nevejde ani to nejmenší, vrací ``None`` a
+        volající pošle statický náhled — pořád je to hezký embed, jen se nehýbe.
+
+        ffmpeg je blokující proces, takže běží ve vlákně. Bez toho by se na dobu
+        převodu zastavil celý bot včetně moderace.
+        """
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = Path(tmp) / "v.mp4"
+            mp4.write_bytes(mp4_data)
+            for vteriny, sirka, fps in self.GIF_VARIANTY:
+                data = await asyncio.to_thread(self._preved, mp4, vteriny, sirka, fps)
+                if data is None:
+                    continue
+                mb = len(data) / 1048576
+                if mb <= self.GIF_MAX_MB:
+                    logger.info("[Daily18] GIF %.1f MB (%ss/%spx/%sfps)", mb, vteriny, sirka, fps)
+                    return data
+                logger.info("[Daily18] GIF %.1f MB je moc, zkouším menší", mb)
+        return None
