@@ -57,7 +57,11 @@ def _env_seznam(jmeno: str) -> list[str]:
 
 # Hodina (0-23), kdy se posílá. Jedna pro všechny kanály — víc nastavení by
 # znamenalo víc věcí, které jdou nastavit špatně.
-HODINA = _env_int("DAILY18_HOUR", 18)
+#
+# Osmá ranní: příspěvek dne má na serveru pro studenty smysl ráno, ne večer.
+# Není to přesný čas odeslání — smyčka běží po čtvrthodinách a pošle při prvním
+# průchodu po téhle hodině (viz `ma_se_poslat`).
+HODINA = _env_int("DAILY18_HOUR", 8)
 
 # Strop pro nahrávané video. Server je boost tier 3, takže Discord pustí až
 # 100 MB, ale videa mají 4 až 50 MB (naměřeno) a stahovat denně padesát
