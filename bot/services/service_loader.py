@@ -285,6 +285,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
             except Exception as exc:
                 logger.error(f"Failed to load cog {label}: {exc}")
 
+        from bot.cogs.daily18_cog import Daily18Cog
         from bot.cogs.diagnostics_cog import DiagnosticsCog
         from bot.cogs.events_cog import EventsCog
         from bot.cogs.giveaway_cog import GiveawayCog
@@ -316,6 +317,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         await _try_add("TempVoiceCog", lambda: TempVoiceCog(bot))
         await _try_add("EventsCog", lambda: EventsCog(bot))
         await _try_add("HoneypotCog", lambda: HoneypotCog(bot))
+        await _try_add("Daily18Cog", lambda: Daily18Cog(bot))
         await _try_add("VSBPanelsCog", lambda: VSBPanelsCog(bot))
         await _try_add("IPBanCog", lambda: IPBanCog(bot))
         from bot.cogs.web_panels_cog import WebPanelsCog
