@@ -41,6 +41,7 @@ from discord.ext import commands
 
 from bot.database.database_service import database_service
 from bot.database.queries.scheduled_messages_queries import ScheduledMessagesQueries
+from bot.utils.channel_guard import refuse_and_log
 from bot.utils.messages_config import (
     MESSAGES_DEFAULTS,
     compile_command_rules,
@@ -281,6 +282,10 @@ class MessagesCog(commands.Cog):
         if not kwargs["content"] and kwargs["embed"] is None:
             return None, "zpráva by byla prázdná", True
         try:
+            if refuse_and_log(
+                getattr(channel, "id", None), getattr(self.bot, "config", None), kdo="Zprávy z webu"
+            ):
+                return
             message = await channel.send(allowed_mentions=_MENTIONS, **kwargs)
         except discord.Forbidden:
             return None, f"chybí oprávnění psát do kanálu {getattr(channel, 'id', '?')}", False

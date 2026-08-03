@@ -33,6 +33,7 @@ from discord.ext import commands, tasks
 
 from bot.database.database_service import database_service
 from bot.database.queries.onboarding_extras_queries import OnboardingExtrasQueries
+from bot.utils.channel_guard import refuse_and_log
 from bot.utils.messages_config import MAX_ROLE_IDS, normalize_messages_config
 from bot.utils.utility_logic import DurationError, format_duration, parse_duration
 
@@ -482,6 +483,10 @@ class OnboardingExtrasCog(commands.Cog):
 
         try:
             file = discord.File(buf, filename="welcome.png")
+            if refuse_and_log(
+                getattr(channel, "id", None), getattr(self.bot, "config", None), kdo="Onboarding"
+            ):
+                return
             await channel.send(
                 content=f"Vítej <@{member.id}>! 🎉",
                 file=file,

@@ -47,6 +47,10 @@ class ShameAction:
     trigger: str = ""  # the specific keyword/signal, if any
     severity: str = "block"  # block | warn | info
     moderator: discord.abc.User | None = None  # set for manual actions
+    # Zásah, který nevypovídá o člověku, ale o jeho účtu — typicky honeypot.
+    # Mění celé vyznění záznamu z „tenhle porušil pravidla“ na „tenhle účet je
+    # nejspíš napadený, pozor na to, co rozesílá“.
+    likely_compromised: bool = False
 
 
 def _colour(severity: str) -> int:
@@ -77,7 +81,14 @@ def build_embed(event: ShameAction) -> discord.Embed:
     Field order deliberately matches AutoMod's: the quoted message first, then
     the trigger, then the rule, then the action — so the two sit side by side in
     the channel without the eye having to re-learn the layout.
+
+    ``likely_compromised`` mění vyznění, ne obsah. Fakta zůstávají stejná a
+    zůstává i pořadí polí; jinak se pojmenuje, co se stalo. Detaily viz
+    ``_build_compromised_embed``.
     """
+    if event.likely_compromised:
+        return _build_compromised_embed(event)
+
     embed = discord.Embed(
         description=quote_content(event.content),
         color=_colour(event.severity),
@@ -102,6 +113,58 @@ def build_embed(event: ShameAction) -> discord.Embed:
 
     # Says plainly this is us, not Discord — the one thing the layout can't.
     embed.set_footer(text=f"VŠB Bot • moderace • ID {event.actor.id}")
+    return embed
+
+
+def _build_compromise_note() -> str:
+    """Co má z takového záznamu vytěžit náhodný čtenář kanálu."""
+    return (
+        "Tenhle účet se choval jako **napadený** — rozeslal zprávu do místnosti, "
+        "kam nikdo dobrovolně nepíše. Tak se chová malware nebo někdo cizí, kdo "
+        "se do účtu dostal.\n"
+        "**Neklikej na nic, co ti od něj přišlo v soukromé zprávě.** Pokud tuhle "
+        "osobu znáš, dej jí vědět jinou cestou než přes Discord."
+    )
+
+
+def _build_compromised_embed(event: ShameAction) -> discord.Embed:
+    """
+    Záznam o účtu, který se chová jako napadený.
+
+    Proč vlastní tvar a ne jen jiná barva: záznam v Síni hanby čtou i lidi, kteří
+    o honeypotu nikdy neslyšeli, a výchozí podoba je psaná jako obvinění —
+    „zásah moderace“, „Pravidlo“, „Důvod“. U ukradeného účtu je to popis toho,
+    co se stalo *jeho majiteli*, ne co provedl. Pranýřovat oběť je špatně samo o
+    sobě, a navíc to mrhá tím užitečným: ostatní si mají odnést „nesahej na to,
+    co ti od něj přijde v DM“.
+
+    Obsah zprávy zůstává citovaný. Je to jediná věc v celém záznamu, podle které
+    ostatní poznají **stejný podvod** u sebe ve schránce.
+    """
+    embed = discord.Embed(
+        description=("**Co účet rozeslal:**\n" + quote_content(event.content)),
+        # Vždy oranžová, i když akce byl ban: červená v tomhle kanálu znamená
+        # „tenhle to zavinil“ a tady o vinu nejde.
+        color=CLR_WARN,
+    )
+    embed.set_author(
+        name=f"{event.actor} — účet je pravděpodobně napadený",
+        icon_url=event.actor.display_avatar.url if hasattr(event.actor, "display_avatar") else None,
+    )
+
+    where = f"<#{event.channel_id}>" if event.channel_id else "—"
+    embed.add_field(name="Kde", value=where, inline=True)
+    embed.add_field(name="Účet", value=f"{event.actor.mention}", inline=True)
+
+    embed.add_field(name="Co to spustilo", value=event.rule, inline=False)
+    embed.add_field(name="Co s tím bot udělal", value=f"**{event.action}**", inline=True)
+    if event.moderator is not None:
+        embed.add_field(name="Provedl", value=event.moderator.mention, inline=True)
+    if event.reason:
+        embed.add_field(name="Podrobnosti", value=event.reason[:1000], inline=False)
+
+    embed.add_field(name="💡 Co si z toho odnést", value=_build_compromise_note(), inline=False)
+    embed.set_footer(text=f"VŠB Bot • ochrana účtů • ID {event.actor.id}")
     return embed
 
 

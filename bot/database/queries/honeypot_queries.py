@@ -91,6 +91,48 @@ class HoneypotQueries:
         return res.rsplit(" ", 1)[-1] != "0"
 
     @staticmethod
+    async def stats(pool: asyncpg.Pool | None, *, guild_id: int) -> dict[str, Any]:
+        """
+        Souhrn pro čítač ve varovném panelu.
+
+        Jeden dotaz místo čtyř: panel se překresluje i uprostřed spamové vlny,
+        tedy přesně ve chvíli, kdy se databáze nemá čím zdržovat.
+
+        ``COUNT(*)`` je počet **účtů**, ``SUM(offense_count)`` počet **zpráv** —
+        v panelu se ukazuje první z nich, protože „kolik už to chytilo lidí“ je
+        otázka na účty, ne na zprávy.
+
+        Při nedostupné DB se vrací samé nuly; panel pak čítač schová, místo aby
+        tvrdil, že past nikdy nic nechytila.
+        """
+        empty = {"users": 0, "offenses": 0, "last_seen": None, "last_30d": 0, "ok": False}
+        if pool is None:
+            return empty
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT COUNT(*)                        AS users,
+                       COALESCE(SUM(offense_count), 0) AS offenses,
+                       MAX(last_seen)                  AS last_seen,
+                       COUNT(*) FILTER (
+                           WHERE last_seen > now() - INTERVAL '30 days'
+                       )                               AS last_30d
+                FROM honeypot_offenses
+                WHERE guild_id = $1
+                """,
+                guild_id,
+            )
+        if row is None:
+            return empty
+        return {
+            "users": int(row["users"] or 0),
+            "offenses": int(row["offenses"] or 0),
+            "last_seen": row["last_seen"],
+            "last_30d": int(row["last_30d"] or 0),
+            "ok": True,
+        }
+
+    @staticmethod
     async def list_offenders(
         pool: asyncpg.Pool | None, *, guild_id: int, limit: int = 25
     ) -> list[dict[str, Any]]:

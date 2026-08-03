@@ -18,6 +18,7 @@ from discord.ext import commands, tasks
 
 from bot.database.database_service import database_service
 from bot.database.queries.utility_queries import GiveawayQueries
+from bot.utils.channel_guard import refuse_and_log
 from bot.utils.utility_logic import DurationError, draw_winners, parse_duration
 
 logger = logging.getLogger(__name__)
@@ -254,6 +255,10 @@ class GiveawayCog(commands.Cog):
         label = "Nový výherce" if len(winners) == 1 else "Noví výherci"
         await itx.response.send_message("✅ Reroll proveden.", ephemeral=True)
         try:
+            if refuse_and_log(
+                getattr(channel, "id", None), getattr(self.bot, "config", None), kdo="Giveaway"
+            ):
+                return
             await channel.send(
                 f"🔁 **Reroll** giveaway **{gw['prize']}**!\n{label}: {mention} 🥳",
                 allowed_mentions=_WINNER_MENTIONS,

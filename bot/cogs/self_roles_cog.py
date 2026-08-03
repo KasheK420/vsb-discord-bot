@@ -31,6 +31,7 @@ from discord.ext import commands
 
 from bot.database.database_service import database_service
 from bot.database.queries.self_roles_queries import SelfRolesQueries
+from bot.utils.channel_guard import refuse_and_log
 
 logger = logging.getLogger(__name__)
 
@@ -465,6 +466,10 @@ class SelfRolesCog(commands.Cog):
         if not interaction.response.is_done():
             await interaction.response.defer(ephemeral=True)
         # Send first to obtain message_id (needed for the stable custom_id).
+        if refuse_and_log(
+            getattr(channel, "id", None), getattr(self.bot, "config", None), kdo="Self roles"
+        ):
+            return
         msg = await channel.send(embed=embed)
 
         view = SelfRoleMenuView(

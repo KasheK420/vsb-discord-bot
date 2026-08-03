@@ -20,6 +20,7 @@ from bot.utils.ai_helper import (
     smart_reply,
     translate_message,
 )
+from bot.utils.channel_guard import refuse_and_log
 
 from ..services.logging_service import LogLevel
 
@@ -602,6 +603,17 @@ class AICog(commands.Cog):
                     context=f"AI public reply failed - user: {interaction.user.id}, target: {message.id}",
                 )
             return await interaction.followup.send(f"❌ AI failed: {e}", ephemeral=True)
+
+        # I tady platí zákaz psaní do pasti. Kontextové menu se dá vyvolat na
+        # jakoukoli zprávu, tedy i na tu, kterou někdo napsal do honeypotu.
+        if refuse_and_log(
+            getattr(message.channel, "id", None),
+            getattr(self.bot, "config", None),
+            kdo="AI: Reply (post)",
+        ):
+            return await interaction.followup.send(
+                "🚫 Do nástražné místnosti bot nepíše — ani na vyžádání.", ephemeral=True
+            )
 
         # Post the reply publicly, as a threaded reply to the original message
         try:
@@ -1392,6 +1404,16 @@ class AICog(commands.Cog):
                 return
 
             # --- USAGE LIMIT GUARD ---
+            # Nástražná místnost: bot tam nesmí napsat ani když ho někdo tagne.
+            # Přesně tohle se stalo — lidi ho v honeypotu zmínili a on odpověděl,
+            # čímž do pasti přinesl šum, ve kterém se skutečné zásahy ztrácejí.
+            if refuse_and_log(
+                getattr(message.channel, "id", None),
+                getattr(self.bot, "config", None),
+                kdo="AI odpověď na zmínku",
+            ):
+                return
+
             allowed, counters = ai_service.check_and_count_user(str(message.author.id))
             if not allowed:
                 if self.embed_logger:

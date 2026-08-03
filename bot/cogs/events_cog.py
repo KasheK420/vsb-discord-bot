@@ -24,6 +24,7 @@ from discord.ext import commands, tasks
 
 from bot.database.database_service import database_service
 from bot.database.queries.events_queries import EventQueries
+from bot.utils.channel_guard import refuse_and_log
 from bot.utils.events_logic import (
     DEFAULT_REMINDER_OFFSETS_HOURS,
     RSVP_GOING,
@@ -283,6 +284,14 @@ class EventsCog(commands.Cog):
             "past": False,
         }
         emb = _build_event_embed(event_row, dict.fromkeys(RSVP_STATES, 0))
+
+        # Kontrola PŘED potvrzením, ať se neohlásí úspěch, který nenastal.
+        if refuse_and_log(
+            getattr(channel, "id", None), getattr(self.bot, "config", None), kdo="Události"
+        ):
+            return await itx.response.send_message(
+                "🚫 Do nástražné místnosti bot nepíše — vyber jiný kanál.", ephemeral=True
+            )
 
         await itx.response.send_message(f"✅ Event vytvořen v {channel.mention}.", ephemeral=True)
         msg = await channel.send(embed=emb, view=self._view)

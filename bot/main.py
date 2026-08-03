@@ -97,6 +97,14 @@ class VSBBot(commands.Bot):
 
         self.startup_time = datetime.utcnow()
 
+        # Nástražná místnost: stráž nad Messageable.send se instaluje jako první
+        # věc po startu, dřív než se načtou cogy a spustí jakákoli smyčka. Od
+        # tohohle okamžiku neexistuje v procesu cesta, jak do pasti poslat
+        # zprávu — ani z konfigurace, ani z cogu, který teprve vznikne.
+        from bot.utils.channel_guard import install_global_guard
+
+        install_global_guard(self)
+
         # Init core infra (DB, auth, web). Do NOT touch guild/channel here.
         try:
             from bot.services.service_loader import init_ai_and_moderation, init_core_services

@@ -23,6 +23,7 @@ from discord.ext import commands
 
 from bot.database.database_service import database_service
 from bot.database.queries.reaction_roles_queries import ReactionRolesQueries
+from bot.utils.channel_guard import refuse_and_log
 
 logger = logging.getLogger(__name__)
 
@@ -280,6 +281,10 @@ class ReactionRolesCog(commands.Cog):
         # stable custom_ids), then edit in the real persistent view.
         if not interaction.response.is_done():
             await interaction.response.defer(ephemeral=True)
+        if refuse_and_log(
+            getattr(channel, "id", None), getattr(self.bot, "config", None), kdo="Reaction roles"
+        ):
+            return
         msg = await channel.send(embed=embed)
 
         view = ReactionRoleView(msg.id, roles)

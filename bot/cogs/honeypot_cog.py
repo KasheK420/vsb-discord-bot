@@ -46,6 +46,7 @@ from bot.database.queries.honeypot_queries import HoneypotQueries
 from bot.services.logging_service import LogLevel
 from bot.services.message_index_service import RecentMessageIndex
 from bot.services.shame_reporter import ShameAction, get_shame_reporter
+from bot.utils.channel_guard import allow_honeypot_panel, blocked_counts
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +64,20 @@ BULK_DELETE_CHUNK = 100
 
 # Marker embedded in the warning message's footer so the bot recognises its own
 # panel after a restart and updates it instead of posting a duplicate.
+#
+# Do NOT bump this string. It is the only link between a running bot and the
+# panel already standing in the channel; changing it means the bot stops
+# recognising its own message and posts a second one — in the one channel that
+# must contain exactly one message.
 WARNING_MARKER = "vsb-honeypot-warning-v1"
+
+# Nejkratší mezera mezi dvěma překreslením čítače v panelu.
+#
+# Panel se překresluje po každém zásahu. Zásahy chodí po jednom leda v klidu —
+# napadený účet jich pošle deset za vteřinu a Discord by edity odmítl dřív, než
+# by se stihl dopočítat. Minuta je pod rozlišovací schopností člověka, který se
+# na kanál kouká, a nad rate limitem.
+COUNTER_REFRESH_COOLDOWN_SECONDS = 60
 
 
 def _env_seconds(name: str, default: int) -> float:
@@ -227,7 +241,66 @@ def truncate_archive(entries: list[dict[str, Any]], limit: int = 1000) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def build_warning_embed() -> discord.Embed:
+def format_counter_value(stats: dict[str, Any] | None) -> str | None:
+    """
+    Text čítače do varovného panelu, nebo ``None`` když se nemá ukazovat.
+
+    ``None`` znamená „nevíme“ — typicky nedostupná databáze. To je jiný stav než
+    nula a nesmí se s ní splést: napsat „zatím nikoho“ ve chvíli, kdy jen spadl
+    Postgres, by z čítače udělalo lháře přesně v okamžiku, kdy si ho někdo
+    přečte.
+
+    Formulace záměrně nikoho neobviňuje. Účty, které do pasti napsaly, si to
+    skoro nikdy nevybraly — a panel čte i ten, koho past chytila.
+    """
+    if not stats or not stats.get("ok"):
+        return None
+
+    users = int(stats.get("users") or 0)
+    offenses = int(stats.get("offenses") or 0)
+    if users == 0:
+        return (
+            "Zatím se nechytil nikdo. Což je dobrá zpráva. 🎉\n"
+            "*Nothing caught yet — which is good news.*"
+        )
+
+    # Čeština má tři tvary; „účtů“ je správně pro 0 a 5+, „účty“ pro 2 až 4,
+    # „účet“ pro 1. Bez tohohle by tam stálo „1 účtů“, což každý přečte jako
+    # chybu a přestane textu věřit.
+    def _ucty(n: int) -> str:
+        if n == 1:
+            return "1 účet"
+        if 2 <= n <= 4:
+            return f"{n} účty"
+        return f"{n} účtů"
+
+    def _zpravy(n: int) -> str:
+        if n == 1:
+            return "1 zpráva"
+        if 2 <= n <= 4:
+            return f"{n} zprávy"
+        return f"{n} zpráv"
+
+    lines = [f"Past už zachytila **{_ucty(users)}** — celkem {_zpravy(offenses)}."]
+
+    last_30d = int(stats.get("last_30d") or 0)
+    if last_30d:
+        lines.append(f"Za posledních 30 dní: **{_ucty(last_30d)}**.")
+
+    last_seen = stats.get("last_seen")
+    if last_seen is not None:
+        with contextlib.suppress(Exception):
+            lines.append(f"Naposledy {discord.utils.format_dt(last_seen, 'R')}.")
+
+    lines.append(
+        "\nSkoro ve všech případech šlo o **napadený účet**, ne o zlý úmysl "
+        "jeho majitele.\n"
+        "*Almost always a compromised account, not its owner's doing.*"
+    )
+    return "\n".join(lines)
+
+
+def build_warning_embed(stats: dict[str, Any] | None = None) -> discord.Embed:
     """The big red do-not-post sign, Czech first then English."""
     embed = discord.Embed(
         title="⛔  NEPIŠ SEM  ·  DO NOT POST HERE  ⛔",
@@ -278,6 +351,9 @@ def build_warning_embed() -> discord.Embed:
         ),
         inline=False,
     )
+    counter = format_counter_value(stats)
+    if counter:
+        embed.add_field(name="📊  Kolik toho past už chytila", value=counter, inline=False)
     embed.set_footer(text=WARNING_MARKER)
     return embed
 
@@ -349,6 +425,10 @@ class HoneypotCog(commands.Cog):
         # but does not slow anything down; this is what keeps a burst of
         # messages from walking mute -> kick -> ban in a couple of seconds.
         self._last_offense_at: dict[int, float] = {}
+        # Varovný panel s čítačem: ID zapamatované zprávy a kdy se naposledy
+        # překreslila. Čítač se edituje na místě, nikdy neposílá novou zprávu.
+        self._panel_message_id: int | None = None
+        self._counter_refreshed_at: float = 0.0
 
     # ---------------- lifecycle ----------------
 
@@ -501,6 +581,10 @@ class HoneypotCog(commands.Cog):
             await self._ban(message, member, guild, count)
 
         await self._report_to_shame(message, action, count, offending_content)
+        # Čítač až nakonec: trest a hlášení jsou to důležité, překreslení panelu
+        # je ozdoba a nesmí je zdržet ani shodit.
+        with contextlib.suppress(Exception):
+            await self.refresh_counter(now=now)
 
     async def _handle_cooldown_hit(
         self, message: discord.Message, last_offense_at: float | None, now: float
@@ -544,28 +628,41 @@ class HoneypotCog(commands.Cog):
     async def _report_to_shame(
         self, message: discord.Message, action: str, count: int, content: str
     ) -> None:
-        """Mirror the incident into the Hall of Shame, beside AutoMod's alerts."""
+        """
+        Mirror the incident into the Hall of Shame, beside AutoMod's alerts.
+
+        Záznam se posílá s ``likely_compromised=True``: past nechytá lidi, kteří
+        porušují pravidla, ale účty, které přestaly poslouchat svého majitele.
+        Popisky proto mluví o účtu, ne o člověku (renderuje
+        ``shame_reporter._build_compromised_embed``).
+        """
         reporter = get_shame_reporter()
         if reporter is None:
             return
         label = {
-            "mute": "Umlčení na 24 h + promazání zpráv",
-            "kick": "Vyhození ze serveru",
-            "ban": "Trvalý ban",
+            "mute": "Umlčení na 24 h + promazání rozeslaných zpráv",
+            "kick": "Odebrání ze serveru",
+            "ban": "Trvalé zablokování účtu",
         }.get(action, action)
         try:
             await reporter.report(
                 ShameAction(
                     actor=message.author,
                     action=label,
-                    rule="Nástražná místnost (honeypot)",
+                    rule="Zpráva v nástražné místnosti, kam nikdo dobrovolně nepíše",
                     reason=(
-                        f"{count}. zpráva v místnosti, kam se nesmí psát. "
-                        "Typicky známka kompromitovaného účtu."
+                        f"Už {count}. zpráva z tohohle účtu v pasti. "
+                        if count > 1
+                        else "První zpráva z tohohle účtu v pasti. "
+                    )
+                    + (
+                        "Majitel účtu za to skoro jistě nemůže — poslali jsme mu "
+                        "návod, jak si účet vzít zpátky."
                     ),
                     channel_id=message.channel.id,
                     content=content,
-                    severity="warn" if action == "mute" else "block",
+                    severity="warn",
+                    likely_compromised=True,
                 )
             )
         except Exception as e:  # never let reporting undo moderation
@@ -772,12 +869,35 @@ class HoneypotCog(commands.Cog):
 
     # ---------------- warning panel ----------------
 
+    async def _current_stats(self) -> dict[str, Any] | None:
+        """Čísla pro čítač, nebo ``None`` když je nelze získat."""
+        guild_id = int(getattr(self.bot.config, "guild_id", 0) or 0)
+        if not guild_id:
+            return None
+        try:
+            return await HoneypotQueries.stats(database_service.pool, guild_id=guild_id)
+        except Exception as e:
+            # Čítač je ozdoba, panel je varování. Když nejdou čísla, panel se
+            # publikuje bez nich — nikdy naopak.
+            logger.debug("[Honeypot] statistiky pro čítač selhaly: %s", e)
+            return None
+
     async def ensure_warning_message(self) -> str:
         """
         Make sure the warning embed is the channel's standing message.
 
         Idempotent: updates our previous panel if it is still there, posts a new
         one otherwise. Safe to call on every startup.
+
+        Tohle je jediné místo v celém botovi, které smí do nástražné místnosti
+        poslat zprávu — a smí to jen uvnitř ``allow_honeypot_panel()``. Bez toho
+        bloku by ho globální stráž (``bot/utils/channel_guard.py``) zastavila
+        stejně jako kohokoli jiného.
+
+        Editovat existující panel by šlo i bez povolení, protože stráž hlídá
+        ``send``, ne ``edit``. Blok je kolem obou větví schválně: nikdo, kdo
+        tenhle kód bude číst za rok, nemá řešit, která z nich povolení
+        potřebuje.
         """
         if self.channel_id == 0:
             return "honeypot_channel_id není nastaveno"
@@ -790,25 +910,66 @@ class HoneypotCog(commands.Cog):
         if not isinstance(channel, discord.abc.Messageable):
             return "kanál není textový"
 
-        embed = build_warning_embed()
+        embed = build_warning_embed(await self._current_stats())
         try:
-            async for msg in channel.history(limit=50, oldest_first=True):
-                if (
-                    self.bot.user
-                    and msg.author.id == self.bot.user.id
-                    and msg.embeds
-                    and (msg.embeds[0].footer.text or "") == WARNING_MARKER
-                ):
-                    await msg.edit(embed=embed)
-                    return f"aktualizován existující panel ({msg.id})"
-            sent = await channel.send(embed=embed)
+            async with allow_honeypot_panel():
+                async for msg in channel.history(limit=50, oldest_first=True):
+                    if (
+                        self.bot.user
+                        and msg.author.id == self.bot.user.id
+                        and msg.embeds
+                        and (msg.embeds[0].footer.text or "") == WARNING_MARKER
+                    ):
+                        await msg.edit(embed=embed)
+                        self._panel_message_id = msg.id
+                        return f"aktualizován existující panel ({msg.id})"
+                sent = await channel.send(embed=embed)
             # Deliberately NOT pinned. Pinning emits a "someone pinned a
             # message" system message, and this channel has to read as empty
             # apart from the warning — anything else muddies the signal that
             # posting here is wrong.
+            self._panel_message_id = sent.id
             return f"publikován nový panel ({sent.id})"
         except discord.HTTPException as e:
             return f"selhalo: {e}"
+
+    async def refresh_counter(self, *, force: bool = False, now: float | None = None) -> bool:
+        """
+        Překreslí čítač v panelu. Vrací True, když se edit opravdu provedl.
+
+        Edituje **na místě** zapamatovanou zprávu — nikdy neposílá novou. To je
+        podstata celé funkce: kanál musí zůstat prázdný až na jediné varování,
+        takže čítač nesmí být samostatná zpráva, která by po roce provozu
+        vyrobila stovku řádků v pasti.
+
+        Bez zapamatovaného ID (po restartu, než doběhne ``on_ready``) se nic
+        neděje — dohledávat panel přes ``history`` při každém zásahu by z
+        obyčejné spamové vlny udělalo desítky zbytečných dotazů.
+        """
+        now = time.time() if now is None else now
+        if self.channel_id == 0 or self._panel_message_id is None:
+            return False
+        if not force and (now - self._counter_refreshed_at) < COUNTER_REFRESH_COOLDOWN_SECONDS:
+            return False
+        self._counter_refreshed_at = now
+
+        channel = self.bot.get_channel(self.channel_id)
+        if not isinstance(channel, discord.abc.Messageable):
+            return False
+        try:
+            embed = build_warning_embed(await self._current_stats())
+            async with allow_honeypot_panel():
+                msg = await channel.fetch_message(self._panel_message_id)
+                await msg.edit(embed=embed)
+            return True
+        except discord.NotFound:
+            # Panel někdo smazal. Zapomenout ID; příští ensure_warning_message
+            # (start bota nebo /honeypot setup) ho publikuje znovu.
+            self._panel_message_id = None
+            return False
+        except discord.HTTPException as e:
+            logger.debug("[Honeypot] překreslení čítače selhalo: %s", e)
+            return False
 
     @commands.Cog.listener()
     async def on_ready(self):
@@ -840,6 +1001,24 @@ class HoneypotCog(commands.Cog):
             name="Prodleva mezi tresty",
             value=f"{ESCALATION_COOLDOWN_SECONDS:.0f} s",
         )
+
+        # Kolikrát stráž zastavila bota, aby do pasti nenapsal. Nenulová hodnota
+        # není chyba stráže, ale stopa — buď někdo zkouší bota využít, nebo má
+        # nějaká konfigurace z webu nastavené špatné ID kanálu.
+        blocked = blocked_counts().get(self.channel_id, 0)
+        embed.add_field(
+            name="Zastavených pokusů bota psát sem",
+            value=str(blocked) + (" ✅" if blocked == 0 else " ⚠️ (viz logy)"),
+            inline=False,
+        )
+
+        stats = await self._current_stats()
+        if stats and stats.get("ok"):
+            embed.add_field(
+                name="Zachyceno celkem",
+                value=f"{stats['users']} účtů / {stats['offenses']} zpráv",
+                inline=False,
+            )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @honeypot.command(name="setup", description="Publikovat/aktualizovat varovný embed")
