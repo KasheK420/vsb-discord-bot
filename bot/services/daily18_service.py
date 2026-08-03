@@ -363,10 +363,23 @@ class Daily18Service:
         čitelné podobě nejsou a překlad z angličtiny zní jako překlad
         z angličtiny. Model, který už platíme, je levnější i lepší.
         """
-        if self.ai_service is None:
+        # AI se shání až tady, ne při vytvoření služby.
+        #
+        # Cogy se načítají dřív, než doběhne inicializace AI, takže hodnota
+        # zapamatovaná v konstruktoru je spolehlivě `None` — což se navenek
+        # projeví jako „zdroj nevrátil nic použitelného" a vypadá to jako
+        # výpadek Groqu, ne jako chyba zapojení. (Přesně tak to 2026-08-03
+        # spadlo hned při prvním ostrém běhu.)
+        ai = self.ai_service
+        if ai is None:
+            from bot.utils.ai_helper import get_ai_service
+
+            ai = get_ai_service()
+        if ai is None:
+            logger.warning("[Daily18] vtip: AI služba není dostupná")
             return None
         try:
-            text = await self.ai_service.quick_prompt(
+            text = await ai.quick_prompt(
                 (
                     "Vymysli jeden krátký sprostý vtip česky. Má být vulgární a "
                     "sexuální, protože jde do místnosti pro dospělé, ale nesmí "
