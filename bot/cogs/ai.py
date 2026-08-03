@@ -1020,9 +1020,9 @@ class AICog(commands.Cog):
             ephemeral=True,
         )
 
-    @ai.command(name="pamet", description="Co si o tobě AI dlouhodobě pamatuje (a smazání).")
+    @ai.command(name="memory", description="Co si o tobě AI dlouhodobě pamatuje (a smazání).")
     @app_commands.describe(smazat="Smazat celou uloženou paměť")
-    async def ai_pamet(self, interaction: Interaction, smazat: bool = False):
+    async def ai_memory(self, interaction: Interaction, smazat: bool = False):
         """
         Průhlednost paměti: každý vidí přesně to, co se vkládá do jeho promptu,
         a jedním klikem to smaže. Ephemeral — je to jeho paměť, ne kanálu.
@@ -1071,9 +1071,84 @@ class AICog(commands.Cog):
         await interaction.response.send_message(
             "🗒️ **Tohle si o tobě dlouhodobě pamatuju** (vkládá se to do každé "
             f"naší konverzace):\n>>> {blok[:1500]}{navic}\n\n"
-            "Smazat všechno jde přes `/ai pamet smazat:True`.",
+            "Smazat všechno jde přes `/ai memory smazat:True`.",
             ephemeral=True,
         )
+
+    @ai.command(
+        name="memory_of",
+        description="Zobrazit, co si AI pamatuje o konkrétním uživateli (admin).",
+    )
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.describe(
+        user="Uživatel, jehož paměť chceš zobrazit",
+        smazat="Smazat mu paměť (použij, když si o to řekl)",
+    )
+    async def ai_memory_of(
+        self, interaction: Interaction, user: discord.Member, smazat: bool = False
+    ):
+        """Náhled do paměti jiného uživatele — pro podporu a pro mazání na žádost.
+
+        Ten profil o člověku **napsala AI** a je to text o konkrétní osobě, ne
+        provozní údaj. Admin se k němu přes databázi dostane tak jako tak, ale
+        příkaz z toho dělá běžnou věc — a proto se každé nahlédnutí zapisuje do
+        admin logu. Ne aby se to komplikovalo, ale aby po tom zůstala stopa.
+
+        Odpověď je ephemeral: cizí profil nemá co viset v kanálu.
+        """
+        ai_service = get_ai_service()
+        if not ai_service:
+            return await interaction.response.send_message(
+                "❌ AI služba není dostupná.", ephemeral=True
+            )
+
+        uid = str(user.id)
+
+        if smazat:
+            await ai_service.clear_user_memory(uid)
+            await interaction.response.send_message(
+                f"🧹 Paměť uživatele {user.mention} smazána — profil, témata "
+                "i rozjeté konverzace.",
+                ephemeral=True,
+            )
+            if self.embed_logger:
+                await self.embed_logger.log_custom(
+                    service="AI Service",
+                    title="Paměť uživatele smazána (staff)",
+                    description=f"<@{interaction.user.id}> smazal paměť <@{user.id}>",
+                    level=LogLevel.WARNING,
+                    fields={"Uživatel": f"<@{user.id}>", "Provedl": f"<@{interaction.user.id}>"},
+                )
+            return
+
+        state = await ai_service._ensure_memory_loaded(uid)
+        blok = ai_service.format_user_memory(state)
+        try:
+            rozjete = sum(1 for k in ai_service.chat_memory if k[0] == uid)
+        except Exception:
+            rozjete = 0
+
+        if not blok and not rozjete:
+            text = f"🗒️ O uživateli {user.mention} si AI nic nepamatuje."
+        else:
+            casti = [f"🗒️ **Paměť uživatele {user.mention}**"]
+            if blok:
+                casti.append(f">>> {blok[:1400]}")
+            if rozjete:
+                casti.append(f"Rozjetých konverzací v krátkodobé paměti: **{rozjete}**")
+            casti.append("Smazat jde přes `/ai memory_of user:… smazat:True`.")
+            text = "\n".join(casti)
+
+        await interaction.response.send_message(text, ephemeral=True)
+
+        if self.embed_logger:
+            await self.embed_logger.log_custom(
+                service="AI Service",
+                title="Nahlédnutí do paměti uživatele",
+                description=f"<@{interaction.user.id}> zobrazil paměť <@{user.id}>",
+                level=LogLevel.INFO,
+                fields={"Uživatel": f"<@{user.id}>", "Provedl": f"<@{interaction.user.id}>"},
+            )
 
     # Context Menu (Right-click) Commands on a Message
     async def _ctx_ai_reply(self, interaction: Interaction, message: discord.Message):
