@@ -90,25 +90,35 @@ async def test_nedostupny_kanal_neshodi_bota():
 
 
 @pytest.mark.asyncio
-async def test_reddit_bez_nastaveni_se_nepokousi_posilat():
+async def test_bez_kategorii_se_nic_neposila():
     """
-    Krmivo se skutečnými lidmi se bez schváleného seznamu subredditů nesmí
-    rozjet. Zabudovaný výchozí seznam by se časem stal „tím, co tam prostě je".
+    Krmivo se skutečnými lidmi se bez zadaných kategorií nesmí rozjet. Prázdný
+    seznam by jinak znamenal „ber cokoli z trendů", což je přesně to, čemu se
+    u obsahu se skutečnými lidmi vyhýbáme.
     """
     import bot.cogs.daily18_cog as modul
 
     kanal = _FakeKanal(nsfw=True)
     cog = _cog(kanal)
-    puvodni = modul.SUBY_HOLKA
-    modul.SUBY_HOLKA = []
+    puvodni = modul.TAGY_HOLKA
+    modul.TAGY_HOLKA = []
     try:
-        krmivo = Krmivo("holka", KANAL, "reddit", "Holka dne")
-        vysledek = await cog.posli(krmivo)
+        vysledek = await cog.posli(Krmivo("holka", KANAL, "redgifs", "Holka dne"))
     finally:
-        modul.SUBY_HOLKA = puvodni
+        modul.TAGY_HOLKA = puvodni
 
-    assert "subreddity" in vysledek
+    assert "kategorie" in vysledek
     assert kanal.poslano == []
+
+
+def test_overeni_tvurci_jsou_vychozi():
+    """
+    Jediná kontrola, která u skutečných lidí něco znamená, nesmí být vypnutá
+    omylem. Kdyby výchozí hodnota byla False, nikdo by si toho nevšiml.
+    """
+    import bot.cogs.daily18_cog as modul
+
+    assert modul.JEN_OVERENI is True
 
 
 @pytest.mark.asyncio

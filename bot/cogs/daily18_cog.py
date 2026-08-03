@@ -15,10 +15,10 @@
 #
 # 3. **Deduplikace v databázi** — bez ní by po restartu chodilo dokola totéž.
 #
-# 4. **Kurátorovaný seznam subredditů** pro obsah se skutečnými lidmi. Náhodné
-#    hledání po Redditu tady nemá co dělat: u fotky skutečného člověka nejde
-#    ověřit souhlas ani věk, takže jediné, co se s tím dá dělat, je omezit se
-#    na místa, která někdo vědomě schválil a která mají vlastní moderaci.
+# 4. **Jen ověření tvůrci** u obsahu se skutečnými lidmi. U fotky skutečného
+#    člověka nejde ověřit souhlas ani věk; jediné, co je vůbec k dispozici, je
+#    odznak `verified` na RedGifs, na který ta služba vyžaduje doložení
+#    totožnosti. Kategorie navíc vybírá člověk, ne náhoda.
 #
 # Když cokoli z toho selže, dnešní příspěvek se **nepošle**. Mlčení je v téhle
 # místnosti vždycky levnější než omyl.
@@ -69,7 +69,7 @@ class Krmivo:
     def __init__(self, klic: str, kanal_id: int, druh: str, nadpis: str):
         self.klic = klic
         self.kanal_id = kanal_id
-        self.druh = druh  # anime | reddit | vtip
+        self.druh = druh  # anime | redgifs | vtip
         self.nadpis = nadpis
 
 
@@ -79,13 +79,13 @@ def _krmiva() -> list[Krmivo]:
         Krmivo(
             "holka",
             _env_int("DAILY18_CHANNEL_GIRL", 840382046983159808),
-            "reddit",
+            "redgifs",
             "💃 Holka dne",
         ),
         Krmivo(
             "kluk",
             _env_int("DAILY18_CHANNEL_BOY", 883397179887210566),
-            "reddit",
+            "redgifs",
             "🕺 Kluk dne",
         ),
         Krmivo(
@@ -103,13 +103,27 @@ def _krmiva() -> list[Krmivo]:
     ]
 
 
-#: Subreddity pro holku/kluka dne. Bez nastavení se ta dvě krmiva **nezapnou**.
+#: Kategorie na RedGifs pro holku a kluka dne.
 #:
-#: Schválně bez zabudovaného výchozího seznamu: obsah se skutečnými lidmi má
-#: chodit jen odtamtud, kde to někdo vědomě povolil. Zabudovaný seznam by se
-#: časem stal „tím, co tam prostě je", a nikdo by ho už neprošel.
-SUBY_HOLKA = _env_seznam("DAILY18_SUBS_GIRL")
-SUBY_KLUK = _env_seznam("DAILY18_SUBS_BOY")
+#: Výchozí hodnoty jsou vybrané podle toho, kolik mají **ověřených** tvůrců —
+#: naměřeno 2026-08-03 na vzorku 40 výsledků z každé kategorie. `Twink` a
+#: `Muscle` vedly s 26 a 25 ověřenými, `Boobs` a `Babe` se 17 a 12; naopak
+#: `Amateur` jen 3 a `Hunk` taky 3, takže ty ve výchozím seznamu nejsou.
+#: Jde je přebít přes prostředí, když se ukáže, že se něco nehodí.
+TAGY_HOLKA = _env_seznam("DAILY18_TAGS_GIRL") or ["Boobs", "Babe", "Cute", "Girlfriend"]
+TAGY_KLUK = _env_seznam("DAILY18_TAGS_BOY") or ["Twink", "Muscle", "Gay", "Male"]
+
+#: Posílat jen od tvůrců s ověřenou totožností.
+#:
+#: Tohle je u obsahu se skutečnými lidmi jediná kontrola, která něco znamená —
+#: RedGifs na ten odznak vyžaduje doložení totožnosti. Vypnout jde přes
+#: prostředí, ale je to špatný nápad: bez něj se do místnosti dostane cokoli,
+#: co kdo nahrál, a o souhlasu zobrazené osoby se nedá říct vůbec nic.
+JEN_OVERENI = (os.getenv("DAILY18_VERIFIED_ONLY", "1") or "1").lower() not in {
+    "0",
+    "false",
+    "ne",
+}
 
 
 class Daily18Cog(commands.Cog):
@@ -165,7 +179,14 @@ class Daily18Cog(commands.Cog):
     # ----------------------------------------------------------------- #
 
     async def _priprav(self, krmivo: Krmivo, videne: set[str]):
-        """(embed, klíč k zapamatování) nebo ``(None, None)``."""
+        """(argumenty pro ``send``, klíč k zapamatování) nebo ``(None, None)``.
+
+        Vrací se rovnou kwargs, a ne embed: RedGifs dává video jako `.mp4` a to
+        se do `set_image` nedá — Discord obrázky v embedu přehrávat neumí.
+        Video se proto posílá jako odkaz v textu, kde ho Discord vyrenderuje
+        jako přehrávatelné. U anime jde o statický obrázek, takže tam embed
+        zůstává.
+        """
         if krmivo.druh == "anime":
             p = await self.service.anime_obrazek(videne)
             if not p:
@@ -174,23 +195,22 @@ class Daily18Cog(commands.Cog):
             emb.set_image(url=p["soubor"])
             emb.add_field(name="Zdroj", value=f"[{p['zdroj']} #{p['id']}]({p['odkaz']})")
             emb.set_footer(text="Automatický denní příspěvek • /daily18")
-            return emb, p["klic"]
+            return {"embed": emb}, p["klic"]
 
-        if krmivo.druh == "reddit":
-            suby = SUBY_HOLKA if krmivo.klic == "holka" else SUBY_KLUK
-            p = await self.service.reddit_obrazek(
-                client_id=os.getenv("REDDIT_CLIENT_ID", ""),
-                secret=os.getenv("REDDIT_CLIENT_SECRET", ""),
-                subreddity=suby,
-                uz_videne=videne,
+        if krmivo.druh == "redgifs":
+            tagy = TAGY_HOLKA if krmivo.klic == "holka" else TAGY_KLUK
+            p = await self.service.redgifs_video(
+                tagy=tagy, uz_videne=videne, jen_overene=JEN_OVERENI
             )
             if not p:
                 return None, None
-            emb = discord.Embed(title=krmivo.nadpis, color=discord.Color.dark_red())
-            emb.set_image(url=p["soubor"])
-            emb.add_field(name="Zdroj", value=f"[r/{p['sub']}]({p['odkaz']})")
-            emb.set_footer(text="Automatický denní příspěvek • /daily18")
-            return emb, p["klic"]
+            odznak = "✅ ověřený tvůrce" if JEN_OVERENI else "⚠️ neověřený zdroj"
+            text = (
+                f"## {krmivo.nadpis}\n"
+                f"{p['video']}\n"
+                f"-# kategorie **{p['tag']}** · [{p['autor']}]({p['odkaz']}) · {odznak}"
+            )
+            return {"content": text}, p["klic"]
 
         text = await self.service.vtip()
         if not text:
@@ -198,7 +218,7 @@ class Daily18Cog(commands.Cog):
         emb = discord.Embed(title=krmivo.nadpis, description=text, color=discord.Color.orange())
         emb.set_footer(text="Vygenerováno AI • /daily18")
         # Vtip se negeneruje ze seznamu, takže není co deduplikovat.
-        return emb, None
+        return {"embed": emb}, None
 
     async def posli(self, krmivo: Krmivo, *, rucne: bool = False) -> str:
         """Pošle jeden příspěvek. Vrací větu o tom, co se stalo (jde do /daily18)."""
@@ -206,21 +226,19 @@ class Daily18Cog(commands.Cog):
         if kanal is None:
             return "kanál není dostupný nebo není označený 18+"
 
-        if krmivo.druh == "reddit":
-            suby = SUBY_HOLKA if krmivo.klic == "holka" else SUBY_KLUK
-            if not suby:
-                return "nenastavené subreddity (DAILY18_SUBS_*)"
-            if not (os.getenv("REDDIT_CLIENT_ID") and os.getenv("REDDIT_CLIENT_SECRET")):
-                return "chybí REDDIT_CLIENT_ID/SECRET"
+        if krmivo.druh == "redgifs":
+            tagy = TAGY_HOLKA if krmivo.klic == "holka" else TAGY_KLUK
+            if not tagy:
+                return "nenastavené kategorie (DAILY18_TAGS_*)"
 
         pool = database_service.pool
         videne = await Daily18Queries.videne(pool, krmivo.klic)
-        emb, klic = await self._priprav(krmivo, videne)
-        if emb is None:
+        payload, klic = await self._priprav(krmivo, videne)
+        if payload is None:
             return "zdroj nevrátil nic použitelného"
 
         try:
-            await kanal.send(embed=emb)
+            await kanal.send(**payload)
         except discord.HTTPException as e:
             logger.warning("[Daily18] odeslání %s selhalo: %s", krmivo.klic, e)
             return f"odeslání selhalo: {e}"
@@ -286,11 +304,11 @@ class Daily18Cog(commands.Cog):
         emb = discord.Embed(title="🔞 Denní příspěvky", color=discord.Color.blurple())
         emb.add_field(name="Hodina odeslání", value=f"{HODINA}:00", inline=True)
         emb.add_field(
-            name="Reddit",
+            name="Skuteční lidé",
             value=(
-                "✅ nastaven"
-                if os.getenv("REDDIT_CLIENT_ID") and os.getenv("REDDIT_CLIENT_SECRET")
-                else "⚠️ chybí REDDIT_CLIENT_ID/SECRET"
+                "RedGifs, "
+                + ("jen ✅ ověření tvůrci" if JEN_OVERENI else "⚠️ i neověření")
+                + " — bez klíče, bez registrace"
             ),
             inline=True,
         )
@@ -303,9 +321,9 @@ class Daily18Cog(commands.Cog):
                 f"Naposledy: {posledni or '—'}",
                 f"Stav: {'⏸️ pozastaveno' if pauza else '▶️ běží'}",
             ]
-            if krmivo.druh == "reddit":
-                suby = SUBY_HOLKA if krmivo.klic == "holka" else SUBY_KLUK
-                radky.append(f"Subreddity: {', '.join(suby) if suby else '⚠️ nenastavené'}")
+            if krmivo.druh == "redgifs":
+                tagy = TAGY_HOLKA if krmivo.klic == "holka" else TAGY_KLUK
+                radky.append(f"Kategorie: {', '.join(tagy) if tagy else '⚠️ nenastavené'}")
             emb.add_field(name=krmivo.nadpis, value="\n".join(radky), inline=False)
         await interaction.followup.send(embed=emb, ephemeral=True)
 

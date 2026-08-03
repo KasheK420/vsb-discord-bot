@@ -185,88 +185,115 @@ class Daily18Service:
         return None
 
     # ----------------------------------------------------------------- #
-    # Skuteční lidé (Reddit)
+    # Skuteční lidé (RedGifs)
     # ----------------------------------------------------------------- #
+    #
+    # Proč ne Reddit, ke kterému to původně mířilo
+    # --------------------------------------------
+    # Reddit od 2026 pouští k API přes ruční schvalování (Responsible Builder
+    # Policy): registrace aplikace sama o sobě přístup nedává, jedna appka na
+    # účet, žádná lhůta na vyřízení a osobní projekty jsou podle jejich vlastní
+    # dokumentace nejčastěji zamítaná kategorie. Bez schválení vrací
+    # `oauth.reddit.com` i obyčejné `.json` endpointy 403 (ověřeno 2026-08-03).
+    #
+    # RedGifs je pro tenhle účel lepší i nezávisle na tom, že Reddit nejde:
+    # NSFW subreddity na něj stejně jen odkazují, takže je to původní zdroj,
+    # a hlavně u každého příspěvku hlásí `verified` — odznak, na který RedGifs
+    # vyžaduje ověření totožnosti tvůrce. To je jediný signál souhlasu, který
+    # je u obsahu se skutečnými lidmi vůbec k dispozici, a Reddit nic
+    # srovnatelného nenabízí.
+    #
+    # Past, na kterou se dá naletět: `/v2/gifs/search` **ignoruje** parametry,
+    # když v dotazu chybí `type=g`. Bez něj vrací generický trending feed a
+    # vypadá to, jako by filtrování neexistovalo — dotazy `tags=Gay` a
+    # `tags=Lesbian` vrátí bajt po bajtu totéž. S `type=g` funguje normálně.
 
-    async def _reddit_token(self, client_id: str, secret: str) -> str | None:
-        """Application-only OAuth. Token platí hodinu, ale nekešujeme ho —
-        denní příspěvek si ho vyžádá jednou za den a složitost by se nevrátila."""
+    async def _redgifs_token(self) -> str | None:
+        """Dočasný token. Žádná registrace ani klíč — stačí si o něj říct."""
         try:
             sess = await self._sess()
-            async with sess.post(
-                "https://www.reddit.com/api/v1/access_token",
-                data={"grant_type": "client_credentials"},
-                auth=aiohttp.BasicAuth(client_id, secret),
-            ) as r:
+            async with sess.get("https://api.redgifs.com/v2/auth/temporary") as r:
                 if r.status != 200:
-                    logger.warning("[Daily18] Reddit token: HTTP %s", r.status)
+                    logger.warning("[Daily18] RedGifs token: HTTP %s", r.status)
                     return None
-                return (await r.json()).get("access_token")
+                return (await r.json()).get("token")
         except (TimeoutError, aiohttp.ClientError, ValueError) as e:
-            logger.warning("[Daily18] Reddit token selhal: %s", e)
+            logger.warning("[Daily18] RedGifs token selhal: %s", e)
             return None
 
-    async def reddit_obrazek(
+    async def redgifs_video(
         self,
         *,
-        client_id: str,
-        secret: str,
-        subreddity: list[str],
+        tagy: list[str],
         uz_videne: set[str],
+        jen_overene: bool = True,
     ) -> dict[str, Any] | None:
-        """Obrázek z kurátorovaného seznamu subredditů.
+        """Jedno video z RedGifs podle zadaných kategorií.
 
-        Seznam je vždycky vstup, nikdy ne konstanta v kódu: obsah se skutečnými
-        lidmi má být jen z míst, která někdo vědomě schválil. Náhodné hledání
-        po Redditu by tuhle vlastnost zrušilo.
+        ``jen_overene`` je ve výchozím stavu zapnuté a mělo by zůstat: je to
+        jediná kontrola, která u skutečných lidí něco znamená. Ověřených je
+        v každé kategorii zhruba čtvrtina až polovina výsledků (naměřeno
+        2026-08-03), takže to na denní příspěvek bohatě stačí.
+
+        Seznam kategorií je vstup, ne konstanta v kódu — co se posílá do
+        veřejné místnosti, má vybrat člověk.
         """
-        if not (client_id and secret and subreddity):
+        if not tagy:
             return None
-        token = await self._reddit_token(client_id, secret)
+        token = await self._redgifs_token()
         if not token:
             return None
 
-        sub = random.choice(subreddity)
+        tag = random.choice(tagy)
         try:
             sess = await self._sess()
             async with sess.get(
-                f"https://oauth.reddit.com/r/{sub}/top?t=week&limit=60",
+                "https://api.redgifs.com/v2/gifs/search",
+                params={
+                    # `type=g` je povinný, jinak se zbytek parametrů zahodí.
+                    "type": "g",
+                    "order": "trending",
+                    "count": "80",
+                    "page": str(random.randint(1, 5)),
+                    "tags": tag,
+                },
                 headers={"Authorization": f"Bearer {token}"},
             ) as r:
                 if r.status != 200:
-                    logger.warning("[Daily18] r/%s: HTTP %s", sub, r.status)
+                    logger.warning("[Daily18] RedGifs %r: HTTP %s", tag, r.status)
                     return None
-                deti = (await r.json()).get("data", {}).get("children", [])
+                polozky = (await r.json()).get("gifs") or []
         except (TimeoutError, aiohttp.ClientError, ValueError) as e:
-            logger.warning("[Daily18] Reddit r/%s selhal: %s", sub, e)
+            logger.warning("[Daily18] RedGifs %r selhal: %s", tag, e)
             return None
 
-        random.shuffle(deti)
-        for dite in deti:
-            d = dite.get("data", {})
-            url = d.get("url_overridden_by_dest") or d.get("url") or ""
-            # `over_18` musí sedět: kdyby subreddit někdo přenastavil nebo se
-            # do výběru dostal crosspost odjinud, tohle je jediná kontrola,
-            # kterou Reddit nabízí.
-            if not d.get("over_18"):
+        random.shuffle(polozky)
+        for g in polozky:
+            if jen_overene and not g.get("verified"):
                 continue
-            if d.get("stickied") or d.get("is_self"):
+            if not g.get("published"):
                 continue
-            if not url.lower().startswith("https://"):
-                continue
-            if not url.lower().split("?")[0].endswith((".jpg", ".jpeg", ".png", ".gif", ".webp")):
-                continue
-            klic = dedup_klic("reddit", d.get("id"))
+            klic = dedup_klic("redgifs", g.get("id"))
             if klic in uz_videne:
                 continue
+            urls = g.get("urls") or {}
+            video = urls.get("hd") or urls.get("sd")
+            nahled = urls.get("poster") or urls.get("thumbnail")
+            if not video or not str(video).startswith("https://"):
+                continue
             return {
-                "zdroj": "reddit",
-                "id": d.get("id"),
-                "soubor": url,
-                "odkaz": "https://reddit.com" + (d.get("permalink") or ""),
-                "sub": sub,
+                "zdroj": "redgifs",
+                "id": g.get("id"),
+                "video": video,
+                "nahled": nahled,
+                "autor": g.get("userName") or "?",
+                "tag": tag,
+                "tagy": g.get("tags") or [],
+                "odkaz": f"https://www.redgifs.com/watch/{g.get('id')}",
                 "klic": klic,
             }
+
+        logger.info("[Daily18] RedGifs %r: nic nového mezi ověřenými", tag)
         return None
 
     # ----------------------------------------------------------------- #
