@@ -283,9 +283,12 @@ class Daily18Cog(commands.Cog):
                 gif = await self.service.video_na_gif(mp4)
 
             if gif:
-                emb.set_image(url="attachment://sranda.gif")
+                # Jméno podle krmiva: "Holka dne" s přílohou `sranda.gif`
+                # vypadá jako omyl a v Discordu je ten název vidět.
+                jmeno = f"{krmivo.klic}.gif"
+                emb.set_image(url=f"attachment://{jmeno}")
                 payload["embed"] = emb
-                payload["file"] = discord.File(io.BytesIO(gif), filename="sranda.gif")
+                payload["file"] = discord.File(io.BytesIO(gif), filename=jmeno)
                 return
 
             # Převod se nepovedl (velké video, výpadek, ffmpeg) — statický

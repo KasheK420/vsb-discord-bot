@@ -41,6 +41,18 @@ from bot.utils.daily18_logic import dedup_klic, je_fakt_vhodny, je_pouzitelny
 
 logger = logging.getLogger(__name__)
 
+
+def _vypada_cesky(text: str) -> bool:
+    """Hrubá kontrola, jestli překlad opravdu proběhl.
+
+    Model občas vrátí anglický originál beze změny a tvrdí, že přeložil. Česká
+    diakritika je nejlevnější způsob, jak to poznat — věta bez jediného
+    háčku a čárky česky skoro nikdy není. Falešný poplach nic nestojí: pošle
+    se originál, který je taky pravdivý.
+    """
+    return any(z in text.lower() for z in "áčďéěíňóřšťúůýž")
+
+
 #: Booru weby chtějí vidět, kdo se ptá. Bez rozumného User-Agent některé
 #: odpovídají 403 a jiné rate-limitují mnohem dřív.
 USER_AGENT = "VSBDiscordBot/1.0 (Discord bot pro VSB-TUO server)"
@@ -367,7 +379,13 @@ class Daily18Service:
             logger.debug("[Daily18] překlad faktu selhal: %s", e)
             return text[:400]
         cesky = (cesky or "").strip()
-        return (cesky or text)[:400]
+        if not cesky or not _vypada_cesky(cesky):
+            # Model občas vrátí originál beze změny. Anglický fakt je pořád
+            # pravdivý, takže se pošle — ale ať je v logu vidět, že jeden
+            # kanál bude mít češtinu a druhý ne, a není to náhoda.
+            logger.info("[Daily18] překlad se nepovedl, posílám anglicky: %r", text[:60])
+            return text[:400]
+        return cesky[:400]
 
     # ----------------------------------------------------------------- #
     # Video → GIF

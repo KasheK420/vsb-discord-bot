@@ -72,3 +72,40 @@ def _p(**kw):
     }
     base.update(kw)
     return base
+
+
+# --------------------------------------------------------------------------- #
+# Kontrola překladu
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Lidské oko nikdy neroste, ale nos a uši rostou pořád.",
+        "První píseň přehraná v rádiu.",
+        "Guinnessova kniha rekordů je nejčastěji kradená kniha.",
+    ],
+)
+def test_cesky_preklad_se_pozna(text):
+    from bot.services.daily18_service import _vypada_cesky
+
+    assert _vypada_cesky(text) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The human eye never grows, but nose and ears never stop growing.",
+        "In 1778, fashionable women of Paris never went out in blustery weather.",
+    ],
+)
+def test_nepreloezeny_originial_se_pozna(text):
+    """
+    Model občas vrátí anglický originál a tvrdí, že přeložil — a pak má jeden
+    kanál češtinu a druhý ne (což se 2026-08-03 v produkci stalo). Diakritika
+    je nejlevnější způsob, jak to poznat.
+    """
+    from bot.services.daily18_service import _vypada_cesky
+
+    assert _vypada_cesky(text) is False

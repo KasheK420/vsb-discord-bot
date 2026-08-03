@@ -201,8 +201,10 @@ async def test_gif_je_uvnitr_embedu():
 
     payload, klic = await _priprav_a_ozdob(cog, Krmivo("holka", KANAL, "redgifs", "Holka dne"))
 
-    assert payload["embed"].image.url == "attachment://sranda.gif"
-    assert payload["file"].filename == "sranda.gif"
+    # Jméno souboru podle krmiva — "Holka dne" s přílohou sranda.gif vypadá
+    # jako omyl a v Discordu je ten název vidět.
+    assert payload["embed"].image.url == "attachment://holka.gif"
+    assert payload["file"].filename == "holka.gif"
     assert klic == "redgifs:abc123"
 
 
