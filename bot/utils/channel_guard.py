@@ -303,6 +303,11 @@ def install_global_guard(bot) -> bool:
         # Defer rozhoduje o viditelnosti *všeho*, co přijde po něm. Když se tady
         # nevynutí ephemeral, followup skončí veřejně v pasti a už s tím nikdo
         # nic neudělá.
+        #
+        # U tlačítek a modalů bez ``thinking=True`` discord.py ``ephemeral``
+        # zahodí (viz InteractionResponse.defer) — nic se tím nerozbije, jen to
+        # samo o sobě nestačí. Proto se nastavuje i příznak níž: ten se donese
+        # do followupu, který na takové defer navazuje, a zafunguje tam.
         cid, parent = interaction_channel_ids(getattr(self, "_parent", None))
         if _forbidden_here(cid, parent) and not kwargs.get("ephemeral"):
             kwargs["ephemeral"] = True
