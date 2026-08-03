@@ -1035,9 +1035,17 @@ class AICog(commands.Cog):
         uid = str(interaction.user.id)
         if smazat:
             await ai_service.clear_user_memory(uid)
+            # Konkrétně, co zmizelo a co ne. „Smazáno" bez upřesnění je slib,
+            # který nejde ověřit — a jazyková předvolba je vědomá volba
+            # uživatele, ne něco, co si o něm bot odvodil.
             return await interaction.response.send_message(
-                "🧹 Smazáno. AI o tobě začíná s čistým štítem — paměť se znovu "
-                "začne skládat z dalších konverzací.",
+                "🧹 **Smazáno.**\n"
+                "Zmizel dlouhodobý profil, uložená témata i rozjetá konverzace "
+                "ve všech kanálech. AI o tobě začíná s čistým štítem.\n\n"
+                "Zůstává jen tvoje volba jazyka (`/ai lang`), protože tu sis "
+                "nastavil sám.\n"
+                "*Long-term profile, saved topics and ongoing conversation are "
+                "gone. Only your language choice remains.*",
                 ephemeral=True,
             )
         state = await ai_service._ensure_memory_loaded(uid)
@@ -1048,10 +1056,22 @@ class AICog(commands.Cog):
                 "z instrukcí typu „odteď mi tykej“ a z témat, která spolu řešíme.",
                 ephemeral=True,
             )
+        # Kolik rozjetých konverzací se ještě drží v krátkodobé paměti — člověk
+        # má vidět i to, co zmizí samo za 30 minut, ne jen trvalý profil.
+        try:
+            rozjete = sum(1 for k in ai_service.chat_memory if k[0] == uid)
+        except Exception:
+            rozjete = 0
+        navic = (
+            f"\n\nK tomu si držím posledních pár zpráv z **{rozjete}** konverzací; "
+            "ty vyprší samy do 30 minut."
+            if rozjete
+            else ""
+        )
         await interaction.response.send_message(
             "🗒️ **Tohle si o tobě dlouhodobě pamatuju** (vkládá se to do každé "
-            f"naší konverzace):\n>>> {blok[:1700]}\n\n"
-            "Smazat to jde přes `/ai pamet smazat:True`.",
+            f"naší konverzace):\n>>> {blok[:1500]}{navic}\n\n"
+            "Smazat všechno jde přes `/ai pamet smazat:True`.",
             ephemeral=True,
         )
 

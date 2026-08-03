@@ -538,9 +538,13 @@ class AIService:
         return "\n".join(parts)
 
     async def clear_user_memory(self, user_id: str) -> None:
-        """Smaže dlouhodobou paměť uživatele (RAM i DB)."""
+        """Smaže paměť uživatele — dlouhodobou i rozjetou konverzaci (RAM i DB)."""
         uid = str(user_id)
         self.user_memory[uid] = {"profile": "", "topics": [], "turns": 0}
+        # Dlouhodobý profil je jedna věc, posledních deset zpráv druhá — a člověk,
+        # který řekne „zapomeň na mě", myslí obojí. Bez tohohle si bot po
+        # „smazání paměti" pořád pamatoval, o čem se před minutou bavili.
+        self.clear_chat_history(uid)
         pool = self._db_pool()
         if pool is None:
             return
