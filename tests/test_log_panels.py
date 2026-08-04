@@ -176,7 +176,7 @@ def test_verejny_panel_je_zeleny_kdyz_vse_jede():
 
     emb = postav_verejny_stav({"sluzby": {"bot": True, "overovani": True, "web": True, "ai": True}})
     assert emb.color == discord.Color.green()
-    assert not emb.description
+    assert "běží" in (emb.description or "")
 
 
 def test_verejny_panel_zoranzovi_pri_vypadku():
@@ -198,6 +198,32 @@ def test_pri_vypadku_rekne_lidem_co_delat():
 
     emb = postav_verejny_stav({"sluzby": {"overovani": False}})
     assert "ověřit" in (emb.description or "")
+
+
+def test_verejny_panel_ma_co_cist():
+    """
+    Čtyři zelené tečky si nikdo nepřijde přečíst podruhé. Panel má nést čísla
+    o serveru; stav služeb se u nich sveze.
+    """
+    from bot.utils.log_panels import postav_verejny_stav
+
+    emb = postav_verejny_stav(
+        {
+            "sluzby": {"bot": True, "overovani": True, "web": True, "ai": True},
+            "clenu": 4686,
+            "overenych": 1851,
+            "aktivnich_dnes": 213,
+            "ve_voice": 12,
+            "zprav_celkem": 1243890,
+            "uptime_s": 15120,
+        }
+    )
+    text = " ".join(f"{f.name} {f.value}" for f in emb.fields)
+
+    assert "4 686" in text
+    assert "1 851" in text
+    assert "1 243 890" in text
+    assert "40 %" in text, "podíl ověřených je zajímavější než holé číslo"
 
 
 def test_verejny_panel_neukazuje_interni_veci():

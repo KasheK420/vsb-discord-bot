@@ -157,51 +157,63 @@ PANEL_VEREJNY = "verejny_stav"
 
 
 def postav_verejny_stav(data: dict, *, ted: datetime | None = None) -> discord.Embed:
-    """Panel „jede to?" pro členy serveru.
+    """Panel „jak na tom server je" pro členy.
 
-    Jiné publikum než admin panel, tedy jiný obsah. Člověka, který se přijde
-    podívat, zajímá jediné: jestli funguje ověřování, když se mu nedaří, a
-    jestli je problém na jeho straně. Počty chyb, chybějící konfigurace ani
-    interní ID sem nepatří — nic mu neřeknou a vypadá to hůř, než jak se to má.
+    Jiné publikum než admin panel, tedy jiný obsah. Počty chyb, chybějící
+    konfigurace ani interní ID sem nepatří — nic členovi neřeknou a vypadá to
+    hůř, než jak se to má.
 
-    Barva se řídí nejhorší službou. Zelená znamená „všechno jede", takže když
-    zezelená nebude, je to samo o sobě informace.
+    Zároveň to nemá být jen semafor. Čtyři zelené tečky si nikdo nepřijde
+    přečíst podruhé; čísla o serveru ano, a stav služeb se u nich sveze. Když
+    něco spadne, panel to řekne nahoře a barvou.
     """
     ted = ted or datetime.now(UTC)
     sluzby = data.get("sluzby") or {}
     vse_ok = all(sluzby.values()) if sluzby else True
 
     embed = discord.Embed(
-        title="🟢  Stav služeb" if vse_ok else "🟠  Stav služeb",
+        title="VŠB-TUO Discord",
         color=discord.Color.green() if vse_ok else discord.Color.orange(),
+        description=(
+            "🟢 **Všechno běží**"
+            if vse_ok
+            else (
+                "🟠 **Něco zrovna nefunguje.** Pracujeme na tom — pokud se ti "
+                "nedaří ověřit, zkus to prosím za chvíli."
+            )
+        ),
     )
 
-    popisky = {
-        "bot": "Bot",
-        "overovani": "Ověřování VŠB",
-        "web": "Web",
-        "ai": "AI asistent",
-    }
-    radky = []
-    for klic, popisek in popisky.items():
-        if klic not in sluzby:
-            continue
-        radky.append(f"{'🟢' if sluzby[klic] else '🔴'}  {popisek}")
-    if radky:
-        embed.add_field(name="Služby", value="\n".join(radky), inline=True)
+    clenu = data.get("clenu")
+    overenych = data.get("overenych")
+    podil = ""
+    if clenu and overenych:
+        podil = f"  ·  {round(overenych / clenu * 100)} %"
 
-    uptime = data.get("uptime_s")
-    prava = [f"Bot běží {formatuj_dobu(uptime)}" if uptime is not None else "Bot běží"]
-    if data.get("overenych") is not None:
-        prava.append(f"{_cislo(data['overenych'])} ověřených členů")
-    embed.add_field(name="Provoz", value="\n".join(prava), inline=True)
+    embed.add_field(name="👥  Členů", value=f"**{_cislo(clenu)}**", inline=True)
+    embed.add_field(name="🎓  Ověřených", value=f"**{_cislo(overenych)}**{podil}", inline=True)
+    embed.add_field(
+        name="🟣  Aktivních dnes", value=f"**{_cislo(data.get('aktivnich_dnes'))}**", inline=True
+    )
 
-    if not vse_ok:
-        embed.description = (
-            "⚠️ Něco zrovna nefunguje. Pracujeme na tom — "
-            "pokud se ti nedaří ověřit, zkus to prosím za chvíli."
+    ve_voice = data.get("ve_voice")
+    if ve_voice is not None:
+        embed.add_field(name="🔊  Ve voice", value=f"**{_cislo(ve_voice)}**", inline=True)
+    if data.get("zprav_celkem"):
+        embed.add_field(
+            name="💬  Zpráv celkem", value=f"**{_cislo(data['zprav_celkem'])}**", inline=True
         )
+    uptime = data.get("uptime_s")
+    if uptime is not None:
+        embed.add_field(name="⏱️  Bot běží", value=f"**{formatuj_dobu(uptime)}**", inline=True)
 
-    embed.set_footer(text="Aktualizuje se každých pár minut")
+    popisky = {"overovani": "Ověřování", "web": "Web", "ai": "AI asistent", "bot": "Bot"}
+    radky = [f"{'🟢' if sluzby[k] else '🔴'} {p}" for k, p in popisky.items() if k in sluzby]
+    if radky:
+        embed.add_field(name="Stav služeb", value="  ·  ".join(radky), inline=False)
+
+    if data.get("ikona"):
+        embed.set_thumbnail(url=data["ikona"])
+    embed.set_footer(text="vsb-discord.cz  ·  aktualizuje se každých pár minut")
     embed.timestamp = ted
     return embed

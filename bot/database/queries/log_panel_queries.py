@@ -125,3 +125,33 @@ class LogPanelQueries:
             "chyb_dnes": int(logy["chyb"] or 0),
             "varovani_dnes": int(logy["varovani"] or 0),
         }
+
+    @staticmethod
+    async def verejna_cisla(pool: asyncpg.Pool | None) -> dict:
+        """Čísla do veřejného panelu.
+
+        Jiná sada než `cisla()` schválně: sem patří jen to, co má pro člena
+        serveru smysl. Kolik je dnes chyb v logu ho nezajímá a vypadá to hůř,
+        než jak se to má.
+        """
+        prazdno = {"overenych": None, "zprav_celkem": None, "aktivnich_dnes": None}
+        if pool is None:
+            return prazdno
+        try:
+            async with pool.acquire() as conn:
+                overenych = await conn.fetchval("SELECT count(*) FROM users WHERE activity = 1")
+                statistiky = await conn.fetchrow("""
+                    SELECT COALESCE(SUM(message_count), 0) AS zprav,
+                           count(*) FILTER (
+                               WHERE last_seen_at >= date_trunc('day', now())
+                           )                                AS dnes
+                    FROM discord_user_stats
+                    """)
+        except Exception as e:
+            logger.warning("[Panel] veřejná čísla se nepovedlo načíst: %s", e)
+            return prazdno
+        return {
+            "overenych": int(overenych or 0),
+            "zprav_celkem": int(statistiky["zprav"] or 0),
+            "aktivnich_dnes": int(statistiky["dnes"] or 0),
+        }

@@ -1367,6 +1367,17 @@ class EmbedLogger:
         # přepsání čekajícího embedu pošle druhá zpráva. Navenek to vypadá jako
         # „logger spamuje", ne jako neshoda typů.
         message = self.pending_embeds.get(str(user_id))
+        if message is None:
+            # Restart mezi začátkem a koncem ověření — vazba je v databázi.
+            with contextlib.suppress(Exception):
+                from bot.database.queries.log_panel_queries import LogPanelQueries
+
+                ulozene = await LogPanelQueries.nacti(self._db_pool(), f"auth:{user_id}")
+                if ulozene:
+                    channel_id, message_id = ulozene
+                    kanal = self.bot.get_channel(channel_id)
+                    if kanal is not None:
+                        message = await kanal.fetch_message(message_id)
         if not message:
             await self._route(LogCategory.AUTH, embed, dedup=False, level=LogLevel.AUTH)
             return
@@ -1386,6 +1397,10 @@ class EmbedLogger:
             await self._route(LogCategory.AUTH, embed, dedup=False, level=LogLevel.AUTH)
         finally:
             self.pending_embeds.pop(str(user_id), None)
+            with contextlib.suppress(Exception):
+                from bot.database.queries.log_panel_queries import LogPanelQueries
+
+                await LogPanelQueries.zapomen(self._db_pool(), f"auth:{user_id}")
 
     async def log_auth_start(self, user_id: str, username: str) -> int | None:
         """Log authentication start with pending status"""
@@ -1420,6 +1435,20 @@ class EmbedLogger:
         )
         if message:
             self.pending_embeds[str(user_id)] = message
+            # Do databáze taky. Ověření trvá desítky vteřin a nasazení může
+            # padnout přesně mezi začátek a konec — přesně to se 2026-08-04
+            # stalo (Started 22:38, restart 22:39, Successful 22:39). Vazba
+            # držená jen v paměti se tím ztratí a místo přepsání vznikne druhá
+            # zpráva; navenek to vypadá jako „logger zase spamuje".
+            with contextlib.suppress(Exception):
+                from bot.database.queries.log_panel_queries import LogPanelQueries
+
+                await LogPanelQueries.zapamatuj(
+                    self._db_pool(),
+                    f"auth:{user_id}",
+                    message.channel.id,
+                    message.id,
+                )
             return message.id
         return None
 
@@ -2184,13 +2213,24 @@ class EmbedLogger:
             return None
 
         data: dict[str, Any] = {"sluzby": await self._stav_sluzeb()}
+
         start = getattr(self.bot, "startup_time", None)
         if start is not None:
             with contextlib.suppress(Exception):
                 data["uptime_s"] = (datetime.utcnow() - start).total_seconds()
+
         with contextlib.suppress(Exception):
-            cisla = await LogPanelQueries.cisla(self._db_pool())
-            data["overenych"] = cisla.get("overenych")
+            data.update(await LogPanelQueries.verejna_cisla(self._db_pool()))
+
+        with contextlib.suppress(Exception):
+            guild = next(iter(getattr(self.bot, "guilds", []) or []), None)
+            if guild is not None:
+                data["clenu"] = guild.member_count
+                # Přítomnost ve voice jde zjistit i bez presence intentu —
+                # členy hlasových kanálů drží cache stavu hlasu, ne presence.
+                data["ve_voice"] = sum(len(k.members) for k in guild.voice_channels)
+                if guild.icon:
+                    data["ikona"] = guild.icon.url
 
         return await self.panel(
             PANEL_VEREJNY, postav_verejny_stav(data), trvaly=True, kanal_id=kanal_id
