@@ -97,39 +97,56 @@ def postav_prehled(data: dict, *, ted: datetime | None = None) -> discord.Embed:
     return embed
 
 
+#: Pole panelu běhu v pořadí, v jakém se mají číst, a jak se jmenují lidsky.
+#:
+#: Bílá listina, ne černá: co v ní není, se neukáže. Startovní fáze plní slovník
+#: desítkami klíčů (Bot ID, Cached Users, Global Scope, Commands Synced…) a
+#: většina z nich je zajímavá tak jednou za rok při ladění. Panel má říct, jestli
+#: bot naskočil a co nesedí — zbytek je v aplikačním logu.
+BEH_POLE = (
+    ("rozsireni", "Rozšíření"),
+    ("konfigurace", "Konfigurace"),
+    ("sluzby", "Služby"),
+    ("Startup Time", "Náběh"),
+    ("posledni chyba", "⚠️ Chyba"),
+    ("posledni_chyba", "⚠️ Chyba"),
+)
+
+
 def postav_beh(data: dict) -> discord.Embed:
     """Panel jednoho běhu bota.
 
-    Nahrazuje desítky zpráv typu „Loaded cog: X" — ty patří do aplikačního
-    logu, ne do kanálu pro lidi. Zajímavé je až shrnutí a to, co selhalo.
+    Nahrazuje tři embedy, které start vysypal do kanálu: vlastní stavový embed
+    s dvaceti poli, výpis ověření konfigurace se všemi kanály a rolemi, a
+    (krátce) třetí panel, který jsem omylem přidal navíc.
+
+    Vypisovat deset kanálů, které jsou v pořádku, nemá cenu — v pořádku být
+    mají. Zajímavé je, co chybí, a to se vejde na řádek.
     """
-    selhalo = int(data.get("cogu_selhalo") or 0)
-    barva = discord.Color.green() if not selhalo else discord.Color.orange()
+    chyba = data.get("posledni chyba") or data.get("posledni_chyba")
+    faze = str(data.get("Phase") or data.get("faze") or "")
+    hotovo = "ready" in faze.lower() or "načtena" in faze.lower()
+
+    barva = (
+        discord.Color.orange()
+        if chyba
+        else (discord.Color.green() if hotovo else discord.Color.blurple())
+    )
     embed = discord.Embed(title="🚀  Běh bota", color=barva)
 
     start = data.get("start")
-    embed.description = f"spuštěn {discord.utils.format_dt(start, 'R')}" if start else "spuštěn"
+    casti = [f"spuštěn {discord.utils.format_dt(start, 'R')}"] if start else []
+    if faze:
+        casti.append(f"fáze: **{faze}**")
+    embed.description = " · ".join(casti) if casti else "startuje"
 
-    sluzby = data.get("sluzby") or {}
-    if sluzby:
-        embed.add_field(
-            name="Služby",
-            value=" · ".join(f"{'✅' if ok else '❌'} {jm}" for jm, ok in sluzby.items()),
-            inline=False,
-        )
+    videno = set()
+    for klic, popisek in BEH_POLE:
+        hodnota = data.get(klic)
+        if not hodnota or popisek in videno:
+            continue
+        videno.add(popisek)
+        embed.add_field(name=popisek, value=str(hodnota)[:400], inline=False)
 
-    nacteno = data.get("cogu_nacteno")
-    if nacteno is not None:
-        embed.add_field(
-            name="Rozšíření",
-            value=f"{nacteno} načteno" + (f" · **{selhalo} selhalo**" if selhalo else ""),
-            inline=True,
-        )
-
-    if data.get("posledni_chyba"):
-        embed.add_field(
-            name="Poslední chyba", value=str(data["posledni_chyba"])[:200], inline=False
-        )
-
-    embed.set_footer(text="Aktualizuje se během startu • nový panel při každém spuštění")
+    embed.set_footer(text="Jeden panel na spuštění • aktualizuje se během startu")
     return embed

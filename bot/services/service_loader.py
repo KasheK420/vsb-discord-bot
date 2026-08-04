@@ -353,15 +353,19 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         dt = (datetime.utcnow() - t0).total_seconds()
         logger.info(f"Community cogs loaded in {dt:.2f}s")
 
-        # Jeden panel na spuštění místo desítek zpráv.
-        el = getattr(bot, "embed_logger", None)
-        if el is not None and hasattr(el, "obnov_beh"):
+        # Počty do panelu běhu, který si drží `main._update_startup_status`.
+        # Vlastní panel tady nevzniká schválně — jeden aktualizovaný embed už
+        # existuje a druhý by byl přesně ten problém, kvůli kterému se logování
+        # předělávalo.
+        if hasattr(bot, "_update_startup_status"):
             try:
-                await el.obnov_beh(
-                    start=getattr(bot, "startup_time", None),
-                    cogu_nacteno=nacteno["ok"],
-                    cogu_selhalo=nacteno["chyb"],
-                    posledni_chyba=nacteno["posledni"],
+                await bot._update_startup_status(
+                    "Rozšíření načtena",
+                    rozsireni=(
+                        f"{nacteno['ok']} načteno"
+                        + (f" · ⚠️ {nacteno['chyb']} selhalo" if nacteno["chyb"] else "")
+                    ),
+                    **({"posledni_chyba": nacteno["posledni"]} if nacteno["posledni"] else {}),
                 )
             except Exception as e:
                 logger.debug("Panel běhu se nepovedl: %s", e)

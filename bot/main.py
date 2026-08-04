@@ -79,21 +79,20 @@ class VSBBot(commands.Bot):
         if not hasattr(self.embed_logger, "update_status"):
             return
 
-        from bot.services.logging_service import LogCategory
-        from bot.services.logging_service import LogLevel as _LL
-
         self._startup_status_fields["Phase"] = phase
+        self._startup_status_fields.setdefault("start", self.startup_time)
         for k, v in fields.items():
             self._startup_status_fields[k.replace("_", " ")] = str(v)
 
         try:
-            await self.embed_logger.update_status(
-                key="bot_startup",
-                category=LogCategory.STARTUP,
-                title="🚀 Bot Startup",
-                description=f"Phase: **{phase}**",
-                level=level or _LL.INFO,
-                fields=dict(self._startup_status_fields),
+            # Přes `panel`, ne `update_status`: vykreslení řeší `postav_beh`,
+            # které z dvaceti nasbíraných polí ukáže tři podstatná. Zbytek
+            # (Bot ID, Cached Users, Global Scope…) je zajímavý jednou za rok
+            # a je v aplikačním logu.
+            from bot.utils.log_panels import PANEL_BEH, postav_beh
+
+            await self.embed_logger.panel(
+                PANEL_BEH, postav_beh(dict(self._startup_status_fields)), trvaly=False
             )
         except Exception as e:
             logging.getLogger(__name__).debug(f"Startup status update failed: {e}")
@@ -357,21 +356,23 @@ class VSBBot(commands.Bot):
             if results["users_fail"]:
                 fields["Users Missing"] = "\n".join(results["users_fail"])
 
-            await self.embed_logger.log_custom(
-                service="Config Validator",
-                title="Configuration Entities Verified",
-                description="Checked channels, roles, users configured in environment",
-                level=(
-                    LogLevel.SUCCESS
-                    if not (
-                        results["channels_fail"]
-                        or results["roles_fail"]
-                        or results["users_fail"]
-                        or results["guild_fail"]
-                    )
-                    else LogLevel.WARNING
+            # Ověření konfigurace jde do panelu běhu, ne do vlastního embedu.
+            #
+            # Vypisovat deset kanálů a devět rolí, které jsou v pořádku, nemá
+            # cenu — v pořádku být mají. Zajímavé je jedině to, co chybí, a to
+            # se vejde na jeden řádek.
+            chybi = [
+                *results["channels_fail"],
+                *results["roles_fail"],
+                *results["users_fail"],
+            ]
+            await self._update_startup_status(
+                "Konfigurace ověřena",
+                konfigurace=(
+                    f"{len(results['channels_ok'])} kanálů · "
+                    f"{len(results['roles_ok'])} rolí"
+                    + (f"\n⚠️ chybí: {', '.join(chybi[:4])}" if chybi else " · vše sedí")
                 ),
-                fields=fields,
             )
 
         # Also print to console for visibility

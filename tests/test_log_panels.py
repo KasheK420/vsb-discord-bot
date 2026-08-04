@@ -11,13 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from bot.utils.log_panels import (
-    PANEL_BEH,
-    PANEL_PREHLED,
-    formatuj_dobu,
-    postav_beh,
-    postav_prehled,
-)
+from bot.utils.log_panels import PANEL_BEH, PANEL_PREHLED, formatuj_dobu, postav_beh, postav_prehled
 
 # --------------------------------------------------------------------------- #
 # Doba běhu
@@ -108,29 +102,58 @@ def test_prehled_rika_kdy_byl_aktualizovan():
 # --------------------------------------------------------------------------- #
 
 
-def test_beh_je_zeleny_kdyz_vse_naskocilo():
-    emb = postav_beh({"cogu_nacteno": 23, "cogu_selhalo": 0})
-    assert emb.color == __import__("discord").Color.green()
+def test_beh_je_zeleny_kdyz_dobehl():
+    import discord
+
+    emb = postav_beh({"Phase": "Onboarding ready", "rozsireni": "23 načteno"})
+    assert emb.color == discord.Color.green()
 
 
 def test_beh_zoranzovi_kdyz_neco_selhalo():
     """Barva je první, čeho si člověk všimne — musí odpovídat skutečnosti."""
-    emb = postav_beh({"cogu_nacteno": 22, "cogu_selhalo": 1})
-    assert emb.color == __import__("discord").Color.orange()
-    assert "1 selhalo" in " ".join(f.value for f in emb.fields)
+    import discord
+
+    emb = postav_beh({"Phase": "Onboarding ready", "posledni chyba": "MessagesCog: boom"})
+    assert emb.color == discord.Color.orange()
 
 
-def test_beh_ukazuje_stav_sluzeb():
-    emb = postav_beh({"sluzby": {"DB": True, "Web": True, "AI": False}})
-    sluzby = next(f.value for f in emb.fields if f.name == "Služby")
-    assert "✅ DB" in sluzby
-    assert "❌ AI" in sluzby
+def test_beh_ukazuje_jen_podstatna_pole():
+    """
+    Jádro předělávky. Startovní fáze nasype do slovníku dvacet klíčů — Bot ID,
+    Cached Users, Global Scope, Commands Synced. Panel má říct, jestli bot
+    naskočil a co nesedí; zbytek je jednou za rok při ladění a je v logu.
+    """
+    emb = postav_beh(
+        {
+            "Phase": "Onboarding ready",
+            "rozsireni": "23 načteno",
+            "konfigurace": "10 kanálů · 9 rolí",
+            "Startup Time": "4.73s",
+            "Bot ID": "1332469216720322712",
+            "Cached Users": "4685",
+            "Guilds": "1",
+            "Commands Synced": "39",
+            "Global Scope": "Cleared",
+        }
+    )
+    jmena = [f.name for f in emb.fields]
+
+    assert jmena == ["Rozšíření", "Konfigurace", "Náběh"]
+    assert "Bot ID" not in jmena
+    assert "Cached Users" not in jmena
+
+
+def test_beh_ukazuje_co_v_konfiguraci_chybi():
+    """Deset kanálů v pořádku nikoho nezajímá; ten jeden chybějící ano."""
+    emb = postav_beh({"konfigurace": "10 kanálů · 9 rolí\n⚠️ chybí: vsb_news_channel_id"})
+    assert "vsb_news_channel_id" in " ".join(f.value for f in emb.fields)
 
 
 def test_beh_bez_dat_nespadne():
     """Panel se kreslí i uprostřed startu, kdy se většina hodnot ještě neví."""
     emb = postav_beh({})
     assert emb.title
+    assert emb.description
 
 
 def test_klice_panelu_se_nepletou():

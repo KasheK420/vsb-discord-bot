@@ -2095,10 +2095,3 @@ class EmbedLogger:
                 data["clenu"] = guild.member_count
 
         return await self.panel(PANEL_PREHLED, postav_prehled(data), trvaly=True)
-
-    async def obnov_beh(self, **data) -> discord.Message | None:
-        """Překreslí panel běhu. Volá se během startu, jak služby naskakují."""
-        from bot.utils.log_panels import PANEL_BEH, postav_beh
-
-        self._beh_stav.update({k: v for k, v in data.items() if v is not None})
-        return await self.panel(PANEL_BEH, postav_beh(self._beh_stav), trvaly=False)
