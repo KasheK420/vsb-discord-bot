@@ -445,6 +445,7 @@ class AuthService:
                             ),
                             level=LogLevel.SUCCESS if obnoveno else LogLevel.ERROR,
                             fields={"Uživatel": f"<@{user_id}>", "Login": existing_user.login},
+                            jen_web=True,
                         )
                     return
 
@@ -1165,6 +1166,7 @@ class AuthService:
                                         "Login": user_info.get("uid", "unknown"),
                                         "Role": ", ".join(restored)[:1024],
                                     },
+                                    jen_web=True,
                                 )
         except Exception as e:
             logger.warning(f"Kontrola/vrácení rolí pro {discord_user_id_int} selhalo: {e}")

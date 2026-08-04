@@ -353,6 +353,9 @@ class EmbedLogger:
         # Panel přehledu jde vypnout, kdyby překážel. Výchozí je zapnutý —
         # je to náhrada za 1 670 zpráv denně, ne přídavek k nim.
         self._panel_prehled: bool = _env_flag("LOG_PANEL_PREHLED", default=True)
+        # Jak často se překresluje panel přehledu. Zvlášť od `flush_interval`,
+        # protože ten je 15 min a panel má být svěžejší.
+        self._panel_interval: float = float(os.getenv("LOG_PANEL_INTERVAL", "300") or "300")
         # Sledování opakovaných chyb → automatické incidenty.
         self._incidents = IncidentTracker(
             threshold=int(os.getenv("INCIDENT_THRESHOLD", "5") or "5"),
@@ -1234,10 +1237,30 @@ class EmbedLogger:
             logger.debug("EmbedLogger: no event loop for flush task; skipping")
 
     async def _flush_loop(self) -> None:
-        """Periodically flush all registered aggregation jobs."""
+        """Periodically flush all registered aggregation jobs.
+
+        Smyčka spí po minutě a každou práci spustí, až je na řadě. Dřív spala
+        rovnou celý `flush_interval` (15 min), což by panelu přehledu vnutilo
+        stejnou periodu — a slíbených pět minut by se tiše změnilo na patnáct.
+        """
+        posledni_flush = 0.0
+        posledni_panel = 0.0
         try:
             while True:
-                await asyncio.sleep(self._flush_interval)
+                await asyncio.sleep(60)
+                ted = time.monotonic()
+
+                if self._panel_prehled and (ted - posledni_panel) >= self._panel_interval:
+                    posledni_panel = ted
+                    try:
+                        await self.obnov_prehled()
+                    except Exception as e:
+                        logger.debug("EmbedLogger: panel přehledu selhal: %s", e)
+
+                if (ted - posledni_flush) < self._flush_interval:
+                    continue
+                posledni_flush = ted
+
                 for category, key, title in list(self._flush_jobs):
                     try:
                         await self.flush_summary(category, key, title)
@@ -1254,14 +1277,6 @@ class EmbedLogger:
                 except Exception as e:
                     logger.debug(f"EmbedLogger: incident prune failed: {e}")
 
-                # Panel přehledu. Jede na téhle smyčce, aby nevznikala další —
-                # perioda je stejná (výchozí 5 min) a Discord má na editace
-                # limity, takže častěji by to stejně nemělo smysl.
-                if self._panel_prehled:
-                    try:
-                        await self.obnov_prehled()
-                    except Exception as e:
-                        logger.debug("EmbedLogger: panel přehledu selhal: %s", e)
         except asyncio.CancelledError:
             # Final flush on shutdown (best effort).
             for category, key, title in list(self._flush_jobs):
