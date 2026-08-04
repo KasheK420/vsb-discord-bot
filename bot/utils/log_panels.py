@@ -150,3 +150,58 @@ def postav_beh(data: dict) -> discord.Embed:
 
     embed.set_footer(text="Jeden panel na spuštění • aktualizuje se během startu")
     return embed
+
+
+#: Veřejný panel stavu v informační místnosti.
+PANEL_VEREJNY = "verejny_stav"
+
+
+def postav_verejny_stav(data: dict, *, ted: datetime | None = None) -> discord.Embed:
+    """Panel „jede to?" pro členy serveru.
+
+    Jiné publikum než admin panel, tedy jiný obsah. Člověka, který se přijde
+    podívat, zajímá jediné: jestli funguje ověřování, když se mu nedaří, a
+    jestli je problém na jeho straně. Počty chyb, chybějící konfigurace ani
+    interní ID sem nepatří — nic mu neřeknou a vypadá to hůř, než jak se to má.
+
+    Barva se řídí nejhorší službou. Zelená znamená „všechno jede", takže když
+    zezelená nebude, je to samo o sobě informace.
+    """
+    ted = ted or datetime.now(UTC)
+    sluzby = data.get("sluzby") or {}
+    vse_ok = all(sluzby.values()) if sluzby else True
+
+    embed = discord.Embed(
+        title="🟢  Stav služeb" if vse_ok else "🟠  Stav služeb",
+        color=discord.Color.green() if vse_ok else discord.Color.orange(),
+    )
+
+    popisky = {
+        "bot": "Bot",
+        "overovani": "Ověřování VŠB",
+        "web": "Web",
+        "ai": "AI asistent",
+    }
+    radky = []
+    for klic, popisek in popisky.items():
+        if klic not in sluzby:
+            continue
+        radky.append(f"{'🟢' if sluzby[klic] else '🔴'}  {popisek}")
+    if radky:
+        embed.add_field(name="Služby", value="\n".join(radky), inline=True)
+
+    uptime = data.get("uptime_s")
+    prava = [f"Bot běží {formatuj_dobu(uptime)}" if uptime is not None else "Bot běží"]
+    if data.get("overenych") is not None:
+        prava.append(f"{_cislo(data['overenych'])} ověřených členů")
+    embed.add_field(name="Provoz", value="\n".join(prava), inline=True)
+
+    if not vse_ok:
+        embed.description = (
+            "⚠️ Něco zrovna nefunguje. Pracujeme na tom — "
+            "pokud se ti nedaří ověřit, zkus to prosím za chvíli."
+        )
+
+    embed.set_footer(text="Aktualizuje se každých pár minut")
+    embed.timestamp = ted
+    return embed

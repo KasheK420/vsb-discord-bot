@@ -158,3 +158,70 @@ def test_beh_bez_dat_nespadne():
 
 def test_klice_panelu_se_nepletou():
     assert PANEL_PREHLED != PANEL_BEH
+
+
+# --------------------------------------------------------------------------- #
+# Veřejný panel stavu
+#
+# Jiné publikum než admin panel, tedy jiný obsah. Člověka, který se přijde
+# podívat do informací, zajímá jediné: jestli funguje ověřování, když se mu
+# nedaří, a jestli je problém na jeho straně.
+# --------------------------------------------------------------------------- #
+
+
+def test_verejny_panel_je_zeleny_kdyz_vse_jede():
+    import discord
+
+    from bot.utils.log_panels import postav_verejny_stav
+
+    emb = postav_verejny_stav({"sluzby": {"bot": True, "overovani": True, "web": True, "ai": True}})
+    assert emb.color == discord.Color.green()
+    assert not emb.description
+
+
+def test_verejny_panel_zoranzovi_pri_vypadku():
+    import discord
+
+    from bot.utils.log_panels import postav_verejny_stav
+
+    emb = postav_verejny_stav({"sluzby": {"bot": True, "overovani": False, "web": True}})
+    assert emb.color == discord.Color.orange()
+    assert "🔴" in " ".join(f.value for f in emb.fields)
+
+
+def test_pri_vypadku_rekne_lidem_co_delat():
+    """
+    Barva sama o sobě nestačí — kdo přijde s tím, že se mu nedaří ověřit,
+    potřebuje větu, ne odstín.
+    """
+    from bot.utils.log_panels import postav_verejny_stav
+
+    emb = postav_verejny_stav({"sluzby": {"overovani": False}})
+    assert "ověřit" in (emb.description or "")
+
+
+def test_verejny_panel_neukazuje_interni_veci():
+    """
+    Nejdůležitější test tohohle panelu. Počty chyb, chybějící konfigurace ani
+    interní ID členovi nic neřeknou a vypadá to hůř, než jak se to má. Ten
+    obsah patří do admin kanálu, ne do informací.
+    """
+    from bot.utils.log_panels import postav_verejny_stav
+
+    emb = postav_verejny_stav(
+        {
+            "sluzby": {"bot": True},
+            "uptime_s": 3600,
+            "overenych": 1849,
+            "chyb_dnes": 7,
+            "varovani_dnes": 32,
+            "konfigurace": "chybí: vsb_news_channel_id",
+        }
+    )
+    cely = " ".join(
+        [emb.title, emb.description or ""] + [f"{f.name} {f.value}" for f in emb.fields]
+    )
+
+    assert "chyb" not in cely.lower()
+    assert "vsb_news_channel_id" not in cely
+    assert "1 849" in cely, "počet ověřených naopak členy zajímá"

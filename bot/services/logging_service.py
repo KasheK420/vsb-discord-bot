@@ -1256,6 +1256,10 @@ class EmbedLogger:
                         await self.obnov_prehled()
                     except Exception as e:
                         logger.debug("EmbedLogger: panel přehledu selhal: %s", e)
+                    try:
+                        await self.obnov_verejny_stav()
+                    except Exception as e:
+                        logger.debug("EmbedLogger: veřejný panel selhal: %s", e)
 
                 if (ted - posledni_flush) < self._flush_interval:
                     continue
@@ -2036,7 +2040,7 @@ class EmbedLogger:
     # ----------------------------------------------------------------- #
 
     async def panel(
-        self, klic: str, embed: Embed, *, trvaly: bool = False
+        self, klic: str, embed: Embed, *, trvaly: bool = False, kanal_id: int | None = None
     ) -> discord.Message | None:
         """Jedna zpráva na klíč, přepisovaná na místě. Nikdy nevyhazuje ven.
 
@@ -2056,8 +2060,19 @@ class EmbedLogger:
 
         pool = self._db_pool()
 
-        if not self.admin_channel:
-            self.admin_channel = await self._resolve_channel()
+        # `kanal_id` je pro panely mimo admin kanál — veřejný stav jde do
+        # informační místnosti, kterou čtou členové.
+        if kanal_id:
+            cil_kanal = self.bot.get_channel(kanal_id)
+            if cil_kanal is None:
+                with contextlib.suppress(Exception):
+                    cil_kanal = await self.bot.fetch_channel(kanal_id)
+        else:
+            if not self.admin_channel:
+                self.admin_channel = await self._resolve_channel()
+            cil_kanal = self.admin_channel
+        if cil_kanal is None:
+            return None
 
         # 1) zapamatované v paměti (rychlá cesta i pro netrvalé panely)
         ulozene = self._status_messages.get(klic)
@@ -2088,7 +2103,7 @@ class EmbedLogger:
                             await LogPanelQueries.zapomen(pool, klic)
 
         # 3) nový
-        zprava = await self._safe_send_to(self.admin_channel, embed)
+        zprava = await self._safe_send_to(cil_kanal, embed)
         if zprava is None:
             return None
         self._status_messages[klic] = (zprava.channel, zprava.id)
@@ -2115,3 +2130,68 @@ class EmbedLogger:
                 data["clenu"] = guild.member_count
 
         return await self.panel(PANEL_PREHLED, postav_prehled(data), trvaly=True)
+
+    async def _stav_sluzeb(self) -> dict[str, bool]:
+        """Co běží a co ne. Nikdy nevyhazuje ven.
+
+        Kontroluje se to, co má člen šanci poznat: že bot odpovídá, že jde
+        ověření, že web žije a že AI reaguje. Databáze mezi nimi schválně není
+        samostatně — členovi neřekne nic a projeví se stejně jako výpadek
+        ověřování.
+        """
+        stav = {"bot": True}
+
+        # Ověřování stojí na databázi a na webovém serveru s callbackem.
+        pool = self._db_pool()
+        web = getattr(self.bot, "web_server", None)
+        stav["overovani"] = pool is not None and web is not None
+        if pool is not None:
+            try:
+                async with pool.acquire() as conn:
+                    await conn.fetchval("SELECT 1")
+            except Exception:
+                stav["overovani"] = False
+
+        # Web: jeden dotaz na hlavní stránku. Krátký timeout — panel se kreslí
+        # každých pár minut a čekat na mrtvý web deset vteřin nemá smysl.
+        try:
+            import aiohttp
+
+            async with (
+                aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as s,
+                s.get("https://vsb-discord.cz/") as r,
+            ):
+                stav["web"] = r.status < 500
+        except Exception:
+            stav["web"] = False
+
+        try:
+            from bot.utils.ai_helper import get_ai_service
+
+            stav["ai"] = get_ai_service() is not None
+        except Exception:
+            stav["ai"] = False
+
+        return stav
+
+    async def obnov_verejny_stav(self) -> discord.Message | None:
+        """Překreslí veřejný panel v informační místnosti."""
+        from bot.database.queries.log_panel_queries import LogPanelQueries
+        from bot.utils.log_panels import PANEL_VEREJNY, postav_verejny_stav
+
+        kanal_id = int(os.getenv("PUBLIC_STATUS_CHANNEL_ID", "754122278203031697") or 0)
+        if not kanal_id:
+            return None
+
+        data: dict[str, Any] = {"sluzby": await self._stav_sluzeb()}
+        start = getattr(self.bot, "startup_time", None)
+        if start is not None:
+            with contextlib.suppress(Exception):
+                data["uptime_s"] = (datetime.utcnow() - start).total_seconds()
+        with contextlib.suppress(Exception):
+            cisla = await LogPanelQueries.cisla(self._db_pool())
+            data["overenych"] = cisla.get("overenych")
+
+        return await self.panel(
+            PANEL_VEREJNY, postav_verejny_stav(data), trvaly=True, kanal_id=kanal_id
+        )
