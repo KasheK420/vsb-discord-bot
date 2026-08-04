@@ -1060,3 +1060,76 @@ def test_zahozene_neni_ztracene(caplog):
         asyncio.run(el._route(LogCategory.SERVER, emb, level=LogLevel.INFO))
 
     assert any("Člen upraven" in r.getMessage() for r in caplog.records)
+
+
+# --------------------------------------------------------------------------- #
+# Ladicí stopy přihlášení
+#
+# Jedno přihlášení přes CAS vyrábělo osm zpráv: šest mezikroků plus začátek
+# a výsledek. Mezikroky jsou ladicí stopa — mají smysl při dohledávání „proč
+# se tomuhle člověku nepodařilo ověřit", ne v kanálu pro lidi.
+# --------------------------------------------------------------------------- #
+
+
+def test_jen_web_neposila_do_discordu():
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=False)  # profil "full" — a stejně nesmí projít
+
+    asyncio.run(
+        el.log_custom(
+            service="Authentication",
+            title="CAS Ticket Validation",
+            description="ověřuji lístek",
+            jen_web=True,
+        )
+    )
+
+    assert len(chan.sent) == 0
+
+
+def test_jen_web_ale_do_databaze_ano(caplog):
+    """
+    Nesmí to být tichá ztráta: stopa má skončit v `bot_logs`, odkud ji web
+    ukáže. Právě proto se dá u nepovedeného ověření dohledat, kde to spadlo.
+    """
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=False)
+
+    with caplog.at_level(logging.INFO, logger="bot.log.web_only"):
+        asyncio.run(
+            el.log_custom(
+                service="Authentication",
+                title="CAS Response Parsed",
+                description="sit0048",
+                fields={"Typ": "Student"},
+                jen_web=True,
+            )
+        )
+
+    zpravy = " ".join(r.getMessage() for r in caplog.records)
+    assert "CAS Response Parsed" in zpravy
+    assert "sit0048" in zpravy
+
+
+def test_bez_jen_web_se_chova_jako_driv():
+    """Druhá strana — přepínač nesmí utnout běžné volání."""
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=False)
+
+    asyncio.run(el.log_custom(service="Authentication", title="Ověření selhalo", description="x"))
+
+    assert len(chan.sent) == 1
+
+
+def test_log_custom_prochazi_branou():
+    """
+    `log_custom` posílal přes `_safe_send_to`, tedy mimo hrdlo. Se zpřísněným
+    profilem by tudy dál tekly kategorie, které mají jít jen na web.
+    """
+    chan = FakeTextChannel()
+    el = _make_logger(chan, use_threads=False)
+    el.log_profile = "essential"
+
+    asyncio.run(el.log_custom(service="Economy", title="Nákup", description="někdo koupil roli"))
+
+    assert len(chan.sent) == 0

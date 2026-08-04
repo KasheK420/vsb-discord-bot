@@ -567,6 +567,7 @@ class AuthService:
                         "Service URL": self.service_url,
                         "Pending Auths": str(len(self.pending_auths)),
                     },
+                    jen_web=True,
                 )
             )
 
@@ -828,6 +829,7 @@ class AuthService:
                     "Auth Age (s)": auth_age_s,
                     "Client IP": login_ip or "unknown",
                 },
+                jen_web=True,
             )
 
         try:
@@ -947,6 +949,7 @@ class AuthService:
                     "Validate URL": self.cas_validate_url,
                     "Service (w/ state)": service_url_with_state,
                 },
+                jen_web=True,
             )
 
         async with aiohttp.ClientSession() as session:
@@ -988,6 +991,7 @@ class AuthService:
                             "Email": attributes.get("mail", "not provided")[:80],
                             "Affiliations": attributes.get("eduPersonAffiliation", "n/a")[:120],
                         },
+                        jen_web=True,
                     )
                 )
 
@@ -1252,6 +1256,7 @@ class AuthService:
                     description=title_desc[1],
                     level=LogLevel.INFO,
                     fields={"Type": title_desc[0], "Reason": reason},
+                    jen_web=True,
                 )
             )
         return user_type
@@ -1306,6 +1311,7 @@ class AuthService:
                         "Role ID": str(role_id),
                         "Guild": guild.name,
                     },
+                    jen_web=True,
                 )
         except discord.Forbidden:
             logger.error("Missing permission to assign role")

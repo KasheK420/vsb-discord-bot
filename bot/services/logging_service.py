@@ -1776,6 +1776,7 @@ class EmbedLogger:
         level: LogLevel = LogLevel.INFO,
         fields: list[tuple] | dict[str, Any] | None = None,
         footer: str | None = None,
+        jen_web: bool = False,
     ):
         """
         Log custom events with flexible formatting.
@@ -1784,6 +1785,13 @@ class EmbedLogger:
         event is routed through :meth:`log_event` (per-category thread + TTL
         dedup). Behaviour ("something gets logged") and the signature are kept
         backwards compatible.
+
+        ``jen_web=True`` je pro **ladicí stopy**: záznamy, které mají smysl při
+        dohledávání „proč se tomuhle člověku nepodařilo ověřit", ale do kanálu
+        pro lidi nepatří. Typicky mezikroky přihlášení přes CAS — jedno
+        přihlášení jich vyrobí šest a výsledek stejně shrne jeden embed. Zápis
+        se pošle přes `bot.log.web_only`, takže skončí v `bot_logs` a web ho
+        ukáže; jen se o něm nikomu nezvoní.
         """
         # Track service statistics (unchanged behaviour).
         if service not in self.stats["logs_by_service"]:
@@ -1792,7 +1800,14 @@ class EmbedLogger:
 
         category = infer_category(service)
 
-        if not self._allowed_in_discord(category, level, f"[{service}] {title}", description):
+        if jen_web:
+            _web_only_logger.info(
+                "[%s] %s — %s%s",
+                service,
+                title,
+                (description or "").replace("\n", " ")[:400],
+                f" | {_normalize_fields(fields)}" if fields else "",
+            )
             return
 
         embed = self._create_base_embed(
@@ -1801,19 +1816,16 @@ class EmbedLogger:
         self._add_fields_to_embed(embed, fields)
         embed.set_footer(text=footer or f"{service} Service Monitor")
 
-        # Dedup by service+title (preserves the old content-hash semantics).
-        dedup_key = f"custom_{service}_{title}".lower().replace(" ", "_")
-        key = compute_dedup_key(category, title, fields, dedup_key)
-        if self._dedup.is_duplicate(key):
-            logger.debug(f"EmbedLogger: deduped custom log {key}")
-            return
-
-        if not self.admin_channel:
-            self.admin_channel = await self._resolve_channel()
-            if self.admin_channel:
-                self._setup_done = True
-
-        await self._safe_send_to(await self._target_for_async(category), embed)
+        # Přes `_route`, ne přes `_safe_send_to`: jinak by tahle cesta bránu
+        # obcházela stejně, jako to dělal ServerLogCog.
+        await self._route(
+            category,
+            embed,
+            dedup_title=title,
+            dedup_fields=fields,
+            dedup_key=f"custom_{service}_{title}".lower().replace(" ", "_"),
+            level=level,
+        )
 
     # --------------- Convenience Methods ---------------
 
