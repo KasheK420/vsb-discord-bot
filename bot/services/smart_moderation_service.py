@@ -2041,6 +2041,17 @@ class SmartModerationService:
             description=description,
             level=level,
             fields=fields,
+            # Zachycení, po kterém se nic nestalo, není událost k reakci.
+            #
+            # `level` se počítá ze závažnosti dřív, než se ví, že je uživatel
+            # nebo kanál z automoderace vyňatý — „high" tak šlo do Discordu
+            # jako ERROR a prošlo každým profilem. Za deset minut se tím do log
+            # kanálu třikrát znovu vypsala tatáž nadávka, aniž by se s ní
+            # cokoli dělalo.
+            #
+            # Výjimka z automoderace je záměrná konfigurace. Bot, který dělá,
+            # co mu bylo řečeno, není zpráva; na webu to dohledatelné zůstává.
+            jen_web=bool(skip_reason),
         )
 
     async def _has_whitelisted_role(self, member: discord.Member) -> bool:

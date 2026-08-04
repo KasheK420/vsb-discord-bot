@@ -1357,7 +1357,12 @@ class EmbedLogger:
         old message is deleted (best effort) and the final embed is posted to
         the proper target instead. Never raises into the caller.
         """
-        message = self.pending_embeds.get(user_id)
+        # Klíč vždy jako řetězec. `log_auth_start` ho dostává jako `user_id`
+        # z jedné části auth flow a `log_auth_success` jako `discord_user_id`
+        # z druhé; stačí, aby jeden byl int, a hledání minulo — načež se místo
+        # přepsání čekajícího embedu pošle druhá zpráva. Navenek to vypadá jako
+        # „logger spamuje", ne jako neshoda typů.
+        message = self.pending_embeds.get(str(user_id))
         if not message:
             await self._route(LogCategory.AUTH, embed, dedup=False, level=LogLevel.AUTH)
             return
@@ -1376,7 +1381,7 @@ class EmbedLogger:
         except Exception:
             await self._route(LogCategory.AUTH, embed, dedup=False, level=LogLevel.AUTH)
         finally:
-            self.pending_embeds.pop(user_id, None)
+            self.pending_embeds.pop(str(user_id), None)
 
     async def log_auth_start(self, user_id: str, username: str) -> int | None:
         """Log authentication start with pending status"""
@@ -1410,7 +1415,7 @@ class EmbedLogger:
             level=LogLevel.AUTH,
         )
         if message:
-            self.pending_embeds[user_id] = message
+            self.pending_embeds[str(user_id)] = message
             return message.id
         return None
 

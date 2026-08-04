@@ -519,12 +519,16 @@ class _CapturingLogger:
     def __init__(self):
         self.calls = []
 
+    # `**kwargs` schválně: `log_custom` dostalo `jen_web` a úzká náhrada by
+    # spadla na tom, že testovaný kód předal argument navíc — což s tím, co
+    # tyhle testy ověřují, nesouvisí.
     async def log_custom(
-        self, *, service, title, description, level=None, fields=None, footer=None
+        self, *, service, title, description, level=None, fields=None, footer=None, **kwargs
     ):
         self.calls.append(
             {
                 "service": service,
+                "jen_web": kwargs.get("jen_web", False),
                 "title": title,
                 "description": description,
                 "level": level,
@@ -1258,3 +1262,43 @@ def test_prune_review_queue_caps_size_keeps_newest():
 
     assert removed == 7
     assert [i["message_id"] for i in s.review_queue] == [7, 8, 9]
+
+
+def test_zachyceni_bez_akce_jde_jen_na_web(monkeypatch):
+    """
+    Zachycení, po kterém se nic nestalo, se pořád audituje — ale ne do Discordu.
+
+    Úroveň se počítá ze závažnosti dřív, než se ví, že je uživatel nebo kanál
+    z automoderace vyňatý. „High" tak šlo jako ERROR a prošlo každým profilem;
+    za deset minut se tím do log kanálu třikrát znovu vypsala tatáž nadávka,
+    aniž by se s ní cokoli dělalo. Výjimka je záměrná konfigurace — bot, který
+    dělá, co mu bylo řečeno, není zpráva.
+    """
+    import asyncio
+
+    _set_ai_verdict(monkeypatch, is_appropriate=False)
+    s = _fresh_service()
+    wl_id = s.config.get("whitelisted_channels", [0])[0]
+    msg = _FakeMessage("negr", channel=_FakeChannel(cid=wl_id, name="vip"))
+
+    asyncio.run(s.on_message(msg))
+
+    assert s.executed == []
+    assert len(s.embed_logger.calls) == 1
+    zaznam = s.embed_logger.calls[0]
+    assert zaznam["jen_web"] is True, "vyňaté zachycení nemá chodit do Discordu"
+    assert "whitelisted" in zaznam["fields"]["Akce"].lower(), "audit ale zůstává"
+
+
+def test_skutecny_zasah_do_discordu_chodi(monkeypatch):
+    """Druhá strana — když se opravdu zasáhne, moderátoři to vidět mají."""
+    import asyncio
+
+    _set_ai_verdict(monkeypatch, is_appropriate=False)
+    s = _fresh_service()
+    msg = _FakeMessage("negr", channel=_FakeChannel(cid=999_111, name="general"))
+
+    asyncio.run(s.on_message(msg))
+
+    zasahy = [c for c in s.embed_logger.calls if not c["jen_web"]]
+    assert zasahy, "zásah musí být vidět v Discordu"
