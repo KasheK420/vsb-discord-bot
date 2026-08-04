@@ -1050,6 +1050,8 @@ class EmbedLogger:
         dedup_fields: list[tuple] | dict[str, Any] | None = None,
         dedup_key: str | None = None,
         dedup: bool = True,
+        level: LogLevel = LogLevel.INFO,
+        vzdy: bool = False,
     ) -> discord.Message | None:
         """
         Single routing path shared by EVERY specialised ``log_*`` method: post
@@ -1062,7 +1064,24 @@ class EmbedLogger:
         :meth:`_safe_send` which always targeted the MAIN channel — so their
         events never reached the per-category threads. Routing them through here
         fixes "logging into the threads stopped working".
+
+        Brána je tady, ne u volajících
+        ------------------------------
+        ``discord_log_policy`` se do 2026-08-04 uplatňovala jen ve dvou z osmnácti
+        vstupních bodů. Ostatní volaly ``_route`` nebo ``_safe_send_to`` rovnou
+        a nastavení ``DISCORD_LOG_PROFILE`` je míjelo. Nejhorší případ byl
+        ``ServerLogCog``, který sahá na tuhle privátní metodu zvenčí a posílal
+        784 zpráv denně v kategorii, kterou má profil zahazovat.
+
+        Kontrola proto sedí tady — na jediném místě, kudy prochází každé
+        odeslání. Kdo ji chce obejít, musí napsat ``vzdy=True``, což je vidět
+        při čtení kódu i v diffu. Dnes to platí pro chyby (ty jdou ven vždycky)
+        a pro panely, které se přepisují na místě.
         """
+        if not vzdy and not self._allowed_in_discord(
+            category, level, embed.title or dedup_title or "", embed.description or ""
+        ):
+            return None
         if dedup:
             key = compute_dedup_key(category, dedup_title, dedup_fields, dedup_key)
             if self._dedup.is_duplicate(key):
@@ -1092,9 +1111,8 @@ class EmbedLogger:
 
         Returns the sent message, or None if it was deduped/dropped.
         """
-        if not self._allowed_in_discord(category, level, title, description):
-            return None
-
+        # Brána tady není schválně — dělá to `_route`, aby existovala jen
+        # jedna a nešla obejít. Viz komentář u `_route`.
         embed = self._create_base_embed(title, description, level)
         self._add_fields_to_embed(embed, fields)
         embed.set_footer(text=f"{category.value} • Category Log")
@@ -1105,6 +1123,7 @@ class EmbedLogger:
             dedup_title=title,
             dedup_fields=fields,
             dedup_key=dedup_key,
+            level=level,
         )
 
     async def update_status(
@@ -1306,7 +1325,7 @@ class EmbedLogger:
         """
         message = self.pending_embeds.get(user_id)
         if not message:
-            await self._route(LogCategory.AUTH, embed, dedup=False)
+            await self._route(LogCategory.AUTH, embed, dedup=False, level=LogLevel.AUTH)
             return
         try:
             target = await self._target_for_async(LogCategory.AUTH)
@@ -1321,7 +1340,7 @@ class EmbedLogger:
             else:
                 await message.edit(embed=embed)
         except Exception:
-            await self._route(LogCategory.AUTH, embed, dedup=False)
+            await self._route(LogCategory.AUTH, embed, dedup=False, level=LogLevel.AUTH)
         finally:
             self.pending_embeds.pop(user_id, None)
 
@@ -1354,6 +1373,7 @@ class EmbedLogger:
             dedup_title="Authentication Started",
             dedup_key=f"auth_start_{user_id}",
             dedup=False,
+            level=LogLevel.AUTH,
         )
         if message:
             self.pending_embeds[user_id] = message
@@ -1496,6 +1516,7 @@ class EmbedLogger:
             embed,
             dedup_title=f"[{service_name}] {event_type}",
             dedup_key=f"service_{service_name}_{event_type}".lower().replace(" ", "_"),
+            level=level,
         )
 
     async def log_database_operation(
@@ -1539,6 +1560,7 @@ class EmbedLogger:
             embed,
             dedup_title="Database Operation",
             dedup_key=f"db_{operation}_{table}".lower(),
+            level=LogLevel.DATABASE if hasattr(LogLevel, "DATABASE") else LogLevel.INFO,
         )
 
     async def log_error(self, service: str, error: Exception, context: str | None = None):
@@ -1654,6 +1676,7 @@ class EmbedLogger:
             embed,
             dedup_title="Moderation Action",
             dedup_key=f"moderation_{action}_{target_id}".lower().replace(" ", "_"),
+            level=LogLevel.WARNING,
         )
 
     async def log_security_event(
@@ -1698,6 +1721,7 @@ class EmbedLogger:
             embed,
             dedup_title=f"Security Event - {event_type}",
             dedup_key=f"security_{event_type}_{severity}".lower().replace(" ", "_"),
+            level=level,
         )
 
     # --------------- Performance & Monitoring ---------------
@@ -1739,6 +1763,7 @@ class EmbedLogger:
             embed,
             dedup_title="Performance Metric",
             dedup_key=f"perf_{operation}".lower().replace(" ", "_"),
+            level=level,
         )
 
     # --------------- Custom & Generic Logging ---------------
@@ -1841,6 +1866,7 @@ class EmbedLogger:
             embed,
             dedup_title=title,
             dedup_key=f"command_{command}_{actor_id}",
+            level=level,
         )
 
     async def log_warning(

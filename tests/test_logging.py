@@ -26,6 +26,7 @@ Run from repo root:
 """
 
 import asyncio
+import logging
 import os
 import sys
 
@@ -836,13 +837,17 @@ def test_log_event_delegates_to_route():
     el = _make_logger(chan, use_threads=True)
     calls = {}
 
+    # `**kwargs` schválně: `_route` dostal parametry `level` a `vzdy`, když se
+    # do něj přesunula brána, a úzká náhrada by spadla na tom, že testovaná
+    # metoda předala argument navíc — což s tím, co test ověřuje, nesouvisí.
     async def fake_route(
-        category, embed, *, dedup_title="", dedup_fields=None, dedup_key=None, dedup=True
+        category, embed, *, dedup_title="", dedup_fields=None, dedup_key=None, dedup=True, **kwargs
     ):
         calls["category"] = category
         calls["dedup_title"] = dedup_title
         calls["dedup_key"] = dedup_key
         calls["dedup"] = dedup
+        calls["level"] = kwargs.get("level")
         return None
 
     el._route = fake_route
@@ -969,3 +974,89 @@ def test_stale_persisted_thread_id_recreated_once(monkeypatch):
     assert chan.created_thread_names == [ai_name]
     assert mem.store["AI"]["thread_id"] == el._threads[LogCategory.AI].id
     assert mem.store["AI"]["thread_id"] != 999999
+
+
+# --------------------------------------------------------------------------- #
+# Brána na hrdle
+#
+# `discord_log_policy` se do 2026-08-04 uplatňovala jen ve dvou z osmnácti
+# vstupních bodů; ostatní volaly `_route` rovnou a nastavení
+# DISCORD_LOG_PROFILE je míjelo. Nejhorší byl ServerLogCog, který sahá na
+# `_route` zvenčí jako na privátní metodu a posílal 784 zpráv denně
+# v kategorii, kterou má profil zahazovat.
+#
+# Pozor: `_make_logger` nastavuje profil na "full", takže zbytek testů v tomhle
+# souboru bránu vůbec nepotká. Proto se tady profil přepisuje ručně.
+# --------------------------------------------------------------------------- #
+
+
+def _logger_essential(channel):
+    el = _make_logger(channel, use_threads=False)
+    el.log_profile = "essential"
+    return el
+
+
+def test_route_zahodi_co_profil_nepousti():
+    """Jádro opravy: kontrola je v `_route`, ne u volajících."""
+    chan = FakeTextChannel()
+    el = _logger_essential(chan)
+    emb = el._create_base_embed("Člen upraven", "přezdívka", LogLevel.INFO)
+
+    asyncio.run(el._route(LogCategory.SERVER, emb, level=LogLevel.INFO))
+
+    assert len(chan.sent) == 0
+
+
+def test_route_pousti_to_co_si_zada_pozornost():
+    """Druhá strana — brána nesmí utnout i to, kvůli čemu lidi ten kanál mají."""
+    chan = FakeTextChannel()
+    el = _logger_essential(chan)
+    emb = el._create_base_embed("Ban", "spam", LogLevel.WARNING)
+
+    asyncio.run(el._route(LogCategory.MODERATION, emb, level=LogLevel.WARNING))
+
+    assert len(chan.sent) == 1
+
+
+def test_vzdy_je_jedina_cesta_kolem():
+    """
+    Výjimka existuje (chyby a panely), ale musí být napsaná — tedy vidět
+    v kódu i v diffu, ne vzniknout opomenutím.
+    """
+    chan = FakeTextChannel()
+    el = _logger_essential(chan)
+    emb = el._create_base_embed("Panel", "přehled", LogLevel.INFO)
+
+    asyncio.run(el._route(LogCategory.SERVER, emb, level=LogLevel.INFO, vzdy=True))
+
+    assert len(chan.sent) == 1
+
+
+def test_volani_zvenci_uz_branu_neobejde():
+    """
+    Přesně případ ServerLogCog: cizí kód volá `_route` napřímo. Dřív tím
+    politiku minul, teď ne — a to je celý smysl přesunu na hrdlo.
+    """
+    chan = FakeTextChannel()
+    el = _logger_essential(chan)
+    emb = el._create_base_embed("Člen upraven", "role", LogLevel.INFO)
+
+    # tak, jak to dělá server_log_cog.py
+    asyncio.run(el._route(LogCategory.SERVER, emb, dedup=False, level=LogLevel.INFO))
+
+    assert len(chan.sent) == 0
+
+
+def test_zahozene_neni_ztracene(caplog):
+    """
+    Co neprojde do Discordu, musí skončit v `bot_logs` přes web_only logger —
+    jinak by se ze zpřísnění profilu stala tichá ztráta dat.
+    """
+    chan = FakeTextChannel()
+    el = _logger_essential(chan)
+    emb = el._create_base_embed("Člen upraven", "přezdívka změněna", LogLevel.INFO)
+
+    with caplog.at_level(logging.INFO, logger="bot.log.web_only"):
+        asyncio.run(el._route(LogCategory.SERVER, emb, level=LogLevel.INFO))
+
+    assert any("Člen upraven" in r.getMessage() for r in caplog.records)
