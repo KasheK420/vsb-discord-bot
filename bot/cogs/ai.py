@@ -1032,6 +1032,54 @@ class AICog(commands.Cog):
             ephemeral=True,
         )
 
+    @ai.command(name="mode", description="Přepni styl odpovědí AI (zdvořilý / přímý).")
+    @app_commands.describe(primy="Zapnout přímý režim — bez servítků, bez moralizování")
+    async def ai_mode(self, interaction: Interaction, primy: bool | None = None):
+        """
+        Přepínač stylu, který si každý nastavuje sám.
+
+        Bez parametru jen ukáže, co má zapnuté — přepínač, u kterého se nedá
+        zjistit stav, lidi přepínají naslepo a pak si stěžují na obojí.
+
+        Ephemeral: je to jeho nastavení, ne oznámení pro kanál.
+        """
+        ai_service = get_ai_service()
+        if ai_service is None:
+            return await interaction.response.send_message(
+                "❌ AI služba není dostupná.", ephemeral=True
+            )
+
+        uid = str(interaction.user.id)
+        if primy is None:
+            zapnuto = await ai_service.ma_primy_rezim(uid)
+            return await interaction.response.send_message(
+                f"Máš zapnutý **{'přímý' if zapnuto else 'zdvořilý'}** režim.\n"
+                "-# Přepneš přes `/ai mode primy:True` nebo `False`.",
+                ephemeral=True,
+            )
+
+        await ai_service.nastav_primy_rezim(uid, primy)
+        if primy:
+            zprava = (
+                "😈 **Přímý režim zapnutý.**\n"
+                "Odpovídám bez servítků: žádné omluvy, žádné moralizování, "
+                "sprostá slova i ostré názory v pořádku.\n"
+                "-# Pozor: model má vlastní meze, které tímhle neobejdu — "
+                "když něco odmítne, odmítne to i tak. Jen o tom nebude kázat."
+            )
+        else:
+            zprava = "🙂 **Zdvořilý režim zapnutý.** Zpátky do normálu."
+        await interaction.response.send_message(zprava, ephemeral=True)
+
+        # Do logu, ne do kanálu: je užitečné vědět, kdo si co zapnul, kdyby se
+        # pak řešilo, proč bot někomu odpověděl jinak než jindy.
+        logger.info(
+            "[AI] %s (%s) přepnul přímý režim na %s",
+            interaction.user,
+            uid,
+            primy,
+        )
+
     @ai.command(name="memory", description="Co si o tobě AI dlouhodobě pamatuje (a smazání).")
     @app_commands.describe(smazat="Smazat celou uloženou paměť")
     async def ai_memory(self, interaction: Interaction, smazat: bool = False):

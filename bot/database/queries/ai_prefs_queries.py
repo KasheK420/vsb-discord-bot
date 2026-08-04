@@ -52,6 +52,11 @@ class AIPrefsQueries:
                 "ALTER TABLE ai_user_prefs "
                 "ADD COLUMN IF NOT EXISTS profile_updated_at TIMESTAMPTZ;"
             )
+            # Přímý režim, který si člověk zapíná sám (viz /ai mode).
+            await conn.execute(
+                "ALTER TABLE ai_user_prefs "
+                "ADD COLUMN IF NOT EXISTS primy_rezim BOOLEAN NOT NULL DEFAULT FALSE;"
+            )
 
     @staticmethod
     async def get_language(pool: asyncpg.Pool | None, user_id: str) -> str | None:
@@ -155,4 +160,33 @@ class AIPrefsQueries:
                 "UPDATE ai_user_prefs SET profile = '', topics = '[]'::jsonb, "
                 "profile_updated_at = now() WHERE user_id=$1",
                 str(user_id),
+            )
+
+    @staticmethod
+    async def get_primy_rezim(pool: asyncpg.Pool | None, user_id: str) -> bool:
+        """Má tenhle člověk zapnutý přímý režim?
+
+        Bez databáze se vrací False. Výchozí stav je zdvořilý asistent — kdo
+        chce jiný, řekne si o něj sám a je o tom záznam.
+        """
+        if pool is None:
+            return False
+        async with pool.acquire() as conn:
+            hodnota = await conn.fetchval(
+                "SELECT primy_rezim FROM ai_user_prefs WHERE user_id=$1", str(user_id)
+            )
+        return bool(hodnota)
+
+    @staticmethod
+    async def set_primy_rezim(pool: asyncpg.Pool | None, user_id: str, zapnuto: bool) -> None:
+        if pool is None:
+            return
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO ai_user_prefs(user_id, primy_rezim) VALUES ($1, $2)
+                ON CONFLICT (user_id) DO UPDATE SET primy_rezim = EXCLUDED.primy_rezim
+                """,
+                str(user_id),
+                bool(zapnuto),
             )
