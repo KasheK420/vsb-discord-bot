@@ -5,6 +5,7 @@ Enhanced with comprehensive logging capabilities
 """
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import os
@@ -312,7 +313,11 @@ class EmbedLogger:
 
         # ----------------------- EmbedLogger v2 state ----------------------- #
         # Whether to use per-category threads (graceful fallback to main chan).
-        self.use_threads: bool = _env_flag("LOG_USE_THREADS", default=True)
+        # Vlákna vypnutá: třináct vláken znamenalo třináct míst, kam se musí
+        # koukat, a pět z nich bylo dva měsíce mrtvých. Po zpřísnění politiky
+        # zbývá ~45 zpráv denně, což se v jednom kanálu čte líp než rozdělené.
+        # Přepínač zůstává, kdyby se to mělo vrátit.
+        self.use_threads: bool = _env_flag("LOG_USE_THREADS", default=False)
         # Cache of category -> Thread object (resolved lazily / on first use).
         self._threads: dict[LogCategory, discord.Thread] = {}
         # Persisted thread ids loaded from DB on setup ({category_name: thread_id}).
@@ -343,6 +348,11 @@ class EmbedLogger:
         self._flush_jobs: list[tuple[LogCategory, str, str]] = []
         # Kolik toho do Discordu pustíme — viz discord_log_policy.
         self.log_profile: str = os.getenv("DISCORD_LOG_PROFILE", "essential")
+        # Stav panelu běhu — plní se během startu, jak služby naskakují.
+        self._beh_stav: dict[str, Any] = {}
+        # Panel přehledu jde vypnout, kdyby překážel. Výchozí je zapnutý —
+        # je to náhrada za 1 670 zpráv denně, ne přídavek k nim.
+        self._panel_prehled: bool = _env_flag("LOG_PANEL_PREHLED", default=True)
         # Sledování opakovaných chyb → automatické incidenty.
         self._incidents = IncidentTracker(
             threshold=int(os.getenv("INCIDENT_THRESHOLD", "5") or "5"),
@@ -1243,6 +1253,15 @@ class EmbedLogger:
                         logger.debug("EmbedLogger: uklizeno %d starých otisků incidentů", dropped)
                 except Exception as e:
                     logger.debug(f"EmbedLogger: incident prune failed: {e}")
+
+                # Panel přehledu. Jede na téhle smyčce, aby nevznikala další —
+                # perioda je stejná (výchozí 5 min) a Discord má na editace
+                # limity, takže častěji by to stejně nemělo smysl.
+                if self._panel_prehled:
+                    try:
+                        await self.obnov_prehled()
+                    except Exception as e:
+                        logger.debug("EmbedLogger: panel přehledu selhal: %s", e)
         except asyncio.CancelledError:
             # Final flush on shutdown (best effort).
             for category, key, title in list(self._flush_jobs):
@@ -1991,3 +2010,95 @@ class EmbedLogger:
         except Exception as e:
             logger.error(f"Logging health check failed: {e}")
             return False
+
+    # ----------------------------------------------------------------- #
+    # Trvalé panely
+    # ----------------------------------------------------------------- #
+
+    async def panel(
+        self, klic: str, embed: Embed, *, trvaly: bool = False
+    ) -> discord.Message | None:
+        """Jedna zpráva na klíč, přepisovaná na místě. Nikdy nevyhazuje ven.
+
+        ``trvaly=True`` uloží ID zprávy do databáze, takže ji najde i po
+        restartu. Bez toho by každé nasazení — a Watchtower jich dělá několik
+        denně — nechalo v kanálu další mrtvý panel.
+
+        ``trvaly=False`` drží ID jen v paměti, což je správně pro panel běhu:
+        ten má po restartu vzniknout znovu, protože je to záznam „tenhle běh
+        začal tady".
+
+        Panely obcházejí bránu (``vzdy=True``) schválně. Nejsou to události,
+        na které se dá reagovat — jsou to okna do stavu a jejich hodnota je
+        v tom, že tam pořád jsou.
+        """
+        from bot.database.queries.log_panel_queries import LogPanelQueries
+
+        pool = self._db_pool()
+
+        if not self.admin_channel:
+            self.admin_channel = await self._resolve_channel()
+
+        # 1) zapamatované v paměti (rychlá cesta i pro netrvalé panely)
+        ulozene = self._status_messages.get(klic)
+        if ulozene is not None:
+            cil, message_id = ulozene
+            try:
+                zprava = await cil.fetch_message(message_id)
+                await zprava.edit(embed=embed)
+                return zprava
+            except Exception:
+                self._status_messages.pop(klic, None)
+
+        # 2) zapamatované v databázi
+        if trvaly and pool is not None:
+            with contextlib.suppress(Exception):
+                ulozene = await LogPanelQueries.nacti(pool, klic)
+                if ulozene:
+                    channel_id, message_id = ulozene
+                    kanal = self.bot.get_channel(channel_id)
+                    if kanal is not None:
+                        try:
+                            zprava = await kanal.fetch_message(message_id)
+                            await zprava.edit(embed=embed)
+                            self._status_messages[klic] = (kanal, zprava.id)
+                            return zprava
+                        except discord.NotFound:
+                            # Panel někdo smazal — zapomenout a publikovat nový.
+                            await LogPanelQueries.zapomen(pool, klic)
+
+        # 3) nový
+        zprava = await self._safe_send_to(self.admin_channel, embed)
+        if zprava is None:
+            return None
+        self._status_messages[klic] = (zprava.channel, zprava.id)
+        if trvaly and pool is not None:
+            with contextlib.suppress(Exception):
+                await LogPanelQueries.zapamatuj(pool, klic, zprava.channel.id, zprava.id)
+        return zprava
+
+    async def obnov_prehled(self) -> discord.Message | None:
+        """Překreslí panel přehledu aktuálními čísly."""
+        from bot.database.queries.log_panel_queries import LogPanelQueries
+        from bot.utils.log_panels import PANEL_PREHLED, postav_prehled
+
+        data = await LogPanelQueries.cisla(self._db_pool())
+
+        start = getattr(self.bot, "startup_time", None)
+        if start is not None:
+            with contextlib.suppress(Exception):
+                data["uptime_s"] = (datetime.utcnow() - start).total_seconds()
+
+        with contextlib.suppress(Exception):
+            guild = next(iter(getattr(self.bot, "guilds", []) or []), None)
+            if guild is not None:
+                data["clenu"] = guild.member_count
+
+        return await self.panel(PANEL_PREHLED, postav_prehled(data), trvaly=True)
+
+    async def obnov_beh(self, **data) -> discord.Message | None:
+        """Překreslí panel běhu. Volá se během startu, jak služby naskakují."""
+        from bot.utils.log_panels import PANEL_BEH, postav_beh
+
+        self._beh_stav.update({k: v for k, v in data.items() if v is not None})
+        return await self.panel(PANEL_BEH, postav_beh(self._beh_stav), trvaly=False)

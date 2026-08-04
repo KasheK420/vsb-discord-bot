@@ -129,6 +129,9 @@ async def init_core_services(bot: discord.Client, config):
         await ModerationQueueQueries.ensure_schema(pool)
         await BotConfigQueries.ensure_schema(pool)
         await UserWarningStateQueries.ensure_schema(pool)
+        from bot.database.queries.log_panel_queries import LogPanelQueries
+
+        await LogPanelQueries.ensure_schema(pool)
         await PanelPublishQueries.ensure_schema(pool)
         await BotActionsQueries.ensure_schema(pool)
 
@@ -278,12 +281,20 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
 
         # New feature cogs (W9 MEE6-style + W10 stats + previously-unregistered HelpCenter).
         # Each wrapped individually so one bad cog cannot abort the rest.
+        # Počty do panelu běhu. Dřív každý cog hlásil vlastní zprávu do
+        # Discordu; dvacet tři řádků „Loaded cog: X" je aplikační log, ne
+        # informace pro člověka. Zajímavé je až shrnutí a to, co selhalo.
+        nacteno = {"ok": 0, "chyb": 0, "posledni": None}
+
         async def _try_add(label, factory):
             try:
                 await bot.add_cog(factory())
                 logger.info(f"Loaded cog: {label}")
+                nacteno["ok"] += 1
             except Exception as exc:
                 logger.error(f"Failed to load cog {label}: {exc}")
+                nacteno["chyb"] += 1
+                nacteno["posledni"] = f"{label}: {exc}"
 
         from bot.cogs.daily18_cog import Daily18Cog
         from bot.cogs.diagnostics_cog import DiagnosticsCog
@@ -341,6 +352,19 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
 
         dt = (datetime.utcnow() - t0).total_seconds()
         logger.info(f"Community cogs loaded in {dt:.2f}s")
+
+        # Jeden panel na spuštění místo desítek zpráv.
+        el = getattr(bot, "embed_logger", None)
+        if el is not None and hasattr(el, "obnov_beh"):
+            try:
+                await el.obnov_beh(
+                    start=getattr(bot, "startup_time", None),
+                    cogu_nacteno=nacteno["ok"],
+                    cogu_selhalo=nacteno["chyb"],
+                    posledni_chyba=nacteno["posledni"],
+                )
+            except Exception as e:
+                logger.debug("Panel běhu se nepovedl: %s", e)
 
         try:
             health_cog = bot.get_cog("HealthCog")
