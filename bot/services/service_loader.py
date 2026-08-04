@@ -132,6 +132,13 @@ async def init_core_services(bot: discord.Client, config):
         from bot.database.queries.log_panel_queries import LogPanelQueries
 
         await LogPanelQueries.ensure_schema(pool)
+        # Předvolby AI (jazyk, paměť, přímý režim). Zakládalo se to líně až při
+        # první konverzaci — takže po nasazení sloupec chvíli neexistoval a
+        # funkce, která na něm stojí, tiše nedělala nic. Přesně ten druh chyby,
+        # co se pozná až tím, že si někdo stěžuje, že přepínač nefunguje.
+        from bot.database.queries.ai_prefs_queries import AIPrefsQueries
+
+        await AIPrefsQueries.ensure_schema(pool)
         await PanelPublishQueries.ensure_schema(pool)
         await BotActionsQueries.ensure_schema(pool)
 
