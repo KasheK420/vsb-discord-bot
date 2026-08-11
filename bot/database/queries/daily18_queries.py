@@ -289,6 +289,10 @@ class Daily18Queries:
                     "CREATE INDEX IF NOT EXISTS daily18_posts_posted_at "
                     "ON daily18_posts(posted_at);"
                 )
+                await conn.execute(
+                    "CREATE INDEX IF NOT EXISTS daily18_posts_learning_scope "
+                    "ON daily18_posts(guild_id, feed, posted_at DESC);"
+                )
             await conn.execute("""
             CREATE TABLE IF NOT EXISTS daily18_votes(
               message_id            BIGINT NOT NULL
@@ -388,10 +392,6 @@ class Daily18Queries:
               END IF;
             END $$;
             """)
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS daily18_posts_learning_scope "
-                "ON daily18_posts(guild_id, feed, posted_at DESC);"
-            )
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS daily18_votes_learning_latest "
                 "ON daily18_votes(message_id, eligible_for_learning, updated_at DESC, user_id);"

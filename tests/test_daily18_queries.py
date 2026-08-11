@@ -28,6 +28,7 @@ class _Transaction:
     async def __aexit__(self, exc_type, _exc, _tb):
         if exc_type is None:
             self.conn.transaction_committed += 1
+            self.conn.schema_events.append("posts_transaction_commit")
         else:
             self.conn.transaction_rolled_back += 1
         return False
@@ -107,6 +108,8 @@ class FakeConn:
             self.schema_events.append("create_posts")
         elif "LOCK TABLE daily18_posts IN ACCESS EXCLUSIVE MODE" in sql:
             self.schema_events.append("lock_posts")
+        elif "CREATE INDEX IF NOT EXISTS daily18_posts_learning_scope" in sql:
+            self.schema_events.append("learning_index")
         elif "UPDATE daily18_posts" in sql:
             self.schema_events.append("repair_posts")
         if "DELETE FROM daily18_votes" in sql:
@@ -251,6 +254,19 @@ async def test_schema_locks_daily18_posts_after_advisory_before_any_repair():
     assert conn.schema_events.index("migration_lock") < conn.schema_events.index("create_posts")
     assert conn.schema_events.index("create_posts") < conn.schema_events.index("lock_posts")
     assert conn.schema_events.index("lock_posts") < conn.schema_events.index("repair_posts")
+
+
+@pytest.mark.asyncio
+async def test_schema_creates_learning_index_inside_serialized_posts_transaction_once():
+    conn = FakeConn()
+
+    await Daily18Queries.ensure_schema(FakePool(conn))
+
+    assert conn.schema_events.count("learning_index") == 1
+    assert conn.schema_events.index("lock_posts") < conn.schema_events.index("learning_index")
+    assert conn.schema_events.index("learning_index") < conn.schema_events.index(
+        "posts_transaction_commit"
+    )
 
 
 @pytest.mark.asyncio

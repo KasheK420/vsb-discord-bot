@@ -23,6 +23,13 @@ async def _ensure(pool) -> None:
     await Daily18Queries.ensure_schema(pool)
 
 
+async def _close_schema_pool(pool: object, cleanup_errors: list[BaseException]) -> None:
+    try:
+        await pool.close()  # type: ignore[attr-defined]
+    except BaseException as error:
+        cleanup_errors.append(error)
+
+
 async def _run_concurrent_schema_migrations(
     pg_url: str,
     *,
@@ -32,8 +39,9 @@ async def _run_concurrent_schema_migrations(
     """Run the competing migration on independent pools without leaking either.
 
     Register first_pool's finally before awaiting the second creation: a failed
-    second create cannot strand the already-open pool. Nested finalizers also
-    make the other close run when either close raises.
+    second create cannot strand the already-open pool. Cleanup never masks the
+    operation that failed; without a primary failure, every cleanup error is
+    preserved in an exception group.
     """
     first_pool = await pool_factory(
         pg_url,
@@ -42,6 +50,9 @@ async def _run_concurrent_schema_migrations(
         command_timeout=15,
         server_settings={"lock_timeout": "5s"},
     )
+    second_pool: object | None = None
+    primary: BaseException | None = None
+    cleanup_errors: list[BaseException] = []
     try:
         second_pool = await pool_factory(
             pg_url,
@@ -50,16 +61,29 @@ async def _run_concurrent_schema_migrations(
             command_timeout=15,
             server_settings={"lock_timeout": "5s"},
         )
-        try:
-            for _ in range(3):
-                await asyncio.wait_for(
-                    asyncio.gather(ensure_schema(first_pool), ensure_schema(second_pool)),
-                    timeout=15,
-                )
-        finally:
-            await second_pool.close()
+        for _ in range(3):
+            await asyncio.wait_for(
+                asyncio.gather(ensure_schema(first_pool), ensure_schema(second_pool)), timeout=15
+            )
+    except BaseException as error:
+        primary = error
     finally:
-        await first_pool.close()
+        if second_pool is not None:
+            await _close_schema_pool(second_pool, cleanup_errors)
+        await _close_schema_pool(first_pool, cleanup_errors)
+
+    if primary is not None:
+        if cleanup_errors:
+            cleanup_types = ", ".join(type(error).__name__ for error in cleanup_errors)
+            primary.add_note(
+                f"Daily18 schema pool cleanup failures ({len(cleanup_errors)}): {cleanup_types}"
+            )
+            primary.daily18_cleanup_errors = tuple(cleanup_errors)
+        raise primary
+    if len(cleanup_errors) == 1:
+        raise cleanup_errors[0]
+    if cleanup_errors:
+        raise BaseExceptionGroup("Daily18 schema pool cleanup failures", cleanup_errors)
 
 
 async def _learning_profile(pool, guild_id: int, feed: str, now: datetime):
@@ -408,6 +432,7 @@ async def test_schema_provenance_repair_is_atomic_across_independent_pools(clean
         await conn.execute(
             "ALTER TABLE daily18_posts DROP CONSTRAINT daily18_posts_submission_query_check"
         )
+        await conn.execute("DROP INDEX daily18_posts_learning_scope")
         await conn.execute("""
             INSERT INTO daily18_posts(
               message_id,guild_id,channel_id,feed,source_kind,media_key,query,tags,submission_id
@@ -433,6 +458,11 @@ async def test_schema_provenance_repair_is_atomic_across_independent_pools(clean
                   AND conname IN ('daily18_posts_source_kind_check',
                                   'daily18_posts_submission_query_check')
                 """)}
+        learning_index = await conn.fetchrow("""
+            SELECT indexrelid::regclass::text AS name, indisvalid
+            FROM pg_index
+            WHERE indexrelid = 'daily18_posts_learning_scope'::regclass
+            """)
         with pytest.raises(asyncpg.CheckViolationError):
             await conn.execute("""
                 INSERT INTO daily18_posts(
@@ -451,6 +481,9 @@ async def test_schema_provenance_repair_is_atomic_across_independent_pools(clean
     assert "automatic" in constraints["daily18_posts_source_kind_check"]
     assert "submission" in constraints["daily18_posts_source_kind_check"]
     assert "query IS NULL" in constraints["daily18_posts_submission_query_check"]
+    assert learning_index is not None
+    assert learning_index["name"] == "daily18_posts_learning_scope"
+    assert learning_index["indisvalid"] is True
 
 
 async def test_concurrent_schema_pool_cleanup_closes_first_when_second_create_fails():
@@ -503,6 +536,105 @@ async def test_concurrent_schema_pool_cleanup_closes_first_after_second_close_fa
         )
 
     assert events == ["ensure"] * 6 + ["second.close", "first.close"]
+
+
+async def test_concurrent_schema_pool_cleanup_preserves_second_create_primary():
+    events: list[str] = []
+
+    class CreateFailure(RuntimeError):
+        pass
+
+    class CleanupFailure(RuntimeError):
+        pass
+
+    class Pool:
+        async def close(self) -> None:
+            events.append("first.close")
+            raise CleanupFailure("cleanup failed")
+
+    calls = 0
+
+    async def factory(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return Pool()
+        raise CreateFailure("second create failed")
+
+    with pytest.raises(CreateFailure, match="second create failed") as caught:
+        await _run_concurrent_schema_migrations("postgresql://test", pool_factory=factory)
+
+    assert events == ["first.close"]
+    assert tuple(type(error) for error in caught.value.daily18_cleanup_errors) == (CleanupFailure,)
+    assert any("cleanup" in note.lower() for note in caught.value.__notes__)
+
+
+async def test_concurrent_schema_pool_cleanup_preserves_migration_primary_and_both_cleanup_errors():
+    events: list[str] = []
+
+    class MigrationFailure(RuntimeError):
+        pass
+
+    class CleanupFailure(RuntimeError):
+        pass
+
+    class Pool:
+        def __init__(self, name: str):
+            self.name = name
+
+        async def close(self) -> None:
+            events.append(f"{self.name}.close")
+            raise CleanupFailure(f"{self.name} cleanup failed")
+
+    pools = iter((Pool("first"), Pool("second")))
+
+    async def factory(*_args, **_kwargs):
+        return next(pools)
+
+    async def migration_fails(_pool) -> None:
+        events.append("migration")
+        raise MigrationFailure("migration failed")
+
+    with pytest.raises(MigrationFailure, match="migration failed") as caught:
+        await _run_concurrent_schema_migrations(
+            "postgresql://test", pool_factory=factory, ensure_schema=migration_fails
+        )
+
+    assert events[-2:] == ["second.close", "first.close"]
+    assert tuple(type(error) for error in caught.value.daily18_cleanup_errors) == (
+        CleanupFailure,
+        CleanupFailure,
+    )
+
+
+async def test_concurrent_schema_pool_cleanup_groups_cleanup_only_failures():
+    class CleanupFailure(RuntimeError):
+        pass
+
+    class Pool:
+        def __init__(self, name: str):
+            self.name = name
+
+        async def close(self) -> None:
+            raise CleanupFailure(self.name)
+
+    pools = iter((Pool("first"), Pool("second")))
+
+    async def factory(*_args, **_kwargs):
+        return next(pools)
+
+    async def succeeds(_pool) -> None:
+        return None
+
+    with pytest.raises(ExceptionGroup) as caught:
+        await _run_concurrent_schema_migrations(
+            "postgresql://test", pool_factory=factory, ensure_schema=succeeds
+        )
+
+    assert tuple(type(error) for error in caught.value.exceptions) == (
+        CleanupFailure,
+        CleanupFailure,
+    )
 
 
 async def test_freeze_waits_for_lifecycle_profile_snapshot_and_releases_post_lock(clean_db):
