@@ -132,72 +132,78 @@ class Daily18Queries:
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS daily18_seen_cas ON daily18_seen(seen_at);"
             )
-            await conn.execute("""
-            CREATE TABLE IF NOT EXISTS daily18_posts(
-              message_id       BIGINT PRIMARY KEY,
-              guild_id         BIGINT NOT NULL,
-              channel_id       BIGINT NOT NULL,
-              feed             TEXT NOT NULL,
-              source_kind      TEXT NOT NULL,
-              media_key        TEXT NOT NULL,
-              query            TEXT,
-              tags             JSONB NOT NULL,
-              submitter_id     BIGINT,
-              submission_id    BIGINT,
-              rating_likes     INTEGER NOT NULL DEFAULT 0,
-              rating_dislikes  INTEGER NOT NULL DEFAULT 0,
-              posted_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-              CONSTRAINT daily18_posts_feed_check
-                CHECK (feed IN ('holka', 'kluk', 'sranda', 'anime')),
-              CONSTRAINT daily18_posts_source_kind_check
-                CHECK (source_kind IN ('automatic', 'submission')),
-              CONSTRAINT daily18_posts_submission_query_check
-                CHECK (source_kind <> 'submission' OR query IS NULL),
-              CONSTRAINT daily18_posts_tags_array_check
-                CHECK (jsonb_typeof(tags) = 'array'),
-              CONSTRAINT daily18_posts_rating_likes_check CHECK (rating_likes >= 0),
-              CONSTRAINT daily18_posts_rating_dislikes_check CHECK (rating_dislikes >= 0)
-            );
-            """)
-            # CREATE TABLE IF NOT EXISTS does not converge a partially deployed
-            # table. These additive ALTERs make repeated startup repair every
-            # Task 8 column without replacing or truncating existing data.
-            for statement in (
-                "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS message_id BIGINT;",
-                "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS guild_id BIGINT NOT NULL DEFAULT 0;",
-                "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS channel_id BIGINT NOT NULL DEFAULT 0;",
-                "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS feed TEXT NOT NULL DEFAULT 'anime';",
-                "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS source_kind TEXT NOT NULL DEFAULT 'anime';",
-                "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS media_key TEXT NOT NULL DEFAULT 'legacy';",
-                "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS query TEXT;",
-                "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb;",
-                "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS submitter_id BIGINT;",
-                "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS submission_id BIGINT;",
-                "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS rating_likes INTEGER NOT NULL DEFAULT 0;",
-                "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS rating_dislikes INTEGER NOT NULL DEFAULT 0;",
-                "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS posted_at TIMESTAMPTZ NOT NULL DEFAULT NOW();",
-            ):
-                await conn.execute(statement)
-            for column in (
-                "message_id",
-                "guild_id",
-                "channel_id",
-                "feed",
-                "source_kind",
-                "media_key",
-                "tags",
-                "rating_likes",
-                "rating_dislikes",
-                "posted_at",
-            ):
-                await conn.execute(f"ALTER TABLE daily18_posts ALTER COLUMN {column} SET NOT NULL;")
-            for column in ("guild_id", "channel_id", "feed", "source_kind", "media_key"):
-                await conn.execute(f"ALTER TABLE daily18_posts ALTER COLUMN {column} DROP DEFAULT;")
-            # Keep legacy repair and both constraint replacements atomic. The
-            # transaction-level lock is stable across independently started
-            # bot processes and disappears automatically on cancellation.
+            # All daily18_posts convergence work shares one dedicated
+            # transaction. The advisory lock serializes independent bot
+            # processes before CREATE/ALTER, and the first table operation
+            # after CREATE takes the strongest lock once (never weak->strong).
             async with conn.transaction():
                 await conn.fetchval("SELECT pg_advisory_xact_lock($1)", SCHEMA_MIGRATION_LOCK_ID)
+                await conn.execute("""
+                CREATE TABLE IF NOT EXISTS daily18_posts(
+                  message_id       BIGINT PRIMARY KEY,
+                  guild_id         BIGINT NOT NULL,
+                  channel_id       BIGINT NOT NULL,
+                  feed             TEXT NOT NULL,
+                  source_kind      TEXT NOT NULL,
+                  media_key        TEXT NOT NULL,
+                  query            TEXT,
+                  tags             JSONB NOT NULL,
+                  submitter_id     BIGINT,
+                  submission_id    BIGINT,
+                  rating_likes     INTEGER NOT NULL DEFAULT 0,
+                  rating_dislikes  INTEGER NOT NULL DEFAULT 0,
+                  posted_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                  CONSTRAINT daily18_posts_feed_check
+                    CHECK (feed IN ('holka', 'kluk', 'sranda', 'anime')),
+                  CONSTRAINT daily18_posts_source_kind_check
+                    CHECK (source_kind IN ('automatic', 'submission')),
+                  CONSTRAINT daily18_posts_submission_query_check
+                    CHECK (source_kind <> 'submission' OR query IS NULL),
+                  CONSTRAINT daily18_posts_tags_array_check
+                    CHECK (jsonb_typeof(tags) = 'array'),
+                  CONSTRAINT daily18_posts_rating_likes_check CHECK (rating_likes >= 0),
+                  CONSTRAINT daily18_posts_rating_dislikes_check CHECK (rating_dislikes >= 0)
+                );
+                """)
+                await conn.execute("LOCK TABLE daily18_posts IN ACCESS EXCLUSIVE MODE")
+                # CREATE TABLE IF NOT EXISTS does not converge a partially deployed
+                # table. These additive ALTERs make repeated startup repair every
+                # Task 8 column without replacing or truncating existing data.
+                for statement in (
+                    "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS message_id BIGINT;",
+                    "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS guild_id BIGINT NOT NULL DEFAULT 0;",
+                    "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS channel_id BIGINT NOT NULL DEFAULT 0;",
+                    "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS feed TEXT NOT NULL DEFAULT 'anime';",
+                    "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS source_kind TEXT NOT NULL DEFAULT 'anime';",
+                    "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS media_key TEXT NOT NULL DEFAULT 'legacy';",
+                    "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS query TEXT;",
+                    "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb;",
+                    "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS submitter_id BIGINT;",
+                    "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS submission_id BIGINT;",
+                    "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS rating_likes INTEGER NOT NULL DEFAULT 0;",
+                    "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS rating_dislikes INTEGER NOT NULL DEFAULT 0;",
+                    "ALTER TABLE daily18_posts ADD COLUMN IF NOT EXISTS posted_at TIMESTAMPTZ NOT NULL DEFAULT NOW();",
+                ):
+                    await conn.execute(statement)
+                for column in (
+                    "message_id",
+                    "guild_id",
+                    "channel_id",
+                    "feed",
+                    "source_kind",
+                    "media_key",
+                    "tags",
+                    "rating_likes",
+                    "rating_dislikes",
+                    "posted_at",
+                ):
+                    await conn.execute(
+                        f"ALTER TABLE daily18_posts ALTER COLUMN {column} SET NOT NULL;"
+                    )
+                for column in ("guild_id", "channel_id", "feed", "source_kind", "media_key"):
+                    await conn.execute(
+                        f"ALTER TABLE daily18_posts ALTER COLUMN {column} DROP DEFAULT;"
+                    )
                 # Task 8 had no canonical post-origin constraint. Normalize
                 # only the legacy representation before making checks strict.
                 await conn.execute("""
@@ -230,51 +236,59 @@ class Daily18Queries:
                     "ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_submission_query_check "
                     "CHECK (source_kind <> 'submission' OR query IS NULL)"
                 )
-            await conn.execute("""
-            DO $$
-            BEGIN
-              IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'daily18_posts'::regclass AND contype = 'p'
-              ) THEN
-                ALTER TABLE daily18_posts
-                  ADD CONSTRAINT daily18_posts_pkey PRIMARY KEY (message_id);
-              END IF;
-              IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conname = 'daily18_posts_feed_check'
-                  AND conrelid = 'daily18_posts'::regclass
-              ) THEN
-                ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_feed_check
-                  CHECK (feed IN ('holka', 'kluk', 'sranda', 'anime'));
-              END IF;
-              IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conname = 'daily18_posts_tags_array_check'
-                  AND conrelid = 'daily18_posts'::regclass
-              ) THEN
-                ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_tags_array_check
-                  CHECK (jsonb_typeof(tags) = 'array');
-              END IF;
-              IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conname = 'daily18_posts_rating_likes_check'
-                  AND conrelid = 'daily18_posts'::regclass
-              ) THEN
-                ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_rating_likes_check
-                  CHECK (rating_likes >= 0);
-              END IF;
-              IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conname = 'daily18_posts_rating_dislikes_check'
-                  AND conrelid = 'daily18_posts'::regclass
-              ) THEN
-                ALTER TABLE daily18_posts
-                  ADD CONSTRAINT daily18_posts_rating_dislikes_check
-                  CHECK (rating_dislikes >= 0);
-              END IF;
-            END $$;
-            """)
+                await conn.execute("""
+                DO $$
+                BEGIN
+                  IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'daily18_posts'::regclass AND contype = 'p'
+                  ) THEN
+                    ALTER TABLE daily18_posts
+                      ADD CONSTRAINT daily18_posts_pkey PRIMARY KEY (message_id);
+                  END IF;
+                  IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'daily18_posts_feed_check'
+                      AND conrelid = 'daily18_posts'::regclass
+                  ) THEN
+                    ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_feed_check
+                      CHECK (feed IN ('holka', 'kluk', 'sranda', 'anime'));
+                  END IF;
+                  IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'daily18_posts_tags_array_check'
+                      AND conrelid = 'daily18_posts'::regclass
+                  ) THEN
+                    ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_tags_array_check
+                      CHECK (jsonb_typeof(tags) = 'array');
+                  END IF;
+                  IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'daily18_posts_rating_likes_check'
+                      AND conrelid = 'daily18_posts'::regclass
+                  ) THEN
+                    ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_rating_likes_check
+                      CHECK (rating_likes >= 0);
+                  END IF;
+                  IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'daily18_posts_rating_dislikes_check'
+                      AND conrelid = 'daily18_posts'::regclass
+                  ) THEN
+                    ALTER TABLE daily18_posts
+                      ADD CONSTRAINT daily18_posts_rating_dislikes_check
+                      CHECK (rating_dislikes >= 0);
+                  END IF;
+                END $$;
+                """)
+                await conn.execute(
+                    "CREATE INDEX IF NOT EXISTS daily18_posts_scope "
+                    "ON daily18_posts(guild_id, channel_id, message_id);"
+                )
+                await conn.execute(
+                    "CREATE INDEX IF NOT EXISTS daily18_posts_posted_at "
+                    "ON daily18_posts(posted_at);"
+                )
             await conn.execute("""
             CREATE TABLE IF NOT EXISTS daily18_votes(
               message_id            BIGINT NOT NULL
@@ -332,13 +346,6 @@ class Daily18Queries:
               END IF;
             END $$;
             """)
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS daily18_posts_scope "
-                "ON daily18_posts(guild_id, channel_id, message_id);"
-            )
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS daily18_posts_posted_at " "ON daily18_posts(posted_at);"
-            )
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS daily18_votes_updated_at "
                 "ON daily18_votes(updated_at);"

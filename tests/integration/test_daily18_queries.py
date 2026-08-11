@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 
 import asyncpg
@@ -20,6 +21,45 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 async def _ensure(pool) -> None:
     await Daily18Queries.ensure_schema(pool)
+
+
+async def _run_concurrent_schema_migrations(
+    pg_url: str,
+    *,
+    pool_factory: Callable[..., Awaitable[object]] = asyncpg.create_pool,
+    ensure_schema: Callable[[object], Awaitable[None]] = Daily18Queries.ensure_schema,
+) -> None:
+    """Run the competing migration on independent pools without leaking either.
+
+    Register first_pool's finally before awaiting the second creation: a failed
+    second create cannot strand the already-open pool. Nested finalizers also
+    make the other close run when either close raises.
+    """
+    first_pool = await pool_factory(
+        pg_url,
+        min_size=1,
+        max_size=1,
+        command_timeout=15,
+        server_settings={"lock_timeout": "5s"},
+    )
+    try:
+        second_pool = await pool_factory(
+            pg_url,
+            min_size=1,
+            max_size=1,
+            command_timeout=15,
+            server_settings={"lock_timeout": "5s"},
+        )
+        try:
+            for _ in range(3):
+                await asyncio.wait_for(
+                    asyncio.gather(ensure_schema(first_pool), ensure_schema(second_pool)),
+                    timeout=15,
+                )
+        finally:
+            await second_pool.close()
+    finally:
+        await first_pool.close()
 
 
 async def _learning_profile(pool, guild_id: int, feed: str, now: datetime):
@@ -376,16 +416,7 @@ async def test_schema_provenance_repair_is_atomic_across_independent_pools(clean
               (2302,10,20,'holka','submission','redgifs:legacy-submission','Solo Female','[]'::jsonb,42)
             """)
 
-    first_pool = await asyncpg.create_pool(pg_url, min_size=1, max_size=1, command_timeout=15)
-    second_pool = await asyncpg.create_pool(pg_url, min_size=1, max_size=1, command_timeout=15)
-    try:
-        await asyncio.gather(
-            Daily18Queries.ensure_schema(first_pool),
-            Daily18Queries.ensure_schema(second_pool),
-        )
-    finally:
-        await first_pool.close()
-        await second_pool.close()
+    await _run_concurrent_schema_migrations(pg_url)
 
     await _ensure(clean_db)
     async with clean_db.acquire() as conn:
@@ -420,6 +451,58 @@ async def test_schema_provenance_repair_is_atomic_across_independent_pools(clean
     assert "automatic" in constraints["daily18_posts_source_kind_check"]
     assert "submission" in constraints["daily18_posts_source_kind_check"]
     assert "query IS NULL" in constraints["daily18_posts_submission_query_check"]
+
+
+async def test_concurrent_schema_pool_cleanup_closes_first_when_second_create_fails():
+    events: list[str] = []
+
+    class Pool:
+        async def close(self) -> None:
+            events.append("first.close")
+
+    calls = 0
+
+    async def second_fails(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            events.append("first.create")
+            return Pool()
+        raise RuntimeError("second create failed")
+
+    with pytest.raises(RuntimeError, match="second create failed"):
+        await _run_concurrent_schema_migrations("postgresql://test", pool_factory=second_fails)
+
+    assert events == ["first.create", "first.close"]
+
+
+async def test_concurrent_schema_pool_cleanup_closes_first_after_second_close_failure():
+    events: list[str] = []
+
+    class Pool:
+        def __init__(self, name: str, *, close_fails: bool = False):
+            self.name = name
+            self.close_fails = close_fails
+
+        async def close(self) -> None:
+            events.append(f"{self.name}.close")
+            if self.close_fails:
+                raise RuntimeError(f"{self.name} close failed")
+
+    pools = iter((Pool("first"), Pool("second", close_fails=True)))
+
+    async def factory(*_args, **_kwargs):
+        return next(pools)
+
+    async def noop(_pool) -> None:
+        events.append("ensure")
+
+    with pytest.raises(RuntimeError, match="second close failed"):
+        await _run_concurrent_schema_migrations(
+            "postgresql://test", pool_factory=factory, ensure_schema=noop
+        )
+
+    assert events == ["ensure"] * 6 + ["second.close", "first.close"]
 
 
 async def test_freeze_waits_for_lifecycle_profile_snapshot_and_releases_post_lock(clean_db):

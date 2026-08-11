@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, date, datetime
 
 import pytest
@@ -94,6 +95,7 @@ class FakeConn:
         self.transaction_entered = 0
         self.transaction_committed = 0
         self.transaction_rolled_back = 0
+        self.schema_events: list[str] = []
 
     def transaction(self, *args, **kwargs):
         del args, kwargs
@@ -101,6 +103,12 @@ class FakeConn:
 
     async def execute(self, sql: str, *args):
         self.execute_calls.append((sql, args))
+        if "CREATE TABLE IF NOT EXISTS daily18_posts" in sql:
+            self.schema_events.append("create_posts")
+        elif "LOCK TABLE daily18_posts IN ACCESS EXCLUSIVE MODE" in sql:
+            self.schema_events.append("lock_posts")
+        elif "UPDATE daily18_posts" in sql:
+            self.schema_events.append("repair_posts")
         if "DELETE FROM daily18_votes" in sql:
             return f"DELETE {self.delete_count}"
         return "SELECT 1"
@@ -115,6 +123,8 @@ class FakeConn:
 
     async def fetchval(self, sql: str, *args):
         self.fetchval_calls.append((sql, args))
+        if "pg_advisory_xact_lock" in sql:
+            self.schema_events.append("migration_lock")
         if "pg_try_advisory_xact_lock" in sql:
             return self.retention_lock
         if "COUNT(*)" in sql and "daily18_votes" in sql:
@@ -233,6 +243,17 @@ async def test_schema_provenance_repair_uses_one_advisory_locked_transaction():
 
 
 @pytest.mark.asyncio
+async def test_schema_locks_daily18_posts_after_advisory_before_any_repair():
+    conn = FakeConn()
+
+    await Daily18Queries.ensure_schema(FakePool(conn))
+
+    assert conn.schema_events.index("migration_lock") < conn.schema_events.index("create_posts")
+    assert conn.schema_events.index("create_posts") < conn.schema_events.index("lock_posts")
+    assert conn.schema_events.index("lock_posts") < conn.schema_events.index("repair_posts")
+
+
+@pytest.mark.asyncio
 async def test_learning_profile_uses_bound_window_latest_votes_and_allowlisted_tags():
     now = datetime(2026, 8, 11, 12, tzinfo=UTC)
     conn = FakeConn(
@@ -328,8 +349,12 @@ async def test_schema_constraint_repair_nezameni_shodne_jmeno_z_jine_tabulky():
 
     await Daily18Queries.ensure_schema(FakePool(conn))
 
-    repair_sql = "\n".join(
-        statement for statement, _args in conn.execute_calls if "pg_constraint" in statement
+    repair_sql = re.sub(
+        r"\s+",
+        " ",
+        "\n".join(
+            statement for statement, _args in conn.execute_calls if "pg_constraint" in statement
+        ),
     )
     for table, constraint in (
         ("daily18_posts", "daily18_posts_feed_check"),
@@ -337,9 +362,7 @@ async def test_schema_constraint_repair_nezameni_shodne_jmeno_z_jine_tabulky():
         ("daily18_votes", "daily18_votes_vote_check"),
         ("daily18_votes", "daily18_votes_message_id_fkey"),
     ):
-        expected = (
-            f"conname = '{constraint}'\n" f"                  AND conrelid = '{table}'::regclass"
-        )
+        expected = f"conname = '{constraint}' AND conrelid = '{table}'::regclass"
         assert expected in repair_sql
 
 
