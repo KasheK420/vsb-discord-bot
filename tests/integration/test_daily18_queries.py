@@ -381,7 +381,38 @@ async def test_submission_gather_races_enforce_same_source_pending_and_condition
         ),
     )
     assert sum(item is not None for item in decisions) == 1
-    assert next(item for item in decisions if item is not None).status is SubmissionStatus.APPROVED
+    winning_decision = next(item for item in decisions if item is not None)
+    assert winning_decision.status in {SubmissionStatus.APPROVED, SubmissionStatus.REJECTED}
+    async with clean_db.acquire() as conn:
+        assert (
+            await conn.fetchval("SELECT status FROM daily18_submissions WHERE id=$1", submission_id)
+        ) == winning_decision.status.value
+
+    consumer_source = SubmissionSource(
+        "holka", "redgifs", "RaceConsumer", "https://www.redgifs.com/watch/RaceConsumer"
+    )
+    consumer_created = await Daily18Queries.vytvor_navrh(
+        clean_db,
+        guild_id=10,
+        submitter_id=99,
+        source=consumer_source,
+        tags=(),
+        note=None,
+        now=now,
+    )
+    assert consumer_created.status is SubmissionCreateStatus.CREATED
+    assert consumer_created.submission_id is not None
+    assert (
+        await Daily18Queries.rozhodni_navrh(
+            clean_db,
+            guild_id=10,
+            submission_id=consumer_created.submission_id,
+            reviewer_id=3,
+            approve=True,
+            reason="consumer-race",
+        )
+        is not None
+    )
 
     async def consume(message_id: int):
         async with clean_db.acquire() as conn:
@@ -391,7 +422,7 @@ async def test_submission_gather_races_enforce_same_source_pending_and_condition
                 den=date(2026, 8, 11),
                 automaticky=True,
                 poradi=message_id,
-                media_key="redgifs:RaceOne",
+                media_key=consumer_source.media_key,
                 fact_key=None,
                 message_id=message_id,
                 guild_id=10,
@@ -400,7 +431,7 @@ async def test_submission_gather_races_enforce_same_source_pending_and_condition
                 query=None,
                 tags=(),
                 submitter_id=99,
-                submission_id=submission_id,
+                submission_id=consumer_created.submission_id,
             )
 
     raced_consumers = await asyncio.gather(consume(501), consume(502), return_exceptions=True)
@@ -409,12 +440,15 @@ async def test_submission_gather_races_enforce_same_source_pending_and_condition
     async with clean_db.acquire() as conn:
         assert (
             await conn.fetchval(
-                "SELECT count(*) FROM daily18_posts WHERE submission_id=$1", submission_id
+                "SELECT count(*) FROM daily18_posts WHERE submission_id=$1",
+                consumer_created.submission_id,
             )
             == 1
         )
         assert (
-            await conn.fetchval("SELECT status FROM daily18_submissions WHERE id=$1", submission_id)
+            await conn.fetchval(
+                "SELECT status FROM daily18_submissions WHERE id=$1", consumer_created.submission_id
+            )
             == "used"
         )
 
@@ -459,29 +493,37 @@ async def test_submission_limits_and_post_dedup_failure_rollback_preserve_approv
     )
     assert rate_limited.status is SubmissionCreateStatus.RATE_LIMIT
 
+    pending_sources = [
+        SubmissionSource(
+            "holka",
+            "redgifs",
+            f"Pending{number}",
+            f"https://www.redgifs.com/watch/Pending{number}",
+        )
+        for number in range(4)
+    ]
     pending = await asyncio.gather(
         *(
             Daily18Queries.vytvor_navrh(
                 clean_db,
                 guild_id=11,
                 submitter_id=100,
-                source=SubmissionSource(
-                    "holka",
-                    "redgifs",
-                    f"Pending{number}",
-                    f"https://www.redgifs.com/watch/Pending{number}",
-                ),
+                source=source,
                 tags=(),
                 note=None,
                 now=now,
             )
-            for number in range(4)
+            for source in pending_sources
         )
     )
     assert sum(item.status is SubmissionCreateStatus.CREATED for item in pending) == 3
     assert sum(item.status is SubmissionCreateStatus.PENDING_LIMIT for item in pending) == 1
 
-    created = next(item for item in pending if item.status is SubmissionCreateStatus.CREATED)
+    source, created = next(
+        (source, item)
+        for source, item in zip(pending_sources, pending, strict=True)
+        if item.status is SubmissionCreateStatus.CREATED
+    )
     assert created.submission_id is not None
     approved = await Daily18Queries.rozhodni_navrh(
         clean_db,
@@ -494,7 +536,7 @@ async def test_submission_limits_and_post_dedup_failure_rollback_preserve_approv
     assert approved is not None
     async with clean_db.acquire() as conn:
         await conn.execute(
-            "INSERT INTO daily18_seen(feed, klic) VALUES ($1, $2)", "holka", "redgifs:Pending0"
+            "INSERT INTO daily18_seen(feed, klic) VALUES ($1, $2)", "holka", source.media_key
         )
         with pytest.raises(RuntimeError, match="dedup konflikt"):
             await Daily18Queries.zapis_uspesny_post(
@@ -503,7 +545,7 @@ async def test_submission_limits_and_post_dedup_failure_rollback_preserve_approv
                 den=date(2026, 8, 11),
                 automaticky=True,
                 poradi=1,
-                media_key="redgifs:Pending0",
+                media_key=source.media_key,
                 fact_key=None,
                 message_id=601,
                 guild_id=11,
@@ -521,6 +563,11 @@ async def test_submission_limits_and_post_dedup_failure_rollback_preserve_approv
             == "approved"
         )
         assert await conn.fetchval("SELECT count(*) FROM daily18_posts WHERE message_id=601") == 0
+        assert await conn.fetchval("SELECT count(*) FROM daily18_state WHERE feed='holka'") == 0
+        assert (
+            await conn.fetchval("SELECT count(*) FROM daily18_seen WHERE klic=$1", source.media_key)
+            == 1
+        )
 
 
 async def test_cleanup_waits_for_post_lock_before_expiring_old_approved_submission(clean_db):

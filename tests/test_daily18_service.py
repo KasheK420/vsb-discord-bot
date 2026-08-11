@@ -385,6 +385,39 @@ def _submission_download_service(session, *, allowed_urls=None):
     return service
 
 
+def _actual_submission_http(monkeypatch, responses):
+    """Keep the real allowlist/DNS session boundary; fake only aiohttp I/O."""
+    downloads = _DownloadSession(responses)
+    clients = []
+
+    class ClientSession:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            clients.append(self)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def get(self, url, **kwargs):
+            return downloads.get(url, **kwargs)
+
+    monkeypatch.setattr(modul.aiohttp, "ClientSession", ClientSession)
+    return downloads, clients
+
+
+def _global_submission_dns(monkeypatch):
+    lookup = AsyncMock(
+        return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+        ]
+    )
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+    return lookup
+
+
 @pytest.mark.asyncio
 async def test_redgifs_dns_lookup_ma_kratky_timeout(monkeypatch):
     service = Daily18Service()
@@ -523,20 +556,39 @@ async def test_stahni_submission_media_fail_closed_pro_spatny_mime_nebo_stream_l
 
 
 @pytest.mark.asyncio
-async def test_stahni_submission_media_private_redirect_fail_closed():
+async def test_stahni_submission_media_private_redirect_hits_real_url_dns_boundary(monkeypatch):
     original = "https://cdn.donmai.us/original/x.jpg"
     private_redirect = "https://127.0.0.1/secret.jpg"
     response = _FakeOdpoved(
         b"", status=302, headers={"Location": private_redirect, "Content-Type": "text/html"}
     )
-    session = _DownloadSession([response])
-    service = _submission_download_service(session, allowed_urls={original})
+    downloads, clients = _actual_submission_http(monkeypatch, [response])
+    lookup = _global_submission_dns(monkeypatch)
 
     assert (
-        await service.stahni_submission_media(original, source_kind="danbooru", max_bytes=100)
+        await Daily18Service().stahni_submission_media(
+            original, source_kind="danbooru", max_bytes=100
+        )
         is None
     )
-    assert service.download_urls == [original, private_redirect]
+    assert [call[0] for call in downloads.calls] == [original]
+    assert lookup.await_count == 1
+    assert len(clients) == 1
+
+
+@pytest.mark.asyncio
+async def test_stahni_submission_media_timeout_hits_real_session_boundary(monkeypatch):
+    original = "https://cdn.donmai.us/original/x.jpg"
+    downloads, _clients = _actual_submission_http(monkeypatch, [TimeoutError()])
+    lookup = _global_submission_dns(monkeypatch)
+
+    result = await Daily18Service().stahni_submission_media(
+        original, source_kind="danbooru", max_bytes=100
+    )
+
+    assert result is None
+    assert [call[0] for call in downloads.calls] == [original]
+    assert lookup.await_count == 1
 
 
 @pytest.mark.asyncio
