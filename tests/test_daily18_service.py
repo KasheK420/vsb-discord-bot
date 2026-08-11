@@ -23,6 +23,7 @@ import bot.services.daily18_service as modul
 from bot.services.daily18_service import Daily18Service
 from bot.utils.daily18_facts import DailyFact
 from bot.utils.daily18_redgifs import REDGIFS_POLICIES
+from bot.utils.daily18_submissions import SubmissionSource
 
 
 class _FakeContent:
@@ -496,3 +497,161 @@ async def test_video_na_gif_odmitne_vystup_na_limitu(monkeypatch):
 
     assert await service.video_na_gif(b"mp4", max_output_bytes=16) is None
     assert converted == [16, 16, 16]
+
+
+class _ExactItemSession:
+    def __init__(self, payload, *, status=200):
+        self.payload = payload
+        self.status = status
+        self.calls = []
+
+    def get(self, url, *, params=None, headers=None):
+        self.calls.append((url, params, headers))
+        if url.endswith("/auth/temporary"):
+            return _FakeRedgifsResponse({"token": "temporary-token"})
+        return _FakeRedgifsResponse(self.payload, self.status)
+
+
+@pytest.mark.asyncio
+async def test_exact_redgifs_nacte_id_a_pusti_jen_live_hard_gates():
+    service = Daily18Service()
+    session = _ExactItemSession({"gif": _gif("Solo", "Female")})
+
+    async def _sess():
+        return session
+
+    service._sess = _sess
+    service.stahni_redgifs = AsyncMock(return_value=b"mp4")
+    service.video_na_gif = AsyncMock(return_value=b"gif")
+    source = SubmissionSource("holka", "redgifs", "Abc123", "https://www.redgifs.com/watch/Abc123")
+
+    outcome = await service.over_navrh(
+        source,
+        global_seen=set(),
+        max_output_bytes=8 * 1024 * 1024,
+    )
+
+    assert outcome.reason is None
+    assert outcome.validated is not None
+    assert outcome.validated.media_key == "redgifs:Abc123"
+    assert outcome.validated.redgifs is not None
+    assert session.calls[-1][0] == "https://api.redgifs.com/v2/gifs/Abc123"
+    service.stahni_redgifs.assert_awaited_once_with(
+        "https://media.redgifs.com/Abc123.mp4", max_bytes=64 * 1024 * 1024
+    )
+    service.video_na_gif.assert_awaited_once_with(b"mp4", max_output_bytes=8 * 1024 * 1024)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overrides", "seen", "reason"),
+    [
+        ({"published": False}, set(), "unpublished"),
+        ({"verified": False}, set(), "unverified"),
+        ({"tags": ["Solo", "Female", "Teen"]}, set(), "unsafe_age"),
+        ({}, {"redgifs:Abc123"}, "already_seen"),
+    ],
+)
+async def test_exact_redgifs_removed_unsafe_nebo_videny_fail_closed(overrides, seen, reason):
+    service = Daily18Service()
+    session = _ExactItemSession({"gif": _gif("Solo", "Female", **overrides)})
+
+    async def _sess():
+        return session
+
+    service._sess = _sess
+    service.stahni_redgifs = AsyncMock(return_value=b"mp4")
+    service.video_na_gif = AsyncMock(return_value=b"gif")
+    source = SubmissionSource("holka", "redgifs", "Abc123", "https://www.redgifs.com/watch/Abc123")
+
+    outcome = await service.over_navrh(
+        source,
+        global_seen=seen,
+        max_output_bytes=8 * 1024 * 1024,
+    )
+
+    assert outcome.validated is None
+    assert outcome.reason == reason
+    service.stahni_redgifs.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_exact_redgifs_validni_metadata_s_nebezpecnym_nebo_velkym_telem_neprojde():
+    source = SubmissionSource("holka", "redgifs", "Abc123", "https://www.redgifs.com/watch/Abc123")
+    service = Daily18Service()
+    session = _ExactItemSession({"gif": _gif("Solo", "Female")})
+
+    async def _sess():
+        return session
+
+    service._sess = _sess
+    service.stahni_redgifs = AsyncMock(return_value=None)
+    outcome = await service.over_navrh(
+        source,
+        global_seen=set(),
+        max_output_bytes=8 * 1024 * 1024,
+    )
+    assert outcome.validated is None
+    assert outcome.reason == "media_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_exact_anime_pouzije_povoleny_provider_a_stavajici_filtr():
+    service = Daily18Service()
+    payload = {
+        "id": 123,
+        "tag_string": "catgirl solo",
+        "rating": "e",
+        "file_url": "https://cdn.donmai.us/original/a/b/test.jpg",
+        "is_banned": False,
+        "is_deleted": False,
+    }
+    session = _ExactItemSession(payload)
+
+    async def _sess():
+        return session
+
+    service._sess = _sess
+    service.stahni_submission_media = AsyncMock(return_value=b"image")
+    source = SubmissionSource("anime", "danbooru", "123", "https://danbooru.donmai.us/posts/123")
+
+    outcome = await service.over_navrh(
+        source,
+        global_seen=set(),
+        max_output_bytes=8 * 1024 * 1024,
+    )
+
+    assert outcome.reason is None
+    assert outcome.validated is not None
+    assert outcome.validated.anime["klic"] == "danbooru:123"
+    assert session.calls[-1][0] == "https://danbooru.donmai.us/posts/123.json"
+    service.stahni_submission_media.assert_awaited_once_with(
+        payload["file_url"],
+        source_kind="danbooru",
+        max_bytes=8 * 1024 * 1024,
+    )
+
+
+@pytest.mark.asyncio
+async def test_exact_anime_smazany_nebo_jine_id_fail_closed():
+    source = SubmissionSource("anime", "konachan", "123", "https://konachan.com/post/show/123")
+    for payload in (
+        [],
+        [{"id": 999, "tags": "solo", "rating": "e", "file_url": "https://konachan.com/x.jpg"}],
+        [{"id": 123, "tags": "guro", "rating": "e", "file_url": "https://konachan.com/x.jpg"}],
+    ):
+        service = Daily18Service()
+        session = _ExactItemSession(payload)
+
+        async def _sess(current=session):
+            return current
+
+        service._sess = _sess
+        service.stahni_submission_media = AsyncMock(return_value=b"image")
+        outcome = await service.over_navrh(
+            source,
+            global_seen=set(),
+            max_output_bytes=8 * 1024 * 1024,
+        )
+        assert outcome.validated is None
+        service.stahni_submission_media.assert_not_awaited()

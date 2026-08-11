@@ -18,6 +18,17 @@ from bot.utils.daily18_components import VOTE_UP_CUSTOM_ID, Daily18RatingView
 from bot.utils.daily18_facts import DailyFact
 from bot.utils.daily18_rating import Daily18Post, VoteSummary
 from bot.utils.daily18_redgifs import REDGIFS_POLICIES, RedgifsMedia, SelectionDiagnostics
+from bot.utils.daily18_submissions import (
+    QueueSource,
+    SubmissionCreateResult,
+    SubmissionCreateStatus,
+    SubmissionRecord,
+    SubmissionRetentionResult,
+    SubmissionSource,
+    SubmissionStatus,
+    SubmissionValidation,
+    ValidatedSubmission,
+)
 
 KANAL = 878010659424583711
 HOLKA = Krmivo("holka", KANAL, "redgifs", "Holka dne")
@@ -110,7 +121,7 @@ class _FakeInteractionResponse:
     async def defer(self, *, ephemeral=False):
         self.interaction.deferred_ephemeral = ephemeral
 
-    async def send_message(self, content=None, *, embed=None, ephemeral=False):
+    async def send_message(self, content=None, *, embed=None, ephemeral=False, **_kwargs):
         self.interaction._record(content=content, embed=embed, ephemeral=ephemeral)
 
 
@@ -118,13 +129,15 @@ class _FakeInteractionFollowup:
     def __init__(self, interaction):
         self.interaction = interaction
 
-    async def send(self, content=None, *, embed=None, ephemeral=False):
+    async def send(self, content=None, *, embed=None, ephemeral=False, **_kwargs):
         self.interaction._record(content=content, embed=embed, ephemeral=ephemeral)
 
 
 class _FakeInteraction:
-    def __init__(self, *, channel_id: int):
+    def __init__(self, *, channel_id: int, guild_id: int | None = 1234, user_id: int = 5678):
         self.channel_id = channel_id
+        self.guild_id = guild_id
+        self.user = SimpleNamespace(id=user_id, bot=False)
         self.response = _FakeInteractionResponse(self)
         self.followup = _FakeInteractionFollowup(self)
         self.deferred_ephemeral = False
@@ -196,6 +209,40 @@ def _prepared_redgifs_with_fact(*_args, **_kwargs):
     return result()
 
 
+def _submission_record(*, status=SubmissionStatus.APPROVED) -> SubmissionRecord:
+    return SubmissionRecord(
+        id=91,
+        guild_id=1234,
+        submitter_id=5678,
+        feed="holka",
+        source_kind="redgifs",
+        source_id="Abc123",
+        canonical_url="https://www.redgifs.com/watch/Abc123",
+        tags=("female", "solo"),
+        note="bezpečný návrh",
+        status=status,
+        reviewer_id=None,
+        review_reason=None,
+        created_at=datetime(2026, 8, 11, 10, tzinfo=UTC),
+        reviewed_at=datetime(2026, 8, 11, 11, tzinfo=UTC),
+        used_at=None,
+        used_message_id=None,
+    )
+
+
+def _validated_submission() -> SubmissionValidation:
+    source = SubmissionSource("holka", "redgifs", "Abc123", "https://www.redgifs.com/watch/Abc123")
+    return SubmissionValidation(
+        ValidatedSubmission(
+            source=source,
+            media_key="redgifs:Abc123",
+            tags=("female", "solo"),
+            redgifs=_media(),
+        ),
+        None,
+    )
+
+
 def _db(monkeypatch, *, events=None, commit=None):
     conn = object()
     pool = object()
@@ -236,12 +283,22 @@ def _db(monkeypatch, *, events=None, commit=None):
             events.append(f"state:{feed}")
         return None, False
 
+    async def approved(_conn, *, guild_id, feed, exclude_ids=()):
+        assert _conn is conn
+        return None
+
+    async def last_source(_conn, *, guild_id, feed):
+        assert _conn is conn
+        return None
+
     commit_mock = commit or AsyncMock(return_value=True)
     monkeypatch.setattr(Daily18Queries, "post_lock", staticmethod(post_lock))
     monkeypatch.setattr(Daily18Queries, "videne_globalne", staticmethod(seen))
     monkeypatch.setattr(Daily18Queries, "videne_pro_feed", staticmethod(seen_feed))
     monkeypatch.setattr(Daily18Queries, "nahled_poradi", staticmethod(order))
     monkeypatch.setattr(Daily18Queries, "stav_na_conn", staticmethod(state), raising=False)
+    monkeypatch.setattr(Daily18Queries, "dalsi_schvaleny", staticmethod(approved))
+    monkeypatch.setattr(Daily18Queries, "posledni_source", staticmethod(last_source))
     monkeypatch.setattr(Daily18Queries, "zapis_uspesny_post", commit_mock)
     return conn, commit_mock
 
@@ -365,6 +422,8 @@ async def test_dve_instance_po_stale_prechecku_poslou_automaticky_jen_jednou(mon
     monkeypatch.setattr(Daily18Queries, "videne_globalne", staticmethod(seen))
     monkeypatch.setattr(Daily18Queries, "nahled_poradi", staticmethod(order))
     monkeypatch.setattr(Daily18Queries, "zapis_uspesny_post", staticmethod(commit))
+    monkeypatch.setattr(Daily18Queries, "dalsi_schvaleny", AsyncMock(return_value=None))
+    monkeypatch.setattr(Daily18Queries, "posledni_source", AsyncMock(return_value=None))
 
     stale = await asyncio.gather(
         Daily18Queries.stav(pool, "holka"),
@@ -913,6 +972,11 @@ def test_daily18_skupina_je_guild_only_a_admin_checky_jsou_zaregistrovane():
     assert cog.daily18.guild_only is True
     assert len(cog.status.checks) == 1
     assert len(cog.preview.checks) == 1
+    assert len(cog.queue.checks) == 1
+    assert len(cog.review.checks) == 1
+    assert len(cog.post_now.checks) == 1
+    assert len(cog.pause.checks) == 1
+    assert cog.submit.checks == []
 
 
 @pytest.mark.asyncio
@@ -920,7 +984,7 @@ async def test_status_a_preview_odmitnou_neprivilegovaneho_uzivatele_server_side
     cog = _cog(_FakeKanal(nsfw=True))
     interaction = SimpleNamespace(permissions=SimpleNamespace(manage_guild=False))
 
-    for command in (cog.status, cog.preview):
+    for command in (cog.status, cog.preview, cog.queue, cog.review, cog.post_now, cog.pause):
         with pytest.raises(app_commands.MissingPermissions):
             await command.checks[0](interaction)
 
@@ -1182,7 +1246,7 @@ async def test_realny_payload_ma_rating_view_a_ledger_scope_metadata(monkeypatch
     expected = {
         "guild_id": 1234,
         "channel_id": KANAL,
-        "source_kind": "redgifs",
+        "source_kind": "automatic",
         "query": "Solo Female",
         "tags": ("female", "solo"),
     }
@@ -1528,14 +1592,172 @@ async def test_edit_failure_nevraci_db_hlas_a_dalsi_refresh_zustava_mozny(monkey
 async def test_vote_retence_se_v_scheduleru_spusti_jednou_za_den(monkeypatch):
     cog = _cog(_FakeKanal(nsfw=True))
     cleanup_seen = AsyncMock(return_value=0)
-    cleanup_votes = AsyncMock(return_value=2)
     monkeypatch.setattr(modul, "_krmiva", lambda: [])
     monkeypatch.setattr(Daily18Queries, "uklid", cleanup_seen)
-    monkeypatch.setattr(Daily18Queries, "uklid_retenci", cleanup_votes)
 
     await cog.smycka.coro(cog)
     await cog.smycka.coro(cog)
 
     assert cleanup_seen.await_count == 2
-    cleanup_votes.assert_awaited_once()
-    assert cleanup_votes.await_args.kwargs["now"].tzinfo is not None
+
+
+@pytest.mark.asyncio
+async def test_submit_overi_presny_nsfw_kanal_pred_sitovou_validaci(monkeypatch):
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=999))
+    interaction = _FakeInteraction(channel_id=999)
+    over = AsyncMock(return_value=_validated_submission())
+    monkeypatch.setattr(modul, "_krmiva", lambda: [HOLKA])
+    monkeypatch.setattr(cog.service, "over_navrh", over)
+
+    await cog.submit.callback(
+        cog,
+        interaction,
+        app_commands.Choice(name="holka", value="holka"),
+        "https://www.redgifs.com/watch/Abc123",
+        None,
+    )
+
+    assert interaction.deferred_ephemeral is True
+    assert "cílovém 18+ kanálu" in interaction.last_ephemeral
+    over.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_submit_uklada_jen_live_overeny_kanonicky_navrh(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL)
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=KANAL)
+    monkeypatch.setattr(modul, "_krmiva", lambda: [HOLKA])
+    submit_conn = object()
+
+    @asynccontextmanager
+    async def acquire():
+        yield submit_conn
+
+    pool = SimpleNamespace(acquire=acquire)
+    monkeypatch.setattr(modul.database_service, "pool", pool)
+    monkeypatch.setattr(cog.service, "over_navrh", AsyncMock(return_value=_validated_submission()))
+    create = AsyncMock(
+        return_value=SubmissionCreateResult(SubmissionCreateStatus.CREATED, submission_id=91)
+    )
+    seen = AsyncMock(return_value=set())
+    monkeypatch.setattr(Daily18Queries, "videne_globalne", seen)
+    monkeypatch.setattr(Daily18Queries, "vytvor_navrh", create)
+
+    await cog.submit.callback(
+        cog,
+        interaction,
+        app_commands.Choice(name="holka", value="holka"),
+        "https://www.redgifs.com/watch/Abc123?ignored=1",
+        "  poznámka  ",
+    )
+
+    assert "#91" in interaction.last_ephemeral
+    assert "https://" not in interaction.last_ephemeral
+    assert seen.await_args.args[0] is submit_conn
+    assert (
+        create.await_args.kwargs["source"].canonical_url == "https://www.redgifs.com/watch/Abc123"
+    )
+    assert create.await_args.kwargs["note"] == "poznámka"
+
+
+@pytest.mark.asyncio
+async def test_submit_anime_cte_feedove_videne_pred_sitovou_validaci(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL)
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=KANAL)
+    monkeypatch.setattr(modul, "_krmiva", lambda: [ANIME])
+    conn = object()
+
+    @asynccontextmanager
+    async def acquire():
+        yield conn
+
+    monkeypatch.setattr(modul.database_service, "pool", SimpleNamespace(acquire=acquire))
+    source = SubmissionSource("anime", "danbooru", "123", "https://danbooru.donmai.us/posts/123")
+    validation = SubmissionValidation(
+        ValidatedSubmission(source=source, media_key="danbooru:123", tags=("solo",), anime={}),
+        None,
+    )
+    monkeypatch.setattr(cog.service, "over_navrh", AsyncMock(return_value=validation))
+    seen_feed = AsyncMock(return_value={"danbooru:old"})
+    monkeypatch.setattr(Daily18Queries, "videne_pro_feed", seen_feed)
+    monkeypatch.setattr(
+        Daily18Queries,
+        "vytvor_navrh",
+        AsyncMock(return_value=SubmissionCreateResult(SubmissionCreateStatus.CREATED, 92)),
+    )
+
+    await cog.submit.callback(
+        cog,
+        interaction,
+        app_commands.Choice(name="anime", value="anime"),
+        "https://danbooru.donmai.us/posts/123",
+        None,
+    )
+
+    assert seen_feed.await_args.args == (conn, "anime")
+
+
+@pytest.mark.asyncio
+async def test_explicitni_queue_post_revaliduje_a_atomicky_propoji_submittera(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL, message_id=1001)
+    cog = _cog(channel)
+    _conn, commit = _db(monkeypatch)
+    record = _submission_record()
+    monkeypatch.setattr(Daily18Queries, "dalsi_schvaleny", AsyncMock(return_value=record))
+    monkeypatch.setattr(cog.service, "over_navrh", AsyncMock(return_value=_validated_submission()))
+    monkeypatch.setattr(cog.service, "fakt", AsyncMock(return_value=None))
+    monkeypatch.setattr(cog.service, "stahni_redgifs", AsyncMock(return_value=None))
+
+    result = await cog.posli(HOLKA, rucne=True, source=QueueSource.QUEUE)
+
+    assert result == "odesláno"
+    assert commit.await_args.kwargs["source_kind"] == "submission"
+    assert commit.await_args.kwargs["submission_id"] == 91
+    assert commit.await_args.kwargs["submitter_id"] == 5678
+
+
+@pytest.mark.asyncio
+async def test_schedule_po_queue_pokusi_auto_a_nepouzije_dalsi_queue(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL)
+    cog = _cog(channel)
+    _conn, _commit = _db(monkeypatch)
+    monkeypatch.setattr(
+        Daily18Queries, "posledni_source", AsyncMock(return_value=QueueSource.QUEUE)
+    )
+    approved = AsyncMock(return_value=_submission_record())
+    monkeypatch.setattr(Daily18Queries, "dalsi_schvaleny", approved)
+    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs)
+    monkeypatch.setattr(cog.service, "stahni_redgifs", AsyncMock(return_value=None))
+
+    assert await cog.posli(HOLKA) == "odesláno"
+    approved.assert_awaited_once()
+    assert not hasattr(cog.service.over_navrh, "await_count")
+
+
+@pytest.mark.asyncio
+async def test_submission_cleanup_loop_ma_vlastni_lock_a_agreguje_retenci(monkeypatch):
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=KANAL))
+    monkeypatch.setattr(modul.database_service, "pool", object())
+    entered = []
+
+    @asynccontextmanager
+    async def acquire(pool):
+        assert pool is modul.database_service.pool
+        entered.append(True)
+        yield object()
+
+    monkeypatch.setattr(
+        Daily18Queries, "submission_cleanup_lock", staticmethod(acquire), raising=False
+    )
+    monkeypatch.setattr(Daily18Queries, "uklid_retenci", AsyncMock(return_value=2))
+    monkeypatch.setattr(
+        Daily18Queries,
+        "anonymizuj_navrhy",
+        AsyncMock(return_value=SubmissionRetentionResult(expired_pending=1, anonymized_used=3)),
+    )
+
+    await cog.submission_cleanup_loop.coro(cog)
+
+    assert entered == [True]

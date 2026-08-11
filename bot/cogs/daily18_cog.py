@@ -35,6 +35,14 @@ from bot.utils.daily18_redgifs import (
     SelectionDiagnostics,
     canonical_redgifs_page_url,
 )
+from bot.utils.daily18_submissions import (
+    QueueSource,
+    SubmissionCreateStatus,
+    SubmissionRecord,
+    choose_scheduled_source,
+    parse_submission_url,
+    validate_note,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +185,8 @@ class Daily18Cog(commands.Cog):
         self.bot.add_view(self._rating_view)
         if not self.smycka.is_running():
             self.smycka.start()
+            if not self.submission_cleanup_loop.is_running():
+                self.submission_cleanup_loop.start()
 
     async def cog_unload(self):
         self._rating_view.stop()
@@ -185,6 +195,10 @@ class Daily18Cog(commands.Cog):
         self.smycka.cancel()
         if loop_task is not None and loop_task is not asyncio.current_task():
             await asyncio.gather(loop_task, return_exceptions=True)
+        cleanup_task = self.submission_cleanup_loop.get_task()
+        self.submission_cleanup_loop.cancel()
+        if cleanup_task is not None and cleanup_task is not asyncio.current_task():
+            await asyncio.gather(cleanup_task, return_exceptions=True)
         while self._inflight_posts:
             await asyncio.gather(*tuple(self._inflight_posts), return_exceptions=True)
         while self._inflight_rating_votes:
@@ -265,6 +279,68 @@ class Daily18Cog(commands.Cog):
             )
 
         raise ValueError(f"neznámý druh krmiva {krmivo.druh!r}")
+
+    async def _priprav_navrh(
+        self,
+        navrh: SubmissionRecord,
+        media_seen: set[str],
+        fact_seen: set[str],
+        max_output_bytes: int,
+    ) -> PreparedDailyPost | None:
+        """Revalidate one approved queue item without consuming it."""
+        overeni = await self.service.over_navrh(
+            navrh.source,
+            global_seen=media_seen,
+            max_output_bytes=max_output_bytes,
+        )
+        if overeni.validated is None:
+            return None
+        validni = overeni.validated
+        fact = await self.service.fakt(fact_seen, self._rng)
+        return PreparedDailyPost(
+            media_key=validni.media_key,
+            fact=fact,
+            diagnostics=None,
+            anime=validni.anime,
+            redgifs=validni.redgifs,
+        )
+
+    async def _dalsi_platny_navrh(
+        self,
+        conn,
+        krmivo: Krmivo,
+        guild_id: int,
+        media_seen: set[str],
+        fact_seen: set[str],
+        max_output_bytes: int,
+    ) -> tuple[PreparedDailyPost | None, SubmissionRecord | None]:
+        """Skip stale queue records under the post lock; only success consumes at commit."""
+        excluded: list[int] = []
+        for _ in range(10):
+            navrh = await Daily18Queries.dalsi_schvaleny(
+                conn,
+                guild_id=guild_id,
+                feed=krmivo.klic,
+                exclude_ids=excluded,
+            )
+            if navrh is None:
+                return None, None
+            prepared = await self._priprav_navrh(
+                navrh,
+                media_seen,
+                fact_seen,
+                max_output_bytes,
+            )
+            if prepared is not None:
+                return prepared, navrh
+            excluded.append(navrh.id)
+            await Daily18Queries.systemove_odmitni(
+                conn,
+                guild_id=navrh.guild_id,
+                submission_id=navrh.id,
+                reason="revalidation_failed",
+            )
+        return None, None
 
     async def _ozdob(
         self,
@@ -397,6 +473,7 @@ class Daily18Cog(commands.Cog):
         prepared: PreparedDailyPost,
         poradi: int,
         rucne: bool,
+        navrh: SubmissionRecord | None,
         state: _SendCommitState,
     ) -> str:
         if prepared.media_key is None:
@@ -445,9 +522,13 @@ class Daily18Cog(commands.Cog):
                 message_id=state.message_id,
                 guild_id=int(kanal.guild.id),
                 channel_id=int(kanal.id),
-                source_kind=krmivo.druh,
+                source_kind=(
+                    QueueSource.QUEUE.value if navrh is not None else QueueSource.AUTO.value
+                ),
                 query=query,
                 tags=tags,
+                submitter_id=(navrh.submitter_id if navrh is not None else None),
+                submission_id=(navrh.id if navrh is not None else None),
             )
         except asyncio.CancelledError as error:
             self._zablokuj_po_neurcitem_vysledku(krmivo, state.message_id, error, state)
@@ -478,6 +559,7 @@ class Daily18Cog(commands.Cog):
         krmivo: Krmivo,
         *,
         rucne: bool,
+        source: QueueSource,
         state: _SendCommitState,
     ) -> str:
         """Drží výběr, send i post-success commit pod jedním zámkem."""
@@ -514,7 +596,55 @@ class Daily18Cog(commands.Cog):
                         else:
                             media_seen = await Daily18Queries.videne_pro_feed(conn, krmivo.klic)
                         fact_seen = await Daily18Queries.videne_globalne(conn, "wikimedia:%")
-                        prepared = await self._priprav(krmivo, media_seen, fact_seen)
+                        guild_id = int(kanal.guild.id)
+                        navrh: SubmissionRecord | None = None
+                        prepared: PreparedDailyPost | None = None
+                        schvaleny = await Daily18Queries.dalsi_schvaleny(
+                            conn,
+                            guild_id=guild_id,
+                            feed=krmivo.klic,
+                        )
+                        if rucne and source is QueueSource.QUEUE:
+                            if schvaleny is not None:
+                                prepared, navrh = await self._dalsi_platny_navrh(
+                                    conn,
+                                    krmivo,
+                                    guild_id,
+                                    media_seen,
+                                    fact_seen,
+                                    int(kanal.guild.filesize_limit),
+                                )
+                        elif (
+                            not rucne
+                            and choose_scheduled_source(
+                                await Daily18Queries.posledni_source(
+                                    conn,
+                                    guild_id=guild_id,
+                                    feed=krmivo.klic,
+                                ),
+                                schvaleny is not None,
+                            )
+                            is QueueSource.QUEUE
+                        ):
+                            prepared, navrh = await self._dalsi_platny_navrh(
+                                conn,
+                                krmivo,
+                                guild_id,
+                                media_seen,
+                                fact_seen,
+                                int(kanal.guild.filesize_limit),
+                            )
+                        if prepared is None and not (rucne and source is QueueSource.QUEUE):
+                            prepared = await self._priprav(krmivo, media_seen, fact_seen)
+                        if prepared is None and not rucne and schvaleny is not None:
+                            prepared, navrh = await self._dalsi_platny_navrh(
+                                conn,
+                                krmivo,
+                                guild_id,
+                                media_seen,
+                                fact_seen,
+                                int(kanal.guild.filesize_limit),
+                            )
                         if prepared is not None and prepared.diagnostics is not None:
                             self._last_diagnostics[krmivo.klic] = prepared.diagnostics
                         if prepared is None or prepared.media_key is None:
@@ -542,6 +672,7 @@ class Daily18Cog(commands.Cog):
                                 prepared=prepared,
                                 poradi=poradi,
                                 rucne=rucne,
+                                navrh=navrh,
                                 state=state,
                             ),
                             name=f"daily18-send-commit-{krmivo.klic}",
@@ -746,7 +877,13 @@ class Daily18Cog(commands.Cog):
             return
         await self._rating_reply(interaction, "Hlas byl uložen.")
 
-    async def posli(self, krmivo: Krmivo, *, rucne: bool = False) -> str:
+    async def posli(
+        self,
+        krmivo: Krmivo,
+        *,
+        rucne: bool = False,
+        source: QueueSource = QueueSource.AUTO,
+    ) -> str:
         """Sleduje celý posting task až po release zámků a bounded critical log."""
         posting_task = asyncio.current_task()
         if posting_task is not None:
@@ -757,6 +894,7 @@ class Daily18Cog(commands.Cog):
                 result = await self._posli_pod_zamky(
                     krmivo,
                     rucne=rucne,
+                    source=source,
                     state=state,
                 )
             except asyncio.CancelledError:
@@ -815,31 +953,44 @@ class Daily18Cog(commands.Cog):
         except Exception as error:
             logger.debug("[Daily18] úklid selhal: %s", error)
 
-        retention_now = datetime.now(UTC)
-        if self._last_retention_cleanup != retention_now.date():
-            try:
-                deleted_votes = await Daily18Queries.uklid_retenci(
-                    pool,
-                    now=retention_now,
-                )
-                self._last_retention_cleanup = retention_now.date()
-                if deleted_votes:
-                    logger.info(
-                        "[Daily18] retenční úklid hlasovacích identit: %d záznamů",
-                        deleted_votes,
-                    )
-            except Exception as error:
-                logger.error("[Daily18] retenční úklid hlasů selhal: %s", error)
-
     @smycka.before_loop
     async def _pockej(self):
+        await self.bot.wait_until_ready()
+
+    @tasks.loop(hours=24)
+    async def submission_cleanup_loop(self):
+        """Run submission and rating retention once per day from one bot instance."""
+        pool = database_service.pool
+        now = datetime.now(UTC)
+        try:
+            async with Daily18Queries.submission_cleanup_lock(pool) as conn:
+                if conn is None:
+                    return
+                deleted_votes = await Daily18Queries.uklid_retenci(pool, now=now)
+                result = await Daily18Queries.anonymizuj_navrhy(conn, now=now)
+        except Exception as error:
+            logger.error("[Daily18] retenční úklid návrhů selhal: %s", error)
+            return
+        if deleted_votes or any(vars(result).values()):
+            logger.info(
+                "[Daily18] retenční úklid: votes=%d expired_pending=%d "
+                "expired_approved=%d anonymized_rejected=%d anonymized_used=%d unlinked_posts=%d",
+                deleted_votes,
+                result.expired_pending,
+                result.expired_approved,
+                result.anonymized_rejected,
+                result.anonymized_used,
+                result.unlinked_posts,
+            )
+
+    @submission_cleanup_loop.before_loop
+    async def _pockej_na_submission_cleanup(self):
         await self.bot.wait_until_ready()
 
     daily18 = app_commands.Group(
         name="daily18",
         description="Daily posts in age-restricted channels",
         guild_only=True,
-        default_permissions=discord.Permissions(manage_guild=True),
     )
 
     @daily18.command(name="status", description="Show configuration and state")
@@ -966,7 +1117,190 @@ class Daily18Cog(commands.Cog):
         embed.set_footer(text="Pouze náhled • bez odeslání a bez změny databáze")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
+    @daily18.command(name="submit", description="Submit one verified item for moderator review")
+    @app_commands.describe(
+        feed="Target Daily18 feed", url="Exact RedGIFs or booru post URL", note="Optional note"
+    )
+    @app_commands.choices(
+        feed=[
+            app_commands.Choice(name="holka", value="holka"),
+            app_commands.Choice(name="kluk", value="kluk"),
+            app_commands.Choice(name="sranda", value="sranda"),
+            app_commands.Choice(name="anime", value="anime"),
+        ]
+    )
+    async def submit(
+        self,
+        interaction: Interaction,
+        feed: app_commands.Choice[str],
+        url: str,
+        note: str | None = None,
+    ):
+        """Validate a canonical live source before storing a pending moderation record."""
+        await interaction.response.defer(ephemeral=True)
+        if interaction.guild_id is None or bool(getattr(interaction.user, "bot", False)):
+            await interaction.followup.send(
+                "Návrh může odeslat jen člověk na serveru.", ephemeral=True
+            )
+            return
+        krmivo = next((item for item in _krmiva() if item.klic == feed.value), None)
+        if krmivo is None or interaction.channel_id != krmivo.kanal_id:
+            await interaction.followup.send(
+                "Návrh lze odeslat jen v cílovém 18+ kanálu tohoto feedu.", ephemeral=True
+            )
+            return
+        kanal = await self._overeny_kanal(krmivo.kanal_id)
+        if kanal is None or kanal.id != krmivo.kanal_id:
+            await interaction.followup.send(
+                "Návrh lze odeslat jen v cílovém 18+ kanálu tohoto feedu.", ephemeral=True
+            )
+            return
+        try:
+            source = parse_submission_url(krmivo.klic, url)
+            normalized_note = validate_note(note)
+        except ValueError as error:
+            await interaction.followup.send(f"Neplatný návrh: {error}", ephemeral=True)
+            return
+        pool = database_service.pool
+        if pool is None:
+            await interaction.followup.send("Fronta teď není dostupná.", ephemeral=True)
+            return
+        async with pool.acquire() as conn:
+            if source.source_kind == "redgifs":
+                seen = await Daily18Queries.videne_globalne(conn, "redgifs:%")
+            else:
+                seen = await Daily18Queries.videne_pro_feed(conn, krmivo.klic)
+        validation = await self.service.over_navrh(
+            source,
+            global_seen=seen,
+            max_output_bytes=int(kanal.guild.filesize_limit),
+        )
+        if validation.validated is None:
+            await interaction.followup.send(
+                "Návrh teď neprošel bezpečnostním ověřením.", ephemeral=True
+            )
+            return
+        result = await Daily18Queries.vytvor_navrh(
+            pool,
+            guild_id=int(interaction.guild_id),
+            submitter_id=int(interaction.user.id),
+            source=source,
+            tags=validation.validated.tags,
+            note=normalized_note,
+        )
+        messages = {
+            SubmissionCreateStatus.CREATED: f"Návrh #{result.submission_id} je ve frontě moderace.",
+            SubmissionCreateStatus.DUPLICATE: "Tento zdroj už byl někdy navržen nebo použit.",
+            SubmissionCreateStatus.PENDING_LIMIT: "Máš už maximální počet čekajících návrhů.",
+            SubmissionCreateStatus.RATE_LIMIT: "Za posledních 24 hodin už máš pět návrhů.",
+        }
+        await interaction.followup.send(messages[result.status], ephemeral=True)
+
+    @daily18.command(name="queue", description="Show pending submissions in this target channel")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def queue(self, interaction: Interaction, page: int = 1):
+        await interaction.response.defer(ephemeral=True)
+        if interaction.guild_id is None:
+            await interaction.followup.send("Fronta je dostupná jen na serveru.", ephemeral=True)
+            return
+        krmivo = next((item for item in _krmiva() if item.kanal_id == interaction.channel_id), None)
+        if krmivo is None:
+            await interaction.followup.send(
+                "Frontu lze zobrazit jen v cílovém 18+ kanálu.", ephemeral=True
+            )
+            return
+        kanal = await self._overeny_kanal(krmivo.kanal_id)
+        if kanal is None or kanal.id != interaction.channel_id:
+            await interaction.followup.send(
+                "Frontu lze zobrazit jen v cílovém 18+ kanálu.", ephemeral=True
+            )
+            return
+        page = max(1, min(int(page), 100))
+        records = await Daily18Queries.cekajici_navrhy(
+            database_service.pool,
+            guild_id=int(interaction.guild_id),
+            feed=krmivo.klic,
+            limit=10,
+            offset=(page - 1) * 10,
+        )
+        if not records:
+            await interaction.followup.send("Ve frontě tohoto feedu nic nečeká.", ephemeral=True)
+            return
+        lines = [f"**Fronta {krmivo.klic} — strana {page}**"]
+        for record in records:
+            note = discord.utils.escape_mentions(discord.utils.escape_markdown(record.note or "—"))
+            lines.append(f"`#{record.id}` <{record.canonical_url}>\nPoznámka: {note}")
+        await interaction.followup.send(
+            "\n".join(lines)[:1900],
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @daily18.command(name="review", description="Approve or reject one pending submission")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def review(
+        self,
+        interaction: Interaction,
+        submission_id: int,
+        approve: bool,
+        reason: str | None = None,
+    ):
+        await interaction.response.defer(ephemeral=True)
+        if interaction.guild_id is None:
+            await interaction.followup.send("Kontrola je dostupná jen na serveru.", ephemeral=True)
+            return
+        try:
+            normalized_reason = validate_note(reason)
+        except ValueError as error:
+            await interaction.followup.send(f"Neplatný důvod: {error}", ephemeral=True)
+            return
+        record = await Daily18Queries.nacti_navrh(
+            database_service.pool,
+            guild_id=int(interaction.guild_id),
+            submission_id=int(submission_id),
+        )
+        if record is None:
+            await interaction.followup.send(
+                "Takový návrh v tomto serveru neexistuje.", ephemeral=True
+            )
+            return
+        krmivo = next((item for item in _krmiva() if item.klic == record.feed), None)
+        kanal = await self._overeny_kanal(krmivo.kanal_id) if krmivo is not None else None
+        if krmivo is None or interaction.channel_id != krmivo.kanal_id or kanal is None:
+            await interaction.followup.send(
+                "Kontrola patří do cílového 18+ kanálu návrhu.", ephemeral=True
+            )
+            return
+        decided = await Daily18Queries.rozhodni_navrh(
+            database_service.pool,
+            guild_id=int(interaction.guild_id),
+            submission_id=record.id,
+            reviewer_id=int(interaction.user.id),
+            approve=approve,
+            reason=normalized_reason,
+        )
+        if decided is None:
+            await interaction.followup.send("Návrh už byl mezitím vyřízen.", ephemeral=True)
+            return
+        await interaction.followup.send(
+            f"Návrh #{record.id} byl {'schválen' if approve else 'zamítnut'}.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        if decided.submitter_id is not None:
+            try:
+                user = self.bot.get_user(decided.submitter_id)
+                if user is None:
+                    user = await self.bot.fetch_user(decided.submitter_id)
+                await user.send(
+                    f"Daily18 návrh #{decided.id} byl {'schválen' if approve else 'zamítnut'}.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException, AttributeError):
+                pass
+
     @daily18.command(name="post_now", description="Post one feed immediately (test)")
+    @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.describe(feed="Which feed to post")
     @app_commands.choices(
         feed=[
@@ -976,15 +1310,32 @@ class Daily18Cog(commands.Cog):
             app_commands.Choice(name="anime", value="anime"),
         ]
     )
-    async def post_now(self, interaction: Interaction, feed: app_commands.Choice[str]):
+    @app_commands.choices(
+        source=[
+            app_commands.Choice(name="automatic", value="automatic"),
+            app_commands.Choice(name="queue", value="submission"),
+        ]
+    )
+    async def post_now(
+        self,
+        interaction: Interaction,
+        feed: app_commands.Choice[str],
+        source: app_commands.Choice[str] | None = None,
+    ):
         await interaction.response.defer(ephemeral=True)
         krmivo = next((item for item in _krmiva() if item.klic == feed.value), None)
         if krmivo is None:
             return await interaction.followup.send("Neznámé krmivo.", ephemeral=True)
-        vysledek = await self.posli(krmivo, rucne=True)
+        requested = (
+            QueueSource.QUEUE
+            if source is not None and source.value == "submission"
+            else QueueSource.AUTO
+        )
+        vysledek = await self.posli(krmivo, rucne=True, source=requested)
         await interaction.followup.send(f"**{krmivo.nadpis}** → {vysledek}", ephemeral=True)
 
     @daily18.command(name="pause", description="Pause or resume a feed")
+    @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.choices(
         feed=[
             app_commands.Choice(name="holka", value="holka"),

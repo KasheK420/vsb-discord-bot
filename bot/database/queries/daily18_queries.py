@@ -13,6 +13,7 @@
 # nic neposlat/neuložit než vyrábět neautoritativní stav.
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator, Sequence
@@ -22,6 +23,15 @@ from datetime import UTC, date, datetime, timedelta
 import asyncpg
 
 from bot.utils.daily18_rating import LEARNING_WINDOW_DAYS, Daily18Post, VoteSummary, validate_vote
+from bot.utils.daily18_submissions import (
+    QueueSource,
+    SubmissionCreateResult,
+    SubmissionCreateStatus,
+    SubmissionRecord,
+    SubmissionRetentionResult,
+    SubmissionSource,
+    SubmissionStatus,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +46,46 @@ HISTORIE_DNI = 365
 # session-level, proto jej post_lock drzi na jednom vyhrazenem spojeni.
 POST_LOCK_ID = 18_018_018
 RETENTION_LOCK_ID = 18_018_090
+SUBMISSION_CLEANUP_LOCK_ID = 18_018_091
+SUBMISSION_PAGE_MAX = 25
+
+
+def _affected_rows(command: str) -> int:
+    try:
+        return int(command.rsplit(" ", 1)[-1])
+    except (AttributeError, ValueError):
+        return 0
+
+
+def _advisory_key(namespace: str, *parts: object) -> int:
+    payload = "\x1f".join((namespace, *(str(part) for part in parts))).encode()
+    return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "big", signed=True)
+
+
+def _submission_record(row) -> SubmissionRecord:
+    raw_tags = row["tags"]
+    if isinstance(raw_tags, str):
+        raw_tags = json.loads(raw_tags)
+    return SubmissionRecord(
+        id=int(row["id"]),
+        guild_id=int(row["guild_id"]),
+        submitter_id=(int(row["submitter_id"]) if row["submitter_id"] is not None else None),
+        feed=str(row["feed"]),
+        source_kind=str(row["source_kind"]),
+        source_id=str(row["source_id"]),
+        canonical_url=str(row["canonical_url"]),
+        tags=tuple(str(tag) for tag in raw_tags),
+        note=row["note"],
+        status=SubmissionStatus(str(row["status"])),
+        reviewer_id=(int(row["reviewer_id"]) if row["reviewer_id"] is not None else None),
+        review_reason=row["review_reason"],
+        created_at=row["created_at"],
+        reviewed_at=row["reviewed_at"],
+        used_at=row["used_at"],
+        used_message_id=(
+            int(row["used_message_id"]) if row["used_message_id"] is not None else None
+        ),
+    )
 
 
 class Daily18Queries:
@@ -243,6 +293,120 @@ class Daily18Queries:
                 "CREATE INDEX IF NOT EXISTS daily18_votes_updated_at "
                 "ON daily18_votes(updated_at);"
             )
+            await conn.execute("""
+            CREATE TABLE IF NOT EXISTS daily18_submissions(
+              id               BIGSERIAL PRIMARY KEY,
+              guild_id         BIGINT NOT NULL,
+              submitter_id     BIGINT,
+              feed             TEXT NOT NULL,
+              source_kind      TEXT NOT NULL,
+              source_id        TEXT NOT NULL,
+              canonical_url    TEXT NOT NULL,
+              tags             JSONB NOT NULL,
+              note             TEXT,
+              status           TEXT NOT NULL,
+              reviewer_id      BIGINT,
+              review_reason    TEXT,
+              created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+              reviewed_at      TIMESTAMPTZ,
+              used_at          TIMESTAMPTZ,
+              used_message_id  BIGINT,
+              CONSTRAINT daily18_submissions_status_check
+                CHECK (status IN ('pending', 'approved', 'rejected', 'used')),
+              CONSTRAINT daily18_submissions_feed_check
+                CHECK (feed IN ('holka', 'kluk', 'sranda', 'anime')),
+              CONSTRAINT daily18_submissions_tags_array_check
+                CHECK (jsonb_typeof(tags) = 'array')
+            );
+            """)
+            for statement in (
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS id BIGSERIAL;",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS guild_id BIGINT NOT NULL DEFAULT 0;",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS submitter_id BIGINT;",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS feed TEXT NOT NULL DEFAULT 'anime';",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS source_kind TEXT NOT NULL DEFAULT 'legacy';",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS source_id TEXT NOT NULL DEFAULT 'legacy';",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS canonical_url TEXT NOT NULL DEFAULT 'https://invalid.invalid/';",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb;",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS note TEXT;",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'rejected';",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS reviewer_id BIGINT;",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS review_reason TEXT;",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS used_at TIMESTAMPTZ;",
+                "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS used_message_id BIGINT;",
+            ):
+                await conn.execute(statement)
+            for column in (
+                "id",
+                "guild_id",
+                "feed",
+                "source_kind",
+                "source_id",
+                "canonical_url",
+                "tags",
+                "status",
+                "created_at",
+            ):
+                await conn.execute(
+                    f"ALTER TABLE daily18_submissions ALTER COLUMN {column} SET NOT NULL;"
+                )
+            for column in ("guild_id", "feed", "source_kind", "source_id", "canonical_url"):
+                await conn.execute(
+                    f"ALTER TABLE daily18_submissions ALTER COLUMN {column} DROP DEFAULT;"
+                )
+            await conn.execute("""
+            DO $$
+            BEGIN
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'daily18_submissions'::regclass AND contype = 'p'
+              ) THEN
+                ALTER TABLE daily18_submissions ADD CONSTRAINT daily18_submissions_pkey
+                  PRIMARY KEY (id);
+              END IF;
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'daily18_submissions_status_check'
+                  AND conrelid = 'daily18_submissions'::regclass
+              ) THEN
+                ALTER TABLE daily18_submissions
+                  ADD CONSTRAINT daily18_submissions_status_check
+                  CHECK (status IN ('pending', 'approved', 'rejected', 'used'));
+              END IF;
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'daily18_submissions_feed_check'
+                  AND conrelid = 'daily18_submissions'::regclass
+              ) THEN
+                ALTER TABLE daily18_submissions
+                  ADD CONSTRAINT daily18_submissions_feed_check
+                  CHECK (feed IN ('holka', 'kluk', 'sranda', 'anime'));
+              END IF;
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'daily18_submissions_tags_array_check'
+                  AND conrelid = 'daily18_submissions'::regclass
+              ) THEN
+                ALTER TABLE daily18_submissions
+                  ADD CONSTRAINT daily18_submissions_tags_array_check
+                  CHECK (jsonb_typeof(tags) = 'array');
+              END IF;
+            END $$;
+            """)
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS daily18_submissions_source_unique "
+                "ON daily18_submissions(guild_id, source_kind, source_id);"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS daily18_submissions_pending_queue "
+                "ON daily18_submissions(guild_id, feed, status, created_at, id);"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS daily18_submissions_submitter_rate "
+                "ON daily18_submissions(guild_id, submitter_id, created_at);"
+            )
 
     @staticmethod
     async def stav(pool: asyncpg.Pool | None, feed: str) -> tuple[date | None, bool]:
@@ -351,6 +515,27 @@ class Daily18Queries:
                 await conn.execute("SELECT pg_advisory_unlock($1)", POST_LOCK_ID)
 
     @staticmethod
+    @asynccontextmanager
+    async def submission_cleanup_lock(
+        pool: asyncpg.Pool | None,
+    ) -> AsyncIterator[asyncpg.Connection | None]:
+        """Acquire a dedicated session lock, or yield ``None`` when another bot owns it."""
+        if pool is None:
+            yield None
+            return
+        async with pool.acquire() as conn:
+            acquired = await conn.fetchval(
+                "SELECT pg_try_advisory_lock($1)", SUBMISSION_CLEANUP_LOCK_ID
+            )
+            if not acquired:
+                yield None
+                return
+            try:
+                yield conn
+            finally:
+                await conn.execute("SELECT pg_advisory_unlock($1)", SUBMISSION_CLEANUP_LOCK_ID)
+
+    @staticmethod
     async def zapis_uspesny_post(
         conn: asyncpg.Connection,
         *,
@@ -371,6 +556,19 @@ class Daily18Queries:
     ) -> bool:
         """Atomicky zapise stav az po uspesnem odeslani na Discord."""
         async with conn.transaction():
+            if submission_id is not None:
+                transition = await conn.execute(
+                    """
+                    UPDATE daily18_submissions
+                    SET status='used', used_at=NOW(), used_message_id=$3
+                    WHERE guild_id=$1 AND id=$2 AND status='approved'
+                    """,
+                    guild_id,
+                    submission_id,
+                    message_id,
+                )
+                if _affected_rows(transition) != 1:
+                    raise RuntimeError("daily18 submission uz neni schvalena")
             await conn.execute(
                 """
                 INSERT INTO daily18_state(
@@ -432,6 +630,295 @@ class Daily18Queries:
             )
 
         return True
+
+    @staticmethod
+    async def vytvor_navrh(
+        pool: asyncpg.Pool | None,
+        *,
+        guild_id: int,
+        submitter_id: int,
+        source: SubmissionSource,
+        tags: Sequence[str],
+        note: str | None,
+        now: datetime | None = None,
+    ) -> SubmissionCreateResult:
+        if pool is None:
+            raise RuntimeError("daily18 navrh vyzaduje databazovy pool")
+        current_time = now or datetime.now(UTC)
+        lock_keys = sorted(
+            (
+                _advisory_key("daily18-submitter", guild_id, submitter_id),
+                _advisory_key("daily18-source", guild_id, source.source_kind, source.source_id),
+            )
+        )
+        normalized_tags = sorted({str(tag).strip() for tag in tags if str(tag).strip()})
+        async with pool.acquire() as conn, conn.transaction():
+            for lock_key in lock_keys:
+                await conn.fetchval("SELECT pg_advisory_xact_lock($1)", lock_key)
+            pending = await conn.fetchval(
+                """
+                SELECT COUNT(*) FROM daily18_submissions
+                WHERE guild_id=$1 AND submitter_id=$2 AND status = 'pending'
+                """,
+                guild_id,
+                submitter_id,
+            )
+            if int(pending or 0) >= 3:
+                return SubmissionCreateResult(SubmissionCreateStatus.PENDING_LIMIT)
+            recent = await conn.fetchval(
+                """
+                SELECT COUNT(*) FROM daily18_submissions
+                WHERE guild_id=$1 AND submitter_id=$2
+                  AND created_at >= $3 - INTERVAL '24 hours'
+                """,
+                guild_id,
+                submitter_id,
+                current_time,
+            )
+            if int(recent or 0) >= 5:
+                return SubmissionCreateResult(SubmissionCreateStatus.RATE_LIMIT)
+            try:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO daily18_submissions(
+                      guild_id, submitter_id, feed, source_kind, source_id,
+                      canonical_url, tags, note, status, created_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, 'pending', $9)
+                    RETURNING id
+                    """,
+                    guild_id,
+                    submitter_id,
+                    source.feed,
+                    source.source_kind,
+                    source.source_id,
+                    source.canonical_url,
+                    json.dumps(normalized_tags, ensure_ascii=False),
+                    note,
+                    current_time,
+                )
+            except Exception as error:
+                if getattr(error, "sqlstate", None) == "23505":
+                    return SubmissionCreateResult(SubmissionCreateStatus.DUPLICATE)
+                raise
+            if row is None:
+                raise RuntimeError("daily18 navrh nebyl vytvoren")
+            return SubmissionCreateResult(SubmissionCreateStatus.CREATED, int(row["id"]))
+
+    @staticmethod
+    async def cekajici_navrhy(
+        pool: asyncpg.Pool | None,
+        *,
+        guild_id: int,
+        feed: str,
+        limit: int = 10,
+        offset: int = 0,
+    ) -> list[SubmissionRecord]:
+        if pool is None:
+            return []
+        bounded_limit = min(SUBMISSION_PAGE_MAX, max(1, int(limit)))
+        bounded_offset = max(0, int(offset))
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT * FROM daily18_submissions
+                WHERE guild_id=$1 AND feed=$2 AND status='pending'
+                ORDER BY created_at, id
+                LIMIT $3 OFFSET $4
+                """,
+                guild_id,
+                feed,
+                bounded_limit,
+                bounded_offset,
+            )
+        return [_submission_record(row) for row in rows]
+
+    @staticmethod
+    async def nacti_navrh(
+        pool: asyncpg.Pool | None,
+        *,
+        guild_id: int,
+        submission_id: int,
+    ) -> SubmissionRecord | None:
+        if pool is None:
+            return None
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM daily18_submissions WHERE guild_id=$1 AND id=$2",
+                guild_id,
+                submission_id,
+            )
+        return _submission_record(row) if row is not None else None
+
+    @staticmethod
+    async def rozhodni_navrh(
+        pool: asyncpg.Pool | None,
+        *,
+        guild_id: int,
+        submission_id: int,
+        reviewer_id: int,
+        approve: bool,
+        reason: str | None,
+    ) -> SubmissionRecord | None:
+        if pool is None:
+            raise RuntimeError("daily18 review vyzaduje databazovy pool")
+        status = SubmissionStatus.APPROVED if approve else SubmissionStatus.REJECTED
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE daily18_submissions
+                SET reviewer_id=$3, status=$4, review_reason=$5, reviewed_at=NOW()
+                WHERE guild_id=$1 AND id=$2 AND status='pending'
+                RETURNING *
+                """,
+                guild_id,
+                submission_id,
+                reviewer_id,
+                status.value,
+                reason,
+            )
+        return _submission_record(row) if row is not None else None
+
+    @staticmethod
+    async def dalsi_schvaleny(
+        conn: asyncpg.Connection,
+        *,
+        guild_id: int,
+        feed: str,
+        exclude_ids: Sequence[int] = (),
+    ) -> SubmissionRecord | None:
+        if exclude_ids:
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM daily18_submissions
+                WHERE guild_id=$1 AND feed=$2 AND status='approved'
+                  AND NOT (id = ANY($3::bigint[]))
+                ORDER BY reviewed_at, created_at, id
+                LIMIT 1
+                """,
+                guild_id,
+                feed,
+                list(exclude_ids),
+            )
+        else:
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM daily18_submissions
+                WHERE guild_id=$1 AND feed=$2 AND status='approved'
+                ORDER BY reviewed_at, created_at, id
+                LIMIT 1
+                """,
+                guild_id,
+                feed,
+            )
+        return _submission_record(row) if row is not None else None
+
+    @staticmethod
+    async def systemove_odmitni(
+        conn: asyncpg.Connection,
+        *,
+        guild_id: int,
+        submission_id: int,
+        reason: str,
+    ) -> bool:
+        result = await conn.execute(
+            """
+            UPDATE daily18_submissions
+            SET status='rejected', review_reason=$3, reviewed_at=NOW()
+            WHERE guild_id=$1 AND id=$2 AND status='approved'
+            """,
+            guild_id,
+            submission_id,
+            reason[:300],
+        )
+        return _affected_rows(result) == 1
+
+    @staticmethod
+    async def posledni_source(
+        conn: asyncpg.Connection,
+        *,
+        guild_id: int,
+        feed: str,
+    ) -> QueueSource | None:
+        value = await conn.fetchval(
+            """
+            SELECT source_kind FROM daily18_posts
+            WHERE guild_id=$1 AND feed=$2
+            ORDER BY posted_at DESC, message_id DESC
+            LIMIT 1
+            """,
+            guild_id,
+            feed,
+        )
+        if value == QueueSource.QUEUE.value:
+            return QueueSource.QUEUE
+        if value is not None:
+            return QueueSource.AUTO
+        return None
+
+    @staticmethod
+    async def anonymizuj_navrhy(
+        conn: asyncpg.Connection,
+        *,
+        now: datetime | None = None,
+    ) -> SubmissionRetentionResult:
+        current_time = now or datetime.now(UTC)
+        async with conn.transaction():
+            commands = [
+                await conn.execute(
+                    """
+                    UPDATE daily18_submissions
+                    SET status='rejected', review_reason='expired', reviewed_at=$1
+                    WHERE status='pending'
+                      AND created_at <= $1 - INTERVAL '30 days'
+                    """,
+                    current_time,
+                ),
+                await conn.execute(
+                    """
+                    UPDATE daily18_submissions
+                    SET status='rejected', review_reason='expired', reviewed_at=$1
+                    WHERE status='approved'
+                      AND COALESCE(reviewed_at, created_at) <= $1 - INTERVAL '90 days'
+                    """,
+                    current_time,
+                ),
+                await conn.execute(
+                    """
+                    UPDATE daily18_submissions
+                    SET submitter_id=NULL, reviewer_id=NULL, note=NULL, review_reason=NULL
+                    WHERE status='rejected'
+                      AND reviewed_at <= $1 - INTERVAL '30 days'
+                      AND (submitter_id IS NOT NULL OR reviewer_id IS NOT NULL
+                           OR note IS NOT NULL OR review_reason IS NOT NULL)
+                    """,
+                    current_time,
+                ),
+                await conn.execute(
+                    """
+                    UPDATE daily18_submissions
+                    SET submitter_id=NULL, reviewer_id=NULL, note=NULL, review_reason=NULL
+                    WHERE status='used'
+                      AND used_at <= $1 - INTERVAL '180 days'
+                      AND (submitter_id IS NOT NULL OR reviewer_id IS NOT NULL
+                           OR note IS NOT NULL OR review_reason IS NOT NULL)
+                    """,
+                    current_time,
+                ),
+                await conn.execute(
+                    """
+                    UPDATE daily18_posts AS post
+                    SET submitter_id=NULL
+                    FROM daily18_submissions AS submission
+                    WHERE post.submission_id=submission.id
+                      AND submission.status='used'
+                      AND submission.used_at <= $1 - INTERVAL '180 days'
+                      AND post.submitter_id IS NOT NULL
+                    """,
+                    current_time,
+                ),
+            ]
+        counts = [_affected_rows(command) for command in commands]
+        return SubmissionRetentionResult(*counts)
 
     @staticmethod
     async def nacti_post(

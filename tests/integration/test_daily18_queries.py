@@ -9,6 +9,11 @@ import pytest
 
 from bot.database.queries.daily18_queries import Daily18Queries
 from bot.utils.daily18_rating import VoteSummary
+from bot.utils.daily18_submissions import (
+    SubmissionCreateStatus,
+    SubmissionSource,
+    SubmissionStatus,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -257,3 +262,76 @@ async def test_scope_age_gate_and_retention_preserve_anonymous_totals(clean_db):
             "SELECT rating_likes, rating_dislikes FROM daily18_posts WHERE message_id=301"
         )
     assert dict(totals) == {"rating_likes": 1, "rating_dislikes": 0}
+
+
+async def test_submission_queue_is_unique_scoped_and_used_in_the_same_post_transaction(clean_db):
+    await _ensure(clean_db)
+    source = SubmissionSource(
+        "holka", "redgifs", "Submission1", "https://www.redgifs.com/watch/Submission1"
+    )
+    created = await Daily18Queries.vytvor_navrh(
+        clean_db,
+        guild_id=10,
+        submitter_id=99,
+        source=source,
+        tags=("solo", "female"),
+        note="test",
+        now=datetime(2026, 8, 11, 12, tzinfo=UTC),
+    )
+    assert created.status is SubmissionCreateStatus.CREATED
+    assert created.submission_id is not None
+
+    reviewed = await Daily18Queries.rozhodni_navrh(
+        clean_db,
+        guild_id=10,
+        submission_id=created.submission_id,
+        reviewer_id=7,
+        approve=True,
+        reason="ok",
+    )
+    assert reviewed is not None and reviewed.status is SubmissionStatus.APPROVED
+
+    async with clean_db.acquire() as conn:
+        await Daily18Queries.zapis_uspesny_post(
+            conn,
+            feed="holka",
+            den=date(2026, 8, 11),
+            automaticky=True,
+            poradi=1,
+            media_key="redgifs:Submission1",
+            fact_key=None,
+            message_id=401,
+            guild_id=10,
+            channel_id=20,
+            source_kind="submission",
+            query="Solo Female",
+            tags=("solo", "female"),
+            submitter_id=99,
+            submission_id=created.submission_id,
+        )
+
+    async with clean_db.acquire() as conn:
+        used = await conn.fetchrow(
+            "SELECT status, used_message_id FROM daily18_submissions WHERE id=$1",
+            created.submission_id,
+        )
+        linked = await conn.fetchrow(
+            "SELECT source_kind, submitter_id, submission_id FROM daily18_posts WHERE message_id=401"
+        )
+    assert dict(used) == {"status": "used", "used_message_id": 401}
+    assert dict(linked) == {
+        "source_kind": "submission",
+        "submitter_id": 99,
+        "submission_id": created.submission_id,
+    }
+
+    duplicate = await Daily18Queries.vytvor_navrh(
+        clean_db,
+        guild_id=10,
+        submitter_id=100,
+        source=source,
+        tags=(),
+        note=None,
+        now=datetime(2026, 8, 12, 12, tzinfo=UTC),
+    )
+    assert duplicate.status is SubmissionCreateStatus.DUPLICATE

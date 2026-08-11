@@ -48,12 +48,19 @@ import aiohttp
 from bot.utils.daily18_facts import DailyFact, vyber_wikimedia_fakt
 from bot.utils.daily18_logic import dedup_klic, je_pouzitelny
 from bot.utils.daily18_redgifs import (
+    REDGIFS_POLICIES,
     RedgifsFeedPolicy,
     RedgifsMedia,
     SelectionDiagnostics,
     is_allowed_redgifs_media_url,
+    posud_kandidata,
     serad_pravidla,
     vyber_kandidata,
+)
+from bot.utils.daily18_submissions import (
+    SubmissionSource,
+    SubmissionValidation,
+    ValidatedSubmission,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,6 +72,13 @@ USER_AGENT = "VSBDiscordBot/1.0 (https://vsb-discord.cz; Discord bot pro VSB-TUO
 
 HTTP_TIMEOUT_S = 20
 REDGIFS_DNS_TIMEOUT_S = 3.0
+SUBMISSION_INPUT_MAX_BYTES = 64 * 1024 * 1024
+
+_SUBMISSION_MEDIA_HOSTS = {
+    "danbooru": ("cdn.donmai.us",),
+    "konachan": ("konachan.com",),
+    "yandere": ("yande.re",),
+}
 
 
 @dataclass(frozen=True)
@@ -259,6 +273,147 @@ class Daily18Service:
     # když v dotazu chybí `type=g`. Bez něj vrací generický trending feed a
     # vypadá to, jako by filtrování neexistovalo — dotazy `tags=Gay` a
     # `tags=Lesbian` vrátí bajt po bajtu totéž. S `type=g` funguje normálně.
+
+    async def _exact_redgifs(self, source: SubmissionSource) -> dict[str, Any] | None:
+        token = await self._redgifs_token()
+        if not token:
+            return None
+        try:
+            sess = await self._sess()
+            async with sess.get(
+                f"https://api.redgifs.com/v2/gifs/{source.source_id}",
+                headers={"Authorization": f"Bearer {token}"},
+            ) as response:
+                if response.status != 200:
+                    return None
+                payload = await response.json()
+        except (TimeoutError, aiohttp.ClientError, ValueError):
+            return None
+        if not isinstance(payload, Mapping):
+            return None
+        raw = payload.get("gif")
+        if not isinstance(raw, dict) or str(raw.get("id") or "") != source.source_id:
+            return None
+        return raw
+
+    async def _exact_anime(self, source: SubmissionSource) -> dict[str, Any] | None:
+        providers = {item.jmeno: item for item in ZDROJE}
+        provider = providers.get(source.source_kind)
+        if provider is None:
+            return None
+        if source.source_kind == "danbooru":
+            url = f"https://danbooru.donmai.us/posts/{source.source_id}.json"
+            params = None
+        elif source.source_kind == "konachan":
+            url = "https://konachan.com/post.json"
+            params = {"tags": f"id:{source.source_id}"}
+        else:
+            url = "https://yande.re/post.json"
+            params = {"tags": f"id:{source.source_id}"}
+        try:
+            sess = await self._sess()
+            async with sess.get(url, params=params, headers={"User-Agent": USER_AGENT}) as response:
+                if response.status != 200:
+                    return None
+                payload = await response.json()
+        except (TimeoutError, aiohttp.ClientError, ValueError):
+            return None
+        if isinstance(payload, dict):
+            raw = payload
+        elif isinstance(payload, list) and payload:
+            raw = payload[0]
+        else:
+            raw = None
+        if not isinstance(raw, dict):
+            return None
+        translated = provider.prelozit(raw)
+        if str(translated["id"]) != source.source_id:
+            return None
+        return translated
+
+    async def over_navrh(
+        self,
+        source: SubmissionSource,
+        *,
+        global_seen: set[str],
+        max_output_bytes: int,
+    ) -> SubmissionValidation:
+        """Refetch and validate one submitted identity using all current hard gates."""
+        if source.media_key in global_seen:
+            return SubmissionValidation(None, "already_seen")
+        if source.source_kind == "redgifs":
+            raw = await self._exact_redgifs(source)
+            if raw is None:
+                return SubmissionValidation(None, "source_unavailable")
+            policy = REDGIFS_POLICIES.get(source.feed)
+            if policy is None:
+                return SubmissionValidation(None, "feed_mismatch")
+            decisions = [posud_kandidata(raw, policy, rule, global_seen) for rule in policy.rules]
+            accepted = next(
+                (decision.media for decision in decisions if decision.media is not None), None
+            )
+            if accepted is None:
+                reason = next(
+                    (
+                        decision.reason
+                        for decision in decisions
+                        if decision.reason not in {None, "rule_mismatch"}
+                    ),
+                    "rule_mismatch",
+                )
+                return SubmissionValidation(None, reason)
+            mp4 = await self.stahni_redgifs(
+                accepted.video,
+                max_bytes=SUBMISSION_INPUT_MAX_BYTES,
+            )
+            if mp4 is None:
+                return SubmissionValidation(None, "media_unavailable")
+            rendered = await self.video_na_gif(mp4, max_output_bytes=max_output_bytes)
+            if rendered is None or len(rendered) >= max_output_bytes:
+                return SubmissionValidation(None, "output_too_large")
+            return SubmissionValidation(
+                ValidatedSubmission(
+                    source=source,
+                    media_key=accepted.key,
+                    tags=accepted.tags,
+                    redgifs=accepted,
+                ),
+                None,
+            )
+
+        anime = await self._exact_anime(source)
+        if anime is None:
+            return SubmissionValidation(None, "source_unavailable")
+        reason = je_pouzitelny(
+            tag_string=str(anime["tagy"]),
+            rating=anime["rating"],
+            file_url=anime["soubor"],
+            banned=bool(anime["banned"]),
+            deleted=bool(anime["deleted"]),
+        )
+        if reason is not None:
+            return SubmissionValidation(None, "unsafe_anime")
+        media_key = dedup_klic(str(anime["zdroj"]), anime["id"])
+        if media_key != source.media_key or media_key in global_seen:
+            return SubmissionValidation(None, "identity_mismatch")
+        body = await self.stahni_submission_media(
+            str(anime["soubor"]),
+            source_kind=source.source_kind,
+            max_bytes=min(SUBMISSION_INPUT_MAX_BYTES, max_output_bytes),
+        )
+        if body is None:
+            return SubmissionValidation(None, "media_unavailable")
+        anime["klic"] = media_key
+        tags = tuple(sorted({tag.casefold() for tag in str(anime["tagy"]).split() if tag}))
+        return SubmissionValidation(
+            ValidatedSubmission(
+                source=source,
+                media_key=media_key,
+                tags=tags,
+                anime=anime,
+            ),
+            None,
+        )
 
     async def _redgifs_token(self) -> str | None:
         """Dočasný token. Žádná registrace ani klíč — stačí si o něj říct."""
@@ -463,6 +618,134 @@ class Daily18Service:
     async def _redgifs_url_is_safe(self, url: str) -> bool:
         """Kompatibilní boolean brána pro samostatné validační callery."""
         return await self._resolve_redgifs_target(url) is not None
+
+    @staticmethod
+    def _submission_media_url_allowed(url: str, source_kind: str) -> bool:
+        allowed = _SUBMISSION_MEDIA_HOSTS.get(source_kind)
+        if allowed is None:
+            return False
+        try:
+            parsed = urlparse(url)
+            hostname = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            return False
+        if parsed.scheme != "https" or not hostname or port is not None:
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        hostname = hostname.casefold().rstrip(".")
+        try:
+            ipaddress.ip_address(hostname)
+        except ValueError:
+            pass
+        else:
+            return False
+        return any(hostname == root or hostname.endswith(f".{root}") for root in allowed)
+
+    async def _resolve_submission_target(
+        self,
+        url: str,
+        source_kind: str,
+    ) -> _ResolvedRedgifsTarget | None:
+        if not self._submission_media_url_allowed(url, source_kind):
+            return None
+        hostname = urlparse(url).hostname
+        if hostname is None:
+            return None
+        hostname = hostname.casefold().rstrip(".")
+        try:
+            addresses = await asyncio.wait_for(
+                asyncio.get_running_loop().getaddrinfo(
+                    hostname,
+                    443,
+                    family=socket.AF_UNSPEC,
+                    type=socket.SOCK_STREAM,
+                    proto=socket.IPPROTO_TCP,
+                ),
+                timeout=REDGIFS_DNS_TIMEOUT_S,
+            )
+        except (TimeoutError, OSError):
+            return None
+        try:
+            pinned = tuple(
+                dict.fromkeys(
+                    (address[0], str(ipaddress.ip_address(address[4][0]))) for address in addresses
+                )
+            )
+        except ValueError:
+            return None
+        if not pinned or not all(
+            ipaddress.ip_address(address).is_global for _family, address in pinned
+        ):
+            return None
+        return _ResolvedRedgifsTarget(hostname, 443, pinned)
+
+    @asynccontextmanager
+    async def _submission_session(
+        self,
+        url: str,
+        source_kind: str,
+        timeout: aiohttp.ClientTimeout,
+    ) -> AsyncIterator[aiohttp.ClientSession | None]:
+        target = await self._resolve_submission_target(url, source_kind)
+        if target is None:
+            yield None
+            return
+        connector = aiohttp.TCPConnector(resolver=_PinnedResolver(target), use_dns_cache=False)
+        async with aiohttp.ClientSession(
+            headers={"User-Agent": USER_AGENT},
+            timeout=timeout,
+            connector=connector,
+        ) as session:
+            yield session
+
+    async def stahni_submission_media(
+        self,
+        url: str,
+        *,
+        source_kind: str,
+        max_bytes: int,
+    ) -> bytes | None:
+        """Download an allowlisted booru image with pinned DNS and per-hop validation."""
+        if max_bytes <= 0:
+            return None
+        current = url
+        timeout = aiohttp.ClientTimeout(connect=5, total=HTTP_TIMEOUT_S)
+        try:
+            for _hop in range(4):
+                async with self._submission_session(current, source_kind, timeout) as session:
+                    if session is None:
+                        return None
+                    async with session.get(current, allow_redirects=False) as response:
+                        if response.status in {301, 302, 303, 307, 308}:
+                            location = response.headers.get("Location")
+                            if not location:
+                                return None
+                            current = urljoin(current, location)
+                            continue
+                        if response.status != 200:
+                            return None
+                        content_type = (
+                            response.headers.get("Content-Type", "")
+                            .split(";", 1)[0]
+                            .strip()
+                            .casefold()
+                        )
+                        if not content_type.startswith("image/"):
+                            return None
+                        raw_length = response.headers.get("Content-Length")
+                        if raw_length and (int(raw_length) < 0 or int(raw_length) > max_bytes):
+                            return None
+                        chunks = bytearray()
+                        async for chunk in response.content.iter_chunked(64 * 1024):
+                            chunks.extend(chunk)
+                            if len(chunks) > max_bytes:
+                                return None
+                        return bytes(chunks)
+            return None
+        except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
+            return None
 
     @asynccontextmanager
     async def _redgifs_session(

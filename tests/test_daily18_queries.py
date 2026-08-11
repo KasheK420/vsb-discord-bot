@@ -7,6 +7,13 @@ import pytest
 
 from bot.database.queries.daily18_queries import Daily18Queries
 from bot.utils.daily18_rating import Daily18Post, VoteSummary
+from bot.utils.daily18_submissions import (
+    QueueSource,
+    SubmissionCreateStatus,
+    SubmissionRetentionResult,
+    SubmissionSource,
+    SubmissionStatus,
+)
 
 
 class _Transaction:
@@ -263,6 +270,20 @@ async def test_post_lock_bez_poolu_je_explicitni_chyba():
     with pytest.raises(RuntimeError, match="databaz"):
         async with Daily18Queries.post_lock(None):
             pytest.fail("bez poolu se nesmi vstoupit do zamku")
+
+
+@pytest.mark.asyncio
+async def test_submission_cleanup_lock_je_samostatny_a_druha_instance_preskoci_praci():
+    conn = FakeConn(fetchval_result=True)
+    async with Daily18Queries.submission_cleanup_lock(FakePool(conn)) as locked:
+        assert locked is conn
+    assert "pg_try_advisory_lock" in conn.fetchval_calls[0][0]
+    assert "pg_advisory_unlock" in conn.execute_calls[-1][0]
+
+    skipped = FakeConn(fetchval_result=False)
+    async with Daily18Queries.submission_cleanup_lock(FakePool(skipped)) as locked:
+        assert locked is None
+    assert not skipped.execute_calls
 
 
 @pytest.mark.asyncio
@@ -549,3 +570,248 @@ async def test_retence_bez_ziskaneho_locku_nedela_praci():
         == 0
     )
     assert not any("DELETE FROM daily18_votes" in sql for sql, _args in conn.execute_calls)
+
+
+class _DuplicateSubmissionError(Exception):
+    sqlstate = "23505"
+
+
+def _submission_row(**overrides):
+    row = {
+        "id": 91,
+        "guild_id": 10,
+        "submitter_id": 20,
+        "feed": "holka",
+        "source_kind": "redgifs",
+        "source_id": "AbC123",
+        "canonical_url": "https://www.redgifs.com/watch/AbC123",
+        "tags": ["female", "solo"],
+        "note": "poznamka",
+        "status": "pending",
+        "reviewer_id": None,
+        "review_reason": None,
+        "created_at": datetime(2026, 8, 11, 10, tzinfo=UTC),
+        "reviewed_at": None,
+        "used_at": None,
+        "used_message_id": None,
+    }
+    row.update(overrides)
+    return row
+
+
+class _SubmissionConn(FakeConn):
+    def __init__(
+        self,
+        *,
+        pending_count=0,
+        daily_count=0,
+        submission_rows=None,
+        duplicate=False,
+        update_counts=None,
+    ):
+        super().__init__()
+        self.pending_count = pending_count
+        self.daily_count = daily_count
+        self.submission_rows = submission_rows or []
+        self.duplicate = duplicate
+        self.update_counts = list(update_counts or [])
+
+    async def fetchval(self, sql: str, *args):
+        self.fetchval_calls.append((sql, args))
+        if "pg_try_advisory" in sql:
+            return True
+        if "status = 'pending'" in sql and "COUNT" in sql:
+            return self.pending_count
+        if "created_at" in sql and "COUNT" in sql:
+            return self.daily_count
+        return self.fetchval_result
+
+    async def fetchrow(self, sql: str, *args):
+        self.fetchrow_calls.append((sql, args))
+        if "INSERT INTO daily18_submissions" in sql:
+            if self.duplicate:
+                raise _DuplicateSubmissionError("duplicate")
+            return {"id": 91}
+        if "daily18_submissions" in sql:
+            return self.submission_rows[0] if self.submission_rows else None
+        return await super().fetchrow(sql, *args)
+
+    async def fetch(self, sql: str, *args):
+        self.fetch_calls.append((sql, args))
+        return self.submission_rows
+
+    async def execute(self, sql: str, *args):
+        self.execute_calls.append((sql, args))
+        if self.update_counts and "UPDATE" in sql:
+            return f"UPDATE {self.update_counts.pop(0)}"
+        return "UPDATE 1"
+
+
+@pytest.mark.asyncio
+async def test_schema_konverguje_submission_frontu_se_stalym_dedupem():
+    conn = FakeConn()
+
+    await Daily18Queries.ensure_schema(FakePool(conn))
+
+    sql = "\n".join(statement for statement, _args in conn.execute_calls)
+    assert "CREATE TABLE IF NOT EXISTS daily18_submissions" in sql
+    assert "daily18_submissions_status_check" in sql
+    assert "CHECK (status IN ('pending', 'approved', 'rejected', 'used'))" in sql
+    assert "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS reviewer_id" in sql
+    assert "daily18_submissions_source_unique" in sql
+    assert "ON daily18_submissions(guild_id, source_kind, source_id)" in sql
+    assert "daily18_submissions_pending_queue" in sql
+
+
+@pytest.mark.asyncio
+async def test_vytvor_navrh_zamkne_user_i_source_a_vynuti_oba_limity():
+    source = SubmissionSource("holka", "redgifs", "AbC123", "https://www.redgifs.com/watch/AbC123")
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    conn = _SubmissionConn()
+
+    result = await Daily18Queries.vytvor_navrh(
+        FakePool(conn),
+        guild_id=10,
+        submitter_id=20,
+        source=source,
+        tags=("solo", "female"),
+        note="poznamka",
+        now=now,
+    )
+
+    assert result.status is SubmissionCreateStatus.CREATED
+    assert result.submission_id == 91
+    assert conn.transaction_committed == 1
+    advisory = [call for call in conn.fetchval_calls if "pg_advisory_xact_lock" in call[0]]
+    assert len(advisory) == 2
+    assert advisory[0][1][0] < advisory[1][1][0]
+    insert_sql, insert_args = next(
+        call for call in conn.fetchrow_calls if "INSERT INTO daily18_submissions" in call[0]
+    )
+    assert "status" in insert_sql
+    assert insert_args[:6] == (10, 20, "holka", "redgifs", "AbC123", source.canonical_url)
+    assert insert_args[-1] == now
+
+    pending = await Daily18Queries.vytvor_navrh(
+        FakePool(_SubmissionConn(pending_count=3)),
+        guild_id=10,
+        submitter_id=20,
+        source=source,
+        tags=(),
+        note=None,
+        now=now,
+    )
+    rate = await Daily18Queries.vytvor_navrh(
+        FakePool(_SubmissionConn(daily_count=5)),
+        guild_id=10,
+        submitter_id=20,
+        source=source,
+        tags=(),
+        note=None,
+        now=now,
+    )
+    duplicate = await Daily18Queries.vytvor_navrh(
+        FakePool(_SubmissionConn(duplicate=True)),
+        guild_id=10,
+        submitter_id=20,
+        source=source,
+        tags=(),
+        note=None,
+        now=now,
+    )
+    assert pending.status is SubmissionCreateStatus.PENDING_LIMIT
+    assert rate.status is SubmissionCreateStatus.RATE_LIMIT
+    assert duplicate.status is SubmissionCreateStatus.DUPLICATE
+
+
+@pytest.mark.asyncio
+async def test_queue_a_review_jsou_scopeovane_guildem_feedem_a_pending_stavem():
+    conn = _SubmissionConn(submission_rows=[_submission_row()])
+    rows = await Daily18Queries.cekajici_navrhy(
+        FakePool(conn), guild_id=10, feed="holka", limit=999, offset=-5
+    )
+    assert len(rows) == 1
+    queue_sql, queue_args = conn.fetch_calls[0]
+    assert "guild_id=$1 AND feed=$2 AND status='pending'" in queue_sql
+    assert "ORDER BY created_at, id" in queue_sql
+    assert queue_args == (10, "holka", 25, 0)
+
+    approved = await Daily18Queries.rozhodni_navrh(
+        FakePool(conn),
+        guild_id=10,
+        submission_id=91,
+        reviewer_id=30,
+        approve=True,
+        reason="ok",
+    )
+    review_sql, review_args = next(
+        call for call in conn.fetchrow_calls if "UPDATE daily18_submissions" in call[0]
+    )
+    assert "guild_id=$1" in review_sql and "status='pending'" in review_sql
+    assert review_args == (10, 91, 30, "approved", "ok")
+    assert approved is not None
+
+
+@pytest.mark.asyncio
+async def test_schvaleny_vyber_a_posledni_source_nemeni_stav():
+    conn = _SubmissionConn(
+        submission_rows=[_submission_row(status="approved", reviewed_at=datetime.now(UTC))]
+    )
+
+    selected = await Daily18Queries.dalsi_schvaleny(conn, guild_id=10, feed="holka")
+    assert selected is not None and selected.status is SubmissionStatus.APPROVED
+    sql, args = conn.fetchrow_calls[0]
+    assert "status='approved'" in sql and "ORDER BY reviewed_at, created_at, id" in sql
+    assert "UPDATE" not in sql
+    assert args == (10, "holka")
+
+    conn.fetchval_result = "submission"
+    assert (
+        await Daily18Queries.posledni_source(conn, guild_id=10, feed="holka") is QueueSource.QUEUE
+    )
+
+
+@pytest.mark.asyncio
+async def test_post_success_prepne_prave_jeden_approved_navrh_na_used():
+    conn = FakeConn()
+
+    await Daily18Queries.zapis_uspesny_post(
+        conn,
+        feed="holka",
+        den=date(2026, 8, 11),
+        automaticky=True,
+        poradi=1,
+        media_key="redgifs:AbC123",
+        fact_key=None,
+        message_id=1001,
+        guild_id=10,
+        channel_id=20,
+        source_kind="submission",
+        query=None,
+        tags=("solo", "female"),
+        submitter_id=20,
+        submission_id=91,
+    )
+
+    used_sql, used_args = next(
+        call for call in conn.execute_calls if "UPDATE daily18_submissions" in call[0]
+    )
+    assert "status='approved'" in used_sql
+    assert used_args == (10, 91, 1001)
+
+
+@pytest.mark.asyncio
+async def test_retence_exspiruje_a_anonymizuje_v_jedne_transakci():
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    conn = _SubmissionConn(update_counts=[2, 1, 3, 4, 2])
+
+    result = await Daily18Queries.anonymizuj_navrhy(conn, now=now)
+
+    assert result == SubmissionRetentionResult(2, 1, 3, 4, 2)
+    assert conn.transaction_committed == 1
+    all_sql = "\n".join(sql for sql, _args in conn.execute_calls)
+    assert "created_at <= $1 - INTERVAL '30 days'" in all_sql
+    assert "COALESCE(reviewed_at, created_at) <= $1 - INTERVAL '90 days'" in all_sql
+    assert "review_reason='expired'" in all_sql
+    assert "submitter_id=NULL" in all_sql
+    assert "UPDATE daily18_posts" in all_sql
