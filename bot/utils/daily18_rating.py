@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import isfinite
 from types import MappingProxyType
-from typing import Any, cast
 
 LEARNING_WINDOW_DAYS = 90
 MIN_MEMBER_AGE_DAYS = 7
@@ -201,8 +200,8 @@ class LearningProfile:
                 query = row.get("query")
                 if not isinstance(query, str) or query not in allowed_queries:
                     continue
-                likes = int(cast(Any, row.get("likes", 0)))
-                dislikes = int(cast(Any, row.get("dislikes", 0)))
+                likes = _strict_aggregate_count(row, "likes")
+                dislikes = _strict_aggregate_count(row, "dislikes")
                 query_values[query] = query_multiplier(likes, dislikes)
             tag_values: dict[str, float] = {}
             for row in tag_rows:
@@ -211,9 +210,9 @@ class LearningProfile:
                 tag = row.get("tag")
                 if not isinstance(tag, str) or tag not in LEARNABLE_TAGS[feed]:
                     continue
-                likes = int(cast(Any, row.get("likes", 0)))
-                dislikes = int(cast(Any, row.get("dislikes", 0)))
-                voters = int(cast(Any, row.get("voters", 0)))
+                likes = _strict_aggregate_count(row, "likes")
+                dislikes = _strict_aggregate_count(row, "dislikes")
+                voters = _strict_aggregate_count(row, "voters")
                 affinity = tag_affinity(likes, dislikes, voters)
                 if affinity:
                     tag_values[tag] = affinity
@@ -249,6 +248,14 @@ class LearningProfile:
         return clip_candidate_tag_bonus(
             sum(affinities.get(tag, 0.0) for tag in sorted(set(tags) & LEARNABLE_TAGS[self.feed]))
         )
+
+
+def _strict_aggregate_count(row: Mapping[str, object], key: str) -> int:
+    """Accept only non-negative database integers; never coerce untrusted rows."""
+    value = row.get(key)
+    if type(value) is not int or value < 0:
+        raise ValueError("neplatný learning aggregate count")
+    return value
 
 
 def validate_vote(vote: int) -> int:

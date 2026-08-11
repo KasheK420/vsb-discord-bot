@@ -1163,6 +1163,62 @@ async def test_algorithm_refuses_revoked_cached_member_before_freeze_or_audit(mo
 
 
 @pytest.mark.asyncio
+async def test_algorithm_member_denial_releases_locks_before_failing_followup(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    channel = _FakeKanal(nsfw=True, channel_id=feed.kanal_id)
+    member = SimpleNamespace(id=5678, guild_permissions=SimpleNamespace(manage_guild=True))
+    channel.guild.get_member = lambda _user_id: member
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    _db(monkeypatch)
+    events: list[str] = []
+    freeze = AsyncMock()
+    audit = Mock()
+
+    class TrackingLock:
+        async def __aenter__(self):
+            events.append("global_enter")
+            return self
+
+        async def __aexit__(self, *_args):
+            events.append("global_exit")
+            return False
+
+    @asynccontextmanager
+    async def post_lock(_pool):
+        events.append("post_enter")
+        member.guild_permissions.manage_guild = False
+        try:
+            yield object()
+        finally:
+            events.append("post_exit")
+
+    async def failing_followup(*_args, **_kwargs):
+        events.append("followup")
+        assert events == ["global_enter", "post_enter", "post_exit", "global_exit", "followup"]
+        raise discord.HTTPException(SimpleNamespace(status=500, reason="test"), "test")
+
+    cog._global_post_lock = TrackingLock()
+    monkeypatch.setattr(Daily18Queries, "post_lock", staticmethod(post_lock))
+    monkeypatch.setattr(Daily18Queries, "nastav_learning_frozen", freeze)
+    monkeypatch.setattr(modul.logger, "info", audit)
+    monkeypatch.setattr(interaction.followup, "send", failing_followup)
+
+    with pytest.raises(discord.HTTPException):
+        await cog.algorithm.callback(
+            cog, interaction, app_commands.Choice(name="holka", value="holka"), True
+        )
+
+    freeze.assert_not_awaited()
+    audit.assert_not_called()
+    assert interaction.last_embed is None
+    assert events == ["global_enter", "post_enter", "post_exit", "global_exit", "followup"]
+    async with cog._global_post_lock:
+        events.append("other_lifecycle")
+    assert events[-2:] == ["other_lifecycle", "global_exit"]
+
+
+@pytest.mark.asyncio
 async def test_status_a_preview_odmitnou_neprivilegovaneho_uzivatele_server_side():
     cog = _cog(_FakeKanal(nsfw=True))
     interaction = SimpleNamespace(permissions=SimpleNamespace(manage_guild=False))

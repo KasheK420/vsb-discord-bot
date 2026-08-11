@@ -53,6 +53,7 @@ HISTORIE_DNI = 365
 # Jeden zamek pro celou sekvenci vyber -> Discord send -> DB commit. Je
 # session-level, proto jej post_lock drzi na jednom vyhrazenem spojeni.
 POST_LOCK_ID = 18_018_018
+SCHEMA_MIGRATION_LOCK_ID = 18_018_001
 RETENTION_LOCK_ID = 18_018_090
 SUBMISSION_CLEANUP_LOCK_ID = 18_018_091
 SUBMISSION_PAGE_MAX = 25
@@ -192,39 +193,43 @@ class Daily18Queries:
                 await conn.execute(f"ALTER TABLE daily18_posts ALTER COLUMN {column} SET NOT NULL;")
             for column in ("guild_id", "channel_id", "feed", "source_kind", "media_key"):
                 await conn.execute(f"ALTER TABLE daily18_posts ALTER COLUMN {column} DROP DEFAULT;")
-            # Task 8 had no canonical post-origin constraint. Normalize only
-            # the legacy representation before making the new checks strict;
-            # submissions retain their tag signal but never a query signal.
-            await conn.execute("""
-            UPDATE daily18_posts
-            SET source_kind = CASE
-              WHEN submission_id IS NOT NULL THEN 'submission'
-              ELSE 'automatic'
-            END
-            WHERE source_kind NOT IN ('automatic', 'submission')
-            """)
-            await conn.execute(
-                "UPDATE daily18_posts SET query = NULL WHERE source_kind = 'submission'"
-            )
-            # Recreate these two owned names to repair a partial/incorrect
-            # deployment too. The table-qualified operations are repeatable
-            # and do not affect equally named constraints elsewhere.
-            await conn.execute(
-                "ALTER TABLE daily18_posts DROP CONSTRAINT IF EXISTS "
-                "daily18_posts_source_kind_check"
-            )
-            await conn.execute(
-                "ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_source_kind_check "
-                "CHECK (source_kind IN ('automatic', 'submission'))"
-            )
-            await conn.execute(
-                "ALTER TABLE daily18_posts DROP CONSTRAINT IF EXISTS "
-                "daily18_posts_submission_query_check"
-            )
-            await conn.execute(
-                "ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_submission_query_check "
-                "CHECK (source_kind <> 'submission' OR query IS NULL)"
-            )
+            # Keep legacy repair and both constraint replacements atomic. The
+            # transaction-level lock is stable across independently started
+            # bot processes and disappears automatically on cancellation.
+            async with conn.transaction():
+                await conn.fetchval("SELECT pg_advisory_xact_lock($1)", SCHEMA_MIGRATION_LOCK_ID)
+                # Task 8 had no canonical post-origin constraint. Normalize
+                # only the legacy representation before making checks strict.
+                await conn.execute("""
+                UPDATE daily18_posts
+                SET source_kind = CASE
+                  WHEN submission_id IS NOT NULL THEN 'submission'
+                  ELSE 'automatic'
+                END
+                WHERE source_kind NOT IN ('automatic', 'submission')
+                """)
+                await conn.execute(
+                    "UPDATE daily18_posts SET query = NULL WHERE source_kind = 'submission'"
+                )
+                # Recreate these owned names to repair a partial/incorrect
+                # deployment too. Table-qualified operations cannot affect
+                # equally named constraints elsewhere.
+                await conn.execute(
+                    "ALTER TABLE daily18_posts DROP CONSTRAINT IF EXISTS "
+                    "daily18_posts_source_kind_check"
+                )
+                await conn.execute(
+                    "ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_source_kind_check "
+                    "CHECK (source_kind IN ('automatic', 'submission'))"
+                )
+                await conn.execute(
+                    "ALTER TABLE daily18_posts DROP CONSTRAINT IF EXISTS "
+                    "daily18_posts_submission_query_check"
+                )
+                await conn.execute(
+                    "ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_submission_query_check "
+                    "CHECK (source_kind <> 'submission' OR query IS NULL)"
+                )
             await conn.execute("""
             DO $$
             BEGIN

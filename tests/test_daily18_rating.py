@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from math import nan
 
 import pytest
@@ -199,6 +200,47 @@ def test_learning_profile_factory_fails_closed_on_invalid_aggregate_values():
         query_rows=({"query": "Solo Female", "likes": float("inf"), "dislikes": 0},),
         tag_rows=(),
         eligible_vote_count=1,
+    )
+
+    assert profile.is_active_for("holka") is False
+    assert profile.fallback_reason == "invalid"
+
+
+@pytest.mark.parametrize(
+    "kind,field,value",
+    [
+        *(
+            ("query", field, value)
+            for field in ("likes", "dislikes")
+            for value in (True, 1.0, "1", Decimal("1"), float("inf"), -1, None)
+        ),
+        *(
+            ("tag", field, value)
+            for field in ("likes", "dislikes", "voters")
+            for value in (True, 1.0, "1", Decimal("1"), float("inf"), -1, None)
+        ),
+    ],
+)
+def test_learning_profile_factory_rejects_coercible_non_integer_aggregate_counts(
+    kind, field, value
+):
+    query_rows = ({"query": "Solo Female", "likes": 1, "dislikes": 0},)
+    tag_rows = ({"tag": "solo", "likes": 1, "dislikes": 0, "voters": 5},)
+    if kind == "query":
+        row = dict(query_rows[0])
+        row[field] = value
+        query_rows = (row,)
+    else:
+        row = dict(tag_rows[0])
+        row[field] = value
+        tag_rows = (row,)
+
+    profile = LearningProfile.from_aggregates(
+        "holka",
+        configured_queries=("Solo Female",),
+        query_rows=query_rows,
+        tag_rows=tag_rows,
+        eligible_vote_count=5,
     )
 
     assert profile.is_active_for("holka") is False

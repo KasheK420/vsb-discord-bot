@@ -359,6 +359,69 @@ async def test_learning_schema_rejects_invalid_post_source_and_keeps_submission_
     assert "query IS NULL" in constraints["daily18_posts_submission_query_check"]
 
 
+async def test_schema_provenance_repair_is_atomic_across_independent_pools(clean_db, pg_url):
+    await _ensure(clean_db)
+    async with clean_db.acquire() as conn:
+        await conn.execute(
+            "ALTER TABLE daily18_posts DROP CONSTRAINT daily18_posts_source_kind_check"
+        )
+        await conn.execute(
+            "ALTER TABLE daily18_posts DROP CONSTRAINT daily18_posts_submission_query_check"
+        )
+        await conn.execute("""
+            INSERT INTO daily18_posts(
+              message_id,guild_id,channel_id,feed,source_kind,media_key,query,tags,submission_id
+            ) VALUES
+              (2301,10,20,'holka','redgifs','redgifs:legacy-auto','Solo Female','[]'::jsonb,NULL),
+              (2302,10,20,'holka','submission','redgifs:legacy-submission','Solo Female','[]'::jsonb,42)
+            """)
+
+    first_pool = await asyncpg.create_pool(pg_url, min_size=1, max_size=1, command_timeout=15)
+    second_pool = await asyncpg.create_pool(pg_url, min_size=1, max_size=1, command_timeout=15)
+    try:
+        await asyncio.gather(
+            Daily18Queries.ensure_schema(first_pool),
+            Daily18Queries.ensure_schema(second_pool),
+        )
+    finally:
+        await first_pool.close()
+        await second_pool.close()
+
+    await _ensure(clean_db)
+    async with clean_db.acquire() as conn:
+        repaired = {
+            row["message_id"]: (row["source_kind"], row["query"])
+            for row in await conn.fetch(
+                "SELECT message_id, source_kind, query FROM daily18_posts WHERE message_id IN (2301,2302)"
+            )
+        }
+        constraints = {row["conname"]: row["definition"] for row in await conn.fetch("""
+                SELECT conname, pg_get_constraintdef(oid) AS definition
+                FROM pg_constraint
+                WHERE conrelid='daily18_posts'::regclass
+                  AND conname IN ('daily18_posts_source_kind_check',
+                                  'daily18_posts_submission_query_check')
+                """)}
+        with pytest.raises(asyncpg.CheckViolationError):
+            await conn.execute("""
+                INSERT INTO daily18_posts(
+                  message_id,guild_id,channel_id,feed,source_kind,media_key,query,tags
+                ) VALUES (2303,10,20,'holka','redgifs','redgifs:invalid','Solo Female','[]'::jsonb)
+                """)
+
+    assert repaired == {
+        2301: ("automatic", "Solo Female"),
+        2302: ("submission", None),
+    }
+    assert set(constraints) == {
+        "daily18_posts_source_kind_check",
+        "daily18_posts_submission_query_check",
+    }
+    assert "automatic" in constraints["daily18_posts_source_kind_check"]
+    assert "submission" in constraints["daily18_posts_source_kind_check"]
+    assert "query IS NULL" in constraints["daily18_posts_submission_query_check"]
+
+
 async def test_freeze_waits_for_lifecycle_profile_snapshot_and_releases_post_lock(clean_db):
     await _ensure(clean_db)
     now = datetime(2026, 8, 11, 12, tzinfo=UTC)

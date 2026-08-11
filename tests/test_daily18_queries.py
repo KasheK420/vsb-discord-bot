@@ -222,6 +222,17 @@ async def test_schema_converguje_canonical_post_source_a_submission_query_constr
 
 
 @pytest.mark.asyncio
+async def test_schema_provenance_repair_uses_one_advisory_locked_transaction():
+    conn = FakeConn()
+
+    await Daily18Queries.ensure_schema(FakePool(conn))
+
+    assert conn.transaction_entered == 1
+    assert conn.transaction_committed == 1
+    assert any("pg_advisory_xact_lock" in sql for sql, _args in conn.fetchval_calls)
+
+
+@pytest.mark.asyncio
 async def test_learning_profile_uses_bound_window_latest_votes_and_allowlisted_tags():
     now = datetime(2026, 8, 11, 12, tzinfo=UTC)
     conn = FakeConn(

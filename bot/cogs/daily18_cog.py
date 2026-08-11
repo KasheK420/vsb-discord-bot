@@ -1574,6 +1574,7 @@ class Daily18Cog(commands.Cog):
             return
         guild_id = int(interaction.guild_id)
         failed = False
+        denied = False
         profile: LearningProfile | None = None
         pool = database_service.pool
         if pool is None:
@@ -1583,11 +1584,8 @@ class Daily18Cog(commands.Cog):
             try:
                 async with self._global_post_lock, Daily18Queries.post_lock(pool) as conn:
                     if self._cached_algorithm_target(interaction, krmivo) is None:
-                        await interaction.followup.send(
-                            "Algoritmus už není v povoleném 18+ scope.", ephemeral=True
-                        )
-                        return
-                    if frozen is not None:
+                        denied = True
+                    elif frozen is not None:
                         await Daily18Queries.nastav_learning_frozen(
                             conn,
                             guild_id=guild_id,
@@ -1602,7 +1600,8 @@ class Daily18Cog(commands.Cog):
                             interaction.user.id,
                             frozen,
                         )
-                    profile = await self._learning_profile(conn, krmivo, guild_id)
+                    if not denied:
+                        profile = await self._learning_profile(conn, krmivo, guild_id)
             except Exception as error:
                 failed = True
                 logger.error(
@@ -1612,6 +1611,11 @@ class Daily18Cog(commands.Cog):
                     error,
                 )
 
+        if denied:
+            await interaction.followup.send(
+                "Algoritmus už není v povoleném 18+ scope.", ephemeral=True
+            )
+            return
         if profile is None:
             profile = LearningProfile.neutral(krmivo.klic, frozen=True, fallback_reason="invalid")
         policy = REDGIFS_POLICIES[krmivo.klic]
