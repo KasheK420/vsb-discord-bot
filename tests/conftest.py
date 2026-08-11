@@ -31,8 +31,8 @@ rychlý. Zapnou se explicitně::
     TEST_DATABASE_URL=postgresql://itest:itest@127.0.0.1:5433/vsb_bot_test \\
         pytest -m integration
 
-Bez ``TEST_DATABASE_URL`` (nebo když se k ní nelze připojit) se testy
-**přeskočí**, ne shodí - na vývojářském stroji Docker běžet nemusí.
+Bez ``TEST_DATABASE_URL`` se testy přeskočí pouze lokálně. V CI nebo při
+nastavené, ale nedostupné URL sonda tvrdě selže, aby neúspěch neprošel zeleně.
 """
 
 from __future__ import annotations
@@ -68,6 +68,10 @@ class UnsafeTestDatabase(RuntimeError):
     """TEST_DATABASE_URL nevypadá jako jednorázová testovací databáze."""
 
 
+class IntegrationDatabaseUnavailable(RuntimeError):
+    """Povinná integrační databáze není dostupná."""
+
+
 def _database_url() -> str | None:
     return (os.getenv("TEST_DATABASE_URL") or "").strip() or None
 
@@ -100,7 +104,7 @@ _probe_cache: object = _UNSET
 
 
 def _skip_reason() -> str | None:
-    """Vrátí důvod k přeskočení, nebo None když je databáze k dispozici.
+    """Lokálně vrátí skip bez URL, jinak vyžaduje dostupnou databázi.
 
     Sonda se dělá jednou za session a výsledek se cachuje - jinak by každý
     test platil connect/close navíc.
@@ -111,6 +115,10 @@ def _skip_reason() -> str | None:
 
     url = _database_url()
     if not url:
+        if (os.getenv("CI") or "").strip().lower() in {"1", "true", "yes"}:
+            raise IntegrationDatabaseUnavailable(
+                "CI vyžaduje nastavenou TEST_DATABASE_URL pro PostgreSQL integration testy."
+            )
         reason: str | None = (
             "TEST_DATABASE_URL není nastavená - integrační testy proti "
             "skutečnému Postgresu se přeskakují."
@@ -120,11 +128,11 @@ def _skip_reason() -> str | None:
         try:
             asyncio.run(_ping(url))
             reason = None
-        except Exception as exc:  # nedostupná DB není chyba testu
-            reason = (
-                f"Nelze se připojit k TEST_DATABASE_URL "
-                f"({type(exc).__name__}: {exc}) - integrační testy se přeskakují."
-            )
+        except Exception as exc:
+            raise IntegrationDatabaseUnavailable(
+                "Nastavená TEST_DATABASE_URL je nedostupná; "
+                f"PostgreSQL sonda selhala ({type(exc).__name__})."
+            ) from None
     _probe_cache = reason
     return reason
 
@@ -136,7 +144,7 @@ def _skip_reason() -> str | None:
 
 @pytest.fixture(scope="session")
 def pg_url() -> str:
-    """URL testovací databáze; přeskočí test, když není k dispozici."""
+    """URL testovací DB; přeskočí jen lokálně bez URL, ostatní chyby shodí."""
     reason = _skip_reason()
     if reason:
         pytest.skip(reason)

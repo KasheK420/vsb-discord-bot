@@ -44,6 +44,9 @@ jobs:
           uv venv --clear
           uv pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Verify PostgreSQL is reachable
+        run: psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c "SELECT 1"
+
       # Bez markeru by addopts z pyproject.toml integrační testy vyloučily;
       # -m na příkazové řádce addopts přebije. -rs vypíše důvody skipů, což je
       # u téhle sady polovina užitečného výstupu.

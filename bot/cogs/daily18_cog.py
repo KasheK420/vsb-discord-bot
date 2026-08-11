@@ -7,6 +7,8 @@ import io
 import logging
 import os
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from random import Random
@@ -81,6 +83,7 @@ HODINA = _env_int("DAILY18_HOUR", 8)
 KONTROLA_MINUT = 15
 CRITICAL_LOG_TIMEOUT_S = 5.0
 RATING_COOLDOWN_S = 2.0
+RATING_COOLDOWN_CACHE_TTL_S = 60.0
 RATING_EDIT_COALESCE_S = 0.05
 DISCORD_FIELD_VALUE_LIMIT = 1024
 _MARKDOWN_LABEL_CHARS = frozenset("\\`*_~[]()<>#+-!|")
@@ -139,6 +142,12 @@ class _SendCommitState:
     critical_error: BaseException | None = None
 
 
+@dataclass
+class _RatingLockEntry:
+    lock: asyncio.Lock
+    references: int = 0
+
+
 class Daily18Cog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -151,8 +160,11 @@ class Daily18Cog(commands.Cog):
         self._rng = Random()
         self._inflight_posts: set[asyncio.Task] = set()
         self._rating_view = Daily18RatingView(self._handle_rating_vote)
-        self._rating_locks: dict[int, asyncio.Lock] = {}
+        self._accepting_rating_votes = True
+        self._inflight_rating_votes: set[asyncio.Task] = set()
+        self._rating_locks: dict[int, _RatingLockEntry] = {}
         self._rating_cooldowns: dict[tuple[int, int], float] = {}
+        self._rating_next_cooldown_prune = 0.0
         self._rating_dirty: dict[int, tuple[discord.Message, VoteSummary]] = {}
         self._rating_pending_edits: dict[int, asyncio.Task[None]] = {}
         self._rating_clock = time.monotonic
@@ -161,21 +173,34 @@ class Daily18Cog(commands.Cog):
 
     async def cog_load(self):
         await Daily18Queries.ensure_schema(database_service.pool)
+        self._accepting_rating_votes = True
         self.bot.add_view(self._rating_view)
         if not self.smycka.is_running():
             self.smycka.start()
 
     async def cog_unload(self):
+        self._rating_view.stop()
+        self._accepting_rating_votes = False
         loop_task = self.smycka.get_task()
         self.smycka.cancel()
         if loop_task is not None and loop_task is not asyncio.current_task():
             await asyncio.gather(loop_task, return_exceptions=True)
         while self._inflight_posts:
             await asyncio.gather(*tuple(self._inflight_posts), return_exceptions=True)
+        while self._inflight_rating_votes:
+            current = asyncio.current_task()
+            inflight = tuple(task for task in self._inflight_rating_votes if task is not current)
+            if not inflight:
+                break
+            await asyncio.gather(*inflight, return_exceptions=True)
         while self._rating_pending_edits:
             await asyncio.gather(
                 *tuple(self._rating_pending_edits.values()), return_exceptions=True
             )
+        self._rating_dirty.clear()
+        self._rating_locks.clear()
+        self._rating_cooldowns.clear()
+        self._rating_next_cooldown_prune = 0.0
         await self.service.close()
 
     async def _overeny_kanal(self, kanal_id: int) -> discord.TextChannel | None:
@@ -387,6 +412,10 @@ class Daily18Cog(commands.Cog):
             raise
         except Exception as error:
             return self._zablokuj_po_neurcitem_vysledku(krmivo, None, error, state)
+        finally:
+            send_view = payload.get("view")
+            if isinstance(send_view, discord.ui.View):
+                send_view.stop()
 
         state.message_id = int(message.id)
         query = prepared.redgifs.query if prepared.redgifs is not None else None
@@ -498,7 +527,7 @@ class Daily18Cog(commands.Cog):
                             poradi,
                             int(kanal.guild.filesize_limit),
                         )
-                        payload["view"] = self._rating_view
+                        payload["view"] = Daily18RatingView(self._handle_rating_vote)
 
                         aktualni_kanal = await self._overeny_kanal(krmivo.kanal_id)
                         if aktualni_kanal is None or aktualni_kanal.id != krmivo.kanal_id:
@@ -538,12 +567,48 @@ class Daily18Cog(commands.Cog):
         except discord.HTTPException as error:
             logger.debug("[Daily18] ephemeral rating odpověď selhala: %s", error)
 
-    def _rating_lock(self, message_id: int) -> asyncio.Lock:
-        lock = self._rating_locks.get(message_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._rating_locks[message_id] = lock
-        return lock
+    def _maybe_drop_rating_lock(self, message_id: int, entry: _RatingLockEntry) -> None:
+        if (
+            self._rating_locks.get(message_id) is entry
+            and entry.references == 0
+            and message_id not in self._rating_dirty
+            and message_id not in self._rating_pending_edits
+        ):
+            self._rating_locks.pop(message_id, None)
+
+    @asynccontextmanager
+    async def _rating_lock(self, message_id: int) -> AsyncIterator[None]:
+        entry = self._rating_locks.get(message_id)
+        if entry is None:
+            entry = _RatingLockEntry(asyncio.Lock())
+            self._rating_locks[message_id] = entry
+        entry.references += 1
+        acquired = False
+        try:
+            await entry.lock.acquire()
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                entry.lock.release()
+            entry.references -= 1
+            self._maybe_drop_rating_lock(message_id, entry)
+
+    def _consume_rating_cooldown(self, message_id: int, user_id: int, *, now: float) -> bool:
+        if now >= self._rating_next_cooldown_prune:
+            cutoff = now - RATING_COOLDOWN_CACHE_TTL_S
+            self._rating_cooldowns = {
+                key: timestamp
+                for key, timestamp in self._rating_cooldowns.items()
+                if timestamp > cutoff
+            }
+            self._rating_next_cooldown_prune = now + RATING_COOLDOWN_CACHE_TTL_S
+        key = (message_id, user_id)
+        last_vote = self._rating_cooldowns.get(key)
+        if last_vote is not None and now - last_vote < RATING_COOLDOWN_S:
+            return True
+        self._rating_cooldowns[key] = now
+        return False
 
     def _schedule_rating_edit(
         self,
@@ -587,7 +652,20 @@ class Daily18Cog(commands.Cog):
 
     async def _handle_rating_vote(self, interaction: discord.Interaction, vote: int) -> None:
         """Defer first, then validate scope and serialize DB/display updates."""
-        await interaction.response.defer(ephemeral=True)
+        task = asyncio.current_task()
+        if task is not None:
+            self._inflight_rating_votes.add(task)
+        try:
+            await interaction.response.defer(ephemeral=True)
+            if not self._accepting_rating_votes:
+                await self._rating_reply(interaction, "Hodnocení se právě ukončuje.")
+                return
+            await self._process_rating_vote(interaction, vote)
+        finally:
+            if task is not None:
+                self._inflight_rating_votes.discard(task)
+
+    async def _process_rating_vote(self, interaction: discord.Interaction, vote: int) -> None:
         user = interaction.user
         if bool(getattr(user, "bot", False)):
             await self._rating_reply(interaction, "Bot účty nemohou hlasovat.")
@@ -626,11 +704,9 @@ class Daily18Cog(commands.Cog):
             return
         cooldown_key = (message_id, user_id)
         clock_now = self._rating_clock()
-        last_vote = self._rating_cooldowns.get(cooldown_key)
-        if last_vote is not None and clock_now - last_vote < RATING_COOLDOWN_S:
+        if self._consume_rating_cooldown(*cooldown_key, now=clock_now):
             await self._rating_reply(interaction, "Počkej prosím dvě sekundy před dalším hlasem.")
             return
-        self._rating_cooldowns[cooldown_key] = clock_now
 
         joined_at = user.joined_at if isinstance(user, discord.Member) else None
         eligible = je_hlas_zpusobily(joined_at, now)

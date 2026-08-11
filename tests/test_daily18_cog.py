@@ -14,7 +14,7 @@ from discord import app_commands
 import bot.cogs.daily18_cog as modul
 from bot.cogs.daily18_cog import Daily18Cog, Krmivo, format_diagnostics
 from bot.database.queries.daily18_queries import Daily18Queries
-from bot.utils.daily18_components import Daily18RatingView
+from bot.utils.daily18_components import VOTE_UP_CUSTOM_ID, Daily18RatingView
 from bot.utils.daily18_facts import DailyFact
 from bot.utils.daily18_rating import Daily18Post, VoteSummary
 from bot.utils.daily18_redgifs import REDGIFS_POLICIES, RedgifsMedia, SelectionDiagnostics
@@ -1169,7 +1169,10 @@ async def test_realny_payload_ma_rating_view_a_ledger_scope_metadata(monkeypatch
 
     assert await cog.posli(HOLKA, rucne=True) == "odesláno"
 
-    assert channel.poslano[0]["view"] is cog._rating_view
+    sent_view = channel.poslano[0]["view"]
+    assert isinstance(sent_view, Daily18RatingView)
+    assert sent_view is not cog._rating_view
+    assert sent_view.is_finished()
     assert (
         next(
             field.value for field in channel.poslano[0]["embed"].fields if field.name == "Hodnocení"
@@ -1184,6 +1187,76 @@ async def test_realny_payload_ma_rating_view_a_ledger_scope_metadata(monkeypatch
         "tags": ("female", "solo"),
     }
     assert {key: commit.await_args.kwargs[key] for key in expected} == expected
+
+
+@pytest.mark.asyncio
+async def test_send_views_nezanaseji_realny_discord_view_store_po_reloadu(monkeypatch):
+    from discord.ui.view import ViewStore
+
+    class StoreBot(_FakeBot):
+        def __init__(self, channel):
+            super().__init__(channel)
+            self.store = ViewStore(SimpleNamespace())
+
+        def add_view(self, view):
+            self.store.add_view(view)
+
+    class StoreChannel(_FakeKanal):
+        def __init__(self):
+            super().__init__(nsfw=True, message_id=7000)
+            self.store = None
+
+        async def send(self, **kwargs):
+            self.message_id += 1
+            message = await super().send(**kwargs)
+            self.store.add_view(kwargs["view"], message.id)
+            return message
+
+    class RecordingCog(Daily18Cog):
+        def __init__(self, bot, label):
+            self.routed: list[tuple[str, int]] = []
+            self.label = label
+            super().__init__(bot)
+
+        async def _handle_rating_vote(self, interaction, vote):
+            self.routed.append((self.label, interaction.message.id))
+
+    channel = StoreChannel()
+    bot = StoreBot(channel)
+    channel.store = bot.store
+    monkeypatch.setattr(Daily18Queries, "ensure_schema", AsyncMock())
+    monkeypatch.setattr(modul.database_service, "pool", object())
+
+    old = RecordingCog(bot, "old")
+    old.service.close = AsyncMock()
+    monkeypatch.setattr(old.smycka, "is_running", lambda: True)
+    monkeypatch.setattr(old, "_priprav", _prepared_redgifs_with_fact)
+    _db(monkeypatch)
+    await old.cog_load()
+    await old.posli(HOLKA, rucne=True)
+    await old.posli(HOLKA, rucne=True)
+
+    assert set(bot.store._views) == {None}
+    assert len(bot.store._views[None]) == 2
+    await old.cog_unload()
+    assert bot.store._views == {}
+
+    new = RecordingCog(bot, "new")
+    new.service.close = AsyncMock()
+    monkeypatch.setattr(new.smycka, "is_running", lambda: True)
+    await new.cog_load()
+    assert set(bot.store._views) == {None}
+    assert len(bot.store._views[None]) == 2
+
+    for message_id in (7001, 7002):
+        interaction = SimpleNamespace(message=SimpleNamespace(id=message_id), data={})
+        bot.store.dispatch_view(2, VOTE_UP_CUSTOM_ID, interaction)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert old.routed == []
+    assert new.routed == [("new", 7001), ("new", 7002)]
+    await new.cog_unload()
 
 
 @pytest.mark.asyncio
@@ -1258,6 +1331,73 @@ async def test_eligibility_cooldown_a_toggle_po_dvou_sekundach(monkeypatch):
     await cog._handle_rating_vote(_RatingInteraction(user=member, message=message), 1)
     assert toggle.await_count == 2
     await asyncio.sleep(0.1)
+
+
+@pytest.mark.asyncio
+async def test_rating_registry_prubezne_uvolni_tisice_starych_klicu():
+    cog = _cog(_FakeKanal(nsfw=True))
+
+    for identifier in range(2_000):
+        assert cog._consume_rating_cooldown(identifier, identifier, now=100.0) is False
+        async with cog._rating_lock(identifier):
+            pass
+
+    assert len(cog._rating_cooldowns) == 2_000
+    assert cog._rating_locks == {}
+
+    assert cog._consume_rating_cooldown(9_999, 9_999, now=3_700.0) is False
+    assert cog._rating_cooldowns == {(9_999, 9_999): 3_700.0}
+
+
+@pytest.mark.asyncio
+async def test_unload_zavre_nove_hlasy_a_vyprazdni_registry_az_po_inflight(monkeypatch):
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    toggle_started = asyncio.Event()
+    toggle_release = asyncio.Event()
+    cog = _cog(_FakeKanal(nsfw=True))
+    cog.service.close = AsyncMock()
+    cog._rating_now = lambda: now
+    monkeypatch.setattr(modul.discord, "Member", _RatingMember)
+    monkeypatch.setattr(modul.database_service, "pool", object())
+    read = AsyncMock(return_value=_rated_post(summary=VoteSummary(1, 0)))
+
+    async def toggle(*_args, **_kwargs):
+        toggle_started.set()
+        await toggle_release.wait()
+        return VoteSummary(1, 0)
+
+    monkeypatch.setattr(Daily18Queries, "nacti_post", read)
+    monkeypatch.setattr(Daily18Queries, "prepni_hlas", staticmethod(toggle))
+    first = _RatingInteraction(
+        user=_RatingMember(1, joined_at=now - timedelta(days=100)),
+        message=_RatingMessage(8001),
+    )
+    first_task = asyncio.create_task(cog._handle_rating_vote(first, 1))
+    await toggle_started.wait()
+
+    unload = asyncio.create_task(cog.cog_unload())
+    await asyncio.sleep(0)
+    assert cog._rating_view.is_finished()
+    assert unload.done() is False
+    cog.service.close.assert_not_awaited()
+
+    rejected = _RatingInteraction(
+        user=_RatingMember(2, joined_at=now - timedelta(days=100)),
+        message=_RatingMessage(8002),
+    )
+    await cog._handle_rating_vote(rejected, 1)
+    assert len(read.await_args_list) == 1
+    assert rejected.followup.messages
+
+    toggle_release.set()
+    await asyncio.gather(first_task, unload)
+
+    assert cog._rating_locks == {}
+    assert cog._rating_cooldowns == {}
+    assert cog._rating_dirty == {}
+    assert cog._rating_pending_edits == {}
+    assert cog._inflight_rating_votes == set()
+    cog.service.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
