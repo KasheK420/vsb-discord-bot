@@ -128,6 +128,7 @@ CONSENT_RISK = frozenset(
         "incest",
     }
 )
+_REDGIFS_ID = re.compile(r"[A-Za-z0-9]{1,64}")
 
 
 def normalizuj_tag(value: str) -> str:
@@ -180,6 +181,13 @@ def is_allowed_redgifs_media_url(value: str) -> bool:
     return bool(subdomain) and all(label.fullmatch(part) for part in subdomain.split("."))
 
 
+def canonical_redgifs_page_url(ident: str) -> str | None:
+    """Return the one safe RedGIFs watch URL for an ASCII alphanumeric ID."""
+    if _REDGIFS_ID.fullmatch(ident) is None:
+        return None
+    return f"https://www.redgifs.com/watch/{ident}"
+
+
 def serad_pravidla(policy: RedgifsFeedPolicy, rng: Random) -> list[RedgifsQueryRule]:
     """Return an Efraimidis-Spirakis weighted random permutation of the rules."""
     return sorted(policy.rules, key=lambda rule: -math.log(max(rng.random(), 1e-12)) / rule.weight)
@@ -196,6 +204,9 @@ def posud_kandidata(
     author = str(raw.get("userName") or "").strip()
     if not ident or not author:
         return CandidateDecision(None, "missing_identity")
+    page_url = canonical_redgifs_page_url(ident)
+    if page_url is None:
+        return CandidateDecision(None, "invalid_identity")
     if raw.get("verified") is not True:
         return CandidateDecision(None, "unverified")
     if raw.get("published") is not True:
@@ -255,7 +266,7 @@ def posud_kandidata(
             video_sd=sd or None,
             poster=poster,
             author=author,
-            page_url=f"https://www.redgifs.com/watch/{ident}",
+            page_url=page_url,
             query=rule.query,
             tags=tuple(sorted(tags)),
             key=key,

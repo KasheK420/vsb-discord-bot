@@ -39,6 +39,36 @@ def test_normalizace_zachova_viceslovny_tag():
 
 
 @pytest.mark.parametrize(
+    ("ident", "reason"),
+    [
+        ("", "missing_identity"),
+        (" \t", "missing_identity"),
+        ("Abc-123", "invalid_identity"),
+        ("Abc_123", "invalid_identity"),
+        ("Abc123)[x](https://evil.example)", "invalid_identity"),
+        ("redgifs.com/watch/Abc123", "invalid_identity"),
+        ("\uff21bc123", "invalid_identity"),
+    ],
+)
+def test_id_redgifs_musi_byt_prazdny_nebo_ascii_alfanumericky(ident, reason):
+    policy = REDGIFS_POLICIES["sranda"]
+
+    assert (
+        posud_kandidata(_gif("r/NSFWFunny", id=ident), policy, policy.rules[0], set()).reason
+        == reason
+    )
+
+
+def test_platne_alfanumericke_id_ma_kanonickou_redgifs_stranku():
+    policy = REDGIFS_POLICIES["sranda"]
+
+    result = posud_kandidata(_gif("r/NSFWFunny", id="AbC123z"), policy, policy.rules[0], set())
+
+    assert result.reason is None
+    assert result.media.page_url == "https://www.redgifs.com/watch/AbC123z"
+
+
+@pytest.mark.parametrize(
     ("feed", "query", "tags"),
     [
         ("holka", "Solo Female", ("Solo", "Female")),

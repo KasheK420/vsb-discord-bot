@@ -972,6 +972,26 @@ async def test_preview_escapuje_markdown_autora_a_odmitne_prilis_dlouheho(monkey
     assert "nelze bezpečně zobrazit" in second.last_ephemeral
 
 
+@pytest.mark.asyncio
+async def test_preview_odmitne_nekanonickou_redgifs_link_destinaci(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    injected_id = "Abc123)[x](https://evil.example)"
+    media = replace(
+        _media(),
+        id=injected_id,
+        page_url=f"https://www.redgifs.com/watch/{injected_id}",
+    )
+    monkeypatch.setattr(cog, "_priprav", lambda *_args: _pripraveny_preview(media))
+
+    await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    assert interaction.last_embed is None
+    assert "nelze bezpečně zobrazit" in interaction.last_ephemeral
+    assert "evil.example" not in interaction.last_ephemeral
+
+
 def test_diagnostika_ukaze_konkretni_pocty():
     diagnostics = SelectionDiagnostics()
     diagnostics.reject("unsafe_age")

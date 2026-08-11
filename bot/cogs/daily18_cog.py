@@ -20,7 +20,12 @@ from bot.services.daily18_service import Daily18Service
 from bot.services.logging_service import LogLevel
 from bot.utils.daily18_facts import DailyFact, formatuj_fakt
 from bot.utils.daily18_logic import ma_se_poslat
-from bot.utils.daily18_redgifs import REDGIFS_POLICIES, RedgifsMedia, SelectionDiagnostics
+from bot.utils.daily18_redgifs import (
+    REDGIFS_POLICIES,
+    RedgifsMedia,
+    SelectionDiagnostics,
+    canonical_redgifs_page_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,16 +47,19 @@ def _escape_markdown_label(value: str) -> str:
     )
 
 
-def _preview_redgifs_metadata(media: RedgifsMedia) -> tuple[str, str] | None:
+def _preview_redgifs_metadata(media: RedgifsMedia) -> tuple[str, str, str] | None:
     """Return complete safe metadata or fail closed before building an explicit preview."""
+    page_url = canonical_redgifs_page_url(media.id)
+    if page_url is None or media.page_url != page_url:
+        return None
     tags = ", ".join(media.tags)
     author = _escape_markdown_label(media.author)
-    creator = f"[{author}]({media.page_url}) ✅"
+    creator = f"[{author}]({page_url}) ✅"
     if not tags or not author or len(tags) > DISCORD_FIELD_VALUE_LIMIT:
         return None
     if len(creator) > DISCORD_FIELD_VALUE_LIMIT:
         return None
-    return tags, creator
+    return tags, creator, page_url
 
 
 def _env_int(jmeno: str, vychozi: int) -> int:
@@ -644,8 +652,8 @@ class Daily18Cog(commands.Cog):
                     ephemeral=True,
                 )
                 return
-            tags, creator = metadata
-            embed.url = media.page_url
+            tags, creator, page_url = metadata
+            embed.url = page_url
             embed.add_field(name="Kategorie", value=media.query, inline=True)
             embed.add_field(name="Tagy", value=tags, inline=False)
             embed.add_field(name="Tvůrce", value=creator, inline=True)
