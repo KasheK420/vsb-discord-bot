@@ -25,6 +25,16 @@ from bot.utils.daily18_redgifs import REDGIFS_POLICIES, RedgifsMedia, SelectionD
 logger = logging.getLogger(__name__)
 
 
+def format_diagnostics(diagnostics: SelectionDiagnostics | None) -> str:
+    """Return a compact, stable summary of selector rejections for admins."""
+    if diagnostics is None:
+        return "bez diagnostiky"
+    if not diagnostics.rejected:
+        return "bez zamítnutých kandidátů"
+    reasons = sorted(diagnostics.rejected.items(), key=lambda item: (-item[1], item[0]))
+    return ", ".join(f"{reason}={count}" for reason, count in reasons)
+
+
 def _env_int(jmeno: str, vychozi: int) -> int:
     try:
         return int(os.getenv(jmeno, "") or vychozi)
@@ -465,6 +475,15 @@ class Daily18Cog(commands.Cog):
             if posting_task is not None:
                 self._inflight_posts.discard(posting_task)
 
+    def _popis_neuspesneho_vyberu(self, krmivo: Krmivo, vysledek: str) -> str:
+        """Add the last selector evidence only to the scheduled selection failure."""
+        if vysledek != "zdroj nevrátil nic použitelného":
+            return vysledek
+        diagnostics = self._last_diagnostics.get(krmivo.klic)
+        if diagnostics is None:
+            return vysledek
+        return f"{vysledek}\nDůvody výběru: {format_diagnostics(diagnostics)}"
+
     @tasks.loop(minutes=KONTROLA_MINUT)
     async def smycka(self):
         pool = database_service.pool
@@ -480,7 +499,7 @@ class Daily18Cog(commands.Cog):
                     await self.embed_logger.log_custom(
                         service="Daily 18+",
                         title=f"Denní příspěvek „{krmivo.klic}“ se nepovedl",
-                        description=vysledek,
+                        description=self._popis_neuspesneho_vyberu(krmivo, vysledek),
                         level=LogLevel.WARNING,
                     )
             except Exception as error:
@@ -526,7 +545,99 @@ class Daily18Cog(commands.Cog):
             if krmivo.druh == "redgifs":
                 policy = REDGIFS_POLICIES[krmivo.klic]
                 radky.append("Kategorie: " + ", ".join(rule.query for rule in policy.rules))
+                radky.append("Ověření tvůrce: povinné")
+            diagnostics = self._last_diagnostics.get(krmivo.klic)
+            radky.append("Poslední diagnostika: " + format_diagnostics(diagnostics))
             embed.add_field(name=krmivo.nadpis, value="\n".join(radky), inline=False)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @daily18.command(name="preview", description="Preview one feed without posting")
+    @app_commands.describe(feed="Which feed to preview")
+    @app_commands.choices(
+        feed=[
+            app_commands.Choice(name="holka", value="holka"),
+            app_commands.Choice(name="kluk", value="kluk"),
+            app_commands.Choice(name="sranda", value="sranda"),
+            app_commands.Choice(name="anime", value="anime"),
+        ]
+    )
+    async def preview(self, interaction: Interaction, feed: app_commands.Choice[str]):
+        """Run the normal side-effect-free selector only in its target NSFW channel."""
+        await interaction.response.defer(ephemeral=True)
+        krmivo = next((item for item in _krmiva() if item.klic == feed.value), None)
+        if krmivo is None:
+            await interaction.followup.send("Neznámé krmivo.", ephemeral=True)
+            return
+        if interaction.channel_id != krmivo.kanal_id:
+            await interaction.followup.send(
+                "Náhled lze spustit jen v cílovém 18+ kanálu tohoto feedu.",
+                ephemeral=True,
+            )
+            return
+
+        kanal = await self._overeny_kanal(krmivo.kanal_id)
+        if kanal is None or kanal.id != krmivo.kanal_id:
+            await interaction.followup.send(
+                "Náhled lze spustit jen v cílovém 18+ kanálu tohoto feedu.",
+                ephemeral=True,
+            )
+            return
+
+        prepared = await self._priprav(krmivo, set(), set())
+        if prepared is None:
+            diagnostics = self._last_diagnostics.get(krmivo.klic)
+            await interaction.followup.send(
+                "Zdroj nevrátil nic použitelného. "
+                f"Důvody výběru: {format_diagnostics(diagnostics)}",
+                ephemeral=True,
+            )
+            return
+
+        aktualni_kanal = await self._overeny_kanal(krmivo.kanal_id)
+        if (
+            interaction.channel_id != krmivo.kanal_id
+            or aktualni_kanal is None
+            or aktualni_kanal.id != krmivo.kanal_id
+        ):
+            await interaction.followup.send(
+                "Náhled lze zobrazit jen v cílovém 18+ kanálu tohoto feedu.",
+                ephemeral=True,
+            )
+            return
+
+        embed = discord.Embed(title=f"🔎 Náhled — {krmivo.nadpis}", color=discord.Color.blurple())
+        if prepared.redgifs is not None:
+            media = prepared.redgifs
+            embed.url = media.page_url
+            embed.add_field(name="Kategorie", value=media.query, inline=True)
+            embed.add_field(name="Tagy", value=", ".join(media.tags), inline=False)
+            embed.add_field(
+                name="Tvůrce",
+                value=f"[{media.author}]({media.page_url}) ✅",
+                inline=True,
+            )
+            embed.add_field(
+                name="Diagnostika výběru",
+                value=format_diagnostics(prepared.diagnostics),
+                inline=False,
+            )
+        elif prepared.anime is not None:
+            anime = prepared.anime
+            embed.set_image(url=str(anime["soubor"]))
+            embed.add_field(
+                name="Zdroj",
+                value=f"[{anime['zdroj']} #{anime['id']}]({anime['odkaz']})",
+                inline=False,
+            )
+        else:
+            raise ValueError("prepared post nemá anime ani RedGifs médium")
+        if prepared.fact is not None:
+            embed.add_field(
+                name="💡 Věděli jste?",
+                value=formatuj_fakt(prepared.fact),
+                inline=False,
+            )
+        embed.set_footer(text="Pouze náhled • bez odeslání a bez změny databáze")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     @daily18.command(name="post_now", description="Post one feed immediately (test)")

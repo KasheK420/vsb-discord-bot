@@ -8,9 +8,10 @@ from unittest.mock import AsyncMock
 
 import discord
 import pytest
+from discord import app_commands
 
 import bot.cogs.daily18_cog as modul
-from bot.cogs.daily18_cog import Daily18Cog, Krmivo
+from bot.cogs.daily18_cog import Daily18Cog, Krmivo, format_diagnostics
 from bot.database.queries.daily18_queries import Daily18Queries
 from bot.utils.daily18_facts import DailyFact
 from bot.utils.daily18_redgifs import REDGIFS_POLICIES, RedgifsMedia, SelectionDiagnostics
@@ -93,6 +94,40 @@ class _FakeBot:
 
     def get_channel(self, channel_id):
         return self.channels.get(channel_id)
+
+
+class _FakeInteractionResponse:
+    def __init__(self, interaction):
+        self.interaction = interaction
+
+    async def defer(self, *, ephemeral=False):
+        self.interaction.deferred_ephemeral = ephemeral
+
+    async def send_message(self, content=None, *, embed=None, ephemeral=False):
+        self.interaction._record(content=content, embed=embed, ephemeral=ephemeral)
+
+
+class _FakeInteractionFollowup:
+    def __init__(self, interaction):
+        self.interaction = interaction
+
+    async def send(self, content=None, *, embed=None, ephemeral=False):
+        self.interaction._record(content=content, embed=embed, ephemeral=ephemeral)
+
+
+class _FakeInteraction:
+    def __init__(self, *, channel_id: int):
+        self.channel_id = channel_id
+        self.response = _FakeInteractionResponse(self)
+        self.followup = _FakeInteractionFollowup(self)
+        self.deferred_ephemeral = False
+        self.last_ephemeral = None
+        self.last_embed = None
+
+    def _record(self, *, content, embed, ephemeral):
+        assert ephemeral is True
+        self.last_ephemeral = content
+        self.last_embed = embed
 
 
 def _cog(channel_or_channels):
@@ -725,3 +760,137 @@ def test_redgifs_feed_pouzivaji_pevne_politiky():
         REDGIFS_POLICIES
     )
     assert "Funny Porn" in {rule.query for rule in REDGIFS_POLICIES["sranda"].rules}
+
+
+@pytest.mark.asyncio
+async def test_preview_mimo_cilovy_nsfw_kanal_nestahuje_obsah():
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=999))
+    interaction = _FakeInteraction(channel_id=999)
+    cog._priprav = AsyncMock()
+
+    await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    cog._priprav.assert_not_awaited()
+    assert "cílovém 18+ kanálu" in interaction.last_ephemeral
+
+
+@pytest.mark.asyncio
+async def test_preview_mimo_nsfw_cilovy_kanal_nestahuje_obsah():
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    cog = _cog(_FakeKanal(nsfw=False, channel_id=feed.kanal_id))
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    cog._priprav = AsyncMock()
+
+    await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    cog._priprav.assert_not_awaited()
+    assert "cílovém 18+ kanálu" in interaction.last_ephemeral
+
+
+@pytest.mark.asyncio
+async def test_preview_nemeni_db_ani_poradi(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    channel = _FakeKanal(nsfw=True, channel_id=feed.kanal_id)
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs_with_fact)
+    commit = AsyncMock()
+    next_order = AsyncMock()
+    monkeypatch.setattr(Daily18Queries, "zapis_uspesny_post", commit)
+    monkeypatch.setattr(Daily18Queries, "nahled_poradi", next_order)
+
+    await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    commit.assert_not_awaited()
+    next_order.assert_not_awaited()
+    assert channel.poslano == []
+    assert interaction.last_embed.fields
+    fields = {field.name: field.value for field in interaction.last_embed.fields}
+    assert fields["Kategorie"] == "Solo Female"
+    assert fields["Tagy"] == "female, solo"
+    assert "cs.wikipedia.org/wiki/" in fields["💡 Věděli jste?"]
+
+
+@pytest.mark.asyncio
+async def test_preview_znovu_overi_nsfw_a_scope_pred_zobrazenim(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    channel = _FakeKanal(nsfw=True, channel_id=feed.kanal_id, nsfw_sequence=[True, False])
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs_with_fact)
+
+    await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    assert interaction.last_embed is None
+    assert "cílovém 18+ kanálu" in interaction.last_ephemeral
+
+
+def test_diagnostika_ukaze_konkretni_pocty():
+    diagnostics = SelectionDiagnostics()
+    diagnostics.reject("unsafe_age")
+    diagnostics.reject("unsafe_age")
+    diagnostics.reject("already_seen")
+
+    assert format_diagnostics(diagnostics) == "unsafe_age=2, already_seen=1"
+
+
+def test_diagnostika_ma_stabilni_poradi_nezavisle_na_poradi_odmitnuti():
+    diagnostics = SelectionDiagnostics()
+    diagnostics.reject("already_seen")
+    diagnostics.reject("unsafe_age")
+    diagnostics.reject("unsafe_age")
+
+    assert format_diagnostics(diagnostics) == "unsafe_age=2, already_seen=1"
+
+
+@pytest.mark.asyncio
+async def test_status_ukazuje_schvalene_dotazy_overeni_a_posledni_diagnostiku(monkeypatch):
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=HOLKA.kanal_id))
+    interaction = _FakeInteraction(channel_id=HOLKA.kanal_id)
+    diagnostics = SelectionDiagnostics()
+    diagnostics.reject("unsafe_age")
+    diagnostics.reject("already_seen")
+    cog._last_diagnostics["holka"] = diagnostics
+
+    async def state(_pool, _feed):
+        return date(2026, 8, 10), False
+
+    monkeypatch.setattr(Daily18Queries, "stav", staticmethod(state))
+
+    await cog.status.callback(cog, interaction)
+
+    fields = {field.name: field.value for field in interaction.last_embed.fields}
+    holka = next(value for name, value in fields.items() if "Holka dne" in name)
+    assert "Solo Female, Natural Tits, MILF, Boobs" in holka
+    assert "Ověření tvůrce: povinné" in holka
+    assert "Naposledy: 2026-08-10" in holka
+    assert "already_seen=1, unsafe_age=1" in holka
+
+
+@pytest.mark.asyncio
+async def test_scheduler_loguje_agregovane_duvody_neuspesneho_vyberu(monkeypatch):
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=HOLKA.kanal_id))
+    cog.embed_logger = SimpleNamespace(log_custom=AsyncMock())
+    diagnostics = SelectionDiagnostics()
+    diagnostics.reject("unsafe_age")
+    diagnostics.reject("unsafe_age")
+    diagnostics.reject("already_seen")
+    cog._last_diagnostics["holka"] = diagnostics
+
+    async def state(_pool, _feed):
+        return None, False
+
+    async def post(_krmivo):
+        return "zdroj nevrátil nic použitelného"
+
+    monkeypatch.setattr(Daily18Queries, "stav", staticmethod(state))
+    monkeypatch.setattr(Daily18Queries, "uklid", AsyncMock(return_value=0))
+    monkeypatch.setattr(cog, "posli", post)
+    monkeypatch.setattr(modul, "ma_se_poslat", lambda **_kwargs: True)
+
+    await cog.smycka.coro(cog)
+
+    descriptions = [
+        call.kwargs["description"] for call in cog.embed_logger.log_custom.await_args_list
+    ]
+    assert any("unsafe_age=2, already_seen=1" in description for description in descriptions)
