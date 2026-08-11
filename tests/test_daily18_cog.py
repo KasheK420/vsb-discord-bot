@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -823,6 +824,152 @@ async def test_preview_znovu_overi_nsfw_a_scope_pred_zobrazenim(monkeypatch):
 
     assert interaction.last_embed is None
     assert "cílovém 18+ kanálu" in interaction.last_ephemeral
+
+
+@pytest.mark.asyncio
+async def test_uspesny_preview_neprepise_posledni_produkci_diagnostiku(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    production_diagnostics = SelectionDiagnostics()
+    production_diagnostics.reject("already_seen")
+    preview_diagnostics = SelectionDiagnostics()
+    preview_diagnostics.reject("unsafe_age")
+    cog._last_diagnostics["holka"] = production_diagnostics
+    cog.service.redgifs_video = AsyncMock(return_value=(_media(), preview_diagnostics))
+    cog.service.fakt = AsyncMock(return_value=None)
+
+    await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    assert cog._last_diagnostics["holka"] is production_diagnostics
+    assert interaction.last_embed is not None
+
+
+@pytest.mark.asyncio
+async def test_neuspesny_preview_neprepise_posledni_produkci_diagnostiku(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    production_diagnostics = SelectionDiagnostics()
+    production_diagnostics.reject("already_seen")
+    preview_diagnostics = SelectionDiagnostics()
+    preview_diagnostics.reject("unsafe_age")
+    cog._last_diagnostics["holka"] = production_diagnostics
+    cog.service.redgifs_video = AsyncMock(return_value=(None, preview_diagnostics))
+
+    await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    assert cog._last_diagnostics["holka"] is production_diagnostics
+    assert "unsafe_age=1" in interaction.last_ephemeral
+
+
+@pytest.mark.asyncio
+async def test_preview_soubeh_se_schedulerem_neprepise_jeho_diagnostiku(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    preview_started = asyncio.Event()
+    release_preview = asyncio.Event()
+    preview_diagnostics = SelectionDiagnostics()
+    preview_diagnostics.reject("unsafe_age")
+    scheduler_diagnostics = SelectionDiagnostics()
+    scheduler_diagnostics.reject("already_seen")
+    calls = 0
+
+    async def select(**_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            preview_started.set()
+            await release_preview.wait()
+            return _media(), preview_diagnostics
+        return None, scheduler_diagnostics
+
+    cog.service.redgifs_video = AsyncMock(side_effect=select)
+    cog.service.fakt = AsyncMock(return_value=None)
+    _db(monkeypatch)
+    preview = asyncio.create_task(
+        cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+    )
+    await preview_started.wait()
+
+    assert await cog.posli(feed) == "zdroj nevrátil nic použitelného"
+    assert cog._last_diagnostics["holka"] is scheduler_diagnostics
+    release_preview.set()
+    await preview
+
+    assert cog._last_diagnostics["holka"] is scheduler_diagnostics
+
+
+def test_daily18_skupina_je_guild_only_a_admin_checky_jsou_zaregistrovane():
+    cog = _cog(_FakeKanal(nsfw=True))
+
+    assert cog.daily18.guild_only is True
+    assert len(cog.status.checks) == 1
+    assert len(cog.preview.checks) == 1
+
+
+@pytest.mark.asyncio
+async def test_status_a_preview_odmitnou_neprivilegovaneho_uzivatele_server_side():
+    cog = _cog(_FakeKanal(nsfw=True))
+    interaction = SimpleNamespace(permissions=SimpleNamespace(manage_guild=False))
+
+    for command in (cog.status, cog.preview):
+        with pytest.raises(app_commands.MissingPermissions):
+            await command.checks[0](interaction)
+
+
+async def _pripraveny_preview(media):
+    return modul.PreparedDailyPost(
+        media_key=media.key,
+        fact=None,
+        diagnostics=SelectionDiagnostics(selected_id=media.id),
+        redgifs=media,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tag_length", [1024, 1025])
+async def test_preview_tagy_respektuji_limit_discord_fieldu(monkeypatch, tag_length):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    media = replace(_media(), tags=("t" * tag_length,))
+    monkeypatch.setattr(cog, "_priprav", lambda *_args: _pripraveny_preview(media))
+
+    await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    if tag_length == 1024:
+        fields = {field.name: field.value for field in interaction.last_embed.fields}
+        assert fields["Tagy"] == "t" * 1024
+    else:
+        assert interaction.last_embed is None
+        assert "nelze bezpečně zobrazit" in interaction.last_ephemeral
+
+
+@pytest.mark.asyncio
+async def test_preview_escapuje_markdown_autora_a_odmitne_prilis_dlouheho(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    unsafe_author = "creator](https://evil.example)"
+    media = replace(_media(), author=unsafe_author)
+    monkeypatch.setattr(cog, "_priprav", lambda *_args: _pripraveny_preview(media))
+
+    await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    fields = {field.name: field.value for field in interaction.last_embed.fields}
+    assert fields["Tvůrce"] == f"[creator\\]\\(https://evil.example\\)]({media.page_url}) ✅"
+
+    base_length = len(f"[]({media.page_url}) ✅")
+    too_long_media = replace(_media(), author="a" * (1025 - base_length))
+    second = _FakeInteraction(channel_id=feed.kanal_id)
+    monkeypatch.setattr(cog, "_priprav", lambda *_args: _pripraveny_preview(too_long_media))
+
+    await cog.preview.callback(cog, second, app_commands.Choice(name="holka", value="holka"))
+
+    assert second.last_embed is None
+    assert "nelze bezpečně zobrazit" in second.last_ephemeral
 
 
 def test_diagnostika_ukaze_konkretni_pocty():

@@ -35,6 +35,25 @@ def format_diagnostics(diagnostics: SelectionDiagnostics | None) -> str:
     return ", ".join(f"{reason}={count}" for reason, count in reasons)
 
 
+def _escape_markdown_label(value: str) -> str:
+    """Keep an external creator name inside one Discord Markdown link label."""
+    return "".join(
+        f"\\{character}" if character in _MARKDOWN_LABEL_CHARS else character for character in value
+    )
+
+
+def _preview_redgifs_metadata(media: RedgifsMedia) -> tuple[str, str] | None:
+    """Return complete safe metadata or fail closed before building an explicit preview."""
+    tags = ", ".join(media.tags)
+    author = _escape_markdown_label(media.author)
+    creator = f"[{author}]({media.page_url}) ✅"
+    if not tags or not author or len(tags) > DISCORD_FIELD_VALUE_LIMIT:
+        return None
+    if len(creator) > DISCORD_FIELD_VALUE_LIMIT:
+        return None
+    return tags, creator
+
+
 def _env_int(jmeno: str, vychozi: int) -> int:
     try:
         return int(os.getenv(jmeno, "") or vychozi)
@@ -46,6 +65,8 @@ def _env_int(jmeno: str, vychozi: int) -> int:
 HODINA = _env_int("DAILY18_HOUR", 8)
 KONTROLA_MINUT = 15
 CRITICAL_LOG_TIMEOUT_S = 5.0
+DISCORD_FIELD_VALUE_LIMIT = 1024
+_MARKDOWN_LABEL_CHARS = frozenset("\\`*_~[]()<>#+-!|")
 
 
 class Krmivo:
@@ -87,7 +108,7 @@ def _krmiva() -> list[Krmivo]:
 
 @dataclass
 class PreparedDailyPost:
-    media_key: str
+    media_key: str | None
     fact: DailyFact | None
     diagnostics: SelectionDiagnostics | None
     anime: dict | None = None
@@ -174,9 +195,12 @@ class Daily18Cog(commands.Cog):
                 global_seen=media_seen,
                 rng=self._rng,
             )
-            self._last_diagnostics[krmivo.klic] = diagnostics
             if media is None:
-                return None
+                return PreparedDailyPost(
+                    media_key=None,
+                    fact=None,
+                    diagnostics=diagnostics,
+                )
             fact = await self.service.fakt(fact_seen, self._rng)
             return PreparedDailyPost(
                 media_key=media.key,
@@ -400,7 +424,9 @@ class Daily18Cog(commands.Cog):
                             media_seen = await Daily18Queries.videne_pro_feed(conn, krmivo.klic)
                         fact_seen = await Daily18Queries.videne_globalne(conn, "wikimedia:%")
                         prepared = await self._priprav(krmivo, media_seen, fact_seen)
-                        if prepared is None:
+                        if prepared is not None and prepared.diagnostics is not None:
+                            self._last_diagnostics[krmivo.klic] = prepared.diagnostics
+                        if prepared is None or prepared.media_key is None:
                             return "zdroj nevrátil nic použitelného"
 
                         poradi = await Daily18Queries.nahled_poradi(conn, krmivo.klic)
@@ -519,10 +545,12 @@ class Daily18Cog(commands.Cog):
     daily18 = app_commands.Group(
         name="daily18",
         description="Daily posts in age-restricted channels",
+        guild_only=True,
         default_permissions=discord.Permissions(manage_guild=True),
     )
 
     @daily18.command(name="status", description="Show configuration and state")
+    @app_commands.checks.has_permissions(manage_guild=True)
     async def status(self, interaction: Interaction):
         await interaction.response.defer(ephemeral=True)
         pool = database_service.pool
@@ -552,6 +580,7 @@ class Daily18Cog(commands.Cog):
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     @daily18.command(name="preview", description="Preview one feed without posting")
+    @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.describe(feed="Which feed to preview")
     @app_commands.choices(
         feed=[
@@ -584,8 +613,8 @@ class Daily18Cog(commands.Cog):
             return
 
         prepared = await self._priprav(krmivo, set(), set())
-        if prepared is None:
-            diagnostics = self._last_diagnostics.get(krmivo.klic)
+        if prepared is None or prepared.media_key is None:
+            diagnostics = prepared.diagnostics if prepared is not None else None
             await interaction.followup.send(
                 "Zdroj nevrátil nic použitelného. "
                 f"Důvody výběru: {format_diagnostics(diagnostics)}",
@@ -608,14 +637,18 @@ class Daily18Cog(commands.Cog):
         embed = discord.Embed(title=f"🔎 Náhled — {krmivo.nadpis}", color=discord.Color.blurple())
         if prepared.redgifs is not None:
             media = prepared.redgifs
+            metadata = _preview_redgifs_metadata(media)
+            if metadata is None:
+                await interaction.followup.send(
+                    "Náhled nelze bezpečně zobrazit kvůli neplatným metadatům zdroje.",
+                    ephemeral=True,
+                )
+                return
+            tags, creator = metadata
             embed.url = media.page_url
             embed.add_field(name="Kategorie", value=media.query, inline=True)
-            embed.add_field(name="Tagy", value=", ".join(media.tags), inline=False)
-            embed.add_field(
-                name="Tvůrce",
-                value=f"[{media.author}]({media.page_url}) ✅",
-                inline=True,
-            )
+            embed.add_field(name="Tagy", value=tags, inline=False)
+            embed.add_field(name="Tvůrce", value=creator, inline=True)
             embed.add_field(
                 name="Diagnostika výběru",
                 value=format_diagnostics(prepared.diagnostics),
