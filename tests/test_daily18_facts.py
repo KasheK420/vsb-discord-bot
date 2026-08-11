@@ -99,6 +99,7 @@ def test_jazykove_nebo_jine_wikimedia_subdomeny_nejsou_zdrojem(url):
         "illness",
         "illnesses",
         "crime",
+        "crimes",
         "útok",
         "vražda",
         "zabiti",
@@ -131,6 +132,15 @@ def test_stopwords_v_titulku_nejsou_smyluplne_overeni():
         "The of a zatmění Slunce byla zajímavá.",
         title="The Of A Science",
         url="https://cs.wikipedia.org/wiki/Science",
+    )
+    assert vyber_wikimedia_fakt({"events": [event]}, set(), Random(1)) is None
+
+
+def test_bezne_ceske_stopwords_v_titulku_nejsou_smyluplne_overeni():
+    event = _event(
+        "Byla bylo byly jsou jako který která které zatmění Slunce.",
+        title="Byla Bylo Byly Jsou Jako Který Která Které",
+        url="https://cs.wikipedia.org/wiki/Slovo",
     )
     assert vyber_wikimedia_fakt({"events": [event]}, set(), Random(1)) is None
 
