@@ -19,7 +19,6 @@ from bot.utils.daily18_logic import (
     ZAKAZANE_TAGY,
     dedup_klic,
     je_zakazany_tag,
-    je_fakt_vhodny,
     je_pouzitelny,
     je_zakazany,
     ma_se_poslat,
@@ -237,63 +236,3 @@ def test_vypadek_se_dozene_ale_jen_jednou():
 def test_dedup_klic_oddeluje_zdroje():
     """Danbooru i Konachan mají post 12345; bez prefixu by jeden blokoval druhý."""
     assert dedup_klic("danbooru", 12345) != dedup_klic("konachan", 12345)
-
-
-# --------------------------------------------------------------------------- #
-# Zajímavost pod příspěvkem
-#
-# Filtr vznikl až po ostré zkoušce: pod vtipné porno přišlo „98 % vražd
-# a znásilnění spáchá blízký člen rodiny". Věcně možná pravda, do zábavného
-# kanálu ale ne.
-# --------------------------------------------------------------------------- #
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "98% of all murders and rapes are by a close family member of the victim.",
-        "Cancer is the leading cause of death in many countries.",
-        "Suicide rates peak in spring, not winter.",
-        "More people died in that war than in any before it.",
-        "Child abuse cases rose last year.",
-    ],
-)
-def test_pochmurne_zajimavosti_se_zahodi(text):
-    assert je_fakt_vhodny(text) is False
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "The human eye never grows, but nose and ears never stop growing.",
-        "Non-dairy creamer is flammable.",
-        "Russians generally answer the phone by saying 'I'm listening'.",
-        "Beetles taste like apples, wasps like pine nuts.",
-    ],
-)
-def test_normalni_zajimavosti_projdou(text):
-    """Bez téhle strany by prošel i filtr, který zahodí úplně všechno."""
-    assert je_fakt_vhodny(text) is True
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "A skilled worker met a deadline.",
-        "Warm water freezes faster than cold water.",
-        "The wardrobe was made of oak.",
-        "Warranty covers two years.",
-    ],
-)
-def test_neskodna_slova_se_zakazanym_zacatkem_projdou(text):
-    """
-    Hranice pravidla. `dead` je v `deadline`, `war` ve `warm`, `kill` ve
-    `skill` — proto se krátká slova hledají jako celá, ne jako začátek.
-    Bez toho by filtr zahazoval nevinné věty a nikdo by nevěděl proč.
-    """
-    assert je_fakt_vhodny(text) is True
-
-
-def test_prazdna_zajimavost_se_neukaze():
-    assert je_fakt_vhodny("") is False
-    assert je_fakt_vhodny(None) is False

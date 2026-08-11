@@ -33,12 +33,15 @@ import asyncio
 import logging
 import random
 from collections.abc import Mapping
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import aiohttp
 
-from bot.utils.daily18_logic import dedup_klic, je_fakt_vhodny, je_pouzitelny
+from bot.utils.daily18_facts import DailyFact, vyber_wikimedia_fakt
+from bot.utils.daily18_logic import dedup_klic, je_pouzitelny
 from bot.utils.daily18_redgifs import (
     RedgifsFeedPolicy,
     RedgifsMedia,
@@ -50,20 +53,9 @@ from bot.utils.daily18_redgifs import (
 logger = logging.getLogger(__name__)
 
 
-def _vypada_cesky(text: str) -> bool:
-    """Hrubá kontrola, jestli překlad opravdu proběhl.
-
-    Model občas vrátí anglický originál beze změny a tvrdí, že přeložil. Česká
-    diakritika je nejlevnější způsob, jak to poznat — věta bez jediného
-    háčku a čárky česky skoro nikdy není. Falešný poplach nic nestojí: pošle
-    se originál, který je taky pravdivý.
-    """
-    return any(z in text.lower() for z in "áčďéěíňóřšťúůýž")
-
-
 #: Booru weby chtějí vidět, kdo se ptá. Bez rozumného User-Agent některé
 #: odpovídají 403 a jiné rate-limitují mnohem dřív.
-USER_AGENT = "VSBDiscordBot/1.0 (Discord bot pro VSB-TUO server)"
+USER_AGENT = "VSBDiscordBot/1.0 (https://vsb-discord.cz; Discord bot pro VSB-TUO)"
 
 HTTP_TIMEOUT_S = 20
 
@@ -329,78 +321,31 @@ class Daily18Service:
     # Zajímavost k příspěvku
     # ----------------------------------------------------------------- #
     #
-    # České API na fakty ani vtipy neexistuje (ověřeno 2026-08-03):
-    #
-    #   uselessfacts.jsph.pl  umí `en` a `de`; u `language=cs` tiše vrátí
-    #                         anglický text a v poli `language` má `en`
-    #   v2.jokeapi.dev        česky umí, ale má **dva** české vtipy — na denní
-    #                         příspěvek nepoužitelné, opakovalo by se to obden
-    #   numbersapi.com        přes https nevrací nic (je jen na http)
-    #
-    # Fakt se proto bere anglicky a překládá. Překlad je něco jiného než
-    # vymýšlení: obsah je skutečný a model jen mění jazyk, což zvládá
-    # spolehlivě. Když překlad selže, pošle se anglický originál — pořád je to
-    # pravdivá věta, jen v cizím jazyce.
-
-    FAKT_URL = "https://uselessfacts.jsph.pl/api/v2/facts/random?language=en"
-
-    async def fakt(self) -> str | None:
-        """Jedna zajímavost česky, nebo ``None``.
-
-        ``None`` znamená, že se řádek se zajímavostí prostě neukáže. Příspěvek
-        kvůli tomu nepadá — je to ozdoba, ne obsah.
-        """
-        # Několik pokusů: API vrací i pochmurná témata (vraždy, nemoci) a ta
-        # se pod vtipné porno nehodí. Zajímavost je ozdoba, takže zahodit devět
-        # z deseti nic nestojí — a když se netrefí ani jednou, řádek se prostě
-        # neukáže.
-        text = ""
-        for _ in range(5):
-            try:
-                sess = await self._sess()
-                async with sess.get(self.FAKT_URL) as r:
-                    if r.status != 200:
-                        return None
-                    kandidat = (((await r.json(content_type=None)) or {}).get("text") or "").strip()
-            except (TimeoutError, aiohttp.ClientError, ValueError) as e:
-                logger.debug("[Daily18] fakt se nestáhl: %s", e)
-                return None
-            if je_fakt_vhodny(kandidat):
-                text = kandidat
-                break
-            logger.debug("[Daily18] zajímavost zahozena jako nevhodná: %r", kandidat[:60])
-
-        if not text:
+    async def fakt(
+        self,
+        uz_videne: set[str],
+        rng: random.Random,
+        *,
+        today: date | None = None,
+    ) -> DailyFact | None:
+        """Return one safe Czech Wikimedia event, or ``None`` without a fallback source."""
+        day = today or datetime.now(ZoneInfo("Europe/Prague")).date()
+        url = f"https://cs.wikipedia.org/api/rest_v1/feed/onthisday/events/{day:%m}/{day:%d}"
+        try:
+            sess = await self._sess()
+            async with sess.get(url, headers={"User-Agent": USER_AGENT}) as response:
+                if response.status != 200:
+                    logger.debug("[Daily18] Wikimedia fakt: HTTP %s", response.status)
+                    return None
+                payload = await response.json()
+        except (TimeoutError, aiohttp.ClientError, ValueError) as error:
+            logger.debug("[Daily18] Wikimedia fakt se nestáhl: %s", error)
             return None
 
-        from bot.utils.ai_helper import get_ai_service
-
-        ai = get_ai_service()
-        if ai is None:
-            return text[:400]
-        try:
-            cesky = await ai.quick_prompt(
-                f"Přelož do češtiny. Vrať jen překlad, nic jiného:\n\n{text}",
-                system_prompt=(
-                    "Jsi překladatel. Překládáš přesně a přirozenou češtinou. "
-                    "Nepřidáváš komentáře ani uvozovky."
-                ),
-                max_tokens=200,
-                temperature=0.2,
-                purpose="chat",
-                respect_input_language=False,
-            )
-        except Exception as e:
-            logger.debug("[Daily18] překlad faktu selhal: %s", e)
-            return text[:400]
-        cesky = (cesky or "").strip()
-        if not cesky or not _vypada_cesky(cesky):
-            # Model občas vrátí originál beze změny. Anglický fakt je pořád
-            # pravdivý, takže se pošle — ale ať je v logu vidět, že jeden
-            # kanál bude mít češtinu a druhý ne, a není to náhoda.
-            logger.info("[Daily18] překlad se nepovedl, posílám anglicky: %r", text[:60])
-            return text[:400]
-        return cesky[:400]
+        if not isinstance(payload, dict):
+            logger.debug("[Daily18] Wikimedia fakt vrátil neplatný JSON")
+            return None
+        return vyber_wikimedia_fakt(payload, uz_videne, rng)
 
     # ----------------------------------------------------------------- #
     # Video → GIF

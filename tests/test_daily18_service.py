@@ -9,11 +9,13 @@
 # nepřehrálo.
 from __future__ import annotations
 
+from datetime import date
 from random import Random
 
 import pytest
 
 from bot.services.daily18_service import Daily18Service
+from bot.utils.daily18_facts import DailyFact
 from bot.utils.daily18_redgifs import REDGIFS_POLICIES
 
 
@@ -140,6 +142,57 @@ def _service_with_status(status):
     return service
 
 
+class _FakeJsonResponse:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status = status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def json(self):
+        return self._payload
+
+
+class _FakeJsonSession:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self._status = status
+        self.urls = []
+        self.headers = []
+
+    def get(self, url, *, headers=None):
+        self.urls.append(url)
+        self.headers.append(headers)
+        return _FakeJsonResponse(self._payload, self._status)
+
+
+def _event(
+    text,
+    title="Zatmění Slunce",
+    url="https://cs.wikipedia.org/wiki/Zatmění_Slunce",
+    year=1999,
+):
+    return {
+        "year": year,
+        "text": text,
+        "pages": [{"title": title, "content_urls": {"desktop": {"page": url}}}],
+    }
+
+
+def _service_with_fact_status(status):
+    service = Daily18Service()
+
+    async def _sess():
+        return _FakeJsonSession({}, status)
+
+    service._sess = _sess
+    return service
+
+
 class _MalformedTokenSession:
     def __init__(self, payload):
         self._payload = payload
@@ -215,37 +268,46 @@ async def test_redgifs_neplatny_json_temporary_tokenu_skonci_bez_site(payload):
 
 
 # --------------------------------------------------------------------------- #
-# Kontrola překladu
+# Zajímavost z Wikimedia
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "Lidské oko nikdy neroste, ale nos a uši rostou pořád.",
-        "První píseň přehraná v rádiu.",
-        "Guinnessova kniha rekordů je nejčastěji kradená kniha.",
-    ],
-)
-def test_cesky_preklad_se_pozna(text):
-    from bot.services.daily18_service import _vypada_cesky
+@pytest.mark.asyncio
+async def test_fakt_pouzije_prazske_datum_a_vrati_typed_source():
+    """Wrong date endpoint or a raw string would leave the daily post unverifiable."""
+    service = Daily18Service()
+    session = _FakeJsonSession(
+        {"events": [_event("Nastalo úplné zatmění Slunce.", title="Zatmění Slunce")]}
+    )
 
-    assert _vypada_cesky(text) is True
+    async def _sess():
+        return session
+
+    service._sess = _sess
+    fact = await service.fakt(set(), Random(1), today=date(2026, 8, 11))
+
+    assert session.urls == ["https://cs.wikipedia.org/api/rest_v1/feed/onthisday/events/08/11"]
+    assert session.headers[0] and session.headers[0]["User-Agent"]
+    assert isinstance(fact, DailyFact)
+    assert fact.source_url.startswith("https://cs.wikipedia.org/wiki/")
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "The human eye never grows, but nose and ears never stop growing.",
-        "In 1778, fashionable women of Paris never went out in blustery weather.",
-    ],
-)
-def test_nepreloezeny_originial_se_pozna(text):
-    """
-    Model občas vrátí anglický originál a tvrdí, že přeložil — a pak má jeden
-    kanál češtinu a druhý ne (což se 2026-08-03 v produkci stalo). Diakritika
-    je nejlevnější způsob, jak to poznat.
-    """
-    from bot.services.daily18_service import _vypada_cesky
+@pytest.mark.asyncio
+async def test_fakt_pri_vypadku_nema_uselessfacts_fallback():
+    """A failed Wikimedia call must hide the optional fact instead of swapping sources."""
+    service = _service_with_fact_status(503)
 
-    assert _vypada_cesky(text) is False
+    assert await service.fakt(set(), Random(1), today=date(2026, 8, 11)) is None
+
+@pytest.mark.asyncio
+async def test_fakt_pri_neplatnem_jsonu_skonci_bez_fallbacku():
+    """A malformed upstream body must not reach presentation as an unverified fact."""
+    service = Daily18Service()
+    session = _FakeJsonSession([])
+
+    async def _sess():
+        return session
+
+    service._sess = _sess
+
+    assert await service.fakt(set(), Random(1), today=date(2026, 8, 11)) is None
