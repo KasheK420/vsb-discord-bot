@@ -6,8 +6,9 @@ import asyncio
 import io
 import logging
 import os
+import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, date, datetime
 from random import Random
 
 import discord
@@ -18,8 +19,14 @@ from bot.database.database_service import database_service
 from bot.database.queries.daily18_queries import Daily18Queries
 from bot.services.daily18_service import Daily18Service
 from bot.services.logging_service import LogLevel
+from bot.utils.daily18_components import (
+    RATING_FIELD_NAME,
+    Daily18RatingView,
+    replace_rating_field,
+)
 from bot.utils.daily18_facts import DailyFact, formatuj_fakt
 from bot.utils.daily18_logic import ma_se_poslat
+from bot.utils.daily18_rating import VoteSummary, format_vote_summary, je_hlas_zpusobily
 from bot.utils.daily18_redgifs import (
     REDGIFS_POLICIES,
     RedgifsMedia,
@@ -73,6 +80,8 @@ def _env_int(jmeno: str, vychozi: int) -> int:
 HODINA = _env_int("DAILY18_HOUR", 8)
 KONTROLA_MINUT = 15
 CRITICAL_LOG_TIMEOUT_S = 5.0
+RATING_COOLDOWN_S = 2.0
+RATING_EDIT_COALESCE_S = 0.05
 DISCORD_FIELD_VALUE_LIMIT = 1024
 _MARKDOWN_LABEL_CHARS = frozenset("\\`*_~[]()<>#+-!|")
 
@@ -141,9 +150,18 @@ class Daily18Cog(commands.Cog):
         self._last_diagnostics: dict[str, SelectionDiagnostics] = {}
         self._rng = Random()
         self._inflight_posts: set[asyncio.Task] = set()
+        self._rating_view = Daily18RatingView(self._handle_rating_vote)
+        self._rating_locks: dict[int, asyncio.Lock] = {}
+        self._rating_cooldowns: dict[tuple[int, int], float] = {}
+        self._rating_dirty: dict[int, tuple[discord.Message, VoteSummary]] = {}
+        self._rating_pending_edits: dict[int, asyncio.Task[None]] = {}
+        self._rating_clock = time.monotonic
+        self._rating_now = lambda: datetime.now(UTC)
+        self._last_retention_cleanup: date | None = None
 
     async def cog_load(self):
         await Daily18Queries.ensure_schema(database_service.pool)
+        self.bot.add_view(self._rating_view)
         if not self.smycka.is_running():
             self.smycka.start()
 
@@ -154,6 +172,10 @@ class Daily18Cog(commands.Cog):
             await asyncio.gather(loop_task, return_exceptions=True)
         while self._inflight_posts:
             await asyncio.gather(*tuple(self._inflight_posts), return_exceptions=True)
+        while self._rating_pending_edits:
+            await asyncio.gather(
+                *tuple(self._rating_pending_edits.values()), return_exceptions=True
+            )
         await self.service.close()
 
     async def _overeny_kanal(self, kanal_id: int) -> discord.TextChannel | None:
@@ -243,6 +265,11 @@ class Daily18Cog(commands.Cog):
                     value=formatuj_fakt(prepared.fact),
                     inline=False,
                 )
+            embed.add_field(
+                name=RATING_FIELD_NAME,
+                value=format_vote_summary(VoteSummary(0, 0)),
+                inline=False,
+            )
             embed.set_footer(text="Automatický denní příspěvek • /daily18")
             return {"embed": embed}
 
@@ -266,6 +293,11 @@ class Daily18Cog(commands.Cog):
                 value=formatuj_fakt(prepared.fact),
                 inline=False,
             )
+        embed.add_field(
+            name=RATING_FIELD_NAME,
+            value=format_vote_summary(VoteSummary(0, 0)),
+            inline=False,
+        )
         embed.set_footer(text="RedGifs • ověřený tvůrce • /daily18")
 
         payload: dict = {"embed": embed}
@@ -342,6 +374,8 @@ class Daily18Cog(commands.Cog):
         rucne: bool,
         state: _SendCommitState,
     ) -> str:
+        if prepared.media_key is None:
+            raise ValueError("prepared post nemá media key")
         state.started = True
         try:
             message = await kanal.send(**payload)
@@ -355,6 +389,21 @@ class Daily18Cog(commands.Cog):
             return self._zablokuj_po_neurcitem_vysledku(krmivo, None, error, state)
 
         state.message_id = int(message.id)
+        query = prepared.redgifs.query if prepared.redgifs is not None else None
+        if prepared.redgifs is not None:
+            tags = prepared.redgifs.tags
+        elif prepared.anime is not None:
+            tags = tuple(
+                sorted(
+                    {
+                        tag.strip().casefold()
+                        for tag in str(prepared.anime.get("tagy", "")).split()
+                        if tag.strip()
+                    }
+                )
+            )
+        else:
+            tags = ()
         try:
             await Daily18Queries.zapis_uspesny_post(
                 conn,
@@ -365,6 +414,11 @@ class Daily18Cog(commands.Cog):
                 media_key=prepared.media_key,
                 fact_key=(prepared.fact.key if prepared.fact else None),
                 message_id=state.message_id,
+                guild_id=int(kanal.guild.id),
+                channel_id=int(kanal.id),
+                source_kind=krmivo.druh,
+                query=query,
+                tags=tags,
             )
         except asyncio.CancelledError as error:
             self._zablokuj_po_neurcitem_vysledku(krmivo, state.message_id, error, state)
@@ -444,6 +498,7 @@ class Daily18Cog(commands.Cog):
                             poradi,
                             int(kanal.guild.filesize_limit),
                         )
+                        payload["view"] = self._rating_view
 
                         aktualni_kanal = await self._overeny_kanal(krmivo.kanal_id)
                         if aktualni_kanal is None or aktualni_kanal.id != krmivo.kanal_id:
@@ -476,6 +531,144 @@ class Daily18Cog(commands.Cog):
                     )
 
             return "odesláno"
+
+    async def _rating_reply(self, interaction: discord.Interaction, content: str) -> None:
+        try:
+            await interaction.followup.send(content, ephemeral=True)
+        except discord.HTTPException as error:
+            logger.debug("[Daily18] ephemeral rating odpověď selhala: %s", error)
+
+    def _rating_lock(self, message_id: int) -> asyncio.Lock:
+        lock = self._rating_locks.get(message_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._rating_locks[message_id] = lock
+        return lock
+
+    def _schedule_rating_edit(
+        self,
+        message_id: int,
+        message: discord.Message,
+        summary: VoteSummary,
+    ) -> None:
+        self._rating_dirty[message_id] = (message, summary)
+        pending = self._rating_pending_edits.get(message_id)
+        if pending is None or pending.done():
+            self._rating_pending_edits[message_id] = asyncio.create_task(
+                self._flush_rating_edit(message_id),
+                name=f"daily18-rating-edit-{message_id}",
+            )
+
+    async def _flush_rating_edit(self, message_id: int) -> None:
+        current = asyncio.current_task()
+        try:
+            await asyncio.sleep(RATING_EDIT_COALESCE_S)
+            async with self._rating_lock(message_id):
+                dirty = self._rating_dirty.pop(message_id, None)
+                if dirty is None:
+                    return
+                message, summary = dirty
+                if not message.embeds:
+                    raise ValueError("Daily18 zpráva nemá embed")
+                updated = replace_rating_field(message.embeds[0], summary)
+                await message.edit(embed=updated)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            # DB aggregate is authoritative. A later vote/refresh retries the
+            # display update without rolling back or fabricating a total.
+            logger.error("[Daily18] edit hodnocení message %s selhal: %s", message_id, error)
+        finally:
+            async with self._rating_lock(message_id):
+                if self._rating_pending_edits.get(message_id) is current:
+                    self._rating_pending_edits.pop(message_id, None)
+                if message_id in self._rating_dirty:
+                    self._schedule_rating_edit(message_id, *self._rating_dirty[message_id])
+
+    async def _handle_rating_vote(self, interaction: discord.Interaction, vote: int) -> None:
+        """Defer first, then validate scope and serialize DB/display updates."""
+        await interaction.response.defer(ephemeral=True)
+        user = interaction.user
+        if bool(getattr(user, "bot", False)):
+            await self._rating_reply(interaction, "Bot účty nemohou hlasovat.")
+            return
+        if interaction.guild_id is None or interaction.channel_id is None:
+            await self._rating_reply(interaction, "Hlasovat lze jen na serveru.")
+            return
+        message = interaction.message
+        if message is None:
+            await self._rating_reply(interaction, "Tento příspěvek nelze ověřit.")
+            return
+
+        pool = database_service.pool
+        if pool is None:
+            await self._rating_reply(interaction, "Hodnocení teď není dostupné.")
+            return
+        message_id = int(message.id)
+        user_id = int(user.id)
+        try:
+            post = await Daily18Queries.nacti_post(pool, message_id)
+        except Exception as error:
+            logger.error("[Daily18] načtení postu pro hlas selhalo: %s", error)
+            await self._rating_reply(interaction, "Hodnocení teď není dostupné.")
+            return
+        if (
+            post is None
+            or post.guild_id != int(interaction.guild_id)
+            or post.channel_id != int(interaction.channel_id)
+        ):
+            await self._rating_reply(interaction, "Tento příspěvek nemá platné hodnocení.")
+            return
+
+        now = self._rating_now()
+        if not post.is_voting_open(now):
+            await self._rating_reply(interaction, "Hlasování u tohoto příspěvku je uzavřené.")
+            return
+        cooldown_key = (message_id, user_id)
+        clock_now = self._rating_clock()
+        last_vote = self._rating_cooldowns.get(cooldown_key)
+        if last_vote is not None and clock_now - last_vote < RATING_COOLDOWN_S:
+            await self._rating_reply(interaction, "Počkej prosím dvě sekundy před dalším hlasem.")
+            return
+        self._rating_cooldowns[cooldown_key] = clock_now
+
+        joined_at = user.joined_at if isinstance(user, discord.Member) else None
+        eligible = je_hlas_zpusobily(joined_at, now)
+        try:
+            async with self._rating_lock(message_id):
+                summary = await Daily18Queries.prepni_hlas(
+                    pool,
+                    message_id=message_id,
+                    guild_id=int(interaction.guild_id),
+                    channel_id=int(interaction.channel_id),
+                    user_id=user_id,
+                    vote=vote,
+                    eligible=eligible,
+                    now=now,
+                )
+                if summary is None:
+                    await self._rating_reply(
+                        interaction,
+                        "Hlasování je uzavřené nebo příspěvek není platný.",
+                    )
+                    return
+                authoritative = await Daily18Queries.nacti_post(pool, message_id)
+                if (
+                    authoritative is None
+                    or authoritative.guild_id != int(interaction.guild_id)
+                    or authoritative.channel_id != int(interaction.channel_id)
+                ):
+                    await self._rating_reply(
+                        interaction,
+                        "Hlas je uložen, ale zobrazení teď nelze obnovit.",
+                    )
+                    return
+                self._schedule_rating_edit(message_id, message, authoritative.summary)
+        except Exception as error:
+            logger.error("[Daily18] hlasovací transakce selhala: %s", error)
+            await self._rating_reply(interaction, "Hodnocení teď není dostupné.")
+            return
+        await self._rating_reply(interaction, "Hlas byl uložen.")
 
     async def posli(self, krmivo: Krmivo, *, rucne: bool = False) -> str:
         """Sleduje celý posting task až po release zámků a bounded critical log."""
@@ -545,6 +738,22 @@ class Daily18Cog(commands.Cog):
                 logger.info("[Daily18] úklid historie: %d záznamů", smazano)
         except Exception as error:
             logger.debug("[Daily18] úklid selhal: %s", error)
+
+        retention_now = datetime.now(UTC)
+        if self._last_retention_cleanup != retention_now.date():
+            try:
+                deleted_votes = await Daily18Queries.uklid_retenci(
+                    pool,
+                    now=retention_now,
+                )
+                self._last_retention_cleanup = retention_now.date()
+                if deleted_votes:
+                    logger.info(
+                        "[Daily18] retenční úklid hlasovacích identit: %d záznamů",
+                        deleted_votes,
+                    )
+            except Exception as error:
+                logger.error("[Daily18] retenční úklid hlasů selhal: %s", error)
 
     @smycka.before_loop
     async def _pockej(self):

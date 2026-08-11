@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -14,7 +14,9 @@ from discord import app_commands
 import bot.cogs.daily18_cog as modul
 from bot.cogs.daily18_cog import Daily18Cog, Krmivo, format_diagnostics
 from bot.database.queries.daily18_queries import Daily18Queries
+from bot.utils.daily18_components import Daily18RatingView
 from bot.utils.daily18_facts import DailyFact
+from bot.utils.daily18_rating import Daily18Post, VoteSummary
 from bot.utils.daily18_redgifs import REDGIFS_POLICIES, RedgifsMedia, SelectionDiagnostics
 
 KANAL = 878010659424583711
@@ -54,7 +56,7 @@ class _FakeKanal:
     ):
         self.id = channel_id
         self.name = "daily18"
-        self.guild = SimpleNamespace(filesize_limit=filesize_limit)
+        self.guild = SimpleNamespace(id=1234, filesize_limit=filesize_limit)
         self._nsfw = nsfw
         self._nsfw_sequence = list(nsfw_sequence or [])
         self.message_id = message_id
@@ -92,9 +94,13 @@ class _FakeBot:
     def __init__(self, channels):
         self.channels = channels if isinstance(channels, dict) else {channels.id: channels}
         self.embed_logger = None
+        self.added_views = []
 
     def get_channel(self, channel_id):
         return self.channels.get(channel_id)
+
+    def add_view(self, view):
+        self.added_views.append(view)
 
 
 class _FakeInteractionResponse:
@@ -1061,3 +1067,335 @@ async def test_scheduler_loguje_agregovane_duvody_neuspesneho_vyberu(monkeypatch
         call.kwargs["description"] for call in cog.embed_logger.log_custom.await_args_list
     ]
     assert any("unsafe_age=2, already_seen=1" in description for description in descriptions)
+
+
+class _RatingMember:
+    def __init__(self, user_id: int, *, joined_at: datetime | None, bot: bool = False):
+        self.id = user_id
+        self.joined_at = joined_at
+        self.bot = bot
+
+
+class _RatingResponse:
+    def __init__(self, events: list[str]):
+        self.events = events
+
+    async def defer(self, *, ephemeral: bool = False):
+        assert ephemeral is True
+        self.events.append("defer")
+
+
+class _RatingFollowup:
+    def __init__(self):
+        self.messages: list[str] = []
+
+    async def send(self, content=None, *, ephemeral: bool = False):
+        assert ephemeral is True
+        self.messages.append(content)
+
+
+class _RatingMessage:
+    def __init__(self, message_id: int = 555):
+        self.id = message_id
+        embed = discord.Embed(title="Holka dne #1", description="video")
+        embed.add_field(name="Kategorie", value="Solo Female", inline=True)
+        embed.add_field(name="Hodnocení", value="Zatím bez hlasů", inline=False)
+        embed.add_field(name="💡 Věděli jste?", value="Celý fakt", inline=False)
+        embed.set_image(url="attachment://holka.gif")
+        embed.set_footer(text="RedGifs • /daily18")
+        self.embeds = [embed]
+        self.attachments = [SimpleNamespace(id=99)]
+        self.edit = AsyncMock()
+
+
+class _RatingInteraction:
+    def __init__(
+        self,
+        *,
+        user,
+        message: _RatingMessage | None = None,
+        guild_id: int | None = 1234,
+        channel_id: int | None = KANAL,
+        events: list[str] | None = None,
+    ):
+        self.user = user
+        self.message = message
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.guild = SimpleNamespace(id=guild_id) if guild_id is not None else None
+        self.response = _RatingResponse(events if events is not None else [])
+        self.followup = _RatingFollowup()
+
+
+def _rated_post(
+    *,
+    message_id: int = 555,
+    guild_id: int = 1234,
+    channel_id: int = KANAL,
+    posted_at: datetime | None = None,
+    summary: VoteSummary | None = None,
+) -> Daily18Post:
+    return Daily18Post(
+        message_id=message_id,
+        guild_id=guild_id,
+        channel_id=channel_id,
+        posted_at=posted_at or datetime(2026, 8, 11, 10, tzinfo=UTC),
+        summary=summary or VoteSummary(0, 0),
+    )
+
+
+@pytest.mark.asyncio
+async def test_cog_startup_registruje_jednu_persistentni_rating_view(monkeypatch):
+    channel = _FakeKanal(nsfw=True)
+    cog = _cog(channel)
+    ensure = AsyncMock()
+    monkeypatch.setattr(Daily18Queries, "ensure_schema", ensure)
+    monkeypatch.setattr(modul.database_service, "pool", object())
+    monkeypatch.setattr(type(cog.smycka), "is_running", lambda _self: True)
+
+    await cog.cog_load()
+
+    ensure.assert_awaited_once()
+    assert cog.bot.added_views == [cog._rating_view]
+    assert isinstance(cog._rating_view, Daily18RatingView)
+
+
+@pytest.mark.asyncio
+async def test_realny_payload_ma_rating_view_a_ledger_scope_metadata(monkeypatch):
+    channel = _FakeKanal(nsfw=True, message_id=777)
+    cog = _cog(channel)
+    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs_with_fact)
+    _conn, commit = _db(monkeypatch)
+
+    assert await cog.posli(HOLKA, rucne=True) == "odesláno"
+
+    assert channel.poslano[0]["view"] is cog._rating_view
+    assert (
+        next(
+            field.value for field in channel.poslano[0]["embed"].fields if field.name == "Hodnocení"
+        )
+        == "Zatím bez hlasů"
+    )
+    expected = {
+        "guild_id": 1234,
+        "channel_id": KANAL,
+        "source_kind": "redgifs",
+        "query": "Solo Female",
+        "tags": ("female", "solo"),
+    }
+    assert {key: commit.await_args.kwargs[key] for key in expected} == expected
+
+
+@pytest.mark.asyncio
+async def test_vote_deferuje_pred_db_a_scope_mismatch_neprovede_write(monkeypatch):
+    events: list[str] = []
+    cog = _cog(_FakeKanal(nsfw=True))
+    monkeypatch.setattr(modul.discord, "Member", _RatingMember)
+    monkeypatch.setattr(modul.database_service, "pool", object())
+
+    async def read(_pool, _message_id):
+        events.append("db")
+        return _rated_post(guild_id=999)
+
+    toggle = AsyncMock()
+    monkeypatch.setattr(Daily18Queries, "nacti_post", staticmethod(read))
+    monkeypatch.setattr(Daily18Queries, "prepni_hlas", toggle)
+    interaction = _RatingInteraction(
+        user=_RatingMember(7, joined_at=datetime(2026, 8, 1, tzinfo=UTC)),
+        message=_RatingMessage(),
+        events=events,
+    )
+
+    await cog._handle_rating_vote(interaction, 1)
+
+    assert events == ["defer", "db"]
+    toggle.assert_not_awaited()
+    assert "platné" in interaction.followup.messages[-1].lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["bot", "dm"])
+async def test_bot_a_dm_jsou_odmitnuti_bez_db(monkeypatch, kind):
+    cog = _cog(_FakeKanal(nsfw=True))
+    monkeypatch.setattr(modul.discord, "Member", _RatingMember)
+    read = AsyncMock()
+    monkeypatch.setattr(Daily18Queries, "nacti_post", read)
+    interaction = _RatingInteraction(
+        user=_RatingMember(7, joined_at=datetime(2026, 8, 1, tzinfo=UTC), bot=kind == "bot"),
+        message=_RatingMessage(),
+        guild_id=None if kind == "dm" else 1234,
+        channel_id=None if kind == "dm" else KANAL,
+    )
+
+    await cog._handle_rating_vote(interaction, 1)
+
+    read.assert_not_awaited()
+    assert interaction.followup.messages
+
+
+@pytest.mark.asyncio
+async def test_eligibility_cooldown_a_toggle_po_dvou_sekundach(monkeypatch):
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    monotonic = [100.0]
+    cog = _cog(_FakeKanal(nsfw=True))
+    cog._rating_clock = lambda: monotonic[0]
+    cog._rating_now = lambda: now
+    monkeypatch.setattr(modul.discord, "Member", _RatingMember)
+    monkeypatch.setattr(modul.database_service, "pool", object())
+    read = AsyncMock(return_value=_rated_post(summary=VoteSummary(1, 0)))
+    toggle = AsyncMock(return_value=VoteSummary(1, 0))
+    monkeypatch.setattr(Daily18Queries, "nacti_post", read)
+    monkeypatch.setattr(Daily18Queries, "prepni_hlas", toggle)
+    message = _RatingMessage()
+    member = _RatingMember(7, joined_at=now - timedelta(days=7))
+
+    await cog._handle_rating_vote(_RatingInteraction(user=member, message=message), 1)
+    await cog._handle_rating_vote(_RatingInteraction(user=member, message=message), 1)
+    assert toggle.await_count == 1
+    assert toggle.await_args.kwargs["eligible"] is True
+
+    monotonic[0] += 2.0
+    await cog._handle_rating_vote(_RatingInteraction(user=member, message=message), 1)
+    assert toggle.await_count == 2
+    await asyncio.sleep(0.1)
+
+
+@pytest.mark.asyncio
+async def test_soubezne_hlasy_serializuje_message_lock_a_edit_se_slouci(monkeypatch):
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    active = 0
+    max_active = 0
+    cog = _cog(_FakeKanal(nsfw=True))
+    cog._rating_now = lambda: now
+    monkeypatch.setattr(modul.discord, "Member", _RatingMember)
+    monkeypatch.setattr(modul.database_service, "pool", object())
+    read = AsyncMock(return_value=_rated_post(summary=VoteSummary(2, 0)))
+
+    async def toggle(*_args, **_kwargs):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        return VoteSummary(1, 0)
+
+    monkeypatch.setattr(Daily18Queries, "nacti_post", read)
+    monkeypatch.setattr(Daily18Queries, "prepni_hlas", staticmethod(toggle))
+    message = _RatingMessage()
+    interactions = [
+        _RatingInteraction(
+            user=_RatingMember(user_id, joined_at=now - timedelta(days=10)),
+            message=message,
+        )
+        for user_id in (1, 2)
+    ]
+
+    await asyncio.gather(*(cog._handle_rating_vote(interaction, 1) for interaction in interactions))
+    await asyncio.sleep(0.1)
+
+    assert max_active == 1
+    message.edit.assert_awaited_once()
+    assert set(message.edit.await_args.kwargs) == {"embed"}
+    edited = message.edit.await_args.kwargs["embed"]
+    assert next(field.value for field in edited.fields if field.name == "Hodnocení") == (
+        "👍 2 · 👎 0 · 100 %"
+    )
+    assert edited.image.url == "attachment://holka.gif"
+    assert message.attachments == [SimpleNamespace(id=99)]
+
+
+@pytest.mark.asyncio
+async def test_stary_post_needituje_ani_neobnovi_identitu(monkeypatch):
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    cog = _cog(_FakeKanal(nsfw=True))
+    cog._rating_now = lambda: now
+    monkeypatch.setattr(modul.discord, "Member", _RatingMember)
+    monkeypatch.setattr(modul.database_service, "pool", object())
+    old = _rated_post(posted_at=now - timedelta(days=90), summary=VoteSummary(8, 3))
+    read = AsyncMock(return_value=old)
+    toggle = AsyncMock()
+    monkeypatch.setattr(Daily18Queries, "nacti_post", read)
+    monkeypatch.setattr(Daily18Queries, "prepni_hlas", toggle)
+    message = _RatingMessage()
+
+    interaction = _RatingInteraction(
+        user=_RatingMember(1, joined_at=now - timedelta(days=100)),
+        message=message,
+    )
+    await cog._handle_rating_vote(interaction, 1)
+
+    toggle.assert_not_awaited()
+    message.edit.assert_not_awaited()
+    assert "uzav" in interaction.followup.messages[-1].lower()
+
+
+@pytest.mark.asyncio
+async def test_neznamy_post_a_db_error_jsou_safe_bez_fake_count(monkeypatch):
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    cog = _cog(_FakeKanal(nsfw=True))
+    cog._rating_now = lambda: now
+    monkeypatch.setattr(modul.discord, "Member", _RatingMember)
+    monkeypatch.setattr(modul.database_service, "pool", object())
+    read = AsyncMock(side_effect=[None, _rated_post(), _rated_post()])
+    toggle = AsyncMock(side_effect=RuntimeError("db down"))
+    monkeypatch.setattr(Daily18Queries, "nacti_post", read)
+    monkeypatch.setattr(Daily18Queries, "prepni_hlas", toggle)
+    message = _RatingMessage()
+    user = _RatingMember(1, joined_at=now - timedelta(days=100))
+
+    unknown = _RatingInteraction(user=user, message=message)
+    await cog._handle_rating_vote(unknown, 1)
+    assert "platn" in unknown.followup.messages[-1].lower()
+    toggle.assert_not_awaited()
+
+    cog._rating_clock = lambda: 10.0
+    failed = _RatingInteraction(user=user, message=message)
+    await cog._handle_rating_vote(failed, 1)
+    assert "dostup" in failed.followup.messages[-1].lower()
+    message.edit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_edit_failure_nevraci_db_hlas_a_dalsi_refresh_zustava_mozny(monkeypatch):
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    cog = _cog(_FakeKanal(nsfw=True))
+    cog._rating_now = lambda: now
+    monkeypatch.setattr(modul.discord, "Member", _RatingMember)
+    monkeypatch.setattr(modul.database_service, "pool", object())
+    read = AsyncMock(return_value=_rated_post(summary=VoteSummary(1, 0)))
+    toggle = AsyncMock(return_value=VoteSummary(1, 0))
+    monkeypatch.setattr(Daily18Queries, "nacti_post", read)
+    monkeypatch.setattr(Daily18Queries, "prepni_hlas", toggle)
+    message = _RatingMessage()
+    message.edit.side_effect = discord.HTTPException(
+        SimpleNamespace(status=500, reason="test"), "edit failed"
+    )
+    interaction = _RatingInteraction(
+        user=_RatingMember(1, joined_at=now - timedelta(days=100)),
+        message=message,
+    )
+
+    await cog._handle_rating_vote(interaction, 1)
+    await asyncio.sleep(0.1)
+
+    toggle.assert_awaited_once()
+    assert read.await_count == 2
+    assert interaction.followup.messages[-1] == "Hlas byl uložen."
+    assert 555 not in cog._rating_pending_edits
+
+
+@pytest.mark.asyncio
+async def test_vote_retence_se_v_scheduleru_spusti_jednou_za_den(monkeypatch):
+    cog = _cog(_FakeKanal(nsfw=True))
+    cleanup_seen = AsyncMock(return_value=0)
+    cleanup_votes = AsyncMock(return_value=2)
+    monkeypatch.setattr(modul, "_krmiva", lambda: [])
+    monkeypatch.setattr(Daily18Queries, "uklid", cleanup_seen)
+    monkeypatch.setattr(Daily18Queries, "uklid_retenci", cleanup_votes)
+
+    await cog.smycka.coro(cog)
+    await cog.smycka.coro(cog)
+
+    assert cleanup_seen.await_count == 2
+    cleanup_votes.assert_awaited_once()
+    assert cleanup_votes.await_args.kwargs["now"].tzinfo is not None
