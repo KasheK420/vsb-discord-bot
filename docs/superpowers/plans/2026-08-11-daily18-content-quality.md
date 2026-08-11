@@ -61,6 +61,8 @@
 **Files:**
 - Create: `bot/utils/daily18_redgifs.py`
 - Create: `tests/test_daily18_redgifs.py`
+- Modify: `bot/utils/daily18_logic.py`
+- Modify: `tests/test_daily18_logic.py`
 
 **Interfaces:**
 - Consumes: raw RedGIFs `dict[str, Any]`, a `RedgifsQueryRule`, a `RedgifsFeedPolicy`, and global `set[str]` seen keys.
@@ -437,7 +439,7 @@ Expected: all commands exit `0`.
 Commit:
 
 ```powershell
-git add bot/utils/daily18_redgifs.py tests/test_daily18_redgifs.py
+git add bot/utils/daily18_redgifs.py bot/utils/daily18_logic.py tests/test_daily18_redgifs.py tests/test_daily18_logic.py
 git commit -m "feat: pridej presna daily18 redgifs pravidla"
 ```
 
