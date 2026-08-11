@@ -171,7 +171,13 @@ def is_allowed_redgifs_media_url(value: str) -> bool:
     if parsed.username is not None or parsed.password is not None:
         return False
     hostname = hostname.casefold().rstrip(".")
-    return hostname == "redgifs.com" or hostname.endswith(".redgifs.com")
+    if hostname == "redgifs.com":
+        return True
+    if not hostname.endswith(".redgifs.com"):
+        return False
+    subdomain = hostname.removesuffix(".redgifs.com")
+    label = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+    return bool(subdomain) and all(label.fullmatch(part) for part in subdomain.split("."))
 
 
 def serad_pravidla(policy: RedgifsFeedPolicy, rng: Random) -> list[RedgifsQueryRule]:
@@ -234,7 +240,7 @@ def posud_kandidata(
         if isinstance(duration_raw, (int, float)) and not isinstance(duration_raw, bool)
         else None
     )
-    if duration is not None and (duration <= 0 or duration > 120):
+    if duration is not None and (not math.isfinite(duration) or duration <= 0 or duration > 120):
         return CandidateDecision(None, "invalid_duration")
     quality = 2 if "solo" in tags else 0
     quality += 2 if hd.startswith("https://") else 0

@@ -192,6 +192,11 @@ def test_neuverejneny_nebo_neuplny_kandidat_neprojde():
         "https://127.0.0.1/a.mp4",
         "https://user@media.redgifs.com/a.mp4",
         "https://media.redgifs.com:444/a.mp4",
+        "https://.redgifs.com/a.mp4",
+        "https://..redgifs.com/a.mp4",
+        "https://media..redgifs.com/a.mp4",
+        "https://-media.redgifs.com/a.mp4",
+        "https://media-.redgifs.com/a.mp4",
     ],
 )
 def test_nebezpecne_nebo_chybejici_medium_se_odmitne(url):
@@ -201,7 +206,7 @@ def test_nebezpecne_nebo_chybejici_medium_se_odmitne(url):
     assert posud_kandidata(raw, policy, policy.rules[0], set()).reason == "missing_media"
 
 
-@pytest.mark.parametrize("duration", [0, -1, 120.1])
+@pytest.mark.parametrize("duration", [0, -1, 120.1, float("nan"), float("inf"), float("-inf")])
 def test_neplatna_delka_se_odmitne(duration):
     policy = REDGIFS_POLICIES["sranda"]
     assert (
