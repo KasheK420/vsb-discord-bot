@@ -38,6 +38,13 @@ from typing import Any
 import aiohttp
 
 from bot.utils.daily18_logic import dedup_klic, je_fakt_vhodny, je_pouzitelny
+from bot.utils.daily18_redgifs import (
+    RedgifsFeedPolicy,
+    RedgifsMedia,
+    SelectionDiagnostics,
+    serad_pravidla,
+    vyber_kandidata,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -236,79 +243,81 @@ class Daily18Service:
     async def redgifs_video(
         self,
         *,
-        tagy: list[str],
-        uz_videne: set[str],
-        jen_overene: bool = True,
-    ) -> dict[str, Any] | None:
-        """Jedno video z RedGifs podle zadaných kategorií.
-
-        ``jen_overene`` je ve výchozím stavu zapnuté a mělo by zůstat: je to
-        jediná kontrola, která u skutečných lidí něco znamená. Ověřených je
-        v každé kategorii zhruba čtvrtina až polovina výsledků (naměřeno
-        2026-08-03), takže to na denní příspěvek bohatě stačí.
-
-        Seznam kategorií je vstup, ne konstanta v kódu — co se posílá do
-        veřejné místnosti, má vybrat člověk.
-        """
-        if not tagy:
-            return None
+        policy: RedgifsFeedPolicy,
+        global_seen: set[str],
+        rng: random.Random,
+    ) -> tuple[RedgifsMedia | None, SelectionDiagnostics]:
+        """Fetch a policy feed without making content decisions locally."""
+        diagnostics = SelectionDiagnostics()
         token = await self._redgifs_token()
         if not token:
-            return None
+            diagnostics.reject("token_failure")
+            return None, diagnostics
 
-        tag = random.choice(tagy)
-        try:
-            sess = await self._sess()
-            async with sess.get(
-                "https://api.redgifs.com/v2/gifs/search",
-                params={
-                    # `type=g` je povinný, jinak se zbytek parametrů zahodí.
+        raw_ids: set[str] = set()
+        for rule in serad_pravidla(policy, rng):
+            pages = [1, 2, 3]
+            rng.shuffle(pages)
+            for page in pages:
+                params = {
                     "type": "g",
                     "order": "trending",
                     "count": "80",
-                    "page": str(random.randint(1, 5)),
-                    "tags": tag,
-                },
-                headers={"Authorization": f"Bearer {token}"},
-            ) as r:
-                if r.status != 200:
-                    logger.warning("[Daily18] RedGifs %r: HTTP %s", tag, r.status)
-                    return None
-                polozky = (await r.json()).get("gifs") or []
-        except (TimeoutError, aiohttp.ClientError, ValueError) as e:
-            logger.warning("[Daily18] RedGifs %r selhal: %s", tag, e)
-            return None
+                    "page": str(page),
+                    "tags": rule.query,
+                }
+                try:
+                    sess = await self._sess()
+                    async with sess.get(
+                        "https://api.redgifs.com/v2/gifs/search",
+                        params=params,
+                        headers={"Authorization": f"Bearer {token}"},
+                    ) as response:
+                        if response.status != 200:
+                            diagnostics.reject(f"http_{response.status}")
+                            logger.warning(
+                                "[Daily18] RedGifs %r: HTTP %s", rule.query, response.status
+                            )
+                            return None, diagnostics
+                        payload = await response.json()
+                except TimeoutError:
+                    diagnostics.reject("timeout")
+                    logger.warning("[Daily18] RedGifs %r: timeout", rule.query)
+                    return None, diagnostics
+                except (aiohttp.ClientError, ValueError) as error:
+                    diagnostics.reject("invalid_json")
+                    logger.warning("[Daily18] RedGifs %r selhal: %s", rule.query, error)
+                    return None, diagnostics
 
-        random.shuffle(polozky)
-        for g in polozky:
-            if jen_overene and not g.get("verified"):
-                continue
-            if not g.get("published"):
-                continue
-            klic = dedup_klic("redgifs", g.get("id"))
-            if klic in uz_videne:
-                continue
-            urls = g.get("urls") or {}
-            video = urls.get("hd") or urls.get("sd")
-            nahled = urls.get("poster") or urls.get("thumbnail")
-            if not video or not str(video).startswith("https://"):
-                continue
-            return {
-                "zdroj": "redgifs",
-                "id": g.get("id"),
-                "video": video,
-                # `sd` je mobilní verze — menší soubor, když se HD nevejde.
-                "video_sd": urls.get("sd"),
-                "nahled": nahled,
-                "autor": g.get("userName") or "?",
-                "tag": tag,
-                "tagy": g.get("tags") or [],
-                "odkaz": f"https://www.redgifs.com/watch/{g.get('id')}",
-                "klic": klic,
-            }
+                if not isinstance(payload, dict) or not isinstance(payload.get("gifs"), list):
+                    diagnostics.reject("invalid_json")
+                    logger.warning("[Daily18] RedGifs %r returned invalid data", rule.query)
+                    return None, diagnostics
 
-        logger.info("[Daily18] RedGifs %r: nic nového mezi ověřenými", tag)
-        return None
+                unique_items = []
+                for raw in payload["gifs"]:
+                    if not isinstance(raw, dict):
+                        diagnostics.reject("invalid_item")
+                        continue
+                    ident = str(raw.get("id") or "").strip()
+                    if ident and ident in raw_ids:
+                        diagnostics.reject("duplicate_id")
+                        continue
+                    if ident:
+                        raw_ids.add(ident)
+                    unique_items.append(raw)
+
+                media, page_diagnostics = vyber_kandidata(
+                    unique_items, policy, rule, global_seen, rng
+                )
+                diagnostics.rejected.update(page_diagnostics.rejected)
+                diagnostics.query = rule.query
+                if media is not None:
+                    diagnostics.selected_id = media.id
+                    return media, diagnostics
+
+        logger.info("[Daily18] RedGifs %r: no eligible result", policy.key)
+        return None, diagnostics
 
     # ----------------------------------------------------------------- #
     # Zajímavost k příspěvku

@@ -9,9 +9,12 @@
 # nepřehrálo.
 from __future__ import annotations
 
+from random import Random
+
 import pytest
 
 from bot.services.daily18_service import Daily18Service
+from bot.utils.daily18_redgifs import REDGIFS_POLICIES
 
 
 class _FakeContent:
@@ -72,6 +75,108 @@ def _p(**kw):
     }
     base.update(kw)
     return base
+
+
+def _gif(*tags: str, **overrides):
+    value = {
+        "id": "Abc123",
+        "verified": True,
+        "published": True,
+        "userName": "verified_creator",
+        "tags": list(tags),
+        "duration": 12,
+        "urls": {
+            "hd": "https://media.redgifs.com/Abc123.mp4",
+            "sd": "https://media.redgifs.com/Abc123-mobile.mp4",
+            "poster": "https://media.redgifs.com/Abc123-poster.jpg",
+        },
+    }
+    value.update(overrides)
+    return value
+
+
+class _FakeRedgifsResponse:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status = status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def json(self):
+        return self._payload
+
+
+class _FakeRedgifsSession:
+    def __init__(self, calls, pages, status=200):
+        self._calls = calls
+        self._pages = pages
+        self._status = status
+
+    def get(self, url, *, params=None, headers=None):
+        if url.endswith("/auth/temporary"):
+            return _FakeRedgifsResponse({"token": "temporary-token"})
+        self._calls.append(params)
+        return _FakeRedgifsResponse({"gifs": self._pages.get(params["tags"], [])}, self._status)
+
+
+def _fake_redgifs_session(calls, pages):
+    async def _sess():
+        return _FakeRedgifsSession(calls, pages)
+
+    return _sess
+
+
+def _service_with_status(status):
+    service = Daily18Service()
+
+    async def _sess():
+        return _FakeRedgifsSession([], {}, status)
+
+    service._sess = _sess
+    return service
+
+
+@pytest.mark.asyncio
+async def test_redgifs_zkusi_dalsi_pravidlo_ale_ne_trending():
+    service = Daily18Service()
+    calls = []
+    service._sess = _fake_redgifs_session(
+        calls,
+        {
+            "Solo Female": [_gif("Teen", "Solo", "Female")],
+            "Natural Tits": [_gif("Natural Tits", id="GoodOne")],
+        },
+    )
+
+    media, diag = await service.redgifs_video(
+        policy=REDGIFS_POLICIES["holka"], global_seen=set(), rng=Random(7)
+    )
+
+    assert media is not None and media.id == "GoodOne"
+    assert {call["tags"] for call in calls} <= {
+        "Solo Female",
+        "Natural Tits",
+        "MILF",
+        "Boobs",
+    }
+    assert all(call["type"] == "g" for call in calls)
+    assert diag.rejected["unsafe_age"] == 1
+
+
+@pytest.mark.asyncio
+async def test_redgifs_429_skonci_bez_nepresneho_fallbacku():
+    service = _service_with_status(429)
+
+    media, diag = await service.redgifs_video(
+        policy=REDGIFS_POLICIES["sranda"], global_seen=set(), rng=Random(1)
+    )
+
+    assert media is None
+    assert diag.rejected["http_429"] >= 1
 
 
 # --------------------------------------------------------------------------- #
