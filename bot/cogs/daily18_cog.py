@@ -269,6 +269,25 @@ class Daily18Cog(commands.Cog):
             return None
         return kanal
 
+    def _cached_algorithm_target(
+        self, interaction: Interaction, krmivo: Krmivo
+    ) -> discord.TextChannel | None:
+        """Fail closed on the current cached member/channel state without network I/O."""
+        try:
+            if interaction.guild_id is None or interaction.channel_id != krmivo.kanal_id:
+                return None
+            kanal = self.bot.get_channel(krmivo.kanal_id)
+            if not isinstance(kanal, discord.TextChannel) or not kanal.is_nsfw():
+                return None
+            if int(kanal.guild.id) != int(interaction.guild_id):
+                return None
+            member = kanal.guild.get_member(int(interaction.user.id))
+            if member is None or int(member.id) != int(interaction.user.id):
+                return None
+            return kanal if bool(getattr(member.guild_permissions, "manage_guild", False)) else None
+        except (AttributeError, TypeError, ValueError):
+            return None
+
     async def _priprav(
         self,
         krmivo: Krmivo,
@@ -1542,11 +1561,13 @@ class Daily18Cog(commands.Cog):
         krmivo = next((item for item in _krmiva() if item.klic == feed.value), None)
         if (
             krmivo is None
-            or await self._interaction_target(
-                interaction, krmivo, require_member=True, require_admin=True
-            )
-            is None
+            or await self._interaction_target(interaction, krmivo, require_member=True) is None
         ):
+            await interaction.followup.send(
+                "Algoritmus je dostupný jen v cílovém 18+ kanálu feedu.", ephemeral=True
+            )
+            return
+        if self._cached_algorithm_target(interaction, krmivo) is None:
             await interaction.followup.send(
                 "Algoritmus je dostupný jen v cílovém 18+ kanálu feedu.", ephemeral=True
             )
@@ -1561,12 +1582,7 @@ class Daily18Cog(commands.Cog):
         else:
             try:
                 async with self._global_post_lock, Daily18Queries.post_lock(pool) as conn:
-                    if (
-                        await self._interaction_target(
-                            interaction, krmivo, require_member=True, require_admin=True
-                        )
-                        is None
-                    ):
+                    if self._cached_algorithm_target(interaction, krmivo) is None:
                         await interaction.followup.send(
                             "Algoritmus už není v povoleném 18+ scope.", ephemeral=True
                         )
@@ -1590,7 +1606,7 @@ class Daily18Cog(commands.Cog):
             except Exception as error:
                 failed = True
                 logger.error(
-                    "[Daily18] learning freeze guild=%s feed=%s selhal: %s",
+                    "[Daily18] learning read/update guild=%s feed=%s selhal: %s",
                     guild_id,
                     krmivo.klic,
                     error,
@@ -1604,6 +1620,10 @@ class Daily18Cog(commands.Cog):
         )
         if failed or profile.fallback_reason == "database":
             status = "Neutrální fallback: databáze learningu není dostupná."
+        elif profile.fallback_reason == "version_mismatch":
+            status = "Neutrální fallback: verze learning profilu není podporovaná."
+        elif profile.fallback_reason is not None:
+            status = "Neutrální fallback: profil learningu není platný."
         elif profile.frozen:
             status = "Learning je zmrazený; selektor používá přesné základní váhy."
         else:
@@ -1638,12 +1658,7 @@ class Daily18Cog(commands.Cog):
                 "query=clamp(1 + 0.60*signal, 0.70, 1.30); tag=0.75*signal; součet tagů [-2, 2]"
             )[:2048]
         )
-        if (
-            await self._interaction_target(
-                interaction, krmivo, require_member=True, require_admin=True
-            )
-            is None
-        ):
+        if self._cached_algorithm_target(interaction, krmivo) is None:
             await interaction.followup.send(
                 "Algoritmus už není v povoleném 18+ scope.", ephemeral=True
             )

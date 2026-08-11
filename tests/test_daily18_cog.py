@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
@@ -68,6 +68,9 @@ class _FakeKanal:
         self.id = channel_id
         self.name = "daily18"
         self.guild = SimpleNamespace(id=1234, filesize_limit=filesize_limit)
+        self.guild.get_member = lambda user_id: SimpleNamespace(
+            id=user_id, guild_permissions=SimpleNamespace(manage_guild=True)
+        )
         self._nsfw = nsfw
         self._nsfw_sequence = list(nsfw_sequence or [])
         self.message_id = message_id
@@ -1126,6 +1129,37 @@ async def test_algorithm_frozen_profile_keeps_aggregate_diagnostics_and_full_for
     assert "- female" in fields[next(name for name in fields if name.startswith("Tagové"))]
     assert "1 + 0.60*signal" in interaction.last_embed.footer.text
     assert "0.75*signal" in interaction.last_embed.footer.text
+
+
+@pytest.mark.asyncio
+async def test_algorithm_refuses_revoked_cached_member_before_freeze_or_audit(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    channel = _FakeKanal(nsfw=True, channel_id=feed.kanal_id)
+    member = SimpleNamespace(id=5678, guild_permissions=SimpleNamespace(manage_guild=True))
+    channel.guild.get_member = lambda _user_id: member
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    _db(monkeypatch)
+    freeze = AsyncMock()
+    audit = Mock()
+
+    @asynccontextmanager
+    async def delayed_post_lock(_pool):
+        member.guild_permissions.manage_guild = False
+        yield object()
+
+    monkeypatch.setattr(Daily18Queries, "post_lock", staticmethod(delayed_post_lock))
+    monkeypatch.setattr(Daily18Queries, "nastav_learning_frozen", freeze)
+    monkeypatch.setattr(modul.logger, "info", audit)
+
+    await cog.algorithm.callback(
+        cog, interaction, app_commands.Choice(name="holka", value="holka"), True
+    )
+
+    freeze.assert_not_awaited()
+    audit.assert_not_called()
+    assert interaction.last_embed is None
+    assert "povoleném 18+ scope" in interaction.last_ephemeral
 
 
 @pytest.mark.asyncio

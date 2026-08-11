@@ -208,6 +208,20 @@ async def test_schema_prida_konvergentni_learning_state_a_agregacni_indexy():
 
 
 @pytest.mark.asyncio
+async def test_schema_converguje_canonical_post_source_a_submission_query_constraint():
+    conn = FakeConn()
+
+    await Daily18Queries.ensure_schema(FakePool(conn))
+
+    sql = "\n".join(statement for statement, _args in conn.execute_calls)
+    assert "UPDATE daily18_posts SET query = NULL WHERE source_kind = 'submission'" in sql
+    assert "daily18_posts_source_kind_check" in sql
+    assert "CHECK (source_kind IN ('automatic', 'submission'))" in sql
+    assert "daily18_posts_submission_query_check" in sql
+    assert "CHECK (source_kind <> 'submission' OR query IS NULL)" in sql
+
+
+@pytest.mark.asyncio
 async def test_learning_profile_uses_bound_window_latest_votes_and_allowlisted_tags():
     now = datetime(2026, 8, 11, 12, tzinfo=UTC)
     conn = FakeConn(

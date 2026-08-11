@@ -50,7 +50,7 @@ async def _post(pool, message_id: int, *, guild_id: int = 10, channel_id: int = 
             message_id=message_id,
             guild_id=guild_id,
             channel_id=channel_id,
-            source_kind="redgifs",
+            source_kind="automatic",
             query="Solo Female",
             tags=("solo", "female", "solo"),
         )
@@ -125,7 +125,7 @@ async def test_post_ledger_and_database_constraints_are_real(clean_db):
             "guild_id": 10,
             "channel_id": 20,
             "feed": "holka",
-            "source_kind": "redgifs",
+            "source_kind": "automatic",
             "media_key": "redgifs:101",
             "query": "Solo Female",
             "tags": ["female", "solo"],
@@ -284,6 +284,79 @@ async def test_learning_aggregates_latest_distinct_eligible_votes_window_and_fre
         )
     await _freeze_learning(clean_db, guild_id=10, feed="holka", frozen=True, updated_by=3)
     assert (await _learning_profile(clean_db, 10, "holka", now)).frozen is True
+
+
+async def test_learning_schema_rejects_invalid_post_source_and_keeps_submission_tag_feedback(
+    clean_db,
+):
+    await _ensure(clean_db)
+    await _ensure(clean_db)
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    await _post(clean_db, 2201)
+    async with clean_db.acquire() as conn:
+        await conn.execute(
+            "UPDATE daily18_posts SET posted_at=$2, tags=$3::jsonb WHERE message_id=$1",
+            2201,
+            now,
+            json.dumps(["solo"]),
+        )
+        await conn.execute(
+            """
+            INSERT INTO daily18_posts(
+              message_id,guild_id,channel_id,feed,source_kind,media_key,query,tags,posted_at
+            ) VALUES ($1,10,20,'holka','submission','redgifs:submission',NULL,$2::jsonb,$3)
+            """,
+            2202,
+            json.dumps(["female"]),
+            now,
+        )
+        for user_id in range(1, 6):
+            await conn.execute(
+                "INSERT INTO daily18_votes(message_id,user_id,vote,eligible_for_learning,updated_at) "
+                "VALUES ($1,$2,$3,TRUE,$4)",
+                2201,
+                user_id,
+                1,
+                now,
+            )
+            await conn.execute(
+                "INSERT INTO daily18_votes(message_id,user_id,vote,eligible_for_learning,updated_at) "
+                "VALUES ($1,$2,$3,TRUE,$4)",
+                2202,
+                user_id,
+                -1,
+                now,
+            )
+        with pytest.raises(asyncpg.CheckViolationError):
+            await conn.execute("""
+                INSERT INTO daily18_posts(
+                  message_id,guild_id,channel_id,feed,source_kind,media_key,query,tags
+                ) VALUES (2203,10,20,'holka','submission','redgifs:bad','Solo Female','[]'::jsonb)
+                """)
+        with pytest.raises(asyncpg.CheckViolationError):
+            await conn.execute("""
+                INSERT INTO daily18_posts(
+                  message_id,guild_id,channel_id,feed,source_kind,media_key,query,tags
+                ) VALUES (2204,10,20,'holka','redgifs','redgifs:bad','Solo Female','[]'::jsonb)
+                """)
+        constraints = {row["conname"]: row["definition"] for row in await conn.fetch("""
+                SELECT conname, pg_get_constraintdef(oid) AS definition
+                FROM pg_constraint
+                WHERE conrelid='daily18_posts'::regclass
+                  AND conname IN ('daily18_posts_source_kind_check',
+                                  'daily18_posts_submission_query_check')
+                """)}
+
+    profile = await _learning_profile(clean_db, 10, "holka", now)
+    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.0 + 0.60 * 5 / 13)
+    assert dict(profile.tag_affinities)["female"] == pytest.approx(-0.75 * 5 / 13)
+    assert set(constraints) == {
+        "daily18_posts_source_kind_check",
+        "daily18_posts_submission_query_check",
+    }
+    assert "automatic" in constraints["daily18_posts_source_kind_check"]
+    assert "submission" in constraints["daily18_posts_source_kind_check"]
+    assert "query IS NULL" in constraints["daily18_posts_submission_query_check"]
 
 
 async def test_freeze_waits_for_lifecycle_profile_snapshot_and_releases_post_lock(clean_db):

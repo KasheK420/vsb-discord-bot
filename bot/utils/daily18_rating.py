@@ -88,6 +88,10 @@ class LearningProfile:
 
     def __post_init__(self) -> None:
         """Reject forged profile fields instead of trusting database-shaped data."""
+        if type(self.version) is not int:
+            raise ValueError("learning verze musí být celé číslo")
+        if type(self.frozen) is not bool:
+            raise ValueError("learning freeze musí být bool")
         if (
             isinstance(self.eligible_vote_count, bool)
             or not isinstance(self.eligible_vote_count, int)
@@ -151,6 +155,13 @@ class LearningProfile:
         fallback_reason: str | None = None,
         version: int = LEARNING_PROFILE_VERSION,
     ) -> LearningProfile:
+        if type(version) is not int or type(frozen) is not bool:
+            return cls(
+                feed=feed,
+                frozen=True,
+                fallback_reason="invalid",
+                version=LEARNING_PROFILE_VERSION,
+            )
         if version != LEARNING_PROFILE_VERSION and fallback_reason is None:
             fallback_reason = "version_mismatch"
         return cls(feed=feed, frozen=frozen, fallback_reason=fallback_reason, version=version)
@@ -168,53 +179,54 @@ class LearningProfile:
         version: int = LEARNING_PROFILE_VERSION,
     ) -> LearningProfile:
         """Build a safe profile by intersecting aggregate data with source policy."""
+        if type(version) is not int or type(frozen) is not bool:
+            return cls.neutral(feed, frozen=True, fallback_reason="invalid")
         if version != LEARNING_PROFILE_VERSION:
             return cls.neutral(
                 feed, frozen=True, fallback_reason="version_mismatch", version=version
             )
         if (
             feed not in LEARNABLE_TAGS
-            or isinstance(eligible_vote_count, bool)
-            or not isinstance(eligible_vote_count, int)
+            or type(eligible_vote_count) is not int
             or eligible_vote_count < 0
         ):
             return cls.neutral(feed, frozen=True, fallback_reason="invalid")
 
-        allowed_queries = frozenset(str(query) for query in configured_queries)
-        query_values: dict[str, float] = {}
-        for row in query_rows:
-            query = row.get("query")
-            if not isinstance(query, str) or query not in allowed_queries:
-                continue
-            try:
+        try:
+            allowed_queries = frozenset(str(query) for query in configured_queries)
+            query_values: dict[str, float] = {}
+            for row in query_rows:
+                if not isinstance(row, Mapping):
+                    return cls.neutral(feed, frozen=True, fallback_reason="invalid")
+                query = row.get("query")
+                if not isinstance(query, str) or query not in allowed_queries:
+                    continue
                 likes = int(cast(Any, row.get("likes", 0)))
                 dislikes = int(cast(Any, row.get("dislikes", 0)))
                 query_values[query] = query_multiplier(likes, dislikes)
-            except (TypeError, ValueError):
-                continue
-
-        tag_values: dict[str, float] = {}
-        for row in tag_rows:
-            tag = row.get("tag")
-            if not isinstance(tag, str) or tag not in LEARNABLE_TAGS[feed]:
-                continue
-            try:
+            tag_values: dict[str, float] = {}
+            for row in tag_rows:
+                if not isinstance(row, Mapping):
+                    return cls.neutral(feed, frozen=True, fallback_reason="invalid")
+                tag = row.get("tag")
+                if not isinstance(tag, str) or tag not in LEARNABLE_TAGS[feed]:
+                    continue
                 likes = int(cast(Any, row.get("likes", 0)))
                 dislikes = int(cast(Any, row.get("dislikes", 0)))
                 voters = int(cast(Any, row.get("voters", 0)))
                 affinity = tag_affinity(likes, dislikes, voters)
                 if affinity:
                     tag_values[tag] = affinity
-            except (TypeError, ValueError):
-                continue
-        return cls(
-            feed=feed,
-            query_multipliers=tuple(sorted(query_values.items())),
-            tag_affinities=tuple(sorted(tag_values.items())),
-            eligible_vote_count=eligible_vote_count,
-            frozen=frozen,
-            version=version,
-        )
+            return cls(
+                feed=feed,
+                query_multipliers=tuple(sorted(query_values.items())),
+                tag_affinities=tuple(sorted(tag_values.items())),
+                eligible_vote_count=eligible_vote_count,
+                frozen=frozen,
+                version=version,
+            )
+        except (AttributeError, OverflowError, TypeError, ValueError):
+            return cls.neutral(feed, frozen=True, fallback_reason="invalid")
 
     def is_active_for(self, feed: str) -> bool:
         return (

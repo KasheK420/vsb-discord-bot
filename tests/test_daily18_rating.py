@@ -182,3 +182,24 @@ def test_tag_bonus_is_deterministic_regardless_of_input_tag_order():
         eligible_vote_count=5,
     )
     assert profile.tag_bonus(("solo", "female")) == profile.tag_bonus(("female", "solo"))
+
+
+@pytest.mark.parametrize(
+    "field,value", [("version", True), ("version", 1.0), ("version", "1"), ("frozen", 1)]
+)
+def test_learning_profile_requires_exact_version_and_frozen_types(field, value):
+    with pytest.raises(ValueError):
+        LearningProfile("holka", **{field: value})
+
+
+def test_learning_profile_factory_fails_closed_on_invalid_aggregate_values():
+    profile = LearningProfile.from_aggregates(
+        "holka",
+        configured_queries=("Solo Female",),
+        query_rows=({"query": "Solo Female", "likes": float("inf"), "dislikes": 0},),
+        tag_rows=(),
+        eligible_vote_count=1,
+    )
+
+    assert profile.is_active_for("holka") is False
+    assert profile.fallback_reason == "invalid"
