@@ -2,6 +2,7 @@ from random import Random
 
 import pytest
 
+from bot.utils.daily18_rating import LearningProfile
 from bot.utils.daily18_redgifs import (
     REDGIFS_POLICIES,
     normalizuj_tag,
@@ -278,3 +279,42 @@ def test_vyber_pouzije_nejlepsi_kvalitu_a_zapise_diagnostiku():
     assert selected.id == "def456"
     assert diagnostics.selected_id == "def456"
     assert diagnostics.rejected == {"unverified": 1}
+
+
+def test_learning_changes_only_safe_candidate_ranking_and_never_hard_gates():
+    policy = REDGIFS_POLICIES["holka"]
+    profile = LearningProfile.from_aggregates(
+        "holka",
+        configured_queries=tuple(rule.query for rule in policy.rules),
+        query_rows=(),
+        tag_rows=(
+            {"tag": "milf", "likes": 1000, "dislikes": 0, "voters": 5},
+            {"tag": "boobs", "likes": 1000, "dislikes": 0, "voters": 5},
+            {"tag": "tits", "likes": 1000, "dislikes": 0, "voters": 5},
+        ),
+        eligible_vote_count=5,
+    )
+    safe_plain = _gif("Solo", "Female", id="plain")
+    safe_learned = _gif("Solo", "Female", "MILF", "Boobs", "Tits", id="learned")
+    unsafe = _gif("Solo", "Female", "MILF", "Teen", id="unsafe")
+
+    selected, diagnostics = vyber_kandidata(
+        [safe_plain, safe_learned, unsafe],
+        policy,
+        policy.rules[0],
+        set(),
+        Random(4),
+        profile=profile,
+    )
+
+    assert selected is not None and selected.id == "learned"
+    assert diagnostics.rejected == {"unsafe_age": 1}
+
+
+def test_frozen_profile_produces_the_same_ordering_inputs_as_base_policy():
+    policy = REDGIFS_POLICIES["holka"]
+    frozen = LearningProfile.neutral("holka", frozen=True)
+
+    assert [rule.query for rule in serad_pravidla(policy, Random(7))] == [
+        rule.query for rule in serad_pravidla(policy, Random(7), profile=frozen)
+    ]

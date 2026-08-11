@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime
 import pytest
 
 from bot.database.queries.daily18_queries import Daily18Queries
-from bot.utils.daily18_rating import Daily18Post, VoteSummary
+from bot.utils.daily18_rating import LEARNING_PROFILE_VERSION, Daily18Post, VoteSummary
 from bot.utils.daily18_submissions import (
     QueueSource,
     SubmissionCreateStatus,
@@ -68,6 +68,10 @@ class FakeConn:
         submission_transition: dict[str, object] | None = None,
         retention_lock: bool = True,
         delete_count: int = 0,
+        learning_query_rows: list[dict[str, object]] | None = None,
+        learning_tag_rows: list[dict[str, object]] | None = None,
+        learning_count: int = 0,
+        learning_state: dict[str, object] | None = None,
     ):
         self.fetchval_result = fetchval_result
         self.fetch_rows = fetch_rows or []
@@ -78,6 +82,10 @@ class FakeConn:
         self.submission_transition = submission_transition
         self.retention_lock = retention_lock
         self.delete_count = delete_count
+        self.learning_query_rows = learning_query_rows or []
+        self.learning_tag_rows = learning_tag_rows or []
+        self.learning_count = learning_count
+        self.learning_state = learning_state
         self.execute_calls: list[tuple[str, tuple[object, ...]]] = []
         self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
         self.fetchval_calls: list[tuple[str, tuple[object, ...]]] = []
@@ -98,12 +106,18 @@ class FakeConn:
 
     async def fetch(self, sql: str, *args):
         self.fetch_calls.append((sql, args))
+        if "latest_query_votes" in sql:
+            return self.learning_query_rows
+        if "latest_tag_votes" in sql:
+            return self.learning_tag_rows
         return self.fetch_rows
 
     async def fetchval(self, sql: str, *args):
         self.fetchval_calls.append((sql, args))
         if "pg_try_advisory_xact_lock" in sql:
             return self.retention_lock
+        if "COUNT(*)" in sql and "daily18_votes" in sql:
+            return self.learning_count
         return self.fetchval_result
 
     async def fetchrow(self, sql: str, *args):
@@ -121,6 +135,8 @@ class FakeConn:
             )
         if "SELECT last_posted, paused" in sql:
             return self.state_row
+        if "FROM daily18_learning_state" in sql:
+            return self.learning_state
         if "FROM daily18_posts" in sql and "FOR UPDATE" in sql:
             return self.post_row
         if "FROM daily18_posts" in sql:
@@ -175,6 +191,63 @@ async def test_schema_konverguje_post_ledger_votes_fk_constraints_a_indexy():
     assert "daily18_posts_scope" in sql
     assert "daily18_posts_posted_at" in sql
     assert "daily18_votes_updated_at" in sql
+
+
+@pytest.mark.asyncio
+async def test_schema_prida_konvergentni_learning_state_a_agregacni_indexy():
+    conn = FakeConn()
+
+    await Daily18Queries.ensure_schema(FakePool(conn))
+
+    sql = "\n".join(statement for statement, _args in conn.execute_calls)
+    assert "CREATE TABLE IF NOT EXISTS daily18_learning_state" in sql
+    assert "PRIMARY KEY (guild_id, feed)" in sql
+    assert "daily18_posts_learning_scope" in sql
+    assert "daily18_votes_learning_latest" in sql
+
+
+@pytest.mark.asyncio
+async def test_learning_profile_uses_bound_window_latest_votes_and_allowlisted_tags():
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    conn = FakeConn(
+        learning_query_rows=[
+            {"query": "Solo Female", "likes": 8, "dislikes": 0},
+            {"query": "injected", "likes": 100, "dislikes": 0},
+        ],
+        learning_tag_rows=[
+            {"tag": "solo", "likes": 5, "dislikes": 0, "voters": 5},
+            {"tag": "injected", "likes": 100, "dislikes": 0, "voters": 20},
+        ],
+        learning_count=7,
+        learning_state={"frozen": False},
+    )
+
+    profile = await Daily18Queries.nacti_learning_profile(FakePool(conn), 10, "holka", now)
+
+    assert profile.version == LEARNING_PROFILE_VERSION
+    assert profile.eligible_vote_count == 7
+    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.30)
+    assert profile.rule_multiplier("injected") == 1.0
+    assert profile.tag_bonus(("solo", "injected")) == pytest.approx(5 / 13 * 0.75)
+    sql = "\n".join(query for query, _args in conn.fetch_calls)
+    assert "DISTINCT ON (vote.user_id, post.guild_id, post.feed, post.query)" in sql
+    assert "DISTINCT ON (vote.user_id, post.guild_id, post.feed, tag.value)" in sql
+    assert "post.posted_at >= $3 - INTERVAL '90 days'" in sql
+    assert all(args[2] == now for _query, args in conn.fetch_calls)
+
+
+@pytest.mark.asyncio
+async def test_learning_freeze_is_atomic_upsert_and_persists_actor():
+    conn = FakeConn()
+
+    await Daily18Queries.nastav_learning_frozen(
+        FakePool(conn), guild_id=10, feed="holka", frozen=True, updated_by=20
+    )
+
+    sql, args = conn.execute_calls[-1]
+    assert "INSERT INTO daily18_learning_state" in sql
+    assert "ON CONFLICT (guild_id, feed) DO UPDATE" in sql
+    assert args == (10, "holka", True, 20)
 
 
 @pytest.mark.asyncio

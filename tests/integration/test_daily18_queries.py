@@ -205,6 +205,78 @@ async def test_two_different_users_race_to_two_rows_and_matching_totals(clean_db
     assert dict(totals) == {"rating_likes": 1, "rating_dislikes": 1}
 
 
+async def test_learning_aggregates_latest_distinct_eligible_votes_window_and_freeze_race(clean_db):
+    """Learning must retain only the latest eligible vote for every voter/key."""
+    await _ensure(clean_db)
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    for message_id, tags in ((2101, ("solo", "female", "injected")), (2102, ("solo", "female"))):
+        await _post(clean_db, message_id)
+        async with clean_db.acquire() as conn:
+            await conn.execute(
+                "UPDATE daily18_posts SET posted_at=$2, tags=$3::jsonb WHERE message_id=$1",
+                message_id,
+                now,
+                json.dumps(tags),
+            )
+    await _post(clean_db, 2103)
+    async with clean_db.acquire() as conn:
+        await conn.execute(
+            "UPDATE daily18_posts SET posted_at=$2 WHERE message_id=$1",
+            2103,
+            now - timedelta(days=91),
+        )
+        for user_id in range(1, 6):
+            await conn.execute(
+                "INSERT INTO daily18_votes(message_id,user_id,vote,eligible_for_learning,updated_at) "
+                "VALUES ($1,$2,$3,TRUE,$4)",
+                2101,
+                user_id,
+                1,
+                now - timedelta(minutes=2),
+            )
+        await conn.execute(
+            "INSERT INTO daily18_votes(message_id,user_id,vote,eligible_for_learning,updated_at) "
+            "VALUES (2102,1,-1,TRUE,$1)",
+            now - timedelta(minutes=1),
+        )
+        await conn.execute(
+            "INSERT INTO daily18_votes(message_id,user_id,vote,eligible_for_learning,updated_at) "
+            "VALUES (2102,99,1,FALSE,$1)",
+            now,
+        )
+        await conn.execute(
+            "INSERT INTO daily18_votes(message_id,user_id,vote,eligible_for_learning,updated_at) "
+            "VALUES (2103,100,1,TRUE,$1)",
+            now,
+        )
+
+    profile = await Daily18Queries.nacti_learning_profile(clean_db, 10, "holka", now)
+    assert profile.eligible_vote_count == 6
+    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.0 + 0.60 * 3 / 13)
+    assert profile.tag_bonus(("solo", "injected")) == pytest.approx(0.75 * 3 / 13)
+    assert "injected" not in dict(profile.tag_affinities)
+
+    await asyncio.gather(
+        Daily18Queries.nastav_learning_frozen(
+            clean_db, guild_id=10, feed="holka", frozen=True, updated_by=1
+        ),
+        Daily18Queries.nastav_learning_frozen(
+            clean_db, guild_id=10, feed="holka", frozen=False, updated_by=2
+        ),
+    )
+    async with clean_db.acquire() as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT count(*) FROM daily18_learning_state WHERE guild_id=10 AND feed='holka'"
+            )
+            == 1
+        )
+    await Daily18Queries.nastav_learning_frozen(
+        clean_db, guild_id=10, feed="holka", frozen=True, updated_by=3
+    )
+    assert (await Daily18Queries.nacti_learning_profile(clean_db, 10, "holka", now)).frozen is True
+
+
 async def test_scope_age_gate_and_retention_preserve_anonymous_totals(clean_db):
     await _ensure(clean_db)
     await _post(clean_db, 301)

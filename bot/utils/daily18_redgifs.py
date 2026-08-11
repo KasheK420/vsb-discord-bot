@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from bot.utils.daily18_logic import je_zakazany_tag
+from bot.utils.daily18_rating import LearningProfile
 
 
 @dataclass(frozen=True)
@@ -188,9 +189,28 @@ def canonical_redgifs_page_url(ident: str) -> str | None:
     return f"https://www.redgifs.com/watch/{ident}"
 
 
-def serad_pravidla(policy: RedgifsFeedPolicy, rng: Random) -> list[RedgifsQueryRule]:
+def _profile_multiplier(
+    policy: RedgifsFeedPolicy, rule: RedgifsQueryRule, profile: LearningProfile | None
+) -> float:
+    if profile is None or not profile.is_active_for(policy.key):
+        return 1.0
+    return profile.rule_multiplier(rule.query)
+
+
+def serad_pravidla(
+    policy: RedgifsFeedPolicy, rng: Random, *, profile: LearningProfile | None = None
+) -> list[RedgifsQueryRule]:
     """Return an Efraimidis-Spirakis weighted random permutation of the rules."""
-    return sorted(policy.rules, key=lambda rule: -math.log(max(rng.random(), 1e-12)) / rule.weight)
+    return sorted(
+        policy.rules,
+        key=lambda rule: -math.log(max(rng.random(), 1e-12))
+        / (rule.weight * _profile_multiplier(policy, rule, profile)),
+    )
+
+
+def effective_score(media: RedgifsMedia, profile: LearningProfile | None) -> float:
+    """Add only bounded, allowlisted affinities after candidate hard-gate approval."""
+    return float(media.quality) + (profile.tag_bonus(media.tags) if profile is not None else 0.0)
 
 
 def posud_kandidata(
@@ -233,7 +253,8 @@ def posud_kandidata(
     if key in seen:
         return CandidateDecision(None, "already_seen")
 
-    urls = raw.get("urls") if isinstance(raw.get("urls"), dict) else {}
+    raw_urls = raw.get("urls")
+    urls: dict[str, Any] = raw_urls if isinstance(raw_urls, dict) else {}
     hd = str(urls.get("hd") or "")
     sd = str(urls.get("sd") or "")
     poster = str(urls.get("poster") or urls.get("thumbnail") or "")
@@ -283,6 +304,8 @@ def vyber_kandidata(
     rule: RedgifsQueryRule,
     seen: set[str],
     rng: Random,
+    *,
+    profile: LearningProfile | None = None,
 ) -> tuple[RedgifsMedia | None, SelectionDiagnostics]:
     """Pick from the highest-quality eligible RedGIFs metadata candidates."""
     diagnostics = SelectionDiagnostics(query=rule.query)
@@ -295,8 +318,12 @@ def vyber_kandidata(
             accepted[decision.media.id] = decision.media
     if not accepted:
         return None, diagnostics
-    max_quality = max(media.quality for media in accepted.values())
-    best = [media for media in accepted.values() if media.quality >= max_quality - 1]
+    max_effective_score = max(effective_score(media, profile) for media in accepted.values())
+    best = [
+        media
+        for media in accepted.values()
+        if effective_score(media, profile) >= max_effective_score - 1.0
+    ]
     selected = rng.choice(best)
     diagnostics.selected_id = selected.id
     return selected, diagnostics

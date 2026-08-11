@@ -22,7 +22,15 @@ from datetime import UTC, date, datetime, timedelta
 
 import asyncpg
 
-from bot.utils.daily18_rating import LEARNING_WINDOW_DAYS, Daily18Post, VoteSummary, validate_vote
+from bot.utils.daily18_rating import (
+    LEARNABLE_TAGS,
+    LEARNING_WINDOW_DAYS,
+    Daily18Post,
+    LearningProfile,
+    VoteSummary,
+    validate_vote,
+)
+from bot.utils.daily18_redgifs import REDGIFS_POLICIES
 from bot.utils.daily18_submissions import (
     QueueSource,
     SubmissionCreateResult,
@@ -292,6 +300,52 @@ class Daily18Queries:
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS daily18_votes_updated_at "
                 "ON daily18_votes(updated_at);"
+            )
+            await conn.execute("""
+            CREATE TABLE IF NOT EXISTS daily18_learning_state (
+              guild_id BIGINT NOT NULL,
+              feed TEXT NOT NULL,
+              frozen BOOLEAN NOT NULL DEFAULT FALSE,
+              updated_by BIGINT,
+              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+              PRIMARY KEY (guild_id, feed)
+            )
+            """)
+            for statement in (
+                "ALTER TABLE daily18_learning_state ADD COLUMN IF NOT EXISTS guild_id BIGINT NOT NULL DEFAULT 0;",
+                "ALTER TABLE daily18_learning_state ADD COLUMN IF NOT EXISTS feed TEXT NOT NULL DEFAULT 'holka';",
+                "ALTER TABLE daily18_learning_state ADD COLUMN IF NOT EXISTS frozen BOOLEAN NOT NULL DEFAULT FALSE;",
+                "ALTER TABLE daily18_learning_state ADD COLUMN IF NOT EXISTS updated_by BIGINT;",
+                "ALTER TABLE daily18_learning_state ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();",
+            ):
+                await conn.execute(statement)
+            for column in ("guild_id", "feed", "frozen", "updated_at"):
+                await conn.execute(
+                    f"ALTER TABLE daily18_learning_state ALTER COLUMN {column} SET NOT NULL;"
+                )
+            for column in ("guild_id", "feed"):
+                await conn.execute(
+                    f"ALTER TABLE daily18_learning_state ALTER COLUMN {column} DROP DEFAULT;"
+                )
+            await conn.execute("""
+            DO $$
+            BEGIN
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'daily18_learning_state'::regclass AND contype = 'p'
+              ) THEN
+                ALTER TABLE daily18_learning_state
+                  ADD CONSTRAINT daily18_learning_state_pkey PRIMARY KEY (guild_id, feed);
+              END IF;
+            END $$;
+            """)
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS daily18_posts_learning_scope "
+                "ON daily18_posts(guild_id, feed, posted_at DESC);"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS daily18_votes_learning_latest "
+                "ON daily18_votes(message_id, eligible_for_learning, updated_at DESC, user_id);"
             )
             await conn.execute("""
             CREATE TABLE IF NOT EXISTS daily18_submissions(
@@ -1109,6 +1163,127 @@ class Daily18Queries:
             return int(result.rsplit(" ", 1)[-1])
         except ValueError:
             return 0
+
+    @staticmethod
+    async def nacti_learning_profile(
+        pool: asyncpg.Pool | None,
+        guild_id: int,
+        feed: str,
+        now: datetime,
+    ) -> LearningProfile:
+        """Return only 90-day, eligible, latest-per-voter aggregates for one feed."""
+        if pool is None or feed not in REDGIFS_POLICIES or feed not in LEARNABLE_TAGS:
+            return LearningProfile.neutral(feed, frozen=True)
+        policy = REDGIFS_POLICIES[feed]
+        async with pool.acquire() as conn:
+            state = await conn.fetchrow(
+                "SELECT frozen FROM daily18_learning_state WHERE guild_id=$1 AND feed=$2",
+                guild_id,
+                feed,
+            )
+            frozen = bool(state["frozen"]) if state is not None else False
+            if frozen:
+                return LearningProfile.neutral(feed, frozen=True)
+
+            eligible_vote_count = await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM daily18_votes AS vote
+                JOIN daily18_posts AS post ON post.message_id = vote.message_id
+                WHERE vote.eligible_for_learning = TRUE
+                  AND post.guild_id = $1 AND post.feed = $2
+                  AND post.posted_at >= $3 - INTERVAL '90 days'
+                """,
+                guild_id,
+                feed,
+                now,
+            )
+            query_rows = await conn.fetch(
+                """
+                WITH latest_query_votes AS (
+                  SELECT DISTINCT ON (vote.user_id, post.guild_id, post.feed, post.query)
+                    post.query, vote.vote
+                  FROM daily18_votes AS vote
+                  JOIN daily18_posts AS post ON post.message_id = vote.message_id
+                  WHERE vote.eligible_for_learning = TRUE
+                    AND post.guild_id = $1 AND post.feed = $2
+                    AND post.posted_at >= $3 - INTERVAL '90 days'
+                    AND post.query IS NOT NULL
+                  ORDER BY vote.user_id, post.guild_id, post.feed, post.query,
+                           vote.updated_at DESC, vote.message_id DESC
+                )
+                SELECT query,
+                  COUNT(*) FILTER (WHERE vote = 1)::int AS likes,
+                  COUNT(*) FILTER (WHERE vote = -1)::int AS dislikes
+                FROM latest_query_votes
+                GROUP BY query
+                """,
+                guild_id,
+                feed,
+                now,
+            )
+            tag_rows = await conn.fetch(
+                """
+                WITH latest_tag_votes AS (
+                  SELECT DISTINCT ON (vote.user_id, post.guild_id, post.feed, tag.value)
+                    tag.value AS tag, vote.user_id, vote.vote
+                  FROM daily18_votes AS vote
+                  JOIN daily18_posts AS post ON post.message_id = vote.message_id
+                  CROSS JOIN LATERAL jsonb_array_elements_text(post.tags) AS tag(value)
+                  WHERE vote.eligible_for_learning = TRUE
+                    AND post.guild_id = $1 AND post.feed = $2
+                    AND post.posted_at >= $3 - INTERVAL '90 days'
+                    AND tag.value = ANY($4::text[])
+                  ORDER BY vote.user_id, post.guild_id, post.feed, tag.value,
+                           vote.updated_at DESC, vote.message_id DESC
+                )
+                SELECT tag,
+                  COUNT(*) FILTER (WHERE vote = 1)::int AS likes,
+                  COUNT(*) FILTER (WHERE vote = -1)::int AS dislikes,
+                  COUNT(DISTINCT user_id)::int AS voters
+                FROM latest_tag_votes
+                GROUP BY tag
+                """,
+                guild_id,
+                feed,
+                now,
+                sorted(LEARNABLE_TAGS[feed]),
+            )
+        return LearningProfile.from_aggregates(
+            feed,
+            configured_queries=tuple(rule.query for rule in policy.rules),
+            query_rows=query_rows,
+            tag_rows=tag_rows,
+            eligible_vote_count=int(eligible_vote_count or 0),
+        )
+
+    @staticmethod
+    async def nastav_learning_frozen(
+        pool: asyncpg.Pool | None,
+        *,
+        guild_id: int,
+        feed: str,
+        frozen: bool,
+        updated_by: int,
+    ) -> None:
+        """Persist an admin's freeze switch with an atomic, restart-safe upsert."""
+        if pool is None:
+            raise RuntimeError("daily18 learning vyžaduje databázový pool")
+        if feed not in LEARNABLE_TAGS or not isinstance(frozen, bool):
+            raise ValueError("neplatný learning feed nebo stav")
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO daily18_learning_state(guild_id, feed, frozen, updated_by)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (guild_id, feed) DO UPDATE
+                SET frozen=EXCLUDED.frozen, updated_by=EXCLUDED.updated_by, updated_at=NOW()
+                """,
+                guild_id,
+                feed,
+                frozen,
+                updated_by,
+            )
 
     @staticmethod
     async def nastav_pauzu(pool: asyncpg.Pool | None, feed: str, pauza: bool) -> None:

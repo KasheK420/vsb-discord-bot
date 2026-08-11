@@ -47,6 +47,7 @@ import aiohttp
 
 from bot.utils.daily18_facts import DailyFact, vyber_wikimedia_fakt
 from bot.utils.daily18_logic import dedup_klic, je_pouzitelny
+from bot.utils.daily18_rating import LearningProfile
 from bot.utils.daily18_redgifs import (
     REDGIFS_POLICIES,
     RedgifsFeedPolicy,
@@ -446,6 +447,7 @@ class Daily18Service:
         policy: RedgifsFeedPolicy,
         global_seen: set[str],
         rng: random.Random,
+        profile: LearningProfile | None = None,
     ) -> tuple[RedgifsMedia | None, SelectionDiagnostics]:
         """Fetch a policy feed without making content decisions locally."""
         diagnostics = SelectionDiagnostics()
@@ -455,7 +457,7 @@ class Daily18Service:
             return None, diagnostics
 
         raw_ids: set[str] = set()
-        for rule in serad_pravidla(policy, rng):
+        for rule in serad_pravidla(policy, rng, profile=profile):
             pages = [1, 2, 3]
             rng.shuffle(pages)
             for page in pages:
@@ -508,7 +510,7 @@ class Daily18Service:
                     unique_items.append(raw)
 
                 media, page_diagnostics = vyber_kandidata(
-                    unique_items, policy, rule, global_seen, rng
+                    unique_items, policy, rule, global_seen, rng, profile=profile
                 )
                 diagnostics.rejected.update(page_diagnostics.rejected)
                 diagnostics.query = rule.query

@@ -16,7 +16,7 @@ from bot.cogs.daily18_cog import Daily18Cog, Krmivo, format_diagnostics
 from bot.database.queries.daily18_queries import Daily18Queries
 from bot.utils.daily18_components import VOTE_UP_CUSTOM_ID, Daily18RatingView
 from bot.utils.daily18_facts import DailyFact
-from bot.utils.daily18_rating import Daily18Post, VoteSummary
+from bot.utils.daily18_rating import Daily18Post, LearningProfile, VoteSummary
 from bot.utils.daily18_redgifs import REDGIFS_POLICIES, RedgifsMedia, SelectionDiagnostics
 from bot.utils.daily18_submissions import (
     QueueSource,
@@ -982,7 +982,55 @@ def test_daily18_skupina_je_guild_only_a_admin_checky_jsou_zaregistrovane():
     assert len(cog.review.checks) == 1
     assert len(cog.post_now.checks) == 1
     assert len(cog.pause.checks) == 1
+    assert len(cog.algorithm.checks) == 1
     assert cog.submit.checks == []
+
+
+@pytest.mark.asyncio
+async def test_priprav_preda_learning_profile_jen_redgifs_selectoru():
+    cog = _cog(_FakeKanal(nsfw=True))
+    profile = LearningProfile.neutral("holka")
+    cog.service.redgifs_video = AsyncMock(return_value=(_media(), SelectionDiagnostics()))
+    cog.service.fakt = AsyncMock(return_value=None)
+
+    await cog._priprav(HOLKA, set(), set(), profile=profile)
+
+    assert cog.service.redgifs_video.await_args.kwargs["profile"] is profile
+
+
+@pytest.mark.asyncio
+async def test_algorithm_freeze_is_admin_scoped_ephemeral_and_hides_voters(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
+    interaction = _FakeInteraction(channel_id=feed.kanal_id, user_id=99)
+    profile = LearningProfile.from_aggregates(
+        "holka",
+        configured_queries=tuple(rule.query for rule in REDGIFS_POLICIES["holka"].rules),
+        query_rows=({"query": "Solo Female", "likes": 8, "dislikes": 0},),
+        tag_rows=({"tag": "solo", "likes": 8, "dislikes": 0, "voters": 5},),
+        eligible_vote_count=8,
+    )
+    load = AsyncMock(return_value=profile)
+    freeze = AsyncMock()
+    monkeypatch.setattr(Daily18Queries, "nacti_learning_profile", load)
+    monkeypatch.setattr(Daily18Queries, "nastav_learning_frozen", freeze)
+    monkeypatch.setattr(modul.database_service, "pool", object())
+
+    await cog.algorithm.callback(
+        cog, interaction, app_commands.Choice(name="holka", value="holka"), True
+    )
+
+    assert interaction.deferred_ephemeral is True
+    assert freeze.await_args.kwargs == {
+        "guild_id": 1234,
+        "feed": "holka",
+        "frozen": True,
+        "updated_by": 99,
+    }
+    assert load.await_count == 1
+    rendered = "\n".join(field.value for field in interaction.last_embed.fields)
+    assert "Solo Female" in rendered
+    assert "99" not in rendered
 
 
 @pytest.mark.asyncio

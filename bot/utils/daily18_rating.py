@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any, cast
 
 LEARNING_WINDOW_DAYS = 90
 MIN_MEMBER_AGE_DAYS = 7
@@ -15,6 +17,17 @@ TAG_AFFINITY_SCALE = 0.75
 CANDIDATE_TAG_BONUS_MIN = -2.0
 CANDIDATE_TAG_BONUS_MAX = 2.0
 LEARNING_PRIOR = 8
+LEARNING_PROFILE_VERSION = 1
+
+# This is intentionally a versioned source-code allowlist.  Database data may
+# only adjust the bounded values attached to these existing policy tags.
+LEARNABLE_TAGS = {
+    "holka": frozenset({"solo", "female", "natural tits", "milf", "boobs", "tits", "pussy"}),
+    "kluk": frozenset(
+        {"solo", "male masturbation", "twink", "jerk off", "cock", "big dick", "daddy"}
+    ),
+    "sranda": frozenset({"r/nsfwfunny", "funny porn"}),
+}
 
 
 @dataclass(frozen=True)
@@ -48,6 +61,108 @@ class Daily18Post:
             return now < self.posted_at + timedelta(days=LEARNING_WINDOW_DAYS)
         except TypeError:
             return False
+
+
+@dataclass(frozen=True)
+class LearningProfile:
+    """Validated, immutable optional adaptation for one approved RedGIFs feed."""
+
+    feed: str
+    query_multipliers: tuple[tuple[str, float], ...] = ()
+    tag_affinities: tuple[tuple[str, float], ...] = ()
+    eligible_vote_count: int = 0
+    frozen: bool = False
+    version: int = LEARNING_PROFILE_VERSION
+    fallback_reason: str | None = None
+
+    @classmethod
+    def neutral(
+        cls,
+        feed: str,
+        *,
+        frozen: bool = False,
+        fallback_reason: str | None = None,
+    ) -> LearningProfile:
+        return cls(feed=feed, frozen=frozen, fallback_reason=fallback_reason)
+
+    @classmethod
+    def from_aggregates(
+        cls,
+        feed: str,
+        *,
+        configured_queries: Iterable[str],
+        query_rows: Iterable[Mapping[str, object]],
+        tag_rows: Iterable[Mapping[str, object]],
+        eligible_vote_count: int,
+        frozen: bool = False,
+        version: int = LEARNING_PROFILE_VERSION,
+    ) -> LearningProfile:
+        """Build a safe profile by intersecting aggregate data with source policy."""
+        if (
+            feed not in LEARNABLE_TAGS
+            or frozen
+            or version != LEARNING_PROFILE_VERSION
+            or isinstance(eligible_vote_count, bool)
+            or not isinstance(eligible_vote_count, int)
+            or eligible_vote_count < 0
+        ):
+            return cls.neutral(feed, frozen=frozen)
+
+        allowed_queries = frozenset(str(query) for query in configured_queries)
+        query_values: dict[str, float] = {}
+        for row in query_rows:
+            query = row.get("query")
+            if not isinstance(query, str) or query not in allowed_queries:
+                continue
+            try:
+                likes = int(cast(Any, row.get("likes", 0)))
+                dislikes = int(cast(Any, row.get("dislikes", 0)))
+                query_values[query] = query_multiplier(likes, dislikes)
+            except (TypeError, ValueError):
+                continue
+
+        tag_values: dict[str, float] = {}
+        for row in tag_rows:
+            tag = row.get("tag")
+            if not isinstance(tag, str) or tag not in LEARNABLE_TAGS[feed]:
+                continue
+            try:
+                likes = int(cast(Any, row.get("likes", 0)))
+                dislikes = int(cast(Any, row.get("dislikes", 0)))
+                voters = int(cast(Any, row.get("voters", 0)))
+                tag_values[tag] = tag_affinity(likes, dislikes, voters)
+            except (TypeError, ValueError):
+                continue
+        return cls(
+            feed=feed,
+            query_multipliers=tuple(sorted(query_values.items())),
+            tag_affinities=tuple(sorted(tag_values.items())),
+            eligible_vote_count=eligible_vote_count,
+            frozen=False,
+            version=version,
+        )
+
+    def is_active_for(self, feed: str) -> bool:
+        return (
+            self.feed == feed
+            and feed in LEARNABLE_TAGS
+            and not self.frozen
+            and self.version == LEARNING_PROFILE_VERSION
+            and self.fallback_reason is None
+        )
+
+    def rule_multiplier(self, query: str) -> float:
+        if not self.is_active_for(self.feed):
+            return 1.0
+        return dict(self.query_multipliers).get(query, 1.0)
+
+    def tag_bonus(self, tags: Iterable[str]) -> float:
+        if not self.is_active_for(self.feed):
+            return 0.0
+        affinities = dict(self.tag_affinities)
+        return clip_candidate_tag_bonus(
+            sum(affinities.get(tag, 0.0) for tag in set(tags) & LEARNABLE_TAGS[self.feed])
+        )
 
 
 def validate_vote(vote: int) -> int:

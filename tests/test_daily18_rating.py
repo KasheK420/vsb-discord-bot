@@ -7,12 +7,14 @@ import pytest
 from bot.utils.daily18_rating import (
     CANDIDATE_TAG_BONUS_MAX,
     CANDIDATE_TAG_BONUS_MIN,
+    LEARNABLE_TAGS,
     LEARNING_WINDOW_DAYS,
     MIN_TAG_DISTINCT_VOTERS,
     QUERY_MULTIPLIER_MAX,
     QUERY_MULTIPLIER_MIN,
     TAG_AFFINITY_SCALE,
     Daily18Post,
+    LearningProfile,
     VoteSummary,
     clip_candidate_tag_bonus,
     format_vote_summary,
@@ -100,3 +102,43 @@ def test_post_voting_window_uses_immutable_posted_at_boundary():
 
     assert post.is_voting_open(posted_at + timedelta(days=90) - timedelta(microseconds=1))
     assert not post.is_voting_open(posted_at + timedelta(days=90))
+
+
+def test_learning_profile_ignores_unknown_keys_and_requires_exact_tag_allowlist():
+    """A database row cannot create a new query or tag preference."""
+    profile = LearningProfile.from_aggregates(
+        "holka",
+        configured_queries=("Solo Female", "Natural Tits"),
+        query_rows=(
+            {"query": "Solo Female", "likes": 1000, "dislikes": 0},
+            {"query": "not configured", "likes": 1000, "dislikes": 0},
+        ),
+        tag_rows=(
+            {"tag": "natural tits", "likes": 8, "dislikes": 0, "voters": 5},
+            {"tag": "injected tag", "likes": 8, "dislikes": 0, "voters": 99},
+        ),
+        eligible_vote_count=9,
+    )
+
+    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.30)
+    assert profile.rule_multiplier("not configured") == 1.0
+    assert profile.tag_bonus(("natural tits", "injected tag")) == pytest.approx(0.375)
+    assert "injected tag" not in dict(profile.tag_affinities)
+    assert LEARNABLE_TAGS["holka"] == frozenset(
+        {"solo", "female", "natural tits", "milf", "boobs", "tits", "pussy"}
+    )
+
+
+def test_learning_profile_is_neutral_when_frozen_invalid_or_anime():
+    profile = LearningProfile.from_aggregates(
+        "holka",
+        configured_queries=("Solo Female",),
+        query_rows=({"query": "Solo Female", "likes": 99, "dislikes": 0},),
+        tag_rows=({"tag": "solo", "likes": 99, "dislikes": 0, "voters": 5},),
+        eligible_vote_count=5,
+        frozen=True,
+    )
+
+    assert profile.is_active_for("holka") is False
+    assert profile.tag_bonus(("solo",)) == 0.0
+    assert LearningProfile.neutral("anime").is_active_for("anime") is False
