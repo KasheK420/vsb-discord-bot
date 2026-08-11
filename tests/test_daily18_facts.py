@@ -1,5 +1,7 @@
 from random import Random
 
+import pytest
+
 from bot.utils.daily18_facts import formatuj_fakt, vyber_wikimedia_fakt
 
 
@@ -61,6 +63,76 @@ def test_nebezpecny_nebo_neuplny_odkaz_se_neprijme():
     )
     missing_path = _event("Nastalo úplné zatmění Slunce.", url="https://cs.wikipedia.org/")
     assert vyber_wikimedia_fakt({"events": [http, foreign, missing_path]}, set(), Random(1)) is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://en.wikipedia.org/wiki/Solar_eclipse",
+        "https://commons.wikipedia.org/wiki/Solar_eclipse",
+        "https://m.cs.wikipedia.org/wiki/Zatmění_Slunce",
+    ],
+)
+def test_jazykove_nebo_jine_wikimedia_subdomeny_nejsou_zdrojem(url):
+    event = _event("Nastalo úplné zatmění Slunce.", url=url)
+    assert vyber_wikimedia_fakt({"events": [event]}, set(), Random(1)) is None
+
+
+@pytest.mark.parametrize(
+    "topic",
+    [
+        "attack",
+        "murder",
+        "killed",
+        "executed",
+        "dead",
+        "death",
+        "deaths",
+        "accident",
+        "accidents",
+        "crash",
+        "disaster",
+        "conflict",
+        "conflicts",
+        "war",
+        "wars",
+        "illness",
+        "illnesses",
+        "crime",
+        "útok",
+        "vražda",
+        "zabiti",
+        "popraven",
+        "úmrtí",
+        "nehoda",
+        "havárie",
+        "katastrofa",
+        "konflikt",
+        "válka",
+        "války",
+        "nemoc",
+        "nemoci",
+        "zločin",
+        "zločiny",
+    ],
+)
+def test_pochmurna_tematika_se_zahodi_i_kdyz_ma_vedecke_skore(topic):
+    event = _event(f"Po události {topic} astronomové sledovali zatmění Slunce.")
+    assert vyber_wikimedia_fakt({"events": [event]}, set(), Random(1)) is None
+
+
+def test_nevinne_delssi_slovo_neni_omylny_pochmurny_koren():
+    event = _event("Skilled astronomové sledovali zatmění Slunce.")
+    assert vyber_wikimedia_fakt({"events": [event]}, set(), Random(1)) is not None
+
+
+def test_stopwords_v_titulku_nejsou_smyluplne_overeni():
+    event = _event(
+        "The of a zatmění Slunce byla zajímavá.",
+        title="The Of A Science",
+        url="https://cs.wikipedia.org/wiki/Science",
+    )
+    assert vyber_wikimedia_fakt({"events": [event]}, set(), Random(1)) is None
 
 
 def test_vybira_i_ze_skore_tesne_pod_nejlepsim():

@@ -15,14 +15,26 @@ MAX_FACT_FIELD = 1024
 _DARK_TOPICS = frozenset(
     {
         "abuse",
+        "accident",
+        "attack",
         "assault",
         "bomb",
         "bombardovani",
+        "conflict",
+        "crime",
+        "crash",
+        "dead",
         "death",
+        "deaths",
         "died",
+        "dies",
+        "disaster",
         "disease",
+        "dying",
         "execution",
         "genocide",
+        "illness",
+        "illnesses",
         "killed",
         "murder",
         "murdered",
@@ -33,14 +45,87 @@ _DARK_TOPICS = frozenset(
         "valka",
         "victim",
         "war",
+        "wars",
+        "zabiti",
         "zabil",
         "zabili",
+        "zlocin",
+        "utok",
+        "vrazda",
+        "popraven",
+        "umrti",
+        "nehoda",
+        "havarie",
+        "katastrofa",
+        "konflikt",
+        "nemoc",
+        "nemoci",
         "zemrel",
         "zemrela",
         "zemreli",
     }
 )
-_DARK_PREFIXES = ("bomb", "murder", "rape", "suicid", "terror", "tortur")
+_DARK_PREFIXES = (
+    "attack",
+    "bomb",
+    "crash",
+    "disease",
+    "disaster",
+    "conflict",
+    "accident",
+    "kill",
+    "murder",
+    "rape",
+    "suicid",
+    "terror",
+    "tortur",
+    "havar",
+    "katastrof",
+    "nehod",
+    "poprav",
+    "umr",
+    "utoc",
+    "valk",
+    "vrazd",
+    "zabit",
+    "zemr",
+    "zlocin",
+)
+_DARK_EXECUTION_FORMS = frozenset(
+    {"execute", "executed", "executes", "executing", "execution", "executions"}
+)
+_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "at",
+        "by",
+        "do",
+        "for",
+        "from",
+        "i",
+        "in",
+        "is",
+        "na",
+        "o",
+        "of",
+        "on",
+        "po",
+        "pro",
+        "s",
+        "se",
+        "the",
+        "to",
+        "u",
+        "v",
+        "ve",
+        "with",
+        "z",
+        "za",
+        "ze",
+    }
+)
 _TOPIC_WORDS = {
     "science": frozenset(
         {
@@ -131,7 +216,10 @@ def _tokens(value: str) -> set[str]:
 
 
 def _is_dark(tokens: set[str]) -> bool:
-    return any(token in _DARK_TOPICS or token.startswith(_DARK_PREFIXES) for token in tokens)
+    return any(
+        token in _DARK_TOPICS or token in _DARK_EXECUTION_FORMS or token.startswith(_DARK_PREFIXES)
+        for token in tokens
+    )
 
 
 def _source_url(page: object) -> str | None:
@@ -153,7 +241,7 @@ def _source_url(page: object) -> str | None:
         parsed.scheme != "https"
         or parsed.username is not None
         or parsed.password is not None
-        or (host != "wikipedia.org" and not host.endswith(".wikipedia.org"))
+        or host != "cs.wikipedia.org"
         or not parsed.path.startswith("/wiki/")
         or len(parsed.path) <= len("/wiki/")
     ):
@@ -198,7 +286,10 @@ def vyber_wikimedia_fakt(payload: object, seen_keys: set[str], rng: Random) -> D
             source_url = _source_url(page)
             title_tokens = _tokens(page["title"])
             overlap = text_tokens & title_tokens
-            if source_url is None or len(overlap) < 2:
+            substantive_overlap = {
+                token for token in overlap if len(token) >= 4 and token not in _STOPWORDS
+            }
+            if source_url is None or not substantive_overlap:
                 continue
             key = _fact_key(year, text, source_url)
             if key in seen_keys:
