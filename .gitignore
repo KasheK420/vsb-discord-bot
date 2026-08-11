@@ -183,3 +183,6 @@ secrets*
 # Dev-only HoF render previews / scratch images (generated locally, not committed)
 _hof_previews/
 _fonttest.png
+
+# Local isolated feature worktrees
+.worktrees/
