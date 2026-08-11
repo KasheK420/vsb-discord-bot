@@ -389,23 +389,45 @@ def _actual_submission_http(monkeypatch, responses):
     """Keep the real allowlist/DNS session boundary; fake only aiohttp I/O."""
     downloads = _DownloadSession(responses)
     clients = []
+    connectors = []
+
+    class TCPConnector:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.closed = False
+            connectors.append(self)
+
+        async def close(self):
+            self.closed = True
 
     class ClientSession:
         def __init__(self, **kwargs):
             self.kwargs = kwargs
+            self.connector = kwargs["connector"]
+            self.entered = False
+            self.exited = False
+            self.closed = False
             clients.append(self)
 
         async def __aenter__(self):
+            self.entered = True
             return self
 
         async def __aexit__(self, *_args):
+            self.exited = True
+            await self.close()
             return False
+
+        async def close(self):
+            self.closed = True
+            await self.connector.close()
 
         def get(self, url, **kwargs):
             return downloads.get(url, **kwargs)
 
+    monkeypatch.setattr(modul.aiohttp, "TCPConnector", TCPConnector)
     monkeypatch.setattr(modul.aiohttp, "ClientSession", ClientSession)
-    return downloads, clients
+    return downloads, clients, connectors
 
 
 def _global_submission_dns(monkeypatch):
@@ -562,7 +584,7 @@ async def test_stahni_submission_media_private_redirect_hits_real_url_dns_bounda
     response = _FakeOdpoved(
         b"", status=302, headers={"Location": private_redirect, "Content-Type": "text/html"}
     )
-    downloads, clients = _actual_submission_http(monkeypatch, [response])
+    downloads, clients, _connectors = _actual_submission_http(monkeypatch, [response])
     lookup = _global_submission_dns(monkeypatch)
 
     assert (
@@ -579,7 +601,7 @@ async def test_stahni_submission_media_private_redirect_hits_real_url_dns_bounda
 @pytest.mark.asyncio
 async def test_stahni_submission_media_timeout_hits_real_session_boundary(monkeypatch):
     original = "https://cdn.donmai.us/original/x.jpg"
-    downloads, _clients = _actual_submission_http(monkeypatch, [TimeoutError()])
+    downloads, clients, connectors = _actual_submission_http(monkeypatch, [TimeoutError()])
     lookup = _global_submission_dns(monkeypatch)
 
     result = await Daily18Service().stahni_submission_media(
@@ -589,6 +611,10 @@ async def test_stahni_submission_media_timeout_hits_real_session_boundary(monkey
     assert result is None
     assert [call[0] for call in downloads.calls] == [original]
     assert lookup.await_count == 1
+    assert clients[0].entered is True
+    assert clients[0].exited is True
+    assert clients[0].closed is True
+    assert connectors[0].closed is True
 
 
 @pytest.mark.asyncio
