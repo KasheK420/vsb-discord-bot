@@ -18,6 +18,7 @@ import pytest
 from bot.utils.daily18_logic import (
     ZAKAZANE_TAGY,
     dedup_klic,
+    je_zakazany_tag,
     je_fakt_vhodny,
     je_pouzitelny,
     je_zakazany,
@@ -129,6 +130,11 @@ def test_duvod_pojmenuje_konkretni_tag():
     """Důvod jde do logu — bez něj by při falešném poplachu nešlo poznat proč."""
     assert "loli" in je_zakazany("1girl loli")
     assert "guro" in je_zakazany("guro")
+
+
+@pytest.mark.parametrize("tag", ["loli dominance", "aged-down-girl", "foo/[shota]"])
+def test_sdilena_predikace_zachyti_zakazane_tagy_mimo_booru_format(tag):
+    assert je_zakazany_tag(tag) is not None
 
 
 def test_seznam_obsahuje_pravni_minimum():

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import date, datetime
 
 # --------------------------------------------------------------------------- #
@@ -106,6 +107,18 @@ ZAKAZANE_KORENY = (
 def _tokeny(tag_string: str) -> list[str]:
     """Rozseká tag string na jednotlivé tagy. Booru zdroje je dělí mezerami."""
     return [t for t in re.split(r"[\s,]+", (tag_string or "").lower()) if t]
+
+
+def je_zakazany_tag(tag: str) -> str | None:
+    """Return the matching shared hard-block reason for one tag-like value.
+
+    The canonical form accepts both booru underscores and RedGIFs' human
+    readable tags while keeping the original collection as the single source
+    of legal and extreme-content rules.
+    """
+    normalized = unicodedata.normalize("NFKC", str(tag or "")).casefold().strip()
+    normalized = re.sub(r"[\s,/_()\[\]{}<>-]+", "_", normalized).strip("_")
+    return _tag_je_zakazany(normalized)
 
 
 def _tag_je_zakazany(tag: str) -> str | None:
