@@ -366,6 +366,25 @@ def _download_service(session, *, allowed_urls=None):
     return service
 
 
+def _submission_download_service(session, *, allowed_urls=None):
+    service = Daily18Service()
+    service.download_urls = []
+    service.download_timeouts = []
+
+    @asynccontextmanager
+    async def _submission_session(url, source_kind, timeout):
+        assert source_kind == "danbooru"
+        service.download_urls.append(url)
+        service.download_timeouts.append(timeout)
+        if allowed_urls is not None and url not in allowed_urls:
+            yield None
+            return
+        yield session
+
+    service._submission_session = _submission_session
+    return service
+
+
 @pytest.mark.asyncio
 async def test_redgifs_dns_lookup_ma_kratky_timeout(monkeypatch):
     service = Daily18Service()
@@ -465,6 +484,72 @@ async def test_stahni_redgifs_timeout_skonci_bez_prilohy():
     service = _download_service(_DownloadSession([TimeoutError()]))
 
     assert await service.stahni_redgifs("https://media.redgifs.com/A.mp4", max_bytes=100) is None
+
+
+@pytest.mark.asyncio
+async def test_stahni_submission_media_streamuje_pouze_image_bez_redirectu_a_s_limitem():
+    response = _FakeOdpoved(b"image-data", headers={"Content-Type": "image/jpeg"})
+    session = _DownloadSession([response])
+    service = _submission_download_service(session)
+
+    result = await service.stahni_submission_media(
+        "https://cdn.donmai.us/original/x.jpg", source_kind="danbooru", max_bytes=100
+    )
+
+    assert result == b"image-data"
+    _url, kwargs = session.calls[0]
+    assert kwargs["allow_redirects"] is False
+    assert service.download_timeouts[0].connect == 5
+    assert service.download_timeouts[0].total == 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        _FakeOdpoved(b"not-image", headers={"Content-Type": "text/html"}),
+        _FakeOdpoved(b"abcdefgh", headers={"Content-Type": "image/jpeg"}),
+    ],
+)
+async def test_stahni_submission_media_fail_closed_pro_spatny_mime_nebo_stream_limit(response):
+    service = _submission_download_service(_DownloadSession([response]))
+
+    assert (
+        await service.stahni_submission_media(
+            "https://cdn.donmai.us/original/x.jpg", source_kind="danbooru", max_bytes=5
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_stahni_submission_media_private_redirect_fail_closed():
+    original = "https://cdn.donmai.us/original/x.jpg"
+    private_redirect = "https://127.0.0.1/secret.jpg"
+    response = _FakeOdpoved(
+        b"", status=302, headers={"Location": private_redirect, "Content-Type": "text/html"}
+    )
+    session = _DownloadSession([response])
+    service = _submission_download_service(session, allowed_urls={original})
+
+    assert (
+        await service.stahni_submission_media(original, source_kind="danbooru", max_bytes=100)
+        is None
+    )
+    assert service.download_urls == [original, private_redirect]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:pass@cdn.donmai.us/original/x.jpg",
+        "https://cdn.donmai.us:444/original/x.jpg",
+        "https://127.0.0.1/original/x.jpg",
+    ],
+)
+async def test_submission_media_url_rejects_credentials_port_and_ip(url):
+    assert not Daily18Service._submission_media_url_allowed(url, "danbooru")
 
 
 @pytest.mark.asyncio
@@ -630,6 +715,36 @@ async def test_exact_anime_pouzije_povoleny_provider_a_stavajici_filtr():
         source_kind="danbooru",
         max_bytes=8 * 1024 * 1024,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rating", [None, "", "safe", 1])
+async def test_exact_anime_bez_normalizovaneho_explicitniho_ratingu_fail_closed(rating):
+    service = Daily18Service()
+    payload = {
+        "id": 123,
+        "tag_string": "catgirl solo",
+        "rating": rating,
+        "file_url": "https://cdn.donmai.us/original/a/b/test.jpg",
+        "is_banned": False,
+        "is_deleted": False,
+    }
+    session = _ExactItemSession(payload)
+
+    async def _sess():
+        return session
+
+    service._sess = _sess
+    service.stahni_submission_media = AsyncMock(return_value=b"image")
+    outcome = await service.over_navrh(
+        SubmissionSource("anime", "danbooru", "123", "https://danbooru.donmai.us/posts/123"),
+        global_seen=set(),
+        max_output_bytes=8 * 1024 * 1024,
+    )
+
+    assert outcome.validated is None
+    assert outcome.reason == "unsafe_anime"
+    service.stahni_submission_media.assert_not_awaited()
 
 
 @pytest.mark.asyncio

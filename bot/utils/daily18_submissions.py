@@ -94,6 +94,8 @@ class ValidatedSubmission:
     tags: tuple[str, ...]
     redgifs: RedgifsMedia | None = None
     anime: dict[str, Any] | None = None
+    attachment: bytes | None = None
+    attachment_filename: str | None = None
 
 
 @dataclass(frozen=True)

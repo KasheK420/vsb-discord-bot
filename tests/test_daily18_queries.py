@@ -65,6 +65,7 @@ class FakeConn:
         state_row: dict[str, object] | None = None,
         post_row: dict[str, object] | None = None,
         vote_row: dict[str, object] | None = None,
+        submission_transition: dict[str, object] | None = None,
         retention_lock: bool = True,
         delete_count: int = 0,
     ):
@@ -74,6 +75,7 @@ class FakeConn:
         self.state_row = state_row
         self.post_row = post_row
         self.vote_row = vote_row
+        self.submission_transition = submission_transition
         self.retention_lock = retention_lock
         self.delete_count = delete_count
         self.execute_calls: list[tuple[str, tuple[object, ...]]] = []
@@ -106,6 +108,17 @@ class FakeConn:
 
     async def fetchrow(self, sql: str, *args):
         self.fetchrow_calls.append((sql, args))
+        if "UPDATE daily18_submissions" in sql and "RETURNING feed" in sql:
+            return (
+                self.submission_transition
+                if self.submission_transition is not None
+                else {
+                    "feed": "holka",
+                    "source_kind": "redgifs",
+                    "source_id": "AbC123",
+                    "submitter_id": 20,
+                }
+            )
         if "SELECT last_posted, paused" in sql:
             return self.state_row
         if "FROM daily18_posts" in sql and "FOR UPDATE" in sql:
@@ -794,10 +807,82 @@ async def test_post_success_prepne_prave_jeden_approved_navrh_na_used():
     )
 
     used_sql, used_args = next(
-        call for call in conn.execute_calls if "UPDATE daily18_submissions" in call[0]
+        call for call in conn.fetchrow_calls if "UPDATE daily18_submissions" in call[0]
     )
     assert "status='approved'" in used_sql
     assert used_args == (10, 91, 1001)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transition, argument_overrides",
+    [
+        ({"feed": "kluk", "source_kind": "redgifs", "source_id": "AbC123", "submitter_id": 20}, {}),
+        ({"feed": "holka", "source_kind": "redgifs", "source_id": "other", "submitter_id": 20}, {}),
+        (
+            {"feed": "holka", "source_kind": "redgifs", "source_id": "AbC123", "submitter_id": 21},
+            {},
+        ),
+        (
+            {"feed": "holka", "source_kind": "danbooru", "source_id": "123", "submitter_id": 20},
+            {"media_key": "redgifs:AbC123"},
+        ),
+    ],
+)
+async def test_submission_post_identity_mismatch_rollbackne_used_i_ledger(
+    transition, argument_overrides
+):
+    conn = FakeConn(submission_transition=transition)
+    args = {
+        "feed": "holka",
+        "den": date(2026, 8, 11),
+        "automaticky": True,
+        "poradi": 1,
+        "media_key": "redgifs:AbC123",
+        "fact_key": None,
+        "message_id": 1001,
+        "guild_id": 10,
+        "channel_id": 20,
+        "source_kind": "submission",
+        "query": None,
+        "tags": ("solo",),
+        "submitter_id": 20,
+        "submission_id": 91,
+    }
+    args.update(argument_overrides)
+
+    with pytest.raises(RuntimeError, match="neodpovida"):
+        await Daily18Queries.zapis_uspesny_post(conn, **args)
+
+    assert conn.transaction_rolled_back == 1
+    assert not conn.execute_calls
+    assert not conn.seen_pairs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_kind, submission_id",
+    [("submission", None), ("redgifs", 91)],
+)
+async def test_submission_linkage_contract_rejects_ambiguous_arguments(source_kind, submission_id):
+    with pytest.raises(ValueError, match="konzistentni"):
+        await Daily18Queries.zapis_uspesny_post(
+            FakeConn(),
+            feed="holka",
+            den=date(2026, 8, 11),
+            automaticky=True,
+            poradi=1,
+            media_key="redgifs:AbC123",
+            fact_key=None,
+            message_id=1001,
+            guild_id=10,
+            channel_id=20,
+            source_kind=source_kind,
+            query=None,
+            tags=(),
+            submitter_id=20,
+            submission_id=submission_id,
+        )
 
 
 @pytest.mark.asyncio

@@ -141,6 +141,8 @@ class PreparedDailyPost:
     diagnostics: SelectionDiagnostics | None
     anime: dict | None = None
     redgifs: RedgifsMedia | None = None
+    submission_attachment: bytes | None = None
+    submission_attachment_filename: str | None = None
 
 
 @dataclass
@@ -148,6 +150,7 @@ class _SendCommitState:
     started: bool = False
     message_id: int | None = None
     critical_error: BaseException | None = None
+    used_submission: SubmissionRecord | None = None
 
 
 @dataclass
@@ -238,6 +241,28 @@ class Daily18Cog(commands.Cog):
             return None
         return kanal
 
+    async def _interaction_target(
+        self,
+        interaction: Interaction,
+        krmivo: Krmivo,
+        *,
+        require_member: bool = False,
+        require_admin: bool = False,
+    ) -> discord.TextChannel | None:
+        """Recheck mutable interaction scope after every external await boundary."""
+        if interaction.guild_id is None or interaction.channel_id != krmivo.kanal_id:
+            return None
+        if require_member and not isinstance(interaction.user, discord.Member):
+            return None
+        if require_admin and not bool(getattr(interaction.permissions, "manage_guild", False)):
+            return None
+        kanal = await self._overeny_kanal(krmivo.kanal_id)
+        if kanal is None:
+            return None
+        if int(kanal.guild.id) != int(interaction.guild_id):
+            return None
+        return kanal
+
     async def _priprav(
         self,
         krmivo: Krmivo,
@@ -296,6 +321,8 @@ class Daily18Cog(commands.Cog):
         if overeni.validated is None:
             return None
         validni = overeni.validated
+        if validni.attachment is None or not validni.attachment_filename:
+            return None
         fact = await self.service.fakt(fact_seen, self._rng)
         return PreparedDailyPost(
             media_key=validni.media_key,
@@ -303,6 +330,8 @@ class Daily18Cog(commands.Cog):
             diagnostics=None,
             anime=validni.anime,
             redgifs=validni.redgifs,
+            submission_attachment=validni.attachment,
+            submission_attachment_filename=validni.attachment_filename,
         )
 
     async def _dalsi_platny_navrh(
@@ -351,6 +380,47 @@ class Daily18Cog(commands.Cog):
     ) -> dict:
         """Sestaví payload bez DB zápisu a bez odeslání na Discord."""
         cislo = f" #{poradi}" if poradi else ""
+
+        if prepared.submission_attachment is not None:
+            filename = prepared.submission_attachment_filename
+            if not filename:
+                raise ValueError("validovany navrh nema jmeno prilohy")
+            if prepared.anime is not None:
+                anime = prepared.anime
+                embed = discord.Embed(
+                    title=f"{krmivo.nadpis}{cislo}", color=discord.Color.magenta()
+                )
+                embed.add_field(
+                    name="Zdroj",
+                    value=f"[{anime['zdroj']} #{anime['id']}]({anime['odkaz']})",
+                )
+                embed.set_footer(text="Moderovany denni prispevek • /daily18")
+            elif prepared.redgifs is not None:
+                media = prepared.redgifs
+                embed = discord.Embed(
+                    title=f"{krmivo.nadpis}{cislo}",
+                    url=media.page_url,
+                    color=discord.Color.dark_red(),
+                )
+                embed.add_field(name="Kategorie", value=media.query, inline=True)
+                embed.add_field(
+                    name="Tvurce", value=f"[{media.author}]({media.page_url}) ✅", inline=True
+                )
+                embed.set_footer(text="RedGifs • overeny tvurce • /daily18")
+            else:
+                raise ValueError("validovany navrh nema medium")
+            if prepared.fact is not None:
+                embed.add_field(
+                    name="💡 Věděli jste?", value=formatuj_fakt(prepared.fact), inline=False
+                )
+            embed.add_field(
+                name=RATING_FIELD_NAME, value=format_vote_summary(VoteSummary(0, 0)), inline=False
+            )
+            embed.set_image(url=f"attachment://{filename}")
+            return {
+                "embed": embed,
+                "file": discord.File(io.BytesIO(prepared.submission_attachment), filename=filename),
+            }
 
         if prepared.anime is not None:
             anime = prepared.anime
@@ -536,7 +606,22 @@ class Daily18Cog(commands.Cog):
         except Exception as error:
             self._zablokuj_po_neurcitem_vysledku(krmivo, state.message_id, error, state)
             return "odesláno, ale DB commit selhal; feed je zablokovaný"
+        state.used_submission = navrh
         return "odesláno"
+
+    async def _notify_submission_used(self, submission: SubmissionRecord) -> None:
+        if submission.submitter_id is None:
+            return
+        try:
+            user = self.bot.get_user(submission.submitter_id)
+            if user is None:
+                user = await self.bot.fetch_user(submission.submitter_id)
+            await user.send(
+                f"Daily18 návrh #{submission.id} byl právě použit.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException, AttributeError):
+            return
 
     async def _pockej_na_chraneny_lifecycle(self, lifecycle: asyncio.Task[str]) -> str:
         cancelled = False
@@ -911,6 +996,8 @@ class Daily18Cog(commands.Cog):
                     state.message_id,
                     state.critical_error,
                 )
+            if result == "odesláno" and state.used_submission is not None:
+                await self._notify_submission_used(state.used_submission)
             return result
         finally:
             if posting_task is not None:
@@ -1144,13 +1231,13 @@ class Daily18Cog(commands.Cog):
             )
             return
         krmivo = next((item for item in _krmiva() if item.klic == feed.value), None)
-        if krmivo is None or interaction.channel_id != krmivo.kanal_id:
+        if krmivo is None:
             await interaction.followup.send(
                 "Návrh lze odeslat jen v cílovém 18+ kanálu tohoto feedu.", ephemeral=True
             )
             return
-        kanal = await self._overeny_kanal(krmivo.kanal_id)
-        if kanal is None or kanal.id != krmivo.kanal_id:
+        kanal = await self._interaction_target(interaction, krmivo, require_member=True)
+        if kanal is None:
             await interaction.followup.send(
                 "Návrh lze odeslat jen v cílovém 18+ kanálu tohoto feedu.", ephemeral=True
             )
@@ -1179,6 +1266,20 @@ class Daily18Cog(commands.Cog):
             await interaction.followup.send(
                 "Návrh teď neprošel bezpečnostním ověřením.", ephemeral=True
             )
+            return
+        kanal = await self._interaction_target(interaction, krmivo, require_member=True)
+        if kanal is None:
+            await interaction.followup.send(
+                "Návrh lze odeslat jen v cílovém 18+ kanálu tohoto feedu.", ephemeral=True
+            )
+            return
+        async with pool.acquire() as conn:
+            if source.source_kind == "redgifs":
+                refreshed_seen = await Daily18Queries.videne_globalne(conn, "redgifs:%")
+            else:
+                refreshed_seen = await Daily18Queries.videne_pro_feed(conn, krmivo.klic)
+        if validation.validated.media_key in refreshed_seen:
+            await interaction.followup.send("Tento zdroj už byl použit.", ephemeral=True)
             return
         result = await Daily18Queries.vytvor_navrh(
             pool,
@@ -1209,8 +1310,7 @@ class Daily18Cog(commands.Cog):
                 "Frontu lze zobrazit jen v cílovém 18+ kanálu.", ephemeral=True
             )
             return
-        kanal = await self._overeny_kanal(krmivo.kanal_id)
-        if kanal is None or kanal.id != interaction.channel_id:
+        if await self._interaction_target(interaction, krmivo, require_admin=True) is None:
             await interaction.followup.send(
                 "Frontu lze zobrazit jen v cílovém 18+ kanálu.", ephemeral=True
             )
@@ -1223,31 +1323,53 @@ class Daily18Cog(commands.Cog):
             limit=10,
             offset=(page - 1) * 10,
         )
+        if await self._interaction_target(interaction, krmivo, require_admin=True) is None:
+            await interaction.followup.send(
+                "Frontu lze zobrazit jen v cílovém 18+ kanálu.", ephemeral=True
+            )
+            return
         if not records:
             await interaction.followup.send("Ve frontě tohoto feedu nic nečeká.", ephemeral=True)
             return
         lines = [f"**Fronta {krmivo.klic} — strana {page}**"]
         for record in records:
             note = discord.utils.escape_mentions(discord.utils.escape_markdown(record.note or "—"))
-            lines.append(f"`#{record.id}` <{record.canonical_url}>\nPoznámka: {note}")
+            tags = ", ".join(discord.utils.escape_markdown(tag) for tag in record.tags) or "—"
+            entry = (
+                f"`#{record.id}` · feed `{record.feed}` · submitter `{record.submitter_id or 'anonym'}`\n"
+                f"<{record.canonical_url}>\nBezpečnostní tagy: {tags}\nPoznámka: {note}"
+            )
+            if len("\n\n".join((*lines, entry))) > 1900:
+                break
+            lines.append(entry)
         await interaction.followup.send(
-            "\n".join(lines)[:1900],
+            "\n\n".join(lines),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
+            suppress_embeds=True,
         )
 
     @daily18.command(name="review", description="Approve or reject one pending submission")
     @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.choices(
+        decision=[
+            app_commands.Choice(name="approve", value="approve"),
+            app_commands.Choice(name="reject", value="reject"),
+        ]
+    )
     async def review(
         self,
         interaction: Interaction,
         submission_id: int,
-        approve: bool,
+        decision: app_commands.Choice[str],
         reason: str | None = None,
     ):
         await interaction.response.defer(ephemeral=True)
         if interaction.guild_id is None:
             await interaction.followup.send("Kontrola je dostupná jen na serveru.", ephemeral=True)
+            return
+        if decision.value not in {"approve", "reject"}:
+            await interaction.followup.send("Neplatné rozhodnutí.", ephemeral=True)
             return
         try:
             normalized_reason = validate_note(reason)
@@ -1265,8 +1387,12 @@ class Daily18Cog(commands.Cog):
             )
             return
         krmivo = next((item for item in _krmiva() if item.klic == record.feed), None)
-        kanal = await self._overeny_kanal(krmivo.kanal_id) if krmivo is not None else None
-        if krmivo is None or interaction.channel_id != krmivo.kanal_id or kanal is None:
+        kanal = (
+            await self._interaction_target(interaction, krmivo, require_admin=True)
+            if krmivo is not None
+            else None
+        )
+        if krmivo is None or kanal is None:
             await interaction.followup.send(
                 "Kontrola patří do cílového 18+ kanálu návrhu.", ephemeral=True
             )
@@ -1276,12 +1402,20 @@ class Daily18Cog(commands.Cog):
             guild_id=int(interaction.guild_id),
             submission_id=record.id,
             reviewer_id=int(interaction.user.id),
-            approve=approve,
+            approve=decision.value == "approve",
             reason=normalized_reason,
         )
         if decided is None:
             await interaction.followup.send("Návrh už byl mezitím vyřízen.", ephemeral=True)
             return
+        approve = decision.value == "approve"
+        logger.info(
+            "[Daily18] review guild=%s id=%s reviewer=%s decision=%s",
+            interaction.guild_id,
+            record.id,
+            interaction.user.id,
+            decision.value,
+        )
         await interaction.followup.send(
             f"Návrh #{record.id} byl {'schválen' if approve else 'zamítnut'}.",
             ephemeral=True,

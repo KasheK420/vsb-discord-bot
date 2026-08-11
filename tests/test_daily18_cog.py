@@ -129,7 +129,8 @@ class _FakeInteractionFollowup:
     def __init__(self, interaction):
         self.interaction = interaction
 
-    async def send(self, content=None, *, embed=None, ephemeral=False, **_kwargs):
+    async def send(self, content=None, *, embed=None, ephemeral=False, **kwargs):
+        self.interaction.followup_kwargs.append(kwargs)
         self.interaction._record(content=content, embed=embed, ephemeral=ephemeral)
 
 
@@ -138,11 +139,13 @@ class _FakeInteraction:
         self.channel_id = channel_id
         self.guild_id = guild_id
         self.user = SimpleNamespace(id=user_id, bot=False)
+        self.permissions = SimpleNamespace(manage_guild=True)
         self.response = _FakeInteractionResponse(self)
         self.followup = _FakeInteractionFollowup(self)
         self.deferred_ephemeral = False
         self.last_ephemeral = None
         self.last_embed = None
+        self.followup_kwargs: list[dict] = []
 
     def _record(self, *, content, embed, ephemeral):
         assert ephemeral is True
@@ -157,6 +160,7 @@ def _cog(channel_or_channels):
 @pytest.fixture(autouse=True)
 def _bez_discordu(monkeypatch):
     monkeypatch.setattr(modul.discord, "TextChannel", _FakeKanal)
+    monkeypatch.setattr(modul.discord, "Member", SimpleNamespace)
 
 
 def _media() -> RedgifsMedia:
@@ -238,6 +242,8 @@ def _validated_submission() -> SubmissionValidation:
             media_key="redgifs:Abc123",
             tags=("female", "solo"),
             redgifs=_media(),
+            attachment=b"validated-gif",
+            attachment_filename="submission-Abc123.gif",
         ),
         None,
     )
@@ -1700,6 +1706,68 @@ async def test_submit_anime_cte_feedove_videne_pred_sitovou_validaci(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_submit_po_sitovem_await_znovu_cte_videne_a_fail_closed(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL)
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=KANAL)
+    monkeypatch.setattr(modul, "_krmiva", lambda: [HOLKA])
+    conn = object()
+
+    @asynccontextmanager
+    async def acquire():
+        yield conn
+
+    monkeypatch.setattr(modul.database_service, "pool", SimpleNamespace(acquire=acquire))
+    monkeypatch.setattr(cog.service, "over_navrh", AsyncMock(return_value=_validated_submission()))
+    seen = AsyncMock(side_effect=[set(), {"redgifs:Abc123"}])
+    create = AsyncMock()
+    monkeypatch.setattr(Daily18Queries, "videne_globalne", seen)
+    monkeypatch.setattr(Daily18Queries, "vytvor_navrh", create)
+
+    await cog.submit.callback(
+        cog,
+        interaction,
+        app_commands.Choice(name="holka", value="holka"),
+        "https://www.redgifs.com/watch/Abc123",
+        None,
+    )
+
+    assert seen.await_count == 2
+    create.assert_not_awaited()
+    assert "už byl použit" in interaction.last_ephemeral
+
+
+@pytest.mark.asyncio
+async def test_submit_po_sitovem_await_znovu_overi_nsfw_pred_enqueue(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL, nsfw_sequence=[True, False])
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=KANAL)
+    monkeypatch.setattr(modul, "_krmiva", lambda: [HOLKA])
+    conn = object()
+
+    @asynccontextmanager
+    async def acquire():
+        yield conn
+
+    monkeypatch.setattr(modul.database_service, "pool", SimpleNamespace(acquire=acquire))
+    monkeypatch.setattr(cog.service, "over_navrh", AsyncMock(return_value=_validated_submission()))
+    monkeypatch.setattr(Daily18Queries, "videne_globalne", AsyncMock(return_value=set()))
+    create = AsyncMock()
+    monkeypatch.setattr(Daily18Queries, "vytvor_navrh", create)
+
+    await cog.submit.callback(
+        cog,
+        interaction,
+        app_commands.Choice(name="holka", value="holka"),
+        "https://www.redgifs.com/watch/Abc123",
+        None,
+    )
+
+    create.assert_not_awaited()
+    assert "cílovém 18+ kanálu" in interaction.last_ephemeral
+
+
+@pytest.mark.asyncio
 async def test_explicitni_queue_post_revaliduje_a_atomicky_propoji_submittera(monkeypatch):
     channel = _FakeKanal(nsfw=True, channel_id=KANAL, message_id=1001)
     cog = _cog(channel)
@@ -1716,6 +1784,142 @@ async def test_explicitni_queue_post_revaliduje_a_atomicky_propoji_submittera(mo
     assert commit.await_args.kwargs["source_kind"] == "submission"
     assert commit.await_args.kwargs["submission_id"] == 91
     assert commit.await_args.kwargs["submitter_id"] == 5678
+
+
+@pytest.mark.asyncio
+async def test_queue_post_posle_presne_validovane_bytes_bez_druheho_downloadu(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL, message_id=1002)
+    cog = _cog(channel)
+    _conn, _commit = _db(monkeypatch)
+    record = _submission_record()
+    source = record.source
+    validation = SubmissionValidation(
+        ValidatedSubmission(
+            source=source,
+            media_key="redgifs:Abc123",
+            tags=("female", "solo"),
+            redgifs=_media(),
+            attachment=b"already-rendered-gif",
+            attachment_filename="submission-91.gif",
+        ),
+        None,
+    )
+    monkeypatch.setattr(Daily18Queries, "dalsi_schvaleny", AsyncMock(return_value=record))
+    monkeypatch.setattr(cog.service, "over_navrh", AsyncMock(return_value=validation))
+    monkeypatch.setattr(cog.service, "fakt", AsyncMock(return_value=None))
+    monkeypatch.setattr(cog.service, "stahni_redgifs", AsyncMock())
+    monkeypatch.setattr(cog.service, "video_na_gif", AsyncMock())
+
+    assert await cog.posli(HOLKA, rucne=True, source=QueueSource.QUEUE) == "odesláno"
+
+    payload = channel.poslano[0]
+    assert payload["file"].filename == "submission-91.gif"
+    assert payload["embed"].image.url == "attachment://submission-91.gif"
+    cog.service.stahni_redgifs.assert_not_awaited()
+    cog.service.video_na_gif.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pouzity_navrh_posle_stručne_dm_az_po_release_post_locku(monkeypatch):
+    events: list[str] = []
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL, message_id=1003, events=events)
+    cog = _cog(channel)
+    _db(monkeypatch, events=events)
+    record = _submission_record()
+    monkeypatch.setattr(Daily18Queries, "dalsi_schvaleny", AsyncMock(return_value=record))
+    monkeypatch.setattr(cog.service, "over_navrh", AsyncMock(return_value=_validated_submission()))
+    monkeypatch.setattr(cog.service, "fakt", AsyncMock(return_value=None))
+    dm_calls = []
+
+    async def send_dm(content, **kwargs):
+        dm_calls.append((content, kwargs))
+        events.append("dm")
+
+    cog.bot.get_user = lambda _id: SimpleNamespace(send=send_dm)
+
+    assert await cog.posli(HOLKA, rucne=True, source=QueueSource.QUEUE) == "odesláno"
+    assert events.index("advisory_release") < events.index("dm")
+    assert "#91" in dm_calls[0][0]
+    assert "https://" not in dm_calls[0][0]
+    assert isinstance(dm_calls[0][1]["allowed_mentions"], discord.AllowedMentions)
+
+
+@pytest.mark.asyncio
+async def test_neuspesny_submission_commit_submittera_neinformuje(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL, message_id=1004)
+    cog = _cog(channel)
+    _db(monkeypatch, commit=AsyncMock(side_effect=RuntimeError("commit")))
+    record = _submission_record()
+    monkeypatch.setattr(Daily18Queries, "dalsi_schvaleny", AsyncMock(return_value=record))
+    monkeypatch.setattr(cog.service, "over_navrh", AsyncMock(return_value=_validated_submission()))
+    monkeypatch.setattr(cog.service, "fakt", AsyncMock(return_value=None))
+    user = SimpleNamespace(send=AsyncMock())
+    cog.bot.get_user = lambda _id: user
+
+    assert "DB commit selhal" in await cog.posli(HOLKA, rucne=True, source=QueueSource.QUEUE)
+    user.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_queue_po_await_znovu_overi_manage_guild_scope_a_neukaze_media(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL)
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=KANAL)
+    monkeypatch.setattr(modul, "_krmiva", lambda: [HOLKA])
+
+    async def pending(*_args, **_kwargs):
+        interaction.permissions.manage_guild = False
+        return [_submission_record()]
+
+    monkeypatch.setattr(Daily18Queries, "cekajici_navrhy", pending)
+    monkeypatch.setattr(modul.database_service, "pool", object())
+
+    await cog.queue.callback(cog, interaction, 1)
+
+    assert "cílovém 18+ kanálu" in interaction.last_ephemeral
+
+
+@pytest.mark.asyncio
+async def test_queue_ukazuje_bounded_cely_zaznam_bez_mentions_a_embedu(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL)
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=KANAL)
+    record = replace(_submission_record(), note="@everyone " + "x" * 3000)
+    monkeypatch.setattr(modul, "_krmiva", lambda: [HOLKA])
+    monkeypatch.setattr(Daily18Queries, "cekajici_navrhy", AsyncMock(return_value=[record]))
+    monkeypatch.setattr(modul.database_service, "pool", object())
+
+    await cog.queue.callback(cog, interaction, 1)
+
+    assert len(interaction.last_ephemeral) < 1900
+    assert "#91" not in interaction.last_ephemeral  # whole oversized entry is omitted, never sliced
+    kwargs = interaction.followup_kwargs[-1]
+    assert kwargs["suppress_embeds"] is True
+    assert isinstance(kwargs["allowed_mentions"], discord.AllowedMentions)
+
+
+@pytest.mark.asyncio
+async def test_review_po_await_znovu_overi_scope_pred_podminenym_rozhodnutim(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL)
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=KANAL)
+    monkeypatch.setattr(modul, "_krmiva", lambda: [HOLKA])
+
+    async def read(*_args, **_kwargs):
+        interaction.channel_id = KANAL + 99
+        return _submission_record()
+
+    decide = AsyncMock(return_value=_submission_record(status=SubmissionStatus.APPROVED))
+    monkeypatch.setattr(Daily18Queries, "nacti_navrh", read)
+    monkeypatch.setattr(Daily18Queries, "rozhodni_navrh", decide)
+    monkeypatch.setattr(modul.database_service, "pool", object())
+
+    await cog.review.callback(
+        cog, interaction, 91, app_commands.Choice(name="approve", value="approve"), None
+    )
+
+    decide.assert_not_awaited()
+    assert "cílového 18+ kanálu" in interaction.last_ephemeral
 
 
 @pytest.mark.asyncio

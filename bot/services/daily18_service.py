@@ -377,6 +377,8 @@ class Daily18Service:
                     media_key=accepted.key,
                     tags=accepted.tags,
                     redgifs=accepted,
+                    attachment=rendered,
+                    attachment_filename=f"submission-{source.source_id}.gif",
                 ),
                 None,
             )
@@ -384,9 +386,12 @@ class Daily18Service:
         anime = await self._exact_anime(source)
         if anime is None:
             return SubmissionValidation(None, "source_unavailable")
+        rating = anime.get("rating")
+        if not isinstance(rating, str) or rating not in {"s", "q", "e"}:
+            return SubmissionValidation(None, "unsafe_anime")
         reason = je_pouzitelny(
             tag_string=str(anime["tagy"]),
-            rating=anime["rating"],
+            rating=rating,
             file_url=anime["soubor"],
             banned=bool(anime["banned"]),
             deleted=bool(anime["deleted"]),
@@ -411,6 +416,8 @@ class Daily18Service:
                 media_key=media_key,
                 tags=tags,
                 anime=anime,
+                attachment=body,
+                attachment_filename=f"submission-{source.source_id}.jpg",
             ),
             None,
         )

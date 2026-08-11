@@ -335,3 +335,254 @@ async def test_submission_queue_is_unique_scoped_and_used_in_the_same_post_trans
         now=datetime(2026, 8, 12, 12, tzinfo=UTC),
     )
     assert duplicate.status is SubmissionCreateStatus.DUPLICATE
+
+
+async def test_submission_gather_races_enforce_same_source_pending_and_conditional_consumption(
+    clean_db,
+):
+    await _ensure(clean_db)
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    source = SubmissionSource(
+        "holka", "redgifs", "RaceOne", "https://www.redgifs.com/watch/RaceOne"
+    )
+
+    same_source = await asyncio.gather(
+        *(
+            Daily18Queries.vytvor_navrh(
+                clean_db, guild_id=10, submitter_id=99, source=source, tags=(), note=None, now=now
+            )
+            for _ in range(2)
+        )
+    )
+    assert sorted(item.status for item in same_source) == [
+        SubmissionCreateStatus.CREATED,
+        SubmissionCreateStatus.DUPLICATE,
+    ]
+    submission_id = next(
+        item.submission_id for item in same_source if item.submission_id is not None
+    )
+
+    decisions = await asyncio.gather(
+        Daily18Queries.rozhodni_navrh(
+            clean_db,
+            guild_id=10,
+            submission_id=submission_id,
+            reviewer_id=1,
+            approve=True,
+            reason="ok",
+        ),
+        Daily18Queries.rozhodni_navrh(
+            clean_db,
+            guild_id=10,
+            submission_id=submission_id,
+            reviewer_id=2,
+            approve=False,
+            reason="no",
+        ),
+    )
+    assert sum(item is not None for item in decisions) == 1
+    assert next(item for item in decisions if item is not None).status is SubmissionStatus.APPROVED
+
+    async def consume(message_id: int):
+        async with clean_db.acquire() as conn:
+            return await Daily18Queries.zapis_uspesny_post(
+                conn,
+                feed="holka",
+                den=date(2026, 8, 11),
+                automaticky=True,
+                poradi=message_id,
+                media_key="redgifs:RaceOne",
+                fact_key=None,
+                message_id=message_id,
+                guild_id=10,
+                channel_id=20,
+                source_kind="submission",
+                query=None,
+                tags=(),
+                submitter_id=99,
+                submission_id=submission_id,
+            )
+
+    raced_consumers = await asyncio.gather(consume(501), consume(502), return_exceptions=True)
+    assert sum(value is True for value in raced_consumers) == 1
+    assert sum(isinstance(value, RuntimeError) for value in raced_consumers) == 1
+    async with clean_db.acquire() as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT count(*) FROM daily18_posts WHERE submission_id=$1", submission_id
+            )
+            == 1
+        )
+        assert (
+            await conn.fetchval("SELECT status FROM daily18_submissions WHERE id=$1", submission_id)
+            == "used"
+        )
+
+
+async def test_submission_limits_and_post_dedup_failure_rollback_preserve_approved(clean_db):
+    await _ensure(clean_db)
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+
+    for number in range(5):
+        created_for_rate = await Daily18Queries.vytvor_navrh(
+            clean_db,
+            guild_id=12,
+            submitter_id=101,
+            source=SubmissionSource(
+                "holka", "redgifs", f"Rate{number}", f"https://www.redgifs.com/watch/Rate{number}"
+            ),
+            tags=(),
+            note=None,
+            now=now,
+        )
+        assert created_for_rate.status is SubmissionCreateStatus.CREATED
+        assert created_for_rate.submission_id is not None
+        assert (
+            await Daily18Queries.rozhodni_navrh(
+                clean_db,
+                guild_id=12,
+                submission_id=created_for_rate.submission_id,
+                reviewer_id=1,
+                approve=False,
+                reason="test",
+            )
+            is not None
+        )
+    rate_limited = await Daily18Queries.vytvor_navrh(
+        clean_db,
+        guild_id=12,
+        submitter_id=101,
+        source=SubmissionSource("holka", "redgifs", "Rate6", "https://www.redgifs.com/watch/Rate6"),
+        tags=(),
+        note=None,
+        now=now,
+    )
+    assert rate_limited.status is SubmissionCreateStatus.RATE_LIMIT
+
+    pending = await asyncio.gather(
+        *(
+            Daily18Queries.vytvor_navrh(
+                clean_db,
+                guild_id=11,
+                submitter_id=100,
+                source=SubmissionSource(
+                    "holka",
+                    "redgifs",
+                    f"Pending{number}",
+                    f"https://www.redgifs.com/watch/Pending{number}",
+                ),
+                tags=(),
+                note=None,
+                now=now,
+            )
+            for number in range(4)
+        )
+    )
+    assert sum(item.status is SubmissionCreateStatus.CREATED for item in pending) == 3
+    assert sum(item.status is SubmissionCreateStatus.PENDING_LIMIT for item in pending) == 1
+
+    created = next(item for item in pending if item.status is SubmissionCreateStatus.CREATED)
+    assert created.submission_id is not None
+    approved = await Daily18Queries.rozhodni_navrh(
+        clean_db,
+        guild_id=11,
+        submission_id=created.submission_id,
+        reviewer_id=1,
+        approve=True,
+        reason="ok",
+    )
+    assert approved is not None
+    async with clean_db.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO daily18_seen(feed, klic) VALUES ($1, $2)", "holka", "redgifs:Pending0"
+        )
+        with pytest.raises(RuntimeError, match="dedup konflikt"):
+            await Daily18Queries.zapis_uspesny_post(
+                conn,
+                feed="holka",
+                den=date(2026, 8, 11),
+                automaticky=True,
+                poradi=1,
+                media_key="redgifs:Pending0",
+                fact_key=None,
+                message_id=601,
+                guild_id=11,
+                channel_id=20,
+                source_kind="submission",
+                query=None,
+                tags=(),
+                submitter_id=100,
+                submission_id=created.submission_id,
+            )
+        assert (
+            await conn.fetchval(
+                "SELECT status FROM daily18_submissions WHERE id=$1", created.submission_id
+            )
+            == "approved"
+        )
+        assert await conn.fetchval("SELECT count(*) FROM daily18_posts WHERE message_id=601") == 0
+
+
+async def test_cleanup_waits_for_post_lock_before_expiring_old_approved_submission(clean_db):
+    await _ensure(clean_db)
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    source = SubmissionSource(
+        "holka", "redgifs", "OldApproved", "https://www.redgifs.com/watch/OldApproved"
+    )
+    created = await Daily18Queries.vytvor_navrh(
+        clean_db,
+        guild_id=13,
+        submitter_id=102,
+        source=source,
+        tags=(),
+        note=None,
+        now=now - timedelta(days=100),
+    )
+    assert created.submission_id is not None
+    assert (
+        await Daily18Queries.rozhodni_navrh(
+            clean_db,
+            guild_id=13,
+            submission_id=created.submission_id,
+            reviewer_id=1,
+            approve=True,
+            reason="ok",
+        )
+        is not None
+    )
+    async with clean_db.acquire() as conn:
+        await conn.execute(
+            "UPDATE daily18_submissions SET reviewed_at=$2 WHERE id=$1",
+            created.submission_id,
+            now - timedelta(days=100),
+        )
+    async with clean_db.acquire() as cleanup_conn:
+        async with Daily18Queries.post_lock(clean_db) as post_conn:
+            cleanup = asyncio.create_task(Daily18Queries.anonymizuj_navrhy(cleanup_conn, now=now))
+            await asyncio.sleep(0)
+            assert not cleanup.done()
+            assert await Daily18Queries.zapis_uspesny_post(
+                post_conn,
+                feed="holka",
+                den=date(2026, 8, 11),
+                automaticky=True,
+                poradi=1,
+                media_key="redgifs:OldApproved",
+                fact_key=None,
+                message_id=701,
+                guild_id=13,
+                channel_id=20,
+                source_kind="submission",
+                query=None,
+                tags=(),
+                submitter_id=102,
+                submission_id=created.submission_id,
+            )
+        await cleanup
+    async with clean_db.acquire() as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT status FROM daily18_submissions WHERE id=$1", created.submission_id
+            )
+            == "used"
+        )

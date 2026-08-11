@@ -555,20 +555,30 @@ class Daily18Queries:
         submission_id: int | None = None,
     ) -> bool:
         """Atomicky zapise stav az po uspesnem odeslani na Discord."""
+        if (submission_id is None) == (source_kind == "submission"):
+            raise ValueError("daily18 source_kind a submission_id nejsou konzistentni")
         async with conn.transaction():
             if submission_id is not None:
-                transition = await conn.execute(
+                transition = await conn.fetchrow(
                     """
                     UPDATE daily18_submissions
                     SET status='used', used_at=NOW(), used_message_id=$3
                     WHERE guild_id=$1 AND id=$2 AND status='approved'
+                    RETURNING feed, source_kind, source_id, submitter_id
                     """,
                     guild_id,
                     submission_id,
                     message_id,
                 )
-                if _affected_rows(transition) != 1:
+                if transition is None:
                     raise RuntimeError("daily18 submission uz neni schvalena")
+                expected_key = f"{transition['source_kind']}:{transition['source_id']}"
+                if (
+                    transition["feed"] != feed
+                    or transition["submitter_id"] != submitter_id
+                    or expected_key != media_key
+                ):
+                    raise RuntimeError("daily18 submission neodpovida pripravenemu postu")
             await conn.execute(
                 """
                 INSERT INTO daily18_state(
@@ -863,6 +873,10 @@ class Daily18Queries:
     ) -> SubmissionRetentionResult:
         current_time = now or datetime.now(UTC)
         async with conn.transaction():
+            # Lock order is cleanup-session lock -> POST_LOCK_ID. Posting only
+            # takes POST_LOCK_ID, so expiry cannot revoke an approved row from
+            # selection through the post-success conditional transition.
+            await conn.fetchval("SELECT pg_advisory_xact_lock($1)", POST_LOCK_ID)
             commands = [
                 await conn.execute(
                     """
