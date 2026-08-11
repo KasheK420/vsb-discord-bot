@@ -10,12 +10,16 @@
 from __future__ import annotations
 
 import asyncio
+import socket
+from contextlib import asynccontextmanager
 from datetime import date
 from random import Random
 from unittest.mock import AsyncMock
 
+import aiohttp
 import pytest
 
+import bot.services.daily18_service as modul
 from bot.services.daily18_service import Daily18Service
 from bot.utils.daily18_facts import DailyFact
 from bot.utils.daily18_redgifs import REDGIFS_POLICIES
@@ -343,15 +347,59 @@ class _RaisingContext:
         return False
 
 
-def _download_service(session):
+def _download_service(session, *, allowed_urls=None):
     service = Daily18Service()
+    service.download_urls = []
+    service.download_timeouts = []
 
-    async def _sess():
-        return session
+    @asynccontextmanager
+    async def _redgifs_session(url, timeout):
+        service.download_urls.append(url)
+        service.download_timeouts.append(timeout)
+        if allowed_urls is not None and url not in allowed_urls:
+            yield None
+            return
+        yield session
 
-    service._sess = _sess
-    service._redgifs_url_is_safe = AsyncMock(return_value=True)
+    service._redgifs_session = _redgifs_session
     return service
+
+
+@pytest.mark.asyncio
+async def test_redgifs_dns_lookup_ma_kratky_timeout(monkeypatch):
+    service = Daily18Service()
+    lookup_started = asyncio.Event()
+
+    async def stuck_lookup(*_args, **_kwargs):
+        lookup_started.set()
+        await asyncio.Event().wait()
+
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "getaddrinfo", stuck_lookup)
+    monkeypatch.setattr(modul, "REDGIFS_DNS_TIMEOUT_S", 0.01, raising=False)
+
+    assert await service._resolve_redgifs_target("https://media.redgifs.com/A.mp4") is None
+    assert lookup_started.is_set()
+
+
+@pytest.mark.asyncio
+async def test_redgifs_session_pouziva_overenou_ip_bez_druheho_dns(monkeypatch):
+    service = Daily18Service()
+    loop = asyncio.get_running_loop()
+    lookup = AsyncMock(
+        return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+        ]
+    )
+    monkeypatch.setattr(loop, "getaddrinfo", lookup)
+    timeout = aiohttp.ClientTimeout(connect=5, total=20)
+
+    async with service._redgifs_session("https://media.redgifs.com/A.mp4", timeout) as session:
+        assert session is not None
+        pinned = await session.connector._resolver.resolve("media.redgifs.com", 443)
+
+    assert lookup.await_count == 1
+    assert [record["host"] for record in pinned] == ["93.184.216.34"]
 
 
 @pytest.mark.asyncio
@@ -373,8 +421,8 @@ async def test_stahni_redgifs_streamuje_s_vypnutymi_redirecty_a_timeoutem():
     assert result == b"video-data"
     _, kwargs = session.calls[0]
     assert kwargs["allow_redirects"] is False
-    assert kwargs["timeout"].connect == 5
-    assert kwargs["timeout"].total == 20
+    assert service.download_timeouts[0].connect == 5
+    assert service.download_timeouts[0].total == 20
 
 
 @pytest.mark.asyncio
@@ -403,12 +451,12 @@ async def test_stahni_redgifs_nepokracuje_na_nebezpecny_redirect(location):
         headers={"Location": location, "Content-Type": "text/html"},
     )
     session = _DownloadSession([response])
-    service = _download_service(session)
-    service._redgifs_url_is_safe = modul_safe = AsyncMock(side_effect=[True, False])
+    original = "https://media.redgifs.com/A.mp4"
+    service = _download_service(session, allowed_urls={original})
 
-    assert await service.stahni_redgifs("https://media.redgifs.com/A.mp4", max_bytes=100) is None
+    assert await service.stahni_redgifs(original, max_bytes=100) is None
     assert len(session.calls) == 1
-    assert modul_safe.await_count == 2
+    assert service.download_urls == [original, location]
 
 
 @pytest.mark.asyncio

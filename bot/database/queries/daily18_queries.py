@@ -84,6 +84,16 @@ class Daily18Queries:
         return row["last_posted"], bool(row["paused"])
 
     @staticmethod
+    async def stav_na_conn(conn: asyncpg.Connection, feed: str) -> tuple[date | None, bool]:
+        """Na caller-owned spojení znovu načte stav pod post advisory lockem."""
+        row = await conn.fetchrow(
+            "SELECT last_posted, paused FROM daily18_state WHERE feed=$1", feed
+        )
+        if row is None:
+            return None, False
+        return row["last_posted"], bool(row["paused"])
+
+    @staticmethod
     async def zapis_odeslani(pool: asyncpg.Pool | None, feed: str, den: date) -> None:
         if pool is None:
             return

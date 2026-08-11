@@ -34,7 +34,9 @@ import ipaddress
 import logging
 import random
 import socket
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -62,6 +64,40 @@ logger = logging.getLogger(__name__)
 USER_AGENT = "VSBDiscordBot/1.0 (https://vsb-discord.cz; Discord bot pro VSB-TUO)"
 
 HTTP_TIMEOUT_S = 20
+REDGIFS_DNS_TIMEOUT_S = 3.0
+
+
+@dataclass(frozen=True)
+class _ResolvedRedgifsTarget:
+    hostname: str
+    port: int
+    addresses: tuple[tuple[int, str], ...]
+
+
+class _PinnedResolver(aiohttp.abc.AbstractResolver):
+    """Resolver, který konektoru vrátí pouze předem ověřené veřejné IP."""
+
+    def __init__(self, target: _ResolvedRedgifsTarget):
+        self._target = target
+
+    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET) -> list[dict]:
+        if host.casefold().rstrip(".") != self._target.hostname:
+            raise OSError("pinned resolver odmítl jiný hostname")
+        return [
+            {
+                "hostname": host,
+                "host": address,
+                "port": port or self._target.port,
+                "family": address_family,
+                "proto": socket.IPPROTO_TCP,
+                "flags": socket.AI_NUMERICHOST,
+            }
+            for address_family, address in self._target.addresses
+        ]
+
+    async def close(self) -> None:
+        return None
+
 
 #: Kolikrát zkusit jiný příspěvek, než to na dané kolo vzdáme.
 #:
@@ -383,28 +419,69 @@ class Daily18Service:
     #: mobilu načítá nepříjemně dlouho a kvalitu už to nevrátí.
     GIF_MAX_MB = 9.0
 
-    async def _redgifs_url_is_safe(self, url: str) -> bool:
-        """Ověří RedGIFs host i jeho aktuální DNS odpověď proti SSRF."""
+    async def _resolve_redgifs_target(self, url: str) -> _ResolvedRedgifsTarget | None:
+        """Časově omezeně ověří URL a vrátí IP určené pro stejný request."""
         if not is_allowed_redgifs_media_url(url):
-            return False
+            return None
         hostname = urlparse(url).hostname
         if hostname is None:
-            return False
+            return None
+        hostname = hostname.casefold().rstrip(".")
         try:
-            addresses = await asyncio.get_running_loop().getaddrinfo(
-                hostname,
-                443,
-                type=socket.SOCK_STREAM,
+            addresses = await asyncio.wait_for(
+                asyncio.get_running_loop().getaddrinfo(
+                    hostname,
+                    443,
+                    family=socket.AF_UNSPEC,
+                    type=socket.SOCK_STREAM,
+                    proto=socket.IPPROTO_TCP,
+                ),
+                timeout=REDGIFS_DNS_TIMEOUT_S,
             )
+        except TimeoutError:
+            logger.warning("[Daily18] DNS pro RedGIFs médium překročilo timeout")
+            return None
         except OSError as error:
             logger.warning("[Daily18] DNS pro RedGIFs médium selhalo: %s", error)
-            return False
+            return None
         if not addresses:
-            return False
+            return None
         try:
-            return all(ipaddress.ip_address(address[4][0]).is_global for address in addresses)
+            pinned = tuple(
+                dict.fromkeys(
+                    (address[0], str(ipaddress.ip_address(address[4][0]))) for address in addresses
+                )
+            )
         except ValueError:
-            return False
+            return None
+        if not pinned or not all(
+            ipaddress.ip_address(address).is_global for _family, address in pinned
+        ):
+            return None
+        return _ResolvedRedgifsTarget(hostname, 443, pinned)
+
+    async def _redgifs_url_is_safe(self, url: str) -> bool:
+        """Kompatibilní boolean brána pro samostatné validační callery."""
+        return await self._resolve_redgifs_target(url) is not None
+
+    @asynccontextmanager
+    async def _redgifs_session(
+        self, url: str, timeout: aiohttp.ClientTimeout
+    ) -> AsyncIterator[aiohttp.ClientSession | None]:
+        target = await self._resolve_redgifs_target(url)
+        if target is None:
+            yield None
+            return
+        connector = aiohttp.TCPConnector(
+            resolver=_PinnedResolver(target),
+            use_dns_cache=False,
+        )
+        async with aiohttp.ClientSession(
+            headers={"User-Agent": USER_AGENT},
+            timeout=timeout,
+            connector=connector,
+        ) as session:
+            yield session
 
     async def stahni_redgifs(self, url: str, *, max_bytes: int) -> bytes | None:
         """Stáhne omezené RedGIFs video bez automatických redirectů."""
@@ -413,46 +490,44 @@ class Daily18Service:
         current = url
         timeout = aiohttp.ClientTimeout(connect=5, total=HTTP_TIMEOUT_S)
         try:
-            sess = await self._sess()
             for _hop in range(4):
-                if not await self._redgifs_url_is_safe(current):
-                    logger.warning("[Daily18] odmítnuta URL RedGIFs média: %s", current)
-                    return None
-                async with sess.get(
-                    current,
-                    allow_redirects=False,
-                    timeout=timeout,
-                    headers={"Accept": "video/mp4"},
-                ) as response:
-                    if response.status in {301, 302, 303, 307, 308}:
-                        location = response.headers.get("Location")
-                        if not location:
-                            return None
-                        redirected = urljoin(current, location)
-                        if not await self._redgifs_url_is_safe(redirected):
-                            logger.warning("[Daily18] odmítnut RedGIFs redirect: %s", redirected)
-                            return None
-                        current = redirected
-                        continue
-                    if response.status != 200:
+                async with self._redgifs_session(current, timeout) as sess:
+                    if sess is None:
+                        logger.warning("[Daily18] odmítnuta URL RedGIFs média: %s", current)
                         return None
-                    content_type = (
-                        response.headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
-                    )
-                    if not content_type.startswith("video/"):
-                        logger.warning("[Daily18] RedGIFs médium má MIME %r", content_type)
-                        return None
-                    raw_length = response.headers.get("Content-Length")
-                    if raw_length:
-                        length = int(raw_length)
-                        if length < 0 or length > max_bytes:
+                    async with sess.get(
+                        current,
+                        allow_redirects=False,
+                        headers={"Accept": "video/mp4"},
+                    ) as response:
+                        if response.status in {301, 302, 303, 307, 308}:
+                            location = response.headers.get("Location")
+                            if not location:
+                                return None
+                            current = urljoin(current, location)
+                            continue
+                        if response.status != 200:
                             return None
-                    chunks = bytearray()
-                    async for chunk in response.content.iter_chunked(64 * 1024):
-                        chunks.extend(chunk)
-                        if len(chunks) > max_bytes:
+                        content_type = (
+                            response.headers.get("Content-Type", "")
+                            .split(";", 1)[0]
+                            .strip()
+                            .casefold()
+                        )
+                        if not content_type.startswith("video/"):
+                            logger.warning("[Daily18] RedGIFs médium má MIME %r", content_type)
                             return None
-                    return bytes(chunks)
+                        raw_length = response.headers.get("Content-Length")
+                        if raw_length:
+                            length = int(raw_length)
+                            if length < 0 or length > max_bytes:
+                                return None
+                        chunks = bytearray()
+                        async for chunk in response.content.iter_chunked(64 * 1024):
+                            chunks.extend(chunk)
+                            if len(chunks) > max_bytes:
+                                return None
+                        return bytes(chunks)
             logger.warning("[Daily18] příliš mnoho redirectů RedGIFs média")
             return None
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError) as error:

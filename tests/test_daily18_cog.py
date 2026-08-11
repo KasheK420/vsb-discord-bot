@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -45,6 +46,9 @@ class _FakeKanal:
         filesize_limit: int = 8 * 1024 * 1024,
         nsfw_sequence: list[bool] | None = None,
         events: list[str] | None = None,
+        send_started: asyncio.Event | None = None,
+        send_release: asyncio.Event | None = None,
+        send_cancelled: bool = False,
     ):
         self.id = channel_id
         self.name = "daily18"
@@ -55,6 +59,9 @@ class _FakeKanal:
         self.send_error = send_error
         self.tracker = tracker
         self.events = events
+        self.send_started = send_started
+        self.send_release = send_release
+        self.send_cancelled = send_cancelled
         self.poslano: list[dict] = []
 
     def is_nsfw(self) -> bool:
@@ -65,6 +72,12 @@ class _FakeKanal:
     async def send(self, **kwargs):
         if self.events is not None:
             self.events.append("send")
+        if self.send_started is not None:
+            self.send_started.set()
+        if self.send_release is not None:
+            await self.send_release.wait()
+        if self.send_cancelled:
+            raise asyncio.CancelledError
         if self.tracker is not None:
             await self.tracker.enter()
         if self.send_error is not None:
@@ -175,11 +188,18 @@ def _db(monkeypatch, *, events=None, commit=None):
             events.append(f"order:{feed}")
         return 7
 
+    async def state(_conn, feed):
+        assert _conn is conn
+        if events is not None:
+            events.append(f"state:{feed}")
+        return None, False
+
     commit_mock = commit or AsyncMock(return_value=True)
     monkeypatch.setattr(Daily18Queries, "post_lock", staticmethod(post_lock))
     monkeypatch.setattr(Daily18Queries, "videne_globalne", staticmethod(seen))
     monkeypatch.setattr(Daily18Queries, "videne_pro_feed", staticmethod(seen_feed))
     monkeypatch.setattr(Daily18Queries, "nahled_poradi", staticmethod(order))
+    monkeypatch.setattr(Daily18Queries, "stav_na_conn", staticmethod(state), raising=False)
     monkeypatch.setattr(Daily18Queries, "zapis_uspesny_post", commit_mock)
     return conn, commit_mock
 
@@ -258,6 +278,221 @@ async def test_dva_soubezne_posty_ruzneho_feedu_serializuje_globalni_lock(monkey
     await asyncio.gather(cog.posli(HOLKA), cog.posli(KLUK))
 
     assert tracker.max_active == 1
+
+
+@pytest.mark.asyncio
+async def test_dve_instance_po_stale_prechecku_poslou_automaticky_jen_jednou(monkeypatch):
+    pool = object()
+    conn = object()
+    advisory_lock = asyncio.Lock()
+    shared = {"last_posted": date(2000, 1, 1), "paused": False, "poradi": 0}
+    channels = [_FakeKanal(nsfw=True), _FakeKanal(nsfw=True)]
+    cogs = [_cog(channel) for channel in channels]
+    for cog in cogs:
+        monkeypatch.setattr(cog, "_priprav", _prepared_redgifs)
+        monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+    monkeypatch.setattr(modul.database_service, "pool", pool)
+
+    @asynccontextmanager
+    async def post_lock(actual_pool):
+        assert actual_pool is pool
+        async with advisory_lock:
+            yield conn
+
+    async def stale_state(_pool, _feed):
+        return date(2000, 1, 1), False
+
+    async def locked_state(actual_conn, _feed):
+        assert actual_conn is conn
+        return shared["last_posted"], shared["paused"]
+
+    async def seen(*_args):
+        return set()
+
+    async def order(*_args):
+        return shared["poradi"] + 1
+
+    async def commit(*_args, **kwargs):
+        shared["last_posted"] = kwargs["den"]
+        shared["poradi"] = kwargs["poradi"]
+        return True
+
+    monkeypatch.setattr(Daily18Queries, "post_lock", staticmethod(post_lock))
+    monkeypatch.setattr(Daily18Queries, "stav", staticmethod(stale_state))
+    monkeypatch.setattr(Daily18Queries, "stav_na_conn", staticmethod(locked_state), raising=False)
+    monkeypatch.setattr(Daily18Queries, "videne_globalne", staticmethod(seen))
+    monkeypatch.setattr(Daily18Queries, "nahled_poradi", staticmethod(order))
+    monkeypatch.setattr(Daily18Queries, "zapis_uspesny_post", staticmethod(commit))
+
+    stale = await asyncio.gather(
+        Daily18Queries.stav(pool, "holka"),
+        Daily18Queries.stav(pool, "holka"),
+    )
+    assert stale == [(date(2000, 1, 1), False), (date(2000, 1, 1), False)]
+
+    results = await asyncio.gather(*(cog.posli(HOLKA) for cog in cogs))
+
+    assert results.count("odesláno") == 1
+    assert sum(len(channel.poslano) for channel in channels) == 1
+
+
+def _assert_lifecycle_locks_released(cog, events):
+    assert not cog._feed_locks["holka"].locked()
+    assert not cog._global_post_lock.locked()
+    assert events[-1] == "advisory_release"
+
+
+@pytest.mark.asyncio
+async def test_cancel_behem_pripravy_neodesle_a_uvolni_vsechny_zamky(monkeypatch):
+    events: list[str] = []
+    channel = _FakeKanal(nsfw=True)
+    cog = _cog(channel)
+    prepare_started = asyncio.Event()
+
+    async def prepare(*_args):
+        prepare_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(cog, "_priprav", prepare)
+    _conn, commit = _db(monkeypatch, events=events)
+    task = asyncio.create_task(cog.posli(HOLKA))
+    await prepare_started.wait()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert channel.poslano == []
+    commit.assert_not_awaited()
+    assert "holka" not in cog._commit_blocked
+    _assert_lifecycle_locks_released(cog, events)
+
+
+@pytest.mark.asyncio
+async def test_cancel_behem_send_dokonci_send_i_commit_a_pak_se_propaguje(monkeypatch):
+    events: list[str] = []
+    send_started = asyncio.Event()
+    send_release = asyncio.Event()
+    channel = _FakeKanal(
+        nsfw=True,
+        message_id=777,
+        events=events,
+        send_started=send_started,
+        send_release=send_release,
+    )
+    cog = _cog(channel)
+    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs)
+    monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+    _conn, commit = _db(monkeypatch, events=events)
+    task = asyncio.create_task(cog.posli(HOLKA))
+    await send_started.wait()
+
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+    send_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    commit.assert_awaited_once()
+    assert len(channel.poslano) == 1
+    assert "holka" not in cog._commit_blocked
+    _assert_lifecycle_locks_released(cog, events)
+
+
+@pytest.mark.asyncio
+async def test_cancel_behem_commitu_dokonci_commit_a_pak_se_propaguje(monkeypatch):
+    events: list[str] = []
+    commit_started = asyncio.Event()
+    commit_release = asyncio.Event()
+    committed = False
+    channel = _FakeKanal(nsfw=True, message_id=778, events=events)
+    cog = _cog(channel)
+    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs)
+    monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+
+    async def commit(*_args, **_kwargs):
+        nonlocal committed
+        events.append("commit_started")
+        commit_started.set()
+        await commit_release.wait()
+        committed = True
+        events.append("commit_done")
+        return True
+
+    _db(monkeypatch, events=events, commit=AsyncMock(side_effect=commit))
+    task = asyncio.create_task(cog.posli(HOLKA))
+    await commit_started.wait()
+
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+    commit_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert committed is True
+    assert "holka" not in cog._commit_blocked
+    _assert_lifecycle_locks_released(cog, events)
+
+
+@pytest.mark.asyncio
+async def test_neurcity_cancelled_send_fail_closed_zablokuje_feed(monkeypatch):
+    events: list[str] = []
+    channel = _FakeKanal(nsfw=True, send_cancelled=True)
+    cog = _cog(channel)
+    cog.embed_logger = SimpleNamespace(log_custom=AsyncMock())
+    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs)
+    monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+    _conn, commit = _db(monkeypatch, events=events)
+
+    with pytest.raises(asyncio.CancelledError):
+        await cog.posli(HOLKA)
+
+    commit.assert_not_awaited()
+    assert "holka" in cog._commit_blocked
+    assert cog.embed_logger.log_custom.await_args.kwargs["level"] is modul.LogLevel.CRITICAL
+    _assert_lifecycle_locks_released(cog, events)
+
+
+@pytest.mark.asyncio
+async def test_cog_unload_pocka_na_inflight_lifecycle_pred_close():
+    cog = _cog(_FakeKanal(nsfw=True))
+    cog.service.close = AsyncMock()
+    lifecycle_started = asyncio.Event()
+    lifecycle_release = asyncio.Event()
+
+    async def lifecycle():
+        lifecycle_started.set()
+        await lifecycle_release.wait()
+
+    inflight = asyncio.create_task(lifecycle())
+    cog._inflight_lifecycles = {inflight}
+    inflight.add_done_callback(cog._inflight_lifecycles.discard)
+    await lifecycle_started.wait()
+    unload = asyncio.create_task(cog.cog_unload())
+    await asyncio.sleep(0)
+
+    cog.service.close.assert_not_awaited()
+    lifecycle_release.set()
+    await unload
+
+    cog.service.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cancel_se_propaguje_i_kdyz_lifecycle_soucasne_dobehne(monkeypatch):
+    cog = _cog(_FakeKanal(nsfw=True))
+    lifecycle = asyncio.create_task(asyncio.sleep(0, result="odesláno"))
+    await lifecycle
+
+    async def cancelled_shield(_lifecycle):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "shield", cancelled_shield)
+
+    with pytest.raises(asyncio.CancelledError):
+        await cog._pockej_na_chraneny_lifecycle(lifecycle)
 
 
 @pytest.mark.asyncio

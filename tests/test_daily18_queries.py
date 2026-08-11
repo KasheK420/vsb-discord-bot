@@ -53,10 +53,12 @@ class FakeConn:
         fetchval_result: int | None = None,
         fetch_rows: list[dict[str, str]] | None = None,
         conflicting_pairs: set[tuple[str, str]] | None = None,
+        state_row: dict[str, object] | None = None,
     ):
         self.fetchval_result = fetchval_result
         self.fetch_rows = fetch_rows or []
         self.conflicting_pairs = conflicting_pairs or set()
+        self.state_row = state_row
         self.execute_calls: list[tuple[str, tuple[object, ...]]] = []
         self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
         self.fetchval_calls: list[tuple[str, tuple[object, ...]]] = []
@@ -83,6 +85,8 @@ class FakeConn:
 
     async def fetchrow(self, sql: str, *args):
         self.fetchrow_calls.append((sql, args))
+        if "SELECT last_posted, paused" in sql:
+            return self.state_row
         pair = (args[0], args[1])
         if pair in self.conflicting_pairs:
             return None
@@ -135,6 +139,22 @@ async def test_nahled_poradi_jen_cte_a_pricte_jedna():
     assert conn.fetchval_calls[0][1] == ("holka",)
     assert "SELECT poradi" in conn.fetchval_calls[0][0]
     assert conn.execute_calls == []
+
+
+@pytest.mark.asyncio
+async def test_stav_na_conn_znovu_cte_splatnost_na_zamcenem_spojeni():
+    conn = FakeConn(state_row={"last_posted": date(2026, 8, 10), "paused": False})
+
+    assert await Daily18Queries.stav_na_conn(conn, "holka") == (
+        date(2026, 8, 10),
+        False,
+    )
+    assert conn.fetchrow_calls == [
+        (
+            "SELECT last_posted, paused FROM daily18_state WHERE feed=$1",
+            ("holka",),
+        )
+    ]
 
 
 @pytest.mark.asyncio
