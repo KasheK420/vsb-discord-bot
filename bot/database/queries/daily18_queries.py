@@ -14,9 +14,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date
-from typing import AsyncIterator
 
 import asyncpg
 
@@ -127,9 +127,13 @@ class Daily18Queries:
     @staticmethod
     async def videne_globalne(conn: asyncpg.Connection, prefix: str) -> set[str]:
         """Vrati klice se zadanym LIKE prefixem napric vsemi feedy."""
-        rows = await conn.fetch(
-            "SELECT klic FROM daily18_seen WHERE klic LIKE $1", prefix
-        )
+        rows = await conn.fetch("SELECT klic FROM daily18_seen WHERE klic LIKE $1", prefix)
+        return {row["klic"] for row in rows}
+
+    @staticmethod
+    async def videne_pro_feed(conn: asyncpg.Connection, feed: str) -> set[str]:
+        """Vrátí dedup klíče jednoho feedu na caller-owned spojení."""
+        rows = await conn.fetch("SELECT klic FROM daily18_seen WHERE feed=$1", feed)
         return {row["klic"] for row in rows}
 
     @staticmethod

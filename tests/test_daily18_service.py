@@ -9,8 +9,10 @@
 # nepřehrálo.
 from __future__ import annotations
 
+import asyncio
 from datetime import date
 from random import Random
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -36,10 +38,13 @@ class _FakeContent:
 
 
 class _FakeOdpoved:
-    def __init__(self, data: bytes, status: int = 200):
+    def __init__(self, data: bytes, status: int = 200, *, headers=None):
         self.status = status
         self.content = _FakeContent(data)
-        self.headers = {"Content-Length": str(len(data))}
+        self.headers = headers or {
+            "Content-Length": str(len(data)),
+            "Content-Type": "video/mp4",
+        }
 
     async def __aenter__(self):
         return self
@@ -56,7 +61,7 @@ class _FakeSession:
     def head(self, _url):
         return _FakeOdpoved(self._data, self._status)
 
-    def get(self, _url):
+    def get(self, _url, **_kwargs):
         return _FakeOdpoved(self._data, self._status)
 
 
@@ -299,6 +304,7 @@ async def test_fakt_pri_vypadku_nema_uselessfacts_fallback():
 
     assert await service.fakt(set(), Random(1), today=date(2026, 8, 11)) is None
 
+
 @pytest.mark.asyncio
 async def test_fakt_pri_neplatnem_jsonu_skonci_bez_fallbacku():
     """A malformed upstream body must not reach presentation as an unverified fact."""
@@ -311,3 +317,134 @@ async def test_fakt_pri_neplatnem_jsonu_skonci_bez_fallbacku():
     service._sess = _sess
 
     assert await service.fakt(set(), Random(1), today=date(2026, 8, 11)) is None
+
+
+class _DownloadSession:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            return _RaisingContext(response)
+        return response
+
+
+class _RaisingContext:
+    def __init__(self, error):
+        self.error = error
+
+    async def __aenter__(self):
+        raise self.error
+
+    async def __aexit__(self, *_args):
+        return False
+
+
+def _download_service(session):
+    service = Daily18Service()
+
+    async def _sess():
+        return session
+
+    service._sess = _sess
+    service._redgifs_url_is_safe = AsyncMock(return_value=True)
+    return service
+
+
+@pytest.mark.asyncio
+async def test_stahni_redgifs_odmitne_stream_po_prekroceni_limitu():
+    response = _FakeOdpoved(b"abcdefgh", headers={"Content-Type": "video/mp4"})
+    service = _download_service(_DownloadSession([response]))
+
+    assert await service.stahni_redgifs("https://media.redgifs.com/A.mp4", max_bytes=5) is None
+
+
+@pytest.mark.asyncio
+async def test_stahni_redgifs_streamuje_s_vypnutymi_redirecty_a_timeoutem():
+    response = _FakeOdpoved(b"video-data")
+    session = _DownloadSession([response])
+    service = _download_service(session)
+
+    result = await service.stahni_redgifs("https://media.redgifs.com/A.mp4", max_bytes=100)
+
+    assert result == b"video-data"
+    _, kwargs = session.calls[0]
+    assert kwargs["allow_redirects"] is False
+    assert kwargs["timeout"].connect == 5
+    assert kwargs["timeout"].total == 20
+
+
+@pytest.mark.asyncio
+async def test_stahni_redgifs_odmitne_spatny_mime():
+    response = _FakeOdpoved(
+        b"not-video",
+        headers={"Content-Length": "9", "Content-Type": "text/html"},
+    )
+    service = _download_service(_DownloadSession([response]))
+
+    assert await service.stahni_redgifs("https://media.redgifs.com/A.mp4", max_bytes=100) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://redgifs.com.evil.example/A.mp4",
+        "https://127.0.0.1/A.mp4",
+    ],
+)
+async def test_stahni_redgifs_nepokracuje_na_nebezpecny_redirect(location):
+    response = _FakeOdpoved(
+        b"",
+        status=302,
+        headers={"Location": location, "Content-Type": "text/html"},
+    )
+    session = _DownloadSession([response])
+    service = _download_service(session)
+    service._redgifs_url_is_safe = modul_safe = AsyncMock(side_effect=[True, False])
+
+    assert await service.stahni_redgifs("https://media.redgifs.com/A.mp4", max_bytes=100) is None
+    assert len(session.calls) == 1
+    assert modul_safe.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_stahni_redgifs_timeout_skonci_bez_prilohy():
+    service = _download_service(_DownloadSession([TimeoutError()]))
+
+    assert await service.stahni_redgifs("https://media.redgifs.com/A.mp4", max_bytes=100) is None
+
+
+@pytest.mark.asyncio
+async def test_redgifs_url_s_privatenim_dns_cilem_je_odmitnuta(monkeypatch):
+    service = Daily18Service()
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(
+        loop,
+        "getaddrinfo",
+        AsyncMock(
+            return_value=[
+                (2, 1, 6, "", ("10.0.0.8", 443)),
+            ]
+        ),
+    )
+
+    assert not await service._redgifs_url_is_safe("https://media.redgifs.com/A.mp4")
+
+
+@pytest.mark.asyncio
+async def test_video_na_gif_odmitne_vystup_na_limitu(monkeypatch):
+    service = Daily18Service()
+    converted = []
+
+    def fake_convert(_mp4, _seconds, _width, _fps, max_output_bytes):
+        converted.append(max_output_bytes)
+        return b"x" * max_output_bytes
+
+    monkeypatch.setattr(service, "_preved", fake_convert)
+
+    assert await service.video_na_gif(b"mp4", max_output_bytes=16) is None
+    assert converted == [16, 16, 16]

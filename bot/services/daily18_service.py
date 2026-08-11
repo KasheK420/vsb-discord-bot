@@ -30,12 +30,15 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import random
+import socket
 from collections.abc import Mapping
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -46,6 +49,7 @@ from bot.utils.daily18_redgifs import (
     RedgifsFeedPolicy,
     RedgifsMedia,
     SelectionDiagnostics,
+    is_allowed_redgifs_media_url,
     serad_pravidla,
     vyber_kandidata,
 )
@@ -379,6 +383,82 @@ class Daily18Service:
     #: mobilu načítá nepříjemně dlouho a kvalitu už to nevrátí.
     GIF_MAX_MB = 9.0
 
+    async def _redgifs_url_is_safe(self, url: str) -> bool:
+        """Ověří RedGIFs host i jeho aktuální DNS odpověď proti SSRF."""
+        if not is_allowed_redgifs_media_url(url):
+            return False
+        hostname = urlparse(url).hostname
+        if hostname is None:
+            return False
+        try:
+            addresses = await asyncio.get_running_loop().getaddrinfo(
+                hostname,
+                443,
+                type=socket.SOCK_STREAM,
+            )
+        except OSError as error:
+            logger.warning("[Daily18] DNS pro RedGIFs médium selhalo: %s", error)
+            return False
+        if not addresses:
+            return False
+        try:
+            return all(ipaddress.ip_address(address[4][0]).is_global for address in addresses)
+        except ValueError:
+            return False
+
+    async def stahni_redgifs(self, url: str, *, max_bytes: int) -> bytes | None:
+        """Stáhne omezené RedGIFs video bez automatických redirectů."""
+        if max_bytes <= 0:
+            return None
+        current = url
+        timeout = aiohttp.ClientTimeout(connect=5, total=HTTP_TIMEOUT_S)
+        try:
+            sess = await self._sess()
+            for _hop in range(4):
+                if not await self._redgifs_url_is_safe(current):
+                    logger.warning("[Daily18] odmítnuta URL RedGIFs média: %s", current)
+                    return None
+                async with sess.get(
+                    current,
+                    allow_redirects=False,
+                    timeout=timeout,
+                    headers={"Accept": "video/mp4"},
+                ) as response:
+                    if response.status in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("Location")
+                        if not location:
+                            return None
+                        redirected = urljoin(current, location)
+                        if not await self._redgifs_url_is_safe(redirected):
+                            logger.warning("[Daily18] odmítnut RedGIFs redirect: %s", redirected)
+                            return None
+                        current = redirected
+                        continue
+                    if response.status != 200:
+                        return None
+                    content_type = (
+                        response.headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
+                    )
+                    if not content_type.startswith("video/"):
+                        logger.warning("[Daily18] RedGIFs médium má MIME %r", content_type)
+                        return None
+                    raw_length = response.headers.get("Content-Length")
+                    if raw_length:
+                        length = int(raw_length)
+                        if length < 0 or length > max_bytes:
+                            return None
+                    chunks = bytearray()
+                    async for chunk in response.content.iter_chunked(64 * 1024):
+                        chunks.extend(chunk)
+                        if len(chunks) > max_bytes:
+                            return None
+                    return bytes(chunks)
+            logger.warning("[Daily18] příliš mnoho redirectů RedGIFs média")
+            return None
+        except (TimeoutError, aiohttp.ClientError, OSError, ValueError) as error:
+            logger.warning("[Daily18] stažení RedGIFs média selhalo: %s", error)
+            return None
+
     async def stahni(self, url: str, limit_mb: float = 40.0) -> bytes | None:
         """Stáhne soubor do paměti. ``None``, když se to nepovede nebo je moc velký.
 
@@ -407,7 +487,14 @@ class Daily18Service:
             logger.warning("[Daily18] stažení selhalo: %s", e)
             return None
 
-    def _preved(self, mp4: Path, vteriny: int, sirka: int, fps: int) -> bytes | None:
+    def _preved(
+        self,
+        mp4: Path,
+        vteriny: int,
+        sirka: int,
+        fps: int,
+        max_output_bytes: int,
+    ) -> bytes | None:
         """Jedno kolo převodu. Blokující — volá se přes vlákno."""
         import subprocess
 
@@ -434,22 +521,28 @@ class Daily18Service:
                     filtr,
                     "-loop",
                     "0",
+                    "-fs",
+                    str(max_output_bytes),
                     str(gif),
                 ],
-                capture_output=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 check=True,
-                timeout=120,
+                timeout=45,
             )
         except Exception as e:
             logger.warning("[Daily18] ffmpeg selhal (%ss/%spx): %s", vteriny, sirka, e)
             return None
         if not gif.exists():
             return None
-        data = gif.read_bytes()
-        gif.unlink(missing_ok=True)
-        return data
+        try:
+            if gif.stat().st_size >= max_output_bytes:
+                return None
+            return gif.read_bytes()
+        finally:
+            gif.unlink(missing_ok=True)
 
-    async def video_na_gif(self, mp4_data: bytes) -> bytes | None:
+    async def video_na_gif(self, mp4_data: bytes, *, max_output_bytes: int) -> bytes | None:
         """Video → animovaný GIF, nebo ``None``.
 
         Zkouší postupně horší nastavení, dokud se výsledek nevejde do
@@ -461,15 +554,25 @@ class Daily18Service:
         """
         import tempfile
 
+        output_limit = min(max_output_bytes, int(self.GIF_MAX_MB * 1024 * 1024))
+        if output_limit <= 0:
+            return None
         with tempfile.TemporaryDirectory() as tmp:
             mp4 = Path(tmp) / "v.mp4"
             mp4.write_bytes(mp4_data)
             for vteriny, sirka, fps in self.GIF_VARIANTY:
-                data = await asyncio.to_thread(self._preved, mp4, vteriny, sirka, fps)
+                data = await asyncio.to_thread(
+                    self._preved,
+                    mp4,
+                    vteriny,
+                    sirka,
+                    fps,
+                    output_limit,
+                )
                 if data is None:
                     continue
                 mb = len(data) / 1048576
-                if mb <= self.GIF_MAX_MB:
+                if len(data) < output_limit:
                     logger.info("[Daily18] GIF %.1f MB (%ss/%spx/%sfps)", mb, vteriny, sirka, fps)
                     return data
                 logger.info("[Daily18] GIF %.1f MB je moc, zkouším menší", mb)

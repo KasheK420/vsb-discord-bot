@@ -8,7 +8,7 @@ from bot.database.queries.daily18_queries import Daily18Queries
 
 
 class _Transaction:
-    def __init__(self, conn: "FakeConn"):
+    def __init__(self, conn: FakeConn):
         self.conn = conn
 
     async def __aenter__(self):
@@ -24,7 +24,7 @@ class _Transaction:
 
 
 class _Acquire:
-    def __init__(self, pool: "FakePool"):
+    def __init__(self, pool: FakePool):
         self.pool = pool
 
     async def __aenter__(self):
@@ -37,7 +37,7 @@ class _Acquire:
 
 
 class FakePool:
-    def __init__(self, conn: "FakeConn"):
+    def __init__(self, conn: FakeConn):
         self.conn = conn
         self.acquire_entered = 0
         self.acquire_released = 0
@@ -114,6 +114,17 @@ async def test_videne_globalne_cte_klice_napric_feedem_podle_prefixu():
         ("SELECT klic FROM daily18_seen WHERE klic LIKE $1", ("redgifs:%",))
     ]
     assert conn.execute_calls == []
+
+
+@pytest.mark.asyncio
+async def test_videne_pro_feed_cte_booru_klice_jen_z_jednoho_feedu():
+    conn = FakeConn(fetch_rows=[{"klic": "danbooru:1"}, {"klic": "yandere:2"}])
+
+    assert await Daily18Queries.videne_pro_feed(conn, "anime") == {
+        "danbooru:1",
+        "yandere:2",
+    }
+    assert conn.fetch_calls == [("SELECT klic FROM daily18_seen WHERE feed=$1", ("anime",))]
 
 
 @pytest.mark.asyncio
