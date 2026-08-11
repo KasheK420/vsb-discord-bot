@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -235,7 +236,12 @@ class Daily18Service:
                 if r.status != 200:
                     logger.warning("[Daily18] RedGifs token: HTTP %s", r.status)
                     return None
-                return (await r.json()).get("token")
+                payload = await r.json()
+                if not isinstance(payload, Mapping):
+                    logger.warning("[Daily18] RedGifs token: neplatna JSON odpoved")
+                    return None
+                token = payload.get("token")
+                return token if isinstance(token, str) and token else None
         except (TimeoutError, aiohttp.ClientError, ValueError) as e:
             logger.warning("[Daily18] RedGifs token selhal: %s", e)
             return None

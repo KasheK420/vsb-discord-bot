@@ -140,6 +140,27 @@ def _service_with_status(status):
     return service
 
 
+class _MalformedTokenSession:
+    def __init__(self, payload):
+        self._payload = payload
+        self.calls = []
+
+    def get(self, url, *, params=None, headers=None):
+        self.calls.append(url)
+        return _FakeRedgifsResponse(self._payload)
+
+
+def _service_with_malformed_token(payload):
+    service = Daily18Service()
+    session = _MalformedTokenSession(payload)
+
+    async def _sess():
+        return session
+
+    service._sess = _sess
+    return service, session
+
+
 @pytest.mark.asyncio
 async def test_redgifs_zkusi_dalsi_pravidlo_ale_ne_trending():
     service = Daily18Service()
@@ -177,6 +198,20 @@ async def test_redgifs_429_skonci_bez_nepresneho_fallbacku():
 
     assert media is None
     assert diag.rejected["http_429"] >= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [[], "temporary-token"])
+async def test_redgifs_neplatny_json_temporary_tokenu_skonci_bez_site(payload):
+    service, session = _service_with_malformed_token(payload)
+
+    media, diagnostics = await service.redgifs_video(
+        policy=REDGIFS_POLICIES["sranda"], global_seen=set(), rng=Random(1)
+    )
+
+    assert media is None
+    assert diagnostics.rejected == {"token_failure": 1}
+    assert session.calls == ["https://api.redgifs.com/v2/auth/temporary"]
 
 
 # --------------------------------------------------------------------------- #
