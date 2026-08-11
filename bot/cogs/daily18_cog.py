@@ -35,6 +35,7 @@ def _env_int(jmeno: str, vychozi: int) -> int:
 
 HODINA = _env_int("DAILY18_HOUR", 8)
 KONTROLA_MINUT = 15
+CRITICAL_LOG_TIMEOUT_S = 5.0
 
 
 class Krmivo:
@@ -87,6 +88,7 @@ class PreparedDailyPost:
 class _SendCommitState:
     started: bool = False
     message_id: int | None = None
+    critical_error: BaseException | None = None
 
 
 class Daily18Cog(commands.Cog):
@@ -99,7 +101,7 @@ class Daily18Cog(commands.Cog):
         self._commit_blocked: set[str] = set()
         self._last_diagnostics: dict[str, SelectionDiagnostics] = {}
         self._rng = Random()
-        self._inflight_lifecycles: set[asyncio.Task[str]] = set()
+        self._inflight_posts: set[asyncio.Task] = set()
 
     async def cog_load(self):
         await Daily18Queries.ensure_schema(database_service.pool)
@@ -111,8 +113,8 @@ class Daily18Cog(commands.Cog):
         self.smycka.cancel()
         if loop_task is not None and loop_task is not asyncio.current_task():
             await asyncio.gather(loop_task, return_exceptions=True)
-        while self._inflight_lifecycles:
-            await asyncio.gather(*tuple(self._inflight_lifecycles), return_exceptions=True)
+        while self._inflight_posts:
+            await asyncio.gather(*tuple(self._inflight_posts), return_exceptions=True)
         await self.service.close()
 
     async def _overeny_kanal(self, kanal_id: int) -> discord.TextChannel | None:
@@ -244,37 +246,46 @@ class Daily18Cog(commands.Cog):
         message_id: int | None,
         error: BaseException,
     ) -> None:
-        if self.embed_logger is None:
-            return
-        try:
-            await self.embed_logger.log_custom(
-                service="Daily 18+",
-                title="Kritické selhání commitu po odeslání",
-                description=(
-                    f"Feed `{krmivo.klic}`, Discord message ID "
-                    f"`{message_id if message_id is not None else 'neurčené'}`. "
-                    "Další odesílání feedu je zablokováno. "
-                    f"Chyba: `{error}`"
-                ),
-                level=LogLevel.CRITICAL,
-            )
-        except Exception as log_error:
-            logger.error("[Daily18] kritický mod-log selhal: %s", log_error)
-
-    async def _zablokuj_po_neurcitem_vysledku(
-        self,
-        krmivo: Krmivo,
-        message_id: int | None,
-        error: BaseException,
-    ) -> str:
-        self._commit_blocked.add(krmivo.klic)
         logger.critical(
             "[Daily18] neurčitý výsledek send/commit feedu %s, message %s: %s",
             krmivo.klic,
             message_id if message_id is not None else "unknown",
             error,
         )
-        await self._kriticky_commit_log(krmivo, message_id, error)
+        if self.embed_logger is None:
+            return
+        try:
+            await asyncio.wait_for(
+                self.embed_logger.log_custom(
+                    service="Daily 18+",
+                    title="Kritické selhání commitu po odeslání",
+                    description=(
+                        f"Feed `{krmivo.klic}`, Discord message ID "
+                        f"`{message_id if message_id is not None else 'neurčené'}`. "
+                        "Další odesílání feedu je zablokováno. "
+                        f"Chyba: `{error}`"
+                    ),
+                    level=LogLevel.CRITICAL,
+                ),
+                timeout=CRITICAL_LOG_TIMEOUT_S,
+            )
+        except TimeoutError:
+            logger.error(
+                "[Daily18] kritický mod-log feedu %s překročil timeout",
+                krmivo.klic,
+            )
+        except Exception as log_error:
+            logger.error("[Daily18] kritický mod-log selhal: %s", log_error)
+
+    def _zablokuj_po_neurcitem_vysledku(
+        self,
+        krmivo: Krmivo,
+        message_id: int | None,
+        error: BaseException,
+        state: _SendCommitState,
+    ) -> str:
+        self._commit_blocked.add(krmivo.klic)
+        state.critical_error = error
         return "odeslání nebo DB commit má neurčitý výsledek; feed je zablokovaný"
 
     async def _send_a_commit(
@@ -296,10 +307,10 @@ class Daily18Cog(commands.Cog):
             logger.warning("[Daily18] odeslání %s selhalo: %s", krmivo.klic, error)
             return f"odeslání selhalo: {error}"
         except asyncio.CancelledError as error:
-            await self._zablokuj_po_neurcitem_vysledku(krmivo, None, error)
+            self._zablokuj_po_neurcitem_vysledku(krmivo, None, error, state)
             raise
         except Exception as error:
-            return await self._zablokuj_po_neurcitem_vysledku(krmivo, None, error)
+            return self._zablokuj_po_neurcitem_vysledku(krmivo, None, error, state)
 
         state.message_id = int(message.id)
         try:
@@ -314,10 +325,10 @@ class Daily18Cog(commands.Cog):
                 message_id=state.message_id,
             )
         except asyncio.CancelledError as error:
-            await self._zablokuj_po_neurcitem_vysledku(krmivo, state.message_id, error)
+            self._zablokuj_po_neurcitem_vysledku(krmivo, state.message_id, error, state)
             raise
         except Exception as error:
-            await self._zablokuj_po_neurcitem_vysledku(krmivo, state.message_id, error)
+            self._zablokuj_po_neurcitem_vysledku(krmivo, state.message_id, error, state)
             return "odesláno, ale DB commit selhal; feed je zablokovaný"
         return "odesláno"
 
@@ -337,7 +348,13 @@ class Daily18Cog(commands.Cog):
             raise asyncio.CancelledError
         return result
 
-    async def posli(self, krmivo: Krmivo, *, rucne: bool = False) -> str:
+    async def _posli_pod_zamky(
+        self,
+        krmivo: Krmivo,
+        *,
+        rucne: bool,
+        state: _SendCommitState,
+    ) -> str:
         """Drží výběr, send i post-success commit pod jedním zámkem."""
         feed_lock = self._feed_locks.get(krmivo.klic)
         if feed_lock is None:
@@ -355,7 +372,6 @@ class Daily18Cog(commands.Cog):
                 if kanal is None or kanal.id != krmivo.kanal_id:
                     return "kanál není dostupný nebo není označený 18+"
 
-                send_state: _SendCommitState | None = None
                 try:
                     async with Daily18Queries.post_lock(pool) as conn:
                         if not rucne:
@@ -389,7 +405,6 @@ class Daily18Cog(commands.Cog):
                         if aktualni_kanal is None or aktualni_kanal.id != krmivo.kanal_id:
                             return "kanál už není bezpečně označený 18+"
 
-                        send_state = _SendCommitState()
                         lifecycle = asyncio.create_task(
                             self._send_a_commit(
                                 conn=conn,
@@ -399,26 +414,56 @@ class Daily18Cog(commands.Cog):
                                 prepared=prepared,
                                 poradi=poradi,
                                 rucne=rucne,
-                                state=send_state,
+                                state=state,
                             ),
                             name=f"daily18-send-commit-{krmivo.klic}",
                         )
-                        self._inflight_lifecycles.add(lifecycle)
-                        lifecycle.add_done_callback(self._inflight_lifecycles.discard)
                         return await self._pockej_na_chraneny_lifecycle(lifecycle)
                 except Exception as error:
-                    if send_state is None or not send_state.started:
+                    if not state.started:
                         logger.error(
                             "[Daily18] DB lifecycle %s selhal: %s",
                             krmivo.klic,
                             error,
                         )
                         return f"databázová operace selhala: {error}"
-                    return await self._zablokuj_po_neurcitem_vysledku(
-                        krmivo, send_state.message_id, error
+                    return self._zablokuj_po_neurcitem_vysledku(
+                        krmivo, state.message_id, error, state
                     )
 
             return "odesláno"
+
+    async def posli(self, krmivo: Krmivo, *, rucne: bool = False) -> str:
+        """Sleduje celý posting task až po release zámků a bounded critical log."""
+        posting_task = asyncio.current_task()
+        if posting_task is not None:
+            self._inflight_posts.add(posting_task)
+        state = _SendCommitState()
+        try:
+            try:
+                result = await self._posli_pod_zamky(
+                    krmivo,
+                    rucne=rucne,
+                    state=state,
+                )
+            except asyncio.CancelledError:
+                if state.critical_error is not None:
+                    await self._kriticky_commit_log(
+                        krmivo,
+                        state.message_id,
+                        state.critical_error,
+                    )
+                raise
+            if state.critical_error is not None:
+                await self._kriticky_commit_log(
+                    krmivo,
+                    state.message_id,
+                    state.critical_error,
+                )
+            return result
+        finally:
+            if posting_task is not None:
+                self._inflight_posts.discard(posting_task)
 
     @tasks.loop(minutes=KONTROLA_MINUT)
     async def smycka(self):

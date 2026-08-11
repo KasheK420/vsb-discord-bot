@@ -456,28 +456,107 @@ async def test_neurcity_cancelled_send_fail_closed_zablokuje_feed(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cog_unload_pocka_na_inflight_lifecycle_pred_close():
+async def test_cog_unload_pocka_az_posli_uvolni_vsechny_zamky(monkeypatch):
+    events: list[str] = []
     cog = _cog(_FakeKanal(nsfw=True))
     cog.service.close = AsyncMock()
-    lifecycle_started = asyncio.Event()
-    lifecycle_release = asyncio.Event()
+    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs)
+    monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+    conn, commit = _db(monkeypatch, events=events)
+    advisory_exit_started = asyncio.Event()
+    advisory_exit_release = asyncio.Event()
 
-    async def lifecycle():
-        lifecycle_started.set()
-        await lifecycle_release.wait()
+    @asynccontextmanager
+    async def delayed_post_lock(_pool):
+        events.append("advisory_acquire")
+        try:
+            yield conn
+        finally:
+            advisory_exit_started.set()
+            await advisory_exit_release.wait()
+            events.append("advisory_release")
 
-    inflight = asyncio.create_task(lifecycle())
-    cog._inflight_lifecycles = {inflight}
-    inflight.add_done_callback(cog._inflight_lifecycles.discard)
-    await lifecycle_started.wait()
+    monkeypatch.setattr(Daily18Queries, "post_lock", staticmethod(delayed_post_lock))
+    posting = asyncio.create_task(cog.posli(HOLKA, rucne=True))
+    await advisory_exit_started.wait()
+    commit.assert_awaited_once()
     unload = asyncio.create_task(cog.cog_unload())
     await asyncio.sleep(0)
 
-    cog.service.close.assert_not_awaited()
-    lifecycle_release.set()
-    await unload
+    close_called_early = cog.service.close.await_count
+    unload_finished_early = unload.done()
+    feed_was_locked = cog._feed_locks["holka"].locked()
+    global_was_locked = cog._global_post_lock.locked()
+    advisory_exit_release.set()
+    await asyncio.gather(posting, unload)
 
+    assert close_called_early == 0
+    assert unload_finished_early is False
+    assert feed_was_locked is True
+    assert global_was_locked is True
+    _assert_lifecycle_locks_released(cog, events)
     cog.service.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_blokovany_critical_log_bezi_az_po_uvolneni_vsech_zamku(monkeypatch):
+    events: list[str] = []
+    logger_started = asyncio.Event()
+    logger_release = asyncio.Event()
+    cog = _cog(_FakeKanal(nsfw=True, message_id=779))
+    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs)
+    monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+
+    async def blocked_log(**_kwargs):
+        logger_started.set()
+        await logger_release.wait()
+
+    cog.embed_logger = SimpleNamespace(log_custom=AsyncMock(side_effect=blocked_log))
+    _db(monkeypatch, events=events, commit=AsyncMock(side_effect=RuntimeError("commit")))
+    posting = asyncio.create_task(cog.posli(HOLKA, rucne=True))
+    await logger_started.wait()
+    await asyncio.sleep(0)
+
+    events_while_logger_blocked = list(events)
+    feed_locked_while_logger_blocked = cog._feed_locks["holka"].locked()
+    global_locked_while_logger_blocked = cog._global_post_lock.locked()
+    logger_release.set()
+    result = await posting
+
+    assert "advisory_release" in events_while_logger_blocked
+    assert feed_locked_while_logger_blocked is False
+    assert global_locked_while_logger_blocked is False
+    assert "holka" in cog._commit_blocked
+    assert result == "odesláno, ale DB commit selhal; feed je zablokovaný"
+
+
+@pytest.mark.asyncio
+async def test_zaseknuty_critical_log_ma_kratky_timeout(monkeypatch):
+    cog = _cog(_FakeKanal(nsfw=True, message_id=780))
+    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs)
+    monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+    monkeypatch.setattr(modul, "CRITICAL_LOG_TIMEOUT_S", 0.01, raising=False)
+    logger_started = asyncio.Event()
+    logger_release = asyncio.Event()
+
+    async def stuck_log(**_kwargs):
+        logger_started.set()
+        await logger_release.wait()
+
+    cog.embed_logger = SimpleNamespace(log_custom=AsyncMock(side_effect=stuck_log))
+    _db(monkeypatch, commit=AsyncMock(side_effect=RuntimeError("commit")))
+    posting = asyncio.create_task(cog.posli(HOLKA, rucne=True))
+    await logger_started.wait()
+    await asyncio.sleep(0.05)
+
+    finished_before_release = posting.done()
+    logger_release.set()
+    result = await posting
+
+    assert finished_before_release is True
+    assert result == "odesláno, ale DB commit selhal; feed je zablokovaný"
+    assert not cog._feed_locks["holka"].locked()
+    assert not cog._global_post_lock.locked()
 
 
 @pytest.mark.asyncio
