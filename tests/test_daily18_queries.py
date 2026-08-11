@@ -95,7 +95,8 @@ class FakeConn:
         self.transaction_committed = 0
         self.transaction_rolled_back = 0
 
-    def transaction(self):
+    def transaction(self, *args, **kwargs):
+        del args, kwargs
         return _Transaction(self)
 
     async def execute(self, sql: str, *args):
@@ -222,7 +223,7 @@ async def test_learning_profile_uses_bound_window_latest_votes_and_allowlisted_t
         learning_state={"frozen": False},
     )
 
-    profile = await Daily18Queries.nacti_learning_profile(FakePool(conn), 10, "holka", now)
+    profile = await Daily18Queries.nacti_learning_profile(conn, 10, "holka", now)
 
     assert profile.version == LEARNING_PROFILE_VERSION
     assert profile.eligible_vote_count == 7
@@ -234,6 +235,7 @@ async def test_learning_profile_uses_bound_window_latest_votes_and_allowlisted_t
     assert "DISTINCT ON (vote.user_id, post.guild_id, post.feed, tag.value)" in sql
     assert "post.posted_at >= $3 - INTERVAL '90 days'" in sql
     assert all(args[2] == now for _query, args in conn.fetch_calls)
+    assert conn.transaction_entered == 1
 
 
 @pytest.mark.asyncio
@@ -241,13 +243,58 @@ async def test_learning_freeze_is_atomic_upsert_and_persists_actor():
     conn = FakeConn()
 
     await Daily18Queries.nastav_learning_frozen(
-        FakePool(conn), guild_id=10, feed="holka", frozen=True, updated_by=20
+        conn, guild_id=10, feed="holka", frozen=True, updated_by=20
     )
 
     sql, args = conn.execute_calls[-1]
     assert "INSERT INTO daily18_learning_state" in sql
     assert "ON CONFLICT (guild_id, feed) DO UPDATE" in sql
     assert args == (10, "holka", True, 20)
+
+
+@pytest.mark.asyncio
+async def test_learning_query_uses_lifecycle_connection_and_excludes_submissions_but_keeps_tags():
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    conn = FakeConn(
+        learning_query_rows=[{"query": "Solo Female", "likes": 8, "dislikes": 0}],
+        learning_tag_rows=[{"tag": "solo", "likes": 8, "dislikes": 0, "voters": 5}],
+        learning_count=8,
+        learning_state={"frozen": True},
+    )
+
+    profile = await Daily18Queries.nacti_learning_profile(conn, 10, "holka", now)
+
+    assert profile.frozen is True
+    assert profile.eligible_vote_count == 8
+    assert profile.tag_affinities
+    sql = "\n".join(query for query, _args in conn.fetch_calls)
+    assert "post.source_kind = 'automatic'" in sql
+    assert "latest_tag_votes" in sql
+
+
+@pytest.mark.asyncio
+async def test_submission_post_cannot_persist_a_learning_query():
+    conn = FakeConn()
+
+    with pytest.raises(ValueError, match="nesmí mít learning query"):
+        await Daily18Queries.zapis_uspesny_post(
+            conn,
+            feed="holka",
+            den=date(2026, 8, 11),
+            automaticky=False,
+            poradi=1,
+            media_key="redgifs:submission",
+            fact_key=None,
+            message_id=1,
+            guild_id=10,
+            channel_id=20,
+            source_kind="submission",
+            query="Solo Female",
+            tags=("solo",),
+            submitter_id=2,
+            submission_id=3,
+        )
+    assert conn.execute_calls == []
 
 
 @pytest.mark.asyncio

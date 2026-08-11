@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from math import isfinite
+from types import MappingProxyType
 from typing import Any, cast
 
 LEARNING_WINDOW_DAYS = 90
@@ -21,13 +23,22 @@ LEARNING_PROFILE_VERSION = 1
 
 # This is intentionally a versioned source-code allowlist.  Database data may
 # only adjust the bounded values attached to these existing policy tags.
-LEARNABLE_TAGS = {
-    "holka": frozenset({"solo", "female", "natural tits", "milf", "boobs", "tits", "pussy"}),
-    "kluk": frozenset(
-        {"solo", "male masturbation", "twink", "jerk off", "cock", "big dick", "daddy"}
-    ),
-    "sranda": frozenset({"r/nsfwfunny", "funny porn"}),
-}
+LEARNABLE_TAGS = MappingProxyType(
+    {
+        "holka": frozenset({"solo", "female", "natural tits", "milf", "boobs", "tits", "pussy"}),
+        "kluk": frozenset(
+            {"solo", "male masturbation", "twink", "jerk off", "cock", "big dick", "daddy"}
+        ),
+        "sranda": frozenset({"r/nsfwfunny", "funny porn"}),
+    }
+)
+LEARNABLE_QUERIES = MappingProxyType(
+    {
+        "holka": frozenset({"Solo Female", "Natural Tits", "MILF", "Boobs"}),
+        "kluk": frozenset({"Solo Male", "Male Masturbation", "Twink", "Jerk Off"}),
+        "sranda": frozenset({"r/NSFWFunny", "Funny Porn"}),
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -75,6 +86,62 @@ class LearningProfile:
     version: int = LEARNING_PROFILE_VERSION
     fallback_reason: str | None = None
 
+    def __post_init__(self) -> None:
+        """Reject forged profile fields instead of trusting database-shaped data."""
+        if (
+            isinstance(self.eligible_vote_count, bool)
+            or not isinstance(self.eligible_vote_count, int)
+            or self.eligible_vote_count < 0
+        ):
+            raise ValueError("learning vote count musí být nezáporné celé číslo")
+        if not isinstance(self.query_multipliers, tuple) or not isinstance(
+            self.tag_affinities, tuple
+        ):
+            raise ValueError("learning profile musí být neměnný")
+        if self.feed not in LEARNABLE_TAGS and (self.query_multipliers or self.tag_affinities):
+            raise ValueError("neznámý learning feed nesmí mít hodnoty")
+        if self.version != LEARNING_PROFILE_VERSION and self.fallback_reason != "version_mismatch":
+            raise ValueError("neznámá learning verze vyžaduje fallback")
+        if self.version != LEARNING_PROFILE_VERSION and (
+            self.query_multipliers or self.tag_affinities
+        ):
+            raise ValueError("neznámá learning verze nesmí mít hodnoty")
+        query_keys: set[str] = set()
+        for value in self.query_multipliers:
+            if not isinstance(value, tuple) or len(value) != 2:
+                raise ValueError("neplatný learning query záznam")
+            query, multiplier = value
+            if (
+                not isinstance(query, str)
+                or self.feed not in LEARNABLE_QUERIES
+                or query not in LEARNABLE_QUERIES[self.feed]
+                or query in query_keys
+                or isinstance(multiplier, bool)
+                or not isinstance(multiplier, (int, float))
+                or not isfinite(multiplier)
+                or not QUERY_MULTIPLIER_MIN <= float(multiplier) <= QUERY_MULTIPLIER_MAX
+            ):
+                raise ValueError("neplatná learning query hodnota")
+            query_keys.add(query)
+        tag_keys: set[str] = set()
+        for value in self.tag_affinities:
+            if not isinstance(value, tuple) or len(value) != 2:
+                raise ValueError("neplatný learning tag záznam")
+            tag, affinity = value
+            if (
+                not isinstance(tag, str)
+                or self.feed not in LEARNABLE_TAGS
+                or tag not in LEARNABLE_TAGS[self.feed]
+                or tag in tag_keys
+                or isinstance(affinity, bool)
+                or not isinstance(affinity, (int, float))
+                or not isfinite(affinity)
+                or affinity == 0
+                or not -TAG_AFFINITY_SCALE <= float(affinity) <= TAG_AFFINITY_SCALE
+            ):
+                raise ValueError("neplatná learning tag hodnota")
+            tag_keys.add(tag)
+
     @classmethod
     def neutral(
         cls,
@@ -82,8 +149,11 @@ class LearningProfile:
         *,
         frozen: bool = False,
         fallback_reason: str | None = None,
+        version: int = LEARNING_PROFILE_VERSION,
     ) -> LearningProfile:
-        return cls(feed=feed, frozen=frozen, fallback_reason=fallback_reason)
+        if version != LEARNING_PROFILE_VERSION and fallback_reason is None:
+            fallback_reason = "version_mismatch"
+        return cls(feed=feed, frozen=frozen, fallback_reason=fallback_reason, version=version)
 
     @classmethod
     def from_aggregates(
@@ -98,15 +168,17 @@ class LearningProfile:
         version: int = LEARNING_PROFILE_VERSION,
     ) -> LearningProfile:
         """Build a safe profile by intersecting aggregate data with source policy."""
+        if version != LEARNING_PROFILE_VERSION:
+            return cls.neutral(
+                feed, frozen=True, fallback_reason="version_mismatch", version=version
+            )
         if (
             feed not in LEARNABLE_TAGS
-            or frozen
-            or version != LEARNING_PROFILE_VERSION
             or isinstance(eligible_vote_count, bool)
             or not isinstance(eligible_vote_count, int)
             or eligible_vote_count < 0
         ):
-            return cls.neutral(feed, frozen=frozen)
+            return cls.neutral(feed, frozen=True, fallback_reason="invalid")
 
         allowed_queries = frozenset(str(query) for query in configured_queries)
         query_values: dict[str, float] = {}
@@ -130,7 +202,9 @@ class LearningProfile:
                 likes = int(cast(Any, row.get("likes", 0)))
                 dislikes = int(cast(Any, row.get("dislikes", 0)))
                 voters = int(cast(Any, row.get("voters", 0)))
-                tag_values[tag] = tag_affinity(likes, dislikes, voters)
+                affinity = tag_affinity(likes, dislikes, voters)
+                if affinity:
+                    tag_values[tag] = affinity
             except (TypeError, ValueError):
                 continue
         return cls(
@@ -138,7 +212,7 @@ class LearningProfile:
             query_multipliers=tuple(sorted(query_values.items())),
             tag_affinities=tuple(sorted(tag_values.items())),
             eligible_vote_count=eligible_vote_count,
-            frozen=False,
+            frozen=frozen,
             version=version,
         )
 
@@ -161,7 +235,7 @@ class LearningProfile:
             return 0.0
         affinities = dict(self.tag_affinities)
         return clip_candidate_tag_bonus(
-            sum(affinities.get(tag, 0.0) for tag in set(tags) & LEARNABLE_TAGS[self.feed])
+            sum(affinities.get(tag, 0.0) for tag in sorted(set(tags) & LEARNABLE_TAGS[self.feed]))
         )
 
 

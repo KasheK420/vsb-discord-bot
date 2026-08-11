@@ -314,13 +314,15 @@ class Daily18Cog(commands.Cog):
 
         raise ValueError(f"neznámý druh krmiva {krmivo.druh!r}")
 
-    async def _learning_profile(self, krmivo: Krmivo, guild_id: int) -> LearningProfile | None:
+    async def _learning_profile(
+        self, conn, krmivo: Krmivo, guild_id: int
+    ) -> LearningProfile | None:
         """Read bounded adaptation immediately before selection, failing back to base policy."""
         if krmivo.druh != "redgifs":
             return None
         try:
             profile = await Daily18Queries.nacti_learning_profile(
-                database_service.pool, guild_id, krmivo.klic, datetime.now(UTC)
+                conn, guild_id, krmivo.klic, datetime.now(UTC)
             )
         except Exception as error:
             key = (guild_id, krmivo.klic)
@@ -598,7 +600,7 @@ class Daily18Cog(commands.Cog):
                 send_view.stop()
 
         state.message_id = int(message.id)
-        query = prepared.redgifs.query if prepared.redgifs is not None else None
+        query = prepared.redgifs.query if prepared.redgifs is not None and navrh is None else None
         if prepared.redgifs is not None:
             tags = prepared.redgifs.tags
         elif prepared.anime is not None:
@@ -715,7 +717,6 @@ class Daily18Cog(commands.Cog):
                             media_seen = await Daily18Queries.videne_pro_feed(conn, krmivo.klic)
                         fact_seen = await Daily18Queries.videne_globalne(conn, "wikimedia:%")
                         guild_id = int(kanal.guild.id)
-                        profile = await self._learning_profile(krmivo, guild_id)
                         navrh: SubmissionRecord | None = None
                         prepared: PreparedDailyPost | None = None
                         schvaleny = await Daily18Queries.dalsi_schvaleny(
@@ -754,6 +755,9 @@ class Daily18Cog(commands.Cog):
                                 int(kanal.guild.filesize_limit),
                             )
                         if prepared is None and not (rucne and source is QueueSource.QUEUE):
+                            profile = None
+                            if krmivo.druh == "redgifs":
+                                profile = await self._learning_profile(conn, krmivo, guild_id)
                             if profile is not None and profile.is_active_for(krmivo.klic):
                                 prepared = await self._priprav(
                                     krmivo, media_seen, fact_seen, profile=profile
@@ -1182,7 +1186,13 @@ class Daily18Cog(commands.Cog):
             )
             return
 
-        profile = await self._learning_profile(krmivo, int(kanal.guild.id))
+        profile = None
+        if krmivo.druh == "redgifs" and database_service.pool is not None:
+            try:
+                async with Daily18Queries.post_lock(database_service.pool) as conn:
+                    profile = await self._learning_profile(conn, krmivo, int(kanal.guild.id))
+            except Exception as error:
+                logger.error("[Daily18] preview learning %s selhal: %s", krmivo.klic, error)
         if profile is not None and profile.is_active_for(krmivo.klic):
             prepared = await self._priprav(krmivo, set(), set(), profile=profile)
         else:
@@ -1532,7 +1542,10 @@ class Daily18Cog(commands.Cog):
         krmivo = next((item for item in _krmiva() if item.klic == feed.value), None)
         if (
             krmivo is None
-            or await self._interaction_target(interaction, krmivo, require_admin=True) is None
+            or await self._interaction_target(
+                interaction, krmivo, require_member=True, require_admin=True
+            )
+            is None
         ):
             await interaction.followup.send(
                 "Algoritmus je dostupný jen v cílovém 18+ kanálu feedu.", ephemeral=True
@@ -1540,22 +1553,40 @@ class Daily18Cog(commands.Cog):
             return
         guild_id = int(interaction.guild_id)
         failed = False
-        if frozen is not None:
+        profile: LearningProfile | None = None
+        pool = database_service.pool
+        if pool is None:
+            failed = True
+            profile = LearningProfile.neutral(krmivo.klic, frozen=True, fallback_reason="database")
+        else:
             try:
-                await Daily18Queries.nastav_learning_frozen(
-                    database_service.pool,
-                    guild_id=guild_id,
-                    feed=krmivo.klic,
-                    frozen=frozen,
-                    updated_by=int(interaction.user.id),
-                )
-                logger.info(
-                    "[Daily18] learning guild=%s feed=%s actor=%s frozen=%s",
-                    guild_id,
-                    krmivo.klic,
-                    interaction.user.id,
-                    frozen,
-                )
+                async with self._global_post_lock, Daily18Queries.post_lock(pool) as conn:
+                    if (
+                        await self._interaction_target(
+                            interaction, krmivo, require_member=True, require_admin=True
+                        )
+                        is None
+                    ):
+                        await interaction.followup.send(
+                            "Algoritmus už není v povoleném 18+ scope.", ephemeral=True
+                        )
+                        return
+                    if frozen is not None:
+                        await Daily18Queries.nastav_learning_frozen(
+                            conn,
+                            guild_id=guild_id,
+                            feed=krmivo.klic,
+                            frozen=frozen,
+                            updated_by=int(interaction.user.id),
+                        )
+                        logger.info(
+                            "[Daily18] learning guild=%s feed=%s actor=%s frozen=%s",
+                            guild_id,
+                            krmivo.klic,
+                            interaction.user.id,
+                            frozen,
+                        )
+                    profile = await self._learning_profile(conn, krmivo, guild_id)
             except Exception as error:
                 failed = True
                 logger.error(
@@ -1565,7 +1596,6 @@ class Daily18Cog(commands.Cog):
                     error,
                 )
 
-        profile = await self._learning_profile(krmivo, guild_id)
         if profile is None:
             profile = LearningProfile.neutral(krmivo.klic, frozen=True, fallback_reason="invalid")
         policy = REDGIFS_POLICIES[krmivo.klic]
@@ -1577,7 +1607,8 @@ class Daily18Cog(commands.Cog):
         elif profile.frozen:
             status = "Learning je zmrazený; selektor používá přesné základní váhy."
         else:
-            status = f"Aktivní verze {profile.version}; 90denních způsobilých hlasů: {profile.eligible_vote_count}."
+            status = "Aktivní learning."
+        status += f" Verze: {profile.version}; 90denních způsobilých hlasů: {profile.eligible_vote_count}."
         embed.add_field(name="Stav", value=status, inline=False)
         weights = "\n".join(
             f"{rule.query}: {rule.weight:g} → {rule.weight * profile.rule_multiplier(rule.query):.2f}"
@@ -1585,8 +1616,16 @@ class Daily18Cog(commands.Cog):
         )
         embed.add_field(name="Základní → efektivní váhy", value=weights[:1024], inline=False)
         affinities = [(tag, value) for tag, value in profile.tag_affinities if value]
-        positives = [f"+ {tag}: {value:+.2f}" for tag, value in affinities if value > 0][:5]
-        negatives = [f"- {tag}: {value:+.2f}" for tag, value in affinities if value < 0][:5]
+        positives = [
+            f"+ {tag}: {value:+.2f}"
+            for tag, value in sorted(affinities, key=lambda item: (-item[1], item[0]))
+            if value > 0
+        ][:5]
+        negatives = [
+            f"- {tag}: {value:+.2f}"
+            for tag, value in sorted(affinities, key=lambda item: (item[1], item[0]))
+            if value < 0
+        ][:5]
         tag_text = "\n".join((*positives, *negatives)) or "Žádná aktivní tagová afinita."
         embed.add_field(
             name="Tagové afinity (min. 5 různých způsobilých voličů, ±2.0 součet)",
@@ -1594,8 +1633,21 @@ class Daily18Cog(commands.Cog):
             inline=False,
         )
         embed.set_footer(
-            text="Okno 90 dní: signal=(like-dislike)/(like+dislike+8), query 0.70-1.30"
+            text=(
+                "Okno 90 dní; min. 5 různých voličů; signal=(like-dislike)/(like+dislike+8); "
+                "query=clamp(1 + 0.60*signal, 0.70, 1.30); tag=0.75*signal; součet tagů [-2, 2]"
+            )[:2048]
         )
+        if (
+            await self._interaction_target(
+                interaction, krmivo, require_member=True, require_admin=True
+            )
+            is None
+        ):
+            await interaction.followup.send(
+                "Algoritmus už není v povoleném 18+ scope.", ephemeral=True
+            )
+            return
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     @daily18.command(name="pause", description="Pause or resume a feed")

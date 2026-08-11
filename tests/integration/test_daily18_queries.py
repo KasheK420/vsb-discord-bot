@@ -22,6 +22,21 @@ async def _ensure(pool) -> None:
     await Daily18Queries.ensure_schema(pool)
 
 
+async def _learning_profile(pool, guild_id: int, feed: str, now: datetime):
+    async with pool.acquire() as conn:
+        return await Daily18Queries.nacti_learning_profile(conn, guild_id, feed, now)
+
+
+async def _freeze_learning(pool, **kwargs) -> None:
+    async with pool.acquire() as conn:
+        await Daily18Queries.nastav_learning_frozen(conn, **kwargs)
+
+
+async def _freeze_under_post_lock(pool, **kwargs) -> None:
+    async with Daily18Queries.post_lock(pool) as conn:
+        await Daily18Queries.nastav_learning_frozen(conn, **kwargs)
+
+
 async def _post(pool, message_id: int, *, guild_id: int = 10, channel_id: int = 20) -> None:
     async with pool.acquire() as conn:
         await Daily18Queries.zapis_uspesny_post(
@@ -250,19 +265,15 @@ async def test_learning_aggregates_latest_distinct_eligible_votes_window_and_fre
             now,
         )
 
-    profile = await Daily18Queries.nacti_learning_profile(clean_db, 10, "holka", now)
+    profile = await _learning_profile(clean_db, 10, "holka", now)
     assert profile.eligible_vote_count == 6
     assert profile.rule_multiplier("Solo Female") == pytest.approx(1.0 + 0.60 * 3 / 13)
     assert profile.tag_bonus(("solo", "injected")) == pytest.approx(0.75 * 3 / 13)
     assert "injected" not in dict(profile.tag_affinities)
 
     await asyncio.gather(
-        Daily18Queries.nastav_learning_frozen(
-            clean_db, guild_id=10, feed="holka", frozen=True, updated_by=1
-        ),
-        Daily18Queries.nastav_learning_frozen(
-            clean_db, guild_id=10, feed="holka", frozen=False, updated_by=2
-        ),
+        _freeze_learning(clean_db, guild_id=10, feed="holka", frozen=True, updated_by=1),
+        _freeze_learning(clean_db, guild_id=10, feed="holka", frozen=False, updated_by=2),
     )
     async with clean_db.acquire() as conn:
         assert (
@@ -271,10 +282,26 @@ async def test_learning_aggregates_latest_distinct_eligible_votes_window_and_fre
             )
             == 1
         )
-    await Daily18Queries.nastav_learning_frozen(
-        clean_db, guild_id=10, feed="holka", frozen=True, updated_by=3
-    )
-    assert (await Daily18Queries.nacti_learning_profile(clean_db, 10, "holka", now)).frozen is True
+    await _freeze_learning(clean_db, guild_id=10, feed="holka", frozen=True, updated_by=3)
+    assert (await _learning_profile(clean_db, 10, "holka", now)).frozen is True
+
+
+async def test_freeze_waits_for_lifecycle_profile_snapshot_and_releases_post_lock(clean_db):
+    await _ensure(clean_db)
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    async with Daily18Queries.post_lock(clean_db) as selection_conn:
+        profile = await Daily18Queries.nacti_learning_profile(selection_conn, 10, "holka", now)
+        freeze = asyncio.create_task(
+            _freeze_under_post_lock(clean_db, guild_id=10, feed="holka", frozen=True, updated_by=77)
+        )
+        await asyncio.sleep(0.05)
+        assert not freeze.done()
+        assert profile.is_active_for("holka") is True
+    await freeze
+    assert (await _learning_profile(clean_db, 10, "holka", now)).frozen is True
+
+    async with Daily18Queries.post_lock(clean_db):
+        pass
 
 
 async def test_scope_age_gate_and_retention_preserve_anonymous_totals(clean_db):
@@ -376,7 +403,7 @@ async def test_submission_queue_is_unique_scoped_and_used_in_the_same_post_trans
             guild_id=10,
             channel_id=20,
             source_kind="submission",
-            query="Solo Female",
+            query=None,
             tags=("solo", "female"),
             submitter_id=99,
             submission_id=created.submission_id,
@@ -388,11 +415,12 @@ async def test_submission_queue_is_unique_scoped_and_used_in_the_same_post_trans
             created.submission_id,
         )
         linked = await conn.fetchrow(
-            "SELECT source_kind, submitter_id, submission_id FROM daily18_posts WHERE message_id=401"
+            "SELECT source_kind, query, submitter_id, submission_id FROM daily18_posts WHERE message_id=401"
         )
     assert dict(used) == {"status": "used", "used_message_id": 401}
     assert dict(linked) == {
         "source_kind": "submission",
+        "query": None,
         "submitter_id": 99,
         "submission_id": created.submission_id,
     }

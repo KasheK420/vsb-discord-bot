@@ -1012,9 +1012,9 @@ async def test_algorithm_freeze_is_admin_scoped_ephemeral_and_hides_voters(monke
     )
     load = AsyncMock(return_value=profile)
     freeze = AsyncMock()
+    _db(monkeypatch)
     monkeypatch.setattr(Daily18Queries, "nacti_learning_profile", load)
     monkeypatch.setattr(Daily18Queries, "nastav_learning_frozen", freeze)
-    monkeypatch.setattr(modul.database_service, "pool", object())
 
     await cog.algorithm.callback(
         cog, interaction, app_commands.Choice(name="holka", value="holka"), True
@@ -1031,6 +1031,101 @@ async def test_algorithm_freeze_is_admin_scoped_ephemeral_and_hides_voters(monke
     rendered = "\n".join(field.value for field in interaction.last_embed.fields)
     assert "Solo Female" in rendered
     assert "99" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_queue_post_necte_learning_profile_ani_pri_validaci_navrhu(monkeypatch):
+    channel = _FakeKanal(nsfw=True)
+    cog = _cog(channel)
+    _db(monkeypatch)
+    record = _submission_record()
+    prepared = await _prepared_redgifs()
+    monkeypatch.setattr(Daily18Queries, "dalsi_schvaleny", AsyncMock(return_value=record))
+    monkeypatch.setattr(cog, "_dalsi_platny_navrh", AsyncMock(return_value=(prepared, record)))
+    monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+    profile = AsyncMock()
+    monkeypatch.setattr(Daily18Queries, "nacti_learning_profile", profile)
+
+    assert await cog.posli(HOLKA, rucne=True, source=QueueSource.QUEUE) == "odesláno"
+
+    profile.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_queue_post_necte_learning_profile(monkeypatch):
+    channel = _FakeKanal(nsfw=True)
+    cog = _cog(channel)
+    _db(monkeypatch)
+    record = _submission_record()
+    prepared = await _prepared_redgifs()
+    monkeypatch.setattr(Daily18Queries, "dalsi_schvaleny", AsyncMock(return_value=record))
+    monkeypatch.setattr(Daily18Queries, "posledni_source", AsyncMock(return_value=QueueSource.AUTO))
+    monkeypatch.setattr(cog, "_dalsi_platny_navrh", AsyncMock(return_value=(prepared, record)))
+    monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+    profile = AsyncMock()
+    monkeypatch.setattr(Daily18Queries, "nacti_learning_profile", profile)
+
+    assert await cog.posli(HOLKA) == "odesláno"
+
+    profile.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_anime_post_necte_learning_profile(monkeypatch):
+    channel = _FakeKanal(nsfw=True)
+    cog = _cog(channel)
+    _db(monkeypatch)
+    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs)
+    monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+    profile = AsyncMock()
+    monkeypatch.setattr(Daily18Queries, "nacti_learning_profile", profile)
+
+    await cog.posli(ANIME)
+
+    profile.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_algorithm_rechecks_current_nsfw_scope_before_response(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id, nsfw_sequence=[True, True, False]))
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    _db(monkeypatch)
+    monkeypatch.setattr(
+        Daily18Queries,
+        "nacti_learning_profile",
+        AsyncMock(return_value=LearningProfile.neutral("holka", frozen=True)),
+    )
+
+    await cog.algorithm.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    assert interaction.last_embed is None
+    assert "už není v povoleném" in interaction.last_ephemeral
+
+
+@pytest.mark.asyncio
+async def test_algorithm_frozen_profile_keeps_aggregate_diagnostics_and_full_formula(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    _db(monkeypatch)
+    profile = LearningProfile(
+        "holka",
+        query_multipliers=(("Solo Female", 1.2),),
+        tag_affinities=(("female", -0.25), ("solo", 0.5)),
+        eligible_vote_count=12,
+        frozen=True,
+    )
+    monkeypatch.setattr(Daily18Queries, "nacti_learning_profile", AsyncMock(return_value=profile))
+
+    await cog.algorithm.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    fields = {field.name: field.value for field in interaction.last_embed.fields}
+    assert "12" in fields["Stav"]
+    assert "+ solo" in fields[next(name for name in fields if name.startswith("Tagové"))]
+    assert "- female" in fields[next(name for name in fields if name.startswith("Tagové"))]
+    assert "1 + 0.60*signal" in interaction.last_embed.footer.text
+    assert "0.75*signal" in interaction.last_embed.footer.text
 
 
 @pytest.mark.asyncio
@@ -1830,6 +1925,7 @@ async def test_explicitni_queue_post_revaliduje_a_atomicky_propoji_submittera(mo
 
     assert result == "odesláno"
     assert commit.await_args.kwargs["source_kind"] == "submission"
+    assert commit.await_args.kwargs["query"] is None
     assert commit.await_args.kwargs["submission_id"] == 91
     assert commit.await_args.kwargs["submitter_id"] == 5678
 

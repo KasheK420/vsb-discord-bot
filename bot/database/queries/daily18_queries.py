@@ -611,6 +611,8 @@ class Daily18Queries:
         """Atomicky zapise stav az po uspesnem odeslani na Discord."""
         if (submission_id is None) == (source_kind == "submission"):
             raise ValueError("daily18 source_kind a submission_id nejsou konzistentni")
+        if source_kind == "submission" and query is not None:
+            raise ValueError("daily18 submission nesmí mít learning query")
         async with conn.transaction():
             if submission_id is not None:
                 transition = await conn.fetchrow(
@@ -1166,25 +1168,24 @@ class Daily18Queries:
 
     @staticmethod
     async def nacti_learning_profile(
-        pool: asyncpg.Pool | None,
+        conn: asyncpg.Connection | None,
         guild_id: int,
         feed: str,
         now: datetime,
     ) -> LearningProfile:
         """Return only 90-day, eligible, latest-per-voter aggregates for one feed."""
-        if pool is None or feed not in REDGIFS_POLICIES or feed not in LEARNABLE_TAGS:
+        if conn is None or feed not in REDGIFS_POLICIES or feed not in LEARNABLE_TAGS:
             return LearningProfile.neutral(feed, frozen=True)
         policy = REDGIFS_POLICIES[feed]
-        async with pool.acquire() as conn:
+        # READ COMMITTED would take a fresh snapshot for every aggregate query.
+        # The profile must instead describe one immutable selection instant.
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
             state = await conn.fetchrow(
                 "SELECT frozen FROM daily18_learning_state WHERE guild_id=$1 AND feed=$2",
                 guild_id,
                 feed,
             )
             frozen = bool(state["frozen"]) if state is not None else False
-            if frozen:
-                return LearningProfile.neutral(feed, frozen=True)
-
             eligible_vote_count = await conn.fetchval(
                 """
                 SELECT COUNT(*)
@@ -1209,6 +1210,7 @@ class Daily18Queries:
                     AND post.guild_id = $1 AND post.feed = $2
                     AND post.posted_at >= $3 - INTERVAL '90 days'
                     AND post.query IS NOT NULL
+                    AND post.source_kind = 'automatic'
                   ORDER BY vote.user_id, post.guild_id, post.feed, post.query,
                            vote.updated_at DESC, vote.message_id DESC
                 )
@@ -1255,11 +1257,12 @@ class Daily18Queries:
             query_rows=query_rows,
             tag_rows=tag_rows,
             eligible_vote_count=int(eligible_vote_count or 0),
+            frozen=frozen,
         )
 
     @staticmethod
     async def nastav_learning_frozen(
-        pool: asyncpg.Pool | None,
+        conn: asyncpg.Connection | None,
         *,
         guild_id: int,
         feed: str,
@@ -1267,23 +1270,22 @@ class Daily18Queries:
         updated_by: int,
     ) -> None:
         """Persist an admin's freeze switch with an atomic, restart-safe upsert."""
-        if pool is None:
-            raise RuntimeError("daily18 learning vyžaduje databázový pool")
+        if conn is None:
+            raise RuntimeError("daily18 learning vyžaduje databázové spojení")
         if feed not in LEARNABLE_TAGS or not isinstance(frozen, bool):
             raise ValueError("neplatný learning feed nebo stav")
-        async with pool.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO daily18_learning_state(guild_id, feed, frozen, updated_by)
-                VALUES ($1, $2, $3, $4)
-                ON CONFLICT (guild_id, feed) DO UPDATE
-                SET frozen=EXCLUDED.frozen, updated_by=EXCLUDED.updated_by, updated_at=NOW()
-                """,
-                guild_id,
-                feed,
-                frozen,
-                updated_by,
-            )
+        await conn.execute(
+            """
+            INSERT INTO daily18_learning_state(guild_id, feed, frozen, updated_by)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (guild_id, feed) DO UPDATE
+            SET frozen=EXCLUDED.frozen, updated_by=EXCLUDED.updated_by, updated_at=NOW()
+            """,
+            guild_id,
+            feed,
+            frozen,
+            updated_by,
+        )
 
     @staticmethod
     async def nastav_pauzu(pool: asyncpg.Pool | None, feed: str, pauza: bool) -> None:

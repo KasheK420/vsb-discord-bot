@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from math import nan
 
 import pytest
 
@@ -142,3 +143,42 @@ def test_learning_profile_is_neutral_when_frozen_invalid_or_anime():
     assert profile.is_active_for("holka") is False
     assert profile.tag_bonus(("solo",)) == 0.0
     assert LearningProfile.neutral("anime").is_active_for("anime") is False
+
+
+def test_learning_allowlist_and_profile_reject_mutation_invalid_values_and_version_mismatch():
+    with pytest.raises(TypeError):
+        LEARNABLE_TAGS["novy"] = frozenset()  # type: ignore[index]
+    with pytest.raises(ValueError):
+        LearningProfile("holka", query_multipliers=(("Solo Female", nan),))
+    with pytest.raises(ValueError):
+        LearningProfile("holka", query_multipliers=(("Solo Female", 0.0),))
+    with pytest.raises(ValueError):
+        LearningProfile("holka", query_multipliers=(("injected", 1.1),))
+    with pytest.raises(ValueError):
+        LearningProfile("holka", tag_affinities=(("injected", 0.1),))
+
+    profile = LearningProfile.from_aggregates(
+        "holka",
+        configured_queries=("Solo Female",),
+        query_rows=({"query": "Solo Female", "likes": 8, "dislikes": 0},),
+        tag_rows=(),
+        eligible_vote_count=1,
+        version=999,
+    )
+
+    assert profile.is_active_for("holka") is False
+    assert profile.fallback_reason == "version_mismatch"
+
+
+def test_tag_bonus_is_deterministic_regardless_of_input_tag_order():
+    profile = LearningProfile.from_aggregates(
+        "holka",
+        configured_queries=(),
+        query_rows=(),
+        tag_rows=(
+            {"tag": "solo", "likes": 1000, "dislikes": 0, "voters": 5},
+            {"tag": "female", "likes": 0, "dislikes": 1000, "voters": 5},
+        ),
+        eligible_vote_count=5,
+    )
+    assert profile.tag_bonus(("solo", "female")) == profile.tag_bonus(("female", "solo"))
