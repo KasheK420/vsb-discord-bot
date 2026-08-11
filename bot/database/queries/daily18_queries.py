@@ -14,7 +14,9 @@
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from datetime import date
+from typing import AsyncIterator
 
 import asyncpg
 
@@ -26,6 +28,10 @@ logger = logging.getLogger(__name__)
 #: pár desítek bajtů. Bez úklidu by tabulka rostla donekonečna a nikdo by si
 #: toho nevšiml, dokud by nedošlo místo.
 HISTORIE_DNI = 365
+
+# Jeden zamek pro celou sekvenci vyber -> Discord send -> DB commit. Je
+# session-level, proto jej post_lock drzi na jednom vyhrazenem spojeni.
+POST_LOCK_ID = 18_018_018
 
 
 class Daily18Queries:
@@ -48,6 +54,9 @@ class Daily18Queries:
             # na běžícím serveru nikdy neobjevil.
             await conn.execute(
                 "ALTER TABLE daily18_state ADD COLUMN IF NOT EXISTS poradi INT NOT NULL DEFAULT 0;"
+            )
+            await conn.execute(
+                "ALTER TABLE daily18_state ADD COLUMN IF NOT EXISTS last_message_id BIGINT;"
             )
             await conn.execute("""
             CREATE TABLE IF NOT EXISTS daily18_seen(
@@ -114,6 +123,100 @@ class Daily18Queries:
                 feed,
             )
         return int(row["poradi"]) if row else 0
+
+    @staticmethod
+    async def videne_globalne(conn: asyncpg.Connection, prefix: str) -> set[str]:
+        """Vrati klice se zadanym LIKE prefixem napric vsemi feedy."""
+        rows = await conn.fetch(
+            "SELECT klic FROM daily18_seen WHERE klic LIKE $1", prefix
+        )
+        return {row["klic"] for row in rows}
+
+    @staticmethod
+    async def nahled_poradi(conn: asyncpg.Connection, feed: str) -> int:
+        """Vrati dalsi poradi bez zmeny stavu."""
+        poradi = await conn.fetchval(
+            """
+            SELECT COALESCE(
+              (SELECT poradi FROM daily18_state WHERE feed=$1),
+              0
+            )
+            """,
+            feed,
+        )
+        return int(poradi or 0) + 1
+
+    @staticmethod
+    @asynccontextmanager
+    async def post_lock(
+        pool: asyncpg.Pool | None,
+    ) -> AsyncIterator[asyncpg.Connection]:
+        """Drzi session advisory lock na jednom vyhrazenem DB spojeni."""
+        if pool is None:
+            raise RuntimeError("daily18 post vyzaduje databazovy pool")
+
+        async with pool.acquire() as conn:
+            await conn.execute("SELECT pg_advisory_lock($1)", POST_LOCK_ID)
+            try:
+                yield conn
+            finally:
+                await conn.execute("SELECT pg_advisory_unlock($1)", POST_LOCK_ID)
+
+    @staticmethod
+    async def zapis_uspesny_post(
+        conn: asyncpg.Connection,
+        *,
+        feed: str,
+        den: date,
+        automaticky: bool,
+        poradi: int,
+        media_key: str,
+        fact_key: str | None,
+        message_id: int,
+    ) -> bool:
+        """Atomicky zapise stav az po uspesnem odeslani na Discord."""
+        async with conn.transaction():
+            await conn.execute(
+                """
+                INSERT INTO daily18_state(
+                  feed, last_posted, poradi, last_message_id
+                )
+                VALUES ($1, CASE WHEN $3 THEN $2 ELSE NULL END, $4, $5)
+                ON CONFLICT (feed) DO UPDATE SET
+                  last_posted = CASE WHEN $3
+                    THEN $2
+                    ELSE daily18_state.last_posted
+                  END,
+                  poradi = $4,
+                  last_message_id = $5,
+                  updated_at = now()
+                """,
+                feed,
+                den,
+                automaticky,
+                poradi,
+                message_id,
+            )
+
+            for dedup_feed, klic in (
+                (feed, media_key),
+                ("__facts__", fact_key),
+            ):
+                if klic is None:
+                    continue
+                inserted = await conn.fetchrow(
+                    """
+                    INSERT INTO daily18_seen(feed, klic) VALUES ($1, $2)
+                    ON CONFLICT DO NOTHING
+                    RETURNING klic
+                    """,
+                    dedup_feed,
+                    klic,
+                )
+                if inserted is None:
+                    raise RuntimeError(f"daily18 dedup konflikt pro klic {klic!r}")
+
+        return True
 
     @staticmethod
     async def nastav_pauzu(pool: asyncpg.Pool | None, feed: str, pauza: bool) -> None:
