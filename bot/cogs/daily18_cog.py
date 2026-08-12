@@ -1105,6 +1105,13 @@ class Daily18Cog(commands.Cog):
                 if dirty is None:
                     return
                 message, summary = dirty
+                if _has_daily18_gif_attachment(message.attachments):
+                    updated_view = Daily18RatingView(self._handle_rating_vote, summary)
+                    try:
+                        await message.edit(view=updated_view)
+                    finally:
+                        updated_view.stop()
+                    return
                 if not message.embeds:
                     raise ValueError("Daily18 zpráva nemá embed")
                 updated = replace_rating_field(message.embeds[0], summary)

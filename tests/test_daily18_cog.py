@@ -1784,8 +1784,7 @@ class _RatingMessage:
 
 
 @pytest.mark.asyncio
-async def test_hydrated_gif_attachment_se_pri_rating_editu_vaze_zpet_do_embedu():
-    """A hydrated CDN image must retain its existing upload through the rating PATCH."""
+async def test_hydrated_gif_attachment_obnovi_hodnoceni_pouze_pres_view():
     cog = _cog(_FakeKanal(nsfw=True))
     message = _RatingMessage()
     attachment = SimpleNamespace(
@@ -1794,6 +1793,7 @@ async def test_hydrated_gif_attachment_se_pri_rating_editu_vaze_zpet_do_embedu()
         content_type="image/gif",
         url="https://cdn.discordapp.com/attachments/878010659424583711/99/holka.gif?ex=old",
         proxy_url="https://media.discordapp.net/attachments/878010659424583711/99/holka.gif?ex=old",
+        read=AsyncMock(),
     )
     message.attachments = [attachment]
     message.embeds[0].set_image(
@@ -1804,13 +1804,15 @@ async def test_hydrated_gif_attachment_se_pri_rating_editu_vaze_zpet_do_embedu()
     await asyncio.sleep(0.1)
 
     message.edit.assert_awaited_once()
-    edited = message.edit.await_args.kwargs["embed"]
-    assert edited.image.url == "attachment://holka.gif"
-    assert message.edit.await_args.kwargs["attachments"] == [attachment]
-    assert (
-        next(field.value for field in edited.fields if field.name == "Hodnocení")
-        == "👍 3 · 👎 1 · 75 %"
-    )
+    assert set(message.edit.await_args.kwargs) == {"view"}
+    view = message.edit.await_args.kwargs["view"]
+    assert [item.label for item in view.children] == ["3", "1"]
+    assert [item.custom_id for item in view.children] == [
+        VOTE_UP_CUSTOM_ID,
+        VOTE_DOWN_CUSTOM_ID,
+    ]
+    assert attachment.read.await_count == 0
+    assert view.is_finished()
 
 
 def _rating_attachment(
@@ -1848,138 +1850,180 @@ def test_daily18_gif_classifier_is_bounded_and_fails_toward_no_media_edit(attach
 
 
 @pytest.mark.asyncio
-async def test_proxy_hydrated_gif_attachment_se_pri_rating_editu_vaze_zpet_do_embedu():
+async def test_attachment_gif_obnovi_hodnoceni_pouze_pres_view():
     cog = _cog(_FakeKanal(nsfw=True))
     message = _RatingMessage()
-    attachment = _rating_attachment(
-        proxy_url=f"https://media.discordapp.net/attachments/{KANAL}/99/holka.gif?ex=old"
-    )
+    attachment = _rating_attachment()
     message.attachments = [attachment]
-    message.embeds[0].set_image(
-        url=f"https://media.discordapp.net/attachments/{KANAL}/99/holka.gif?ex=new&hm=changed"
-    )
-
-    cog._schedule_rating_edit(message.id, message, VoteSummary(1, 1))
-    await asyncio.sleep(0.1)
-
-    assert message.edit.await_args.kwargs["embed"].image.url == "attachment://holka.gif"
-    assert message.edit.await_args.kwargs["attachments"] == [attachment]
-
-
-@pytest.mark.asyncio
-async def test_hydrated_attachment_ignoruje_pouze_podpis_v_dotazu_na_stejne_ceste():
-    cog = _cog(_FakeKanal(nsfw=True))
-    message = _RatingMessage()
-    attachment = _rating_attachment(
-        url=f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.gif?ex=one"
-    )
-    message.attachments = [attachment]
-    message.embeds[0].set_image(
-        url=f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.gif?ex=two&is=signature&hm=other"
-    )
 
     cog._schedule_rating_edit(message.id, message, VoteSummary(2, 0))
     await asyncio.sleep(0.1)
 
-    assert message.edit.await_args.kwargs["embed"].image.url == "attachment://holka.gif"
-    assert message.edit.await_args.kwargs["attachments"] == [attachment]
+    message.edit.assert_awaited_once()
+    assert set(message.edit.await_args.kwargs) == {"view"}
+    view = message.edit.await_args.kwargs["view"]
+    assert [item.label for item in view.children] == ["2", "0"]
+    assert [item.custom_id for item in view.children] == [
+        VOTE_UP_CUSTOM_ID,
+        VOTE_DOWN_CUSTOM_ID,
+    ]
+    assert attachment.read.await_count == 0
+    assert view.is_finished()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("image_url", "attachments"),
-    [
-        ("https://images.example.test/poster.gif", [_rating_attachment()]),
-        (
-            f"https://cdn.discordapp.com.example.test/attachments/{KANAL}/99/holka.gif",
-            [_rating_attachment()],
-        ),
-        (f"https://cdn.discordapp.com/attachments/{KANAL}/98/holka.gif", [_rating_attachment()]),
-        (
-            f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.gif",
-            [_rating_attachment(filename="other.gif")],
-        ),
-        (
-            f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.txt",
-            [_rating_attachment(filename="holka.txt", content_type="text/plain")],
-        ),
-        (
-            f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.gif",
-            [SimpleNamespace(id=99, filename=None, content_type="image/gif", url="", proxy_url="")],
-        ),
-        (
-            f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.gif",
-            [_rating_attachment(), _rating_attachment()],
-        ),
-    ],
-    ids=(
-        "external",
-        "lookalike-host",
-        "mismatched-path",
-        "mismatched-filename",
-        "non-image",
-        "missing-filename",
-        "ambiguous",
-    ),
-)
-async def test_nebezpecne_nebo_nejednoznacne_obrazky_nevazi_na_prilohu(image_url, attachments):
+async def test_ambiguous_gif_attachments_obnovi_hodnoceni_pouze_pres_view():
     cog = _cog(_FakeKanal(nsfw=True))
     message = _RatingMessage()
+    attachments = [_rating_attachment(), _rating_attachment(attachment_id=100)]
     message.attachments = attachments
-    message.embeds[0].set_image(url=image_url)
 
     cog._schedule_rating_edit(message.id, message, VoteSummary(2, 1))
     await asyncio.sleep(0.1)
 
+    message.edit.assert_awaited_once()
+    assert set(message.edit.await_args.kwargs) == {"view"}
+    view = message.edit.await_args.kwargs["view"]
+    assert [item.label for item in view.children] == ["2", "1"]
+    assert [item.custom_id for item in view.children] == [
+        VOTE_UP_CUSTOM_ID,
+        VOTE_DOWN_CUSTOM_ID,
+    ]
+    assert all(attachment.read.await_count == 0 for attachment in attachments)
+    assert view.is_finished()
+
+
+@pytest.mark.asyncio
+async def test_jpg_attachment_obnovi_embed_a_zachova_prilohu():
+    cog = _cog(_FakeKanal(nsfw=True))
+    message = _RatingMessage()
+    attachment = _rating_attachment(filename="holka.jpg", content_type="image/jpeg")
+    message.attachments = [attachment]
+    message.embeds[0].set_image(url="attachment://holka.jpg")
+
+    cog._schedule_rating_edit(message.id, message, VoteSummary(2, 1))
+    await asyncio.sleep(0.1)
+
+    message.edit.assert_awaited_once()
+    assert set(message.edit.await_args.kwargs) == {"embed", "attachments"}
+    assert message.edit.await_args.kwargs["attachments"] == [attachment]
+    assert message.edit.await_args.kwargs["embed"].image.url == "attachment://holka.jpg"
+
+
+@pytest.mark.asyncio
+async def test_external_image_obnovi_pouze_embed():
+    cog = _cog(_FakeKanal(nsfw=True))
+    message = _RatingMessage()
+    image_url = "https://images.example.test/poster.jpg"
+    message.attachments = []
+    message.embeds[0].set_image(url=image_url)
+
+    cog._schedule_rating_edit(message.id, message, VoteSummary(0, 1))
+    await asyncio.sleep(0.1)
+
+    message.edit.assert_awaited_once()
     assert set(message.edit.await_args.kwargs) == {"embed"}
     assert message.edit.await_args.kwargs["embed"].image.url == image_url
 
 
 @pytest.mark.asyncio
-async def test_puvodni_attachment_url_zustava_a_jedina_validni_priloha_se_zachova():
+async def test_transient_view_se_zastavi_kdyz_discord_edit_selhne(monkeypatch):
+    class RaisingEditMessage:
+        id = 556
+        embeds = _RatingMessage().embeds
+        attachments = [_rating_attachment()]
+        received_view = None
+        received_kwargs = None
+
+        async def edit(self, **kwargs):
+            self.received_kwargs = kwargs
+            self.received_view = kwargs.get("view")
+            raise RuntimeError("discord edit failed")
+
     cog = _cog(_FakeKanal(nsfw=True))
-    message = _RatingMessage()
-    attachment = _rating_attachment()
-    message.attachments = [attachment]
-
-    cog._schedule_rating_edit(message.id, message, VoteSummary(0, 1))
-    await asyncio.sleep(0.1)
-
-    assert message.edit.await_args.kwargs["embed"].image.url == "attachment://holka.gif"
-    assert message.edit.await_args.kwargs["attachments"] == [attachment]
-
-
-@pytest.mark.asyncio
-async def test_neplatna_hydratovana_url_neblokuje_rating_edit():
-    cog = _cog(_FakeKanal(nsfw=True))
-    message = _RatingMessage()
-    message.attachments = [_rating_attachment()]
-    invalid_url = "https://[not-a-host/attachments/878010659424583711/99/holka.gif"
-    message.embeds[0].set_image(url=invalid_url)
+    message = RaisingEditMessage()
+    log_error = Mock()
+    monkeypatch.setattr(modul.logger, "error", log_error)
 
     cog._schedule_rating_edit(message.id, message, VoteSummary(1, 0))
     await asyncio.sleep(0.1)
 
-    message.edit.assert_awaited_once()
-    assert set(message.edit.await_args.kwargs) == {"embed"}
-    assert message.edit.await_args.kwargs["embed"].image.url == invalid_url
+    assert set(message.received_kwargs) == {"view"}
+    assert message.received_view is not None
+    assert message.received_view.is_finished()
+    log_error.assert_called_once()
+    assert log_error.call_args.args[1] == message.id
+    assert str(log_error.call_args.args[2]) == "discord edit failed"
 
 
 @pytest.mark.asyncio
-async def test_slouceny_rating_edit_necte_ani_nenahrava_existujici_bajty_prilohy():
+async def test_transient_view_se_zastavi_a_cancelled_error_se_propaguje():
+    class CancellingEditMessage:
+        id = 557
+        embeds = _RatingMessage().embeds
+        attachments = [_rating_attachment()]
+
+        def __init__(self):
+            self.received_view = None
+            self.received_kwargs = None
+            self.edit_started = asyncio.Event()
+            self.edit_release = asyncio.Event()
+
+        async def edit(self, **kwargs):
+            self.received_kwargs = kwargs
+            self.received_view = kwargs.get("view")
+            self.edit_started.set()
+            await self.edit_release.wait()
+
     cog = _cog(_FakeKanal(nsfw=True))
-    message = _RatingMessage()
-    attachment = _rating_attachment()
-    message.attachments = [attachment]
-    message.embeds[0].set_image(url=f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.gif")
+    message = CancellingEditMessage()
 
     cog._schedule_rating_edit(message.id, message, VoteSummary(1, 0))
-    cog._schedule_rating_edit(message.id, message, VoteSummary(2, 0))
+    task = cog._rating_pending_edits[message.id]
+    await message.edit_started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert set(message.received_kwargs) == {"view"}
+    assert message.received_view is not None
+    assert message.received_view.is_finished()
+
+
+@pytest.mark.asyncio
+async def test_transient_view_nezanecha_message_route_v_realnem_view_store():
+    from discord.ui.view import ViewStore
+
+    async def callback(_interaction, _vote):
+        return None
+
+    store = ViewStore(SimpleNamespace())
+    global_view = Daily18RatingView(callback)
+    store.add_view(global_view)
+
+    class StoreEditMessage:
+        id = 558
+        embeds = []
+        attachments = [_rating_attachment()]
+        received_view = None
+
+        async def edit(self, **kwargs):
+            assert set(kwargs) == {"view"}
+            self.received_view = kwargs["view"]
+            store.add_view(self.received_view, self.id)
+
+    cog = _cog(_FakeKanal(nsfw=True))
+    message = StoreEditMessage()
+
+    cog._schedule_rating_edit(message.id, message, VoteSummary(4, 2))
     await asyncio.sleep(0.1)
 
-    message.edit.assert_awaited_once()
-    assert set(message.edit.await_args.kwargs) == {"embed", "attachments"}
-    assert attachment.read.await_count == 0
+    assert message.received_view is not None
+    assert message.received_view.is_finished()
+    assert set(store._views) == {None}
+    assert len(store._views[None]) == 2
+    global_view.stop()
 
 
 class _RatingInteraction:
