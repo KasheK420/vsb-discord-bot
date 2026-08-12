@@ -1359,8 +1359,10 @@ class Daily18Queries:
                 feed,
                 now,
             )
-            query_rows = await conn.fetch(
-                """
+            query_rows = tuple(
+                dict(row)
+                for row in await conn.fetch(
+                    """
                 WITH latest_query_votes AS (
                   SELECT DISTINCT ON (vote.user_id, post.guild_id, post.feed, post.query)
                     post.query, vote.vote
@@ -1380,12 +1382,15 @@ class Daily18Queries:
                 FROM latest_query_votes
                 GROUP BY query
                 """,
-                guild_id,
-                feed,
-                now,
+                    guild_id,
+                    feed,
+                    now,
+                )
             )
-            tag_rows = await conn.fetch(
-                """
+            tag_rows = tuple(
+                dict(row)
+                for row in await conn.fetch(
+                    """
                 WITH latest_tag_votes AS (
                   SELECT DISTINCT ON (vote.user_id, post.guild_id, post.feed, tag.value)
                     tag.value AS tag, vote.user_id, vote.vote
@@ -1406,10 +1411,11 @@ class Daily18Queries:
                 FROM latest_tag_votes
                 GROUP BY tag
                 """,
-                guild_id,
-                feed,
-                now,
-                sorted(LEARNABLE_TAGS[feed]),
+                    guild_id,
+                    feed,
+                    now,
+                    sorted(LEARNABLE_TAGS[feed]),
+                )
             )
         return LearningProfile.from_aggregates(
             feed,

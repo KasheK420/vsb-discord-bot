@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator, Mapping
 from datetime import UTC, date, datetime
 
 import pytest
@@ -179,6 +180,22 @@ class FakeConn:
             return None
         self.seen_pairs.add(pair)
         return {"klic": args[1]}
+
+
+class _AsyncpgRecordLike:
+    """Indexable asyncpg-style row which intentionally is not a Mapping."""
+
+    def __init__(self, **values: object):
+        self._values = values
+
+    def __getitem__(self, key: str) -> object:
+        return self._values[key]
+
+    def __iter__(self) -> Iterator[object]:
+        return iter(self._values.values())
+
+    def keys(self):
+        return self._values.keys()
 
 
 def test_catalog_definition_uznava_postgres_deparse_in_checku_bez_ddl_churnu():
@@ -397,6 +414,41 @@ async def test_learning_profile_uses_bound_window_latest_votes_and_allowlisted_t
     assert "post.posted_at >= $3::timestamptz - INTERVAL '90 days'" in sql
     assert all(args[2] == now for _query, args in conn.fetch_calls)
     assert conn.transaction_entered == 1
+
+
+@pytest.mark.asyncio
+async def test_learning_profile_converts_asyncpg_style_records_before_strict_validation():
+    """Record rows must cross the query boundary as mappings, not fail closed."""
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    query_row = _AsyncpgRecordLike(query="Solo Female", likes=8, dislikes=0)
+    tag_row = _AsyncpgRecordLike(tag="solo", likes=5, dislikes=0, voters=5)
+    assert not isinstance(query_row, Mapping)
+    assert not isinstance(tag_row, Mapping)
+    conn = FakeConn(learning_count=7, learning_state={"frozen": False})
+    conn.learning_query_rows = [query_row]
+    conn.learning_tag_rows = [tag_row]
+
+    profile = await Daily18Queries.nacti_learning_profile(conn, 10, "holka", now)
+
+    assert profile.is_active_for("holka") is True
+    assert profile.eligible_vote_count == 7
+    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.30)
+    assert profile.tag_bonus(("solo",)) == pytest.approx(5 / 13 * 0.75)
+
+
+@pytest.mark.asyncio
+async def test_learning_profile_keeps_invalid_asyncpg_style_aggregates_failed_closed():
+    """Converting a database record must not coerce invalid aggregate values."""
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    conn = FakeConn(learning_count=7, learning_state={"frozen": False})
+    conn.learning_query_rows = [_AsyncpgRecordLike(query="Solo Female", likes=True, dislikes=0)]
+    conn.learning_tag_rows = [_AsyncpgRecordLike(tag="solo", likes=5, dislikes=0, voters=5)]
+
+    profile = await Daily18Queries.nacti_learning_profile(conn, 10, "holka", now)
+
+    assert profile.is_active_for("holka") is False
+    assert profile.frozen is True
+    assert profile.fallback_reason == "invalid"
 
 
 @pytest.mark.asyncio
