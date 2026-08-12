@@ -158,3 +158,42 @@ def test_vybira_i_ze_skore_tesne_pod_nejlepsim():
         "Při zatmění Slunce astronomové sledovali magnetické pole.",
         "Zatmění Slunce inspirovalo novou kulturní výstavu.",
     }
+
+
+@pytest.mark.parametrize(
+    "topic",
+    ["Pornografický", "erotická", "sexuální", "pornographic", "erotic", "sexual"],
+)
+def test_sexualni_nebo_pornograficka_tematika_se_zahodi_i_kdyz_ma_vedecke_skore(topic):
+    event = _event(f"{topic} film mel kulturni premieru a astronomove sledovali zatmeni Slunce.")
+    assert vyber_wikimedia_fakt({"events": [event]}, set(), Random(1)) is None
+
+
+def test_bezpecny_neutralni_fakt_bez_preferovaneho_tematu_se_muze_vybrat():
+    event = _event(
+        "Festival v Brne zacal.",
+        title="Festival v Brne",
+        url="https://cs.wikipedia.org/wiki/Festival_v_Brne",
+    )
+
+    fact = vyber_wikimedia_fakt({"events": [event]}, set(), Random(1))
+
+    assert fact is not None
+    assert fact.text == "Festival v Brne zacal."
+
+
+def test_neutralni_fakt_nevyhraje_nad_lepe_hodnocenym_kandidatem():
+    preferred = _event(
+        "Astronomie biologie chemie fyzika zaznamenaly zatmeni Slunce.",
+        title="Astronomie biologie chemie fyzika zatmeni Slunce",
+    )
+    neutral = _event(
+        "Festival v Brne zacal.",
+        title="Festival v Brne",
+        url="https://cs.wikipedia.org/wiki/Festival_v_Brne",
+    )
+
+    fact = vyber_wikimedia_fakt({"events": [preferred, neutral]}, set(), Random(1))
+
+    assert fact is not None
+    assert fact.text == "Astronomie biologie chemie fyzika zaznamenaly zatmeni Slunce."

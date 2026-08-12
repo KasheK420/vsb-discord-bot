@@ -788,6 +788,7 @@ class Daily18Cog(commands.Cog):
                             return "oprávnění nebo cílový 18+ scope už nejsou platné"
                         navrh: SubmissionRecord | None = None
                         prepared: PreparedDailyPost | None = None
+                        automatic_diagnostics: SelectionDiagnostics | None = None
                         schvaleny = await Daily18Queries.dalsi_schvaleny(
                             conn,
                             guild_id=guild_id,
@@ -833,7 +834,14 @@ class Daily18Cog(commands.Cog):
                                 )
                             else:
                                 prepared = await self._priprav(krmivo, media_seen, fact_seen)
-                        if prepared is None and not rucne and schvaleny is not None:
+                        if (
+                            not rucne
+                            and schvaleny is not None
+                            and (prepared is None or prepared.media_key is None)
+                        ):
+                            automatic_diagnostics = (
+                                prepared.diagnostics if prepared is not None else None
+                            )
                             prepared, navrh = await self._dalsi_platny_navrh(
                                 conn,
                                 krmivo,
@@ -842,7 +850,9 @@ class Daily18Cog(commands.Cog):
                                 fact_seen,
                                 int(kanal.guild.filesize_limit),
                             )
-                        if prepared is not None and prepared.diagnostics is not None:
+                        if automatic_diagnostics is not None:
+                            self._last_diagnostics[krmivo.klic] = automatic_diagnostics
+                        elif prepared is not None and prepared.diagnostics is not None:
                             self._last_diagnostics[krmivo.klic] = prepared.diagnostics
                         if prepared is None or prepared.media_key is None:
                             return "zdroj nevrátil nic použitelného"
@@ -1259,17 +1269,28 @@ class Daily18Cog(commands.Cog):
             )
             return
 
-        profile = None
-        if krmivo.druh == "redgifs" and database_service.pool is not None:
-            try:
-                async with Daily18Queries.post_lock(database_service.pool) as conn:
+        pool = database_service.pool
+        if pool is None:
+            await interaction.followup.send("Náhled teď není dostupný.", ephemeral=True)
+            return
+        try:
+            async with Daily18Queries.post_lock(pool) as conn:
+                if krmivo.druh == "redgifs":
+                    media_seen = await Daily18Queries.videne_globalne(conn, "redgifs:%")
+                else:
+                    media_seen = await Daily18Queries.videne_pro_feed(conn, krmivo.klic)
+                fact_seen = await Daily18Queries.videne_globalne(conn, "wikimedia:%")
+                profile = None
+                if krmivo.druh == "redgifs":
                     profile = await self._learning_profile(conn, krmivo, int(kanal.guild.id))
-            except Exception as error:
-                logger.error("[Daily18] preview learning %s selhal: %s", krmivo.klic, error)
-        if profile is not None and profile.is_active_for(krmivo.klic):
-            prepared = await self._priprav(krmivo, set(), set(), profile=profile)
-        else:
-            prepared = await self._priprav(krmivo, set(), set())
+                if profile is not None and profile.is_active_for(krmivo.klic):
+                    prepared = await self._priprav(krmivo, media_seen, fact_seen, profile=profile)
+                else:
+                    prepared = await self._priprav(krmivo, media_seen, fact_seen)
+        except Exception as error:
+            logger.error("[Daily18] preview selection %s selhal: %s", krmivo.klic, error)
+            await interaction.followup.send("Náhled teď není dostupný.", ephemeral=True)
+            return
         if prepared is None or prepared.media_key is None:
             diagnostics = prepared.diagnostics if prepared is not None else None
             await interaction.followup.send(

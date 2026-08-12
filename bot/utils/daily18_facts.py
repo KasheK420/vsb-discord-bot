@@ -95,6 +95,7 @@ _DARK_PREFIXES = (
 _DARK_EXECUTION_FORMS = frozenset(
     {"execute", "executed", "executes", "executing", "execution", "executions"}
 )
+_INAPPROPRIATE_PREFIXES = ("erotic", "pornograf", "porno", "sexual")
 _STOPWORDS = frozenset(
     {
         "a",
@@ -252,7 +253,10 @@ def _tokens(value: str) -> set[str]:
 
 def _is_dark(tokens: set[str]) -> bool:
     return any(
-        token in _DARK_TOPICS or token in _DARK_EXECUTION_FORMS or token.startswith(_DARK_PREFIXES)
+        token in _DARK_TOPICS
+        or token in _DARK_EXECUTION_FORMS
+        or token.startswith(_DARK_PREFIXES)
+        or token.startswith(_INAPPROPRIATE_PREFIXES)
         for token in tokens
     )
 
@@ -312,8 +316,6 @@ def vyber_wikimedia_fakt(payload: object, seen_keys: set[str], rng: Random) -> D
         if _is_dark(text_tokens):
             continue
         score = _score(text_tokens)
-        if score <= 0:
-            continue
 
         for page in pages:
             if not isinstance(page, dict) or not isinstance(page.get("title"), str):
@@ -340,4 +342,4 @@ def vyber_wikimedia_fakt(payload: object, seen_keys: set[str], rng: Random) -> D
     if not candidates:
         return None
     max_score = max(fact.score for fact in candidates)
-    return rng.choice([fact for fact in candidates if fact.score >= max_score - 1])
+    return rng.choice([fact for fact in candidates if fact.score == max_score])

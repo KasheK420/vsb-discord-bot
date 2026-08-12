@@ -871,6 +871,7 @@ async def test_preview_nemeni_db_ani_poradi(monkeypatch):
     channel = _FakeKanal(nsfw=True, channel_id=feed.kanal_id)
     cog = _cog(channel)
     interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    _db(monkeypatch)
     monkeypatch.setattr(cog, "_priprav", _prepared_redgifs_with_fact)
     commit = AsyncMock()
     next_order = AsyncMock()
@@ -890,11 +891,76 @@ async def test_preview_nemeni_db_ani_poradi(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_preview_preda_selectoru_globalni_historie_medii_i_faktu_bez_zapisu(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    events: list[str] = []
+    conn, commit = _db(monkeypatch, events=events)
+    media_seen = {"redgifs:already-used"}
+    fact_seen = {"wikimedia:already-used"}
+
+    async def seen(actual_conn, prefix):
+        assert actual_conn is conn
+        events.append(f"seen:{prefix}")
+        return media_seen if prefix == "redgifs:%" else fact_seen
+
+    async def prepare(krmivo, actual_media_seen, actual_fact_seen, **_kwargs):
+        assert krmivo.klic == feed.klic
+        assert actual_media_seen == media_seen
+        assert actual_fact_seen == fact_seen
+        events.append("prepare")
+        return await _prepared_redgifs_with_fact()
+
+    monkeypatch.setattr(Daily18Queries, "videne_globalne", staticmethod(seen))
+    monkeypatch.setattr(cog, "_priprav", prepare)
+
+    await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    assert interaction.last_embed is not None
+    commit.assert_not_awaited()
+    assert events == [
+        "advisory_acquire",
+        "seen:redgifs:%",
+        "seen:wikimedia:%",
+        "prepare",
+        "advisory_release",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_preview_neukaze_jiz_videne_redgifs_medium(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    _db(monkeypatch)
+    diagnostics = SelectionDiagnostics()
+    diagnostics.reject("already_seen")
+
+    async def select(*, global_seen, **_kwargs):
+        assert global_seen == {"redgifs:Abc123"}
+        return None, diagnostics
+
+    monkeypatch.setattr(
+        Daily18Queries,
+        "videne_globalne",
+        AsyncMock(side_effect=[{"redgifs:Abc123"}, {"wikimedia:fact123"}]),
+    )
+    monkeypatch.setattr(cog.service, "redgifs_video", AsyncMock(side_effect=select))
+
+    await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    assert interaction.last_embed is None
+    assert "already_seen=1" in interaction.last_ephemeral
+
+
+@pytest.mark.asyncio
 async def test_preview_znovu_overi_nsfw_a_scope_pred_zobrazenim(monkeypatch):
     feed = next(item for item in modul._krmiva() if item.klic == "holka")
     channel = _FakeKanal(nsfw=True, channel_id=feed.kanal_id, nsfw_sequence=[True, False])
     cog = _cog(channel)
     interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    _db(monkeypatch)
     monkeypatch.setattr(cog, "_priprav", _prepared_redgifs_with_fact)
 
     await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
@@ -908,6 +974,7 @@ async def test_uspesny_preview_neprepise_posledni_produkci_diagnostiku(monkeypat
     feed = next(item for item in modul._krmiva() if item.klic == "holka")
     cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
     interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    _db(monkeypatch)
     production_diagnostics = SelectionDiagnostics()
     production_diagnostics.reject("already_seen")
     preview_diagnostics = SelectionDiagnostics()
@@ -927,6 +994,7 @@ async def test_neuspesny_preview_neprepise_posledni_produkci_diagnostiku(monkeyp
     feed = next(item for item in modul._krmiva() if item.klic == "holka")
     cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
     interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    _db(monkeypatch)
     production_diagnostics = SelectionDiagnostics()
     production_diagnostics.reject("already_seen")
     preview_diagnostics = SelectionDiagnostics()
@@ -1337,6 +1405,7 @@ async def test_preview_tagy_respektuji_limit_discord_fieldu(monkeypatch, tag_len
     feed = next(item for item in modul._krmiva() if item.klic == "holka")
     cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
     interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    _db(monkeypatch)
     media = replace(_media(), tags=("t" * tag_length,))
     monkeypatch.setattr(cog, "_priprav", lambda *_args: _pripraveny_preview(media))
 
@@ -1355,6 +1424,7 @@ async def test_preview_escapuje_markdown_autora_a_odmitne_prilis_dlouheho(monkey
     feed = next(item for item in modul._krmiva() if item.klic == "holka")
     cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
     interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    _db(monkeypatch)
     unsafe_author = "creator](https://evil.example)"
     media = replace(_media(), author=unsafe_author)
     monkeypatch.setattr(cog, "_priprav", lambda *_args: _pripraveny_preview(media))
@@ -1443,6 +1513,7 @@ async def test_preview_odmitne_nekanonickou_redgifs_link_destinaci(monkeypatch):
     feed = next(item for item in modul._krmiva() if item.klic == "holka")
     cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
     interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    _db(monkeypatch)
     injected_id = "Abc123)[x](https://evil.example)"
     media = replace(
         _media(),
@@ -2361,6 +2432,64 @@ async def test_schedule_po_queue_pokusi_auto_a_nepouzije_dalsi_queue(monkeypatch
     assert await cog.posli(HOLKA) == "odesláno"
     approved.assert_awaited_once()
     assert not hasattr(cog.service.over_navrh, "await_count")
+
+
+@pytest.mark.asyncio
+async def test_schedule_zachrani_redgifs_selhani_platnym_schvalenym_navrhem(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL)
+    cog = _cog(channel)
+    _conn, commit = _db(monkeypatch)
+    approved = AsyncMock(return_value=_submission_record())
+    automatic_diagnostics = SelectionDiagnostics()
+    automatic_diagnostics.reject("api_failure")
+    unusable = modul.PreparedDailyPost(
+        media_key=None,
+        fact=None,
+        diagnostics=automatic_diagnostics,
+    )
+    queue_prepared = await _prepared_redgifs()
+    queue_record = _submission_record()
+    monkeypatch.setattr(
+        Daily18Queries, "posledni_source", AsyncMock(return_value=QueueSource.QUEUE)
+    )
+    monkeypatch.setattr(Daily18Queries, "dalsi_schvaleny", approved)
+    monkeypatch.setattr(cog, "_priprav", AsyncMock(return_value=unusable))
+    validated_queue = AsyncMock(return_value=(queue_prepared, queue_record))
+    monkeypatch.setattr(cog, "_dalsi_platny_navrh", validated_queue)
+    monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+
+    assert await cog.posli(HOLKA) == "odesláno"
+
+    approved.assert_awaited_once()
+    validated_queue.assert_awaited_once()
+    commit.assert_awaited_once()
+    assert len(channel.poslano) == 1
+    assert commit.await_args.kwargs["source_kind"] == "submission"
+    assert cog._last_diagnostics["holka"] is automatic_diagnostics
+
+
+@pytest.mark.asyncio
+async def test_manual_automatic_post_nezachranuje_selhani_frontou(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL)
+    cog = _cog(channel)
+    _db(monkeypatch)
+    unusable = modul.PreparedDailyPost(
+        media_key=None, fact=None, diagnostics=SelectionDiagnostics()
+    )
+    monkeypatch.setattr(
+        Daily18Queries, "dalsi_schvaleny", AsyncMock(return_value=_submission_record())
+    )
+    monkeypatch.setattr(cog, "_priprav", AsyncMock(return_value=unusable))
+    validated_queue = AsyncMock(return_value=(await _prepared_redgifs(), _submission_record()))
+    monkeypatch.setattr(cog, "_dalsi_platny_navrh", validated_queue)
+
+    assert (
+        await cog.posli(HOLKA, rucne=True, source=QueueSource.AUTO)
+        == "zdroj nevrátil nic použitelného"
+    )
+
+    validated_queue.assert_not_awaited()
+    assert channel.poslano == []
 
 
 @pytest.mark.asyncio
