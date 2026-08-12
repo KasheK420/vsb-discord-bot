@@ -164,6 +164,9 @@ def _cog(channel_or_channels):
 def _bez_discordu(monkeypatch):
     monkeypatch.setattr(modul.discord, "TextChannel", _FakeKanal)
     monkeypatch.setattr(modul.discord, "Member", SimpleNamespace)
+    monkeypatch.setattr(modul, "TARGET_GUILD_ID", 1234, raising=False)
+    # Posting-path assertions must not depend on the runner's wall-clock hour.
+    monkeypatch.setattr(modul, "HODINA", 0)
 
 
 def _media() -> RedgifsMedia:
@@ -990,6 +993,97 @@ def test_daily18_skupina_je_guild_only_a_admin_checky_jsou_zaregistrovane():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command_name", "guild_id", "channel_id"),
+    [
+        ("post_now", 9999, KANAL),
+        ("post_now", 1234, KANAL + 99),
+        ("pause", 9999, KANAL),
+    ],
+)
+async def test_post_now_a_pause_nemohou_mutovat_cil_z_ciziho_scope(
+    monkeypatch, command_name, guild_id, channel_id
+):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL)
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=channel_id, guild_id=guild_id)
+    monkeypatch.setattr(modul, "_krmiva", lambda: [HOLKA])
+    post = AsyncMock(return_value="odesláno")
+    pause = AsyncMock()
+    monkeypatch.setattr(cog, "posli", post)
+    monkeypatch.setattr(Daily18Queries, "nastav_pauzu", pause)
+
+    if command_name == "post_now":
+        await cog.post_now.callback(
+            cog, interaction, app_commands.Choice(name="holka", value="holka"), None
+        )
+    else:
+        await cog.pause.callback(
+            cog, interaction, app_commands.Choice(name="holka", value="holka"), True
+        )
+
+    post.assert_not_awaited()
+    pause.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_post_now_znovu_overi_ciloveho_clena_pred_spotrebou_fronty(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL)
+    current_permissions = SimpleNamespace(manage_guild=True)
+    channel.guild.get_member = lambda user_id: SimpleNamespace(
+        id=user_id, guild_permissions=current_permissions
+    )
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=KANAL)
+    monkeypatch.setattr(modul, "_krmiva", lambda: [HOLKA])
+    _db(monkeypatch)
+
+    async def revoke_after_seen(*_args, **_kwargs):
+        current_permissions.manage_guild = False
+        return set()
+
+    approved = AsyncMock(return_value=_submission_record())
+    monkeypatch.setattr(Daily18Queries, "videne_globalne", revoke_after_seen)
+    monkeypatch.setattr(Daily18Queries, "dalsi_schvaleny", approved)
+
+    await cog.post_now.callback(
+        cog,
+        interaction,
+        app_commands.Choice(name="holka", value="holka"),
+        app_commands.Choice(name="queue", value="submission"),
+    )
+
+    approved.assert_not_awaited()
+    assert channel.poslano == []
+
+
+@pytest.mark.asyncio
+async def test_post_now_znovu_overi_ciloveho_clena_tesne_pred_sendem(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KANAL)
+    current_permissions = SimpleNamespace(manage_guild=True)
+    channel.guild.get_member = lambda user_id: SimpleNamespace(
+        id=user_id, guild_permissions=current_permissions
+    )
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=KANAL)
+    monkeypatch.setattr(modul, "_krmiva", lambda: [HOLKA])
+    _db(monkeypatch)
+
+    async def prepare_then_revoke(*_args, **_kwargs):
+        current_permissions.manage_guild = False
+        return await _prepared_redgifs()
+
+    monkeypatch.setattr(cog, "_priprav", prepare_then_revoke)
+    monkeypatch.setattr(cog.service, "stahni_redgifs", AsyncMock(return_value=None))
+
+    await cog.post_now.callback(
+        cog, interaction, app_commands.Choice(name="holka", value="holka"), None
+    )
+
+    assert channel.poslano == []
+
+
+@pytest.mark.asyncio
 async def test_priprav_preda_learning_profile_jen_redgifs_selectoru():
     cog = _cog(_FakeKanal(nsfw=True))
     profile = LearningProfile.neutral("holka")
@@ -1279,6 +1373,69 @@ async def test_preview_escapuje_markdown_autora_a_odmitne_prilis_dlouheho(monkey
 
     assert second.last_embed is None
     assert "nelze bezpečně zobrazit" in second.last_ephemeral
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submission", [False, True])
+async def test_produkci_redgifs_embed_escapuje_markdown_autora(monkeypatch, submission):
+    cog = _cog(_FakeKanal(nsfw=True))
+    media = replace(_media(), author="creator](https://evil.example)")
+    prepared = modul.PreparedDailyPost(
+        media_key=media.key,
+        fact=None,
+        diagnostics=SelectionDiagnostics(selected_id=media.id),
+        redgifs=media,
+        submission_attachment=(b"gif" if submission else None),
+        submission_attachment_filename=("safe.gif" if submission else None),
+    )
+    monkeypatch.setattr(cog.service, "stahni_redgifs", AsyncMock(return_value=None))
+
+    payload = await cog._ozdob(prepared, HOLKA, 1, 8 * 1024 * 1024)
+
+    creator_values = [
+        field.value for field in payload["embed"].fields if field.name in {"Tvůrce", "Tvurce"}
+    ]
+    assert creator_values == [f"[creator\\]\\(https://evil.example\\)]({media.page_url}) ✅"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submission", [False, True])
+async def test_produkci_redgifs_embed_vynecha_prilis_dlouheho_autora_bez_selhani(
+    monkeypatch, submission
+):
+    cog = _cog(_FakeKanal(nsfw=True))
+    media = replace(_media(), author="a" * 2000)
+    prepared = modul.PreparedDailyPost(
+        media_key=media.key,
+        fact=None,
+        diagnostics=SelectionDiagnostics(selected_id=media.id),
+        redgifs=media,
+        submission_attachment=(b"gif" if submission else None),
+        submission_attachment_filename=("safe.gif" if submission else None),
+    )
+    monkeypatch.setattr(cog.service, "stahni_redgifs", AsyncMock(return_value=None))
+
+    payload = await cog._ozdob(prepared, HOLKA, 1, 8 * 1024 * 1024)
+
+    assert not {field.name for field in payload["embed"].fields} & {"Tvůrce", "Tvurce"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("author", [123, ["creator"], {"name": "creator"}])
+async def test_produkci_redgifs_embed_vynecha_malformed_autora_bez_selhani(monkeypatch, author):
+    cog = _cog(_FakeKanal(nsfw=True))
+    media = replace(_media(), author=author)
+    prepared = modul.PreparedDailyPost(
+        media_key=media.key,
+        fact=None,
+        diagnostics=SelectionDiagnostics(selected_id=media.id),
+        redgifs=media,
+    )
+    monkeypatch.setattr(cog.service, "stahni_redgifs", AsyncMock(return_value=None))
+
+    payload = await cog._ozdob(prepared, HOLKA, 1, 8 * 1024 * 1024)
+
+    assert not {field.name for field in payload["embed"].fields} & {"Tvůrce", "Tvurce"}
 
 
 @pytest.mark.asyncio

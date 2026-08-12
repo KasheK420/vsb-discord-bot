@@ -2,6 +2,7 @@ from random import Random
 
 import pytest
 
+from bot.utils.daily18_logic import ZAKAZANE_TAGY
 from bot.utils.daily18_rating import LearningProfile
 from bot.utils.daily18_redgifs import (
     REDGIFS_POLICIES,
@@ -147,6 +148,43 @@ def test_kazdy_sdileny_zakazany_tag_se_odmitne(blocked):
     assert result.reason.startswith("unsafe_")
 
 
+def _ambient_blocked_tag(blocked: str, separator: str) -> str:
+    expression = blocked.replace("_", separator)
+    if separator == "(":
+        return f"ambient({expression})scene"
+    return separator.join(("ambient", expression, "scene"))
+
+
+@pytest.mark.parametrize(
+    ("blocked", "separator"),
+    [
+        (blocked, separator)
+        for blocked in sorted(ZAKAZANE_TAGY)
+        for separator in (" ", "_", "-", "/", "(")
+    ],
+)
+def test_cely_sdileny_blocklist_plati_i_uvnitr_oddeleneho_redgifs_tagu(blocked, separator):
+    policy = REDGIFS_POLICIES["holka"]
+    result = posud_kandidata(
+        _gif("Solo", "Female", _ambient_blocked_tag(blocked, separator)),
+        policy,
+        policy.rules[0],
+        set(),
+    )
+
+    assert result.reason is not None and result.reason.startswith("unsafe_")
+
+
+def test_delimiterovy_blocklist_nedelal_substring_false_positive_z_hololive():
+    policy = REDGIFS_POLICIES["holka"]
+
+    result = posud_kandidata(
+        _gif("Solo", "Female", "ambient/hololive/scene"), policy, policy.rules[0], set()
+    )
+
+    assert result.reason is None
+
+
 @pytest.mark.parametrize("blocked", ["x-(shota)", "foo/[loli]", "aged-down-girl"])
 def test_bezpecnostni_tokenizace_zachyti_oddelovace(blocked):
     policy = REDGIFS_POLICIES["holka"]
@@ -216,6 +254,27 @@ def test_neuverejneny_nebo_neuplny_kandidat_neprojde():
 
 
 @pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"id": 123}, "missing_identity"),
+        ({"id": True}, "missing_identity"),
+        ({"userName": {"name": "creator"}}, "missing_identity"),
+        ({"userName": ["creator"]}, "missing_identity"),
+        ({"tags": {"r/NSFWFunny": True}}, "missing_tags"),
+        ({"tags": ["r/NSFWFunny", 7]}, "missing_tags"),
+        ({"tags": ["r/NSFWFunny", {"name": "Funny Porn"}]}, "missing_tags"),
+    ],
+)
+def test_identita_a_tagy_vyzaduji_presne_api_typy(overrides, reason):
+    policy = REDGIFS_POLICIES["sranda"]
+
+    assert (
+        posud_kandidata(_gif("r/NSFWFunny", **overrides), policy, policy.rules[0], set()).reason
+        == reason
+    )
+
+
+@pytest.mark.parametrize(
     "url",
     [
         "http://media.redgifs.com/a.mp4",
@@ -246,6 +305,26 @@ def test_neplatna_delka_se_odmitne(duration):
         ).reason
         == "invalid_duration"
     )
+
+
+@pytest.mark.parametrize("duration", ["12", True, False, None, {"seconds": 12}])
+def test_pritomna_delka_vyzaduje_konecne_neboolovske_cislo(duration):
+    policy = REDGIFS_POLICIES["sranda"]
+
+    assert (
+        posud_kandidata(
+            _gif("r/NSFWFunny", duration=duration), policy, policy.rules[0], set()
+        ).reason
+        == "invalid_duration"
+    )
+
+
+def test_chybejici_delka_zustava_povolena():
+    policy = REDGIFS_POLICIES["sranda"]
+    raw = _gif("r/NSFWFunny")
+    del raw["duration"]
+
+    assert posud_kandidata(raw, policy, policy.rules[0], set()).reason is None
 
 
 def test_kandidat_preda_delku_a_url_media():

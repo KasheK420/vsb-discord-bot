@@ -104,11 +104,21 @@ class FakeConn:
 
     async def execute(self, sql: str, *args):
         self.execute_calls.append((sql, args))
-        if "CREATE TABLE IF NOT EXISTS daily18_posts" in sql:
+        if "CREATE TABLE IF NOT EXISTS daily18_state" in sql:
+            self.schema_events.append("create_state")
+        elif "CREATE TABLE IF NOT EXISTS daily18_seen" in sql:
+            self.schema_events.append("create_seen")
+        elif "CREATE TABLE IF NOT EXISTS daily18_posts" in sql:
             self.schema_events.append("create_posts")
-        elif "LOCK TABLE daily18_posts IN ACCESS EXCLUSIVE MODE" in sql:
+        elif "CREATE TABLE IF NOT EXISTS daily18_votes" in sql:
+            self.schema_events.append("create_votes")
+        elif "CREATE TABLE IF NOT EXISTS daily18_learning_state" in sql:
+            self.schema_events.append("create_learning")
+        elif "CREATE TABLE IF NOT EXISTS daily18_submissions" in sql:
+            self.schema_events.append("create_submissions")
+        elif "LOCK TABLE" in sql and "daily18_posts" in sql:
             self.schema_events.append("lock_posts")
-        elif "CREATE INDEX IF NOT EXISTS daily18_posts_learning_scope" in sql:
+        elif "CREATE INDEX daily18_posts_learning_scope" in sql:
             self.schema_events.append("learning_index")
         elif "UPDATE daily18_posts" in sql:
             self.schema_events.append("repair_posts")
@@ -249,6 +259,28 @@ async def test_schema_provenance_repair_uses_one_advisory_locked_transaction():
     assert conn.transaction_entered == 1
     assert conn.transaction_committed == 1
     assert any("pg_advisory_xact_lock" in sql for sql, _args in conn.fetchval_calls)
+
+
+@pytest.mark.asyncio
+async def test_cely_daily18_schema_je_v_jedne_advisory_transakci_a_poradi_locku():
+    conn = FakeConn()
+
+    await Daily18Queries.ensure_schema(FakePool(conn))
+
+    assert conn.transaction_entered == 1
+    lock_index = conn.schema_events.index("migration_lock")
+    commit_index = conn.schema_events.index("posts_transaction_commit")
+    for event in (
+        "create_state",
+        "create_seen",
+        "create_posts",
+        "create_votes",
+        "create_learning",
+        "create_submissions",
+        "lock_posts",
+        "learning_index",
+    ):
+        assert lock_index < conn.schema_events.index(event) < commit_index
 
 
 @pytest.mark.asyncio

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 
@@ -116,6 +117,38 @@ async def _post(pool, message_id: int, *, guild_id: int = 10, channel_id: int = 
         )
 
 
+def _catalog_ddl(value: str) -> str:
+    return re.sub(r"\s+", " ", value.replace("public.", "")).strip().casefold()
+
+
+async def _daily18_catalog(pool):
+    async with pool.acquire() as conn:
+        constraints = {
+            row["conname"]: _catalog_ddl(row["definition"]) for row in await conn.fetch("""
+                SELECT conname, pg_get_constraintdef(oid, true) AS definition
+                FROM pg_constraint
+                WHERE conrelid IN (
+                  'daily18_posts'::regclass,
+                  'daily18_votes'::regclass,
+                  'daily18_learning_state'::regclass,
+                  'daily18_submissions'::regclass
+                )
+                """)
+        }
+        indexes = {row["name"]: _catalog_ddl(row["definition"]) for row in await conn.fetch("""
+                SELECT indexrelid::regclass::text AS name,
+                       pg_get_indexdef(indexrelid) AS definition
+                FROM pg_index
+                WHERE indrelid IN (
+                  'daily18_seen'::regclass,
+                  'daily18_posts'::regclass,
+                  'daily18_votes'::regclass,
+                  'daily18_submissions'::regclass
+                )
+                """)}
+    return constraints, indexes
+
+
 async def test_schema_converges_from_empty_partial_tables(clean_db):
     async with clean_db.acquire() as conn:
         await conn.execute("CREATE TABLE daily18_posts(message_id BIGINT PRIMARY KEY)")
@@ -168,6 +201,78 @@ async def test_schema_converges_from_empty_partial_tables(clean_db):
         "daily18_votes_vote_check",
         "daily18_votes_message_id_fkey",
     } <= constraints
+
+
+async def test_whole_schema_converges_from_empty_under_independent_pool_race(clean_db, pg_url):
+    await _run_concurrent_schema_migrations(pg_url)
+    await _ensure(clean_db)
+
+    constraints, indexes = await _daily18_catalog(clean_db)
+
+    assert constraints["daily18_votes_pkey"] == "primary key (message_id, user_id)"
+    assert "on delete cascade" in constraints["daily18_votes_message_id_fkey"]
+    assert constraints["daily18_learning_state_pkey"] == "primary key (guild_id, feed)"
+    assert "queued" not in constraints["daily18_submissions_status_check"]
+    assert (
+        "unique index daily18_submissions_source_unique"
+        in indexes["daily18_submissions_source_unique"]
+    )
+    assert indexes["daily18_votes_learning_latest"].endswith(
+        "(message_id, eligible_for_learning, updated_at desc, user_id)"
+    )
+
+
+async def test_later_schema_objects_repair_malformed_same_names_by_definition(clean_db, pg_url):
+    await _ensure(clean_db)
+    async with clean_db.acquire() as conn:
+        await conn.execute(
+            "ALTER TABLE daily18_votes DROP CONSTRAINT daily18_votes_message_id_fkey"
+        )
+        await conn.execute("ALTER TABLE daily18_votes DROP CONSTRAINT daily18_votes_vote_check")
+        await conn.execute(
+            "ALTER TABLE daily18_votes ADD CONSTRAINT daily18_votes_vote_check "
+            "CHECK (vote IN (-1, 0, 1))"
+        )
+        await conn.execute(
+            "ALTER TABLE daily18_votes ADD CONSTRAINT daily18_votes_message_id_fkey "
+            "FOREIGN KEY (message_id) REFERENCES daily18_posts(message_id)"
+        )
+        await conn.execute(
+            "ALTER TABLE daily18_learning_state DROP CONSTRAINT daily18_learning_state_pkey"
+        )
+        await conn.execute(
+            "ALTER TABLE daily18_learning_state ADD CONSTRAINT daily18_learning_state_pkey "
+            "PRIMARY KEY (feed, guild_id)"
+        )
+        await conn.execute(
+            "ALTER TABLE daily18_submissions DROP CONSTRAINT daily18_submissions_status_check"
+        )
+        await conn.execute(
+            "ALTER TABLE daily18_submissions ADD CONSTRAINT daily18_submissions_status_check "
+            "CHECK (status IN ('pending', 'approved', 'rejected', 'used', 'queued'))"
+        )
+        await conn.execute("DROP INDEX daily18_votes_learning_latest")
+        await conn.execute("CREATE INDEX daily18_votes_learning_latest ON daily18_votes(user_id)")
+        await conn.execute("DROP INDEX daily18_submissions_source_unique")
+        await conn.execute(
+            "CREATE UNIQUE INDEX daily18_submissions_source_unique "
+            "ON daily18_submissions(source_id)"
+        )
+
+    await _run_concurrent_schema_migrations(pg_url)
+    await _ensure(clean_db)
+    constraints, indexes = await _daily18_catalog(clean_db)
+
+    assert "0" not in constraints["daily18_votes_vote_check"]
+    assert "on delete cascade" in constraints["daily18_votes_message_id_fkey"]
+    assert constraints["daily18_learning_state_pkey"] == "primary key (guild_id, feed)"
+    assert "queued" not in constraints["daily18_submissions_status_check"]
+    assert indexes["daily18_votes_learning_latest"].endswith(
+        "(message_id, eligible_for_learning, updated_at desc, user_id)"
+    )
+    assert indexes["daily18_submissions_source_unique"].endswith(
+        "(guild_id, source_kind, source_id)"
+    )
 
 
 async def test_post_ledger_and_database_constraints_are_real(clean_db):

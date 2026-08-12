@@ -139,12 +139,12 @@ def normalizuj_tag(value: str) -> str:
 
 
 def _bezpecnostni_vyrazy(tags: frozenset[str]) -> frozenset[str]:
-    """Extract words and adjacent phrases without changing feed tag matching."""
+    """Extract every delimiter-bounded span without changing feed tag matching."""
     terms = set(tags)
     for tag in tags:
         words = re.findall(r"[a-z0-9]+", tag)
-        terms.update(words)
-        terms.update(" ".join(words[index : index + 2]) for index in range(len(words) - 1))
+        for start in range(len(words)):
+            terms.update(" ".join(words[start : end + 1]) for end in range(start, len(words)))
     return frozenset(terms)
 
 
@@ -155,7 +155,7 @@ def _unsafe_reason(tags: frozenset[str]) -> str | None:
         return "unsafe_age"
     if terms & CONSENT_RISK:
         return "unsafe_consent"
-    if any(je_zakazany_tag(tag) is not None for tag in tags):
+    if any(je_zakazany_tag(term) is not None for term in terms):
         return "unsafe_extreme"
     return None
 
@@ -220,8 +220,12 @@ def posud_kandidata(
     seen: set[str],
 ) -> CandidateDecision:
     """Fail closed when RedGIFs metadata does not prove a candidate is safe."""
-    ident = str(raw.get("id") or "").strip()
-    author = str(raw.get("userName") or "").strip()
+    raw_ident = raw.get("id")
+    raw_author = raw.get("userName")
+    if type(raw_ident) is not str or type(raw_author) is not str:
+        return CandidateDecision(None, "missing_identity")
+    ident = raw_ident.strip()
+    author = raw_author.strip()
     if not ident or not author:
         return CandidateDecision(None, "missing_identity")
     page_url = canonical_redgifs_page_url(ident)
@@ -233,11 +237,11 @@ def posud_kandidata(
         return CandidateDecision(None, "unpublished")
 
     raw_tags = raw.get("tags")
-    if not isinstance(raw_tags, list):
+    if type(raw_tags) is not list or not raw_tags:
         return CandidateDecision(None, "missing_tags")
-    tags = frozenset(normalizuj_tag(str(tag)) for tag in raw_tags if str(tag).strip())
-    if not tags:
+    if any(type(tag) is not str or not tag.strip() for tag in raw_tags):
         return CandidateDecision(None, "missing_tags")
+    tags = frozenset(normalizuj_tag(tag) for tag in raw_tags)
 
     unsafe = _unsafe_reason(tags)
     if unsafe is not None:
@@ -266,14 +270,14 @@ def posud_kandidata(
     ):
         return CandidateDecision(None, "missing_media")
 
-    duration_raw = raw.get("duration")
-    duration = (
-        float(duration_raw)
-        if isinstance(duration_raw, (int, float)) and not isinstance(duration_raw, bool)
-        else None
-    )
-    if duration is not None and (not math.isfinite(duration) or duration <= 0 or duration > 120):
-        return CandidateDecision(None, "invalid_duration")
+    duration: float | None = None
+    if "duration" in raw:
+        duration_raw = raw["duration"]
+        if type(duration_raw) not in (int, float):
+            return CandidateDecision(None, "invalid_duration")
+        duration = float(duration_raw)
+        if not math.isfinite(duration) or duration <= 0 or duration > 120:
+            return CandidateDecision(None, "invalid_duration")
     quality = 2 if "solo" in tags else 0
     quality += 2 if hd.startswith("https://") else 0
     quality += 1

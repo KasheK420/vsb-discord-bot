@@ -28,3 +28,43 @@ jobs:
 
       - name: Ruff (lint)
         run: ruff check .
+
+  daily18-ruff:
+    name: Daily18 Ruff (required)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install ruff
+        run: pip install ruff
+
+      - name: Ruff Daily18 changed scope
+        run: >-
+          ruff check
+          bot/cogs/daily18_cog.py
+          bot/database/queries/daily18_queries.py
+          bot/services/daily18_service.py
+          bot/utils/daily18_components.py
+          bot/utils/daily18_facts.py
+          bot/utils/daily18_logic.py
+          bot/utils/daily18_rating.py
+          bot/utils/daily18_redgifs.py
+          bot/utils/daily18_submissions.py
+          tests/conftest.py
+          tests/integration/__init__.py
+          tests/integration/test_daily18_queries.py
+          tests/test_daily18_cog.py
+          tests/test_daily18_components.py
+          tests/test_daily18_facts.py
+          tests/test_daily18_logic.py
+          tests/test_daily18_queries.py
+          tests/test_daily18_rating.py
+          tests/test_daily18_redgifs.py
+          tests/test_daily18_service.py
+          tests/test_daily18_submissions.py
+          tests/test_integration_fixture_contract.py

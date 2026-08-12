@@ -52,6 +52,11 @@ def test_other_vote_values_are_rejected(vote):
         validate_vote(vote)
 
 
+def test_vote_neprijme_float_ktery_se_rovna_povolenemu_intu():
+    with pytest.raises(ValueError):
+        validate_vote(1.0)
+
+
 def test_member_must_be_present_seven_full_days_for_learning():
     now = datetime(2026, 8, 11, 12, 0, tzinfo=UTC)
 
@@ -83,6 +88,12 @@ def test_tag_affinity_requires_five_eligible_votes_and_is_clamped():
     )
     assert clip_candidate_tag_bonus(99.0) == CANDIDATE_TAG_BONUS_MAX
     assert clip_candidate_tag_bonus(-99.0) == CANDIDATE_TAG_BONUS_MIN
+
+
+@pytest.mark.parametrize("distinct_voters", [5.0, True, False])
+def test_tag_affinity_vyzaduje_presny_celociselny_pocet_volicu(distinct_voters):
+    with pytest.raises(ValueError):
+        tag_affinity(5, 0, distinct_voters)
 
 
 def test_public_rating_constants_match_bounded_policy():

@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -78,6 +79,68 @@ class Daily18Pool(Protocol):
     def acquire(self) -> Any: ...
 
 
+class _BorrowedConnectionPool:
+    """Expose one already-borrowed connection to the legacy-shaped DDL body."""
+
+    def __init__(self, conn: Daily18Connection):
+        self._conn = conn
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[Daily18Connection]:
+        yield self._conn
+
+
+@asynccontextmanager
+async def _schema_section() -> AsyncIterator[None]:
+    """Keep the existing DDL grouping without opening a nested savepoint."""
+    yield
+
+
+def _catalog_definition(value: str | None) -> str:
+    if value is None:
+        return ""
+    normalized = value.replace("public.", "").replace('"', "")
+    normalized = re.sub(r"\s+", " ", normalized).strip().rstrip(";")
+    return normalized.casefold().replace(" using btree", "")
+
+
+async def _ensure_named_constraint(
+    conn: Daily18Connection,
+    *,
+    table: str,
+    name: str,
+    definition: str,
+) -> None:
+    """Converge an owned constraint from its catalog definition, never its name alone."""
+    current = await conn.fetchval(
+        "SELECT pg_get_constraintdef(oid, true) FROM pg_constraint "
+        "WHERE conrelid=$1::regclass AND conname=$2",
+        table,
+        name,
+    )
+    if _catalog_definition(current) == _catalog_definition(definition):
+        return
+    await conn.execute(f"ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {name}")
+    await conn.execute(f"ALTER TABLE {table} ADD CONSTRAINT {name} {definition}")
+
+
+async def _ensure_named_index(
+    conn: Daily18Connection,
+    *,
+    name: str,
+    create_sql: str,
+) -> None:
+    """Converge an owned index only when pg_get_indexdef differs."""
+    current = await conn.fetchval(
+        "SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indexrelid=to_regclass($1)",
+        name,
+    )
+    if _catalog_definition(current) == _catalog_definition(create_sql):
+        return
+    await conn.execute(f"DROP INDEX IF EXISTS {name}")
+    await conn.execute(create_sql)
+
+
 def _affected_rows(command: str) -> int:
     try:
         return int(command.rsplit(" ", 1)[-1])
@@ -121,6 +184,13 @@ class Daily18Queries:
     async def ensure_schema(pool: Daily18Pool | None) -> None:
         if pool is None:
             return
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.fetchval("SELECT pg_advisory_xact_lock($1)", SCHEMA_MIGRATION_LOCK_ID)
+            await Daily18Queries._ensure_schema_locked(_BorrowedConnectionPool(conn))
+
+    @staticmethod
+    async def _ensure_schema_locked(pool: Daily18Pool) -> None:
+        """Converge every Daily18 object while the caller holds one migration transaction."""
         async with pool.acquire() as conn:
             await conn.execute("""
             CREATE TABLE IF NOT EXISTS daily18_state(
@@ -130,6 +200,7 @@ class Daily18Queries:
               updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
             );
             """)
+            await conn.execute("LOCK TABLE daily18_state IN ACCESS EXCLUSIVE MODE")
             # Pořadové číslo příspěvku. Přidává se zvlášť přes ALTER, protože
             # `CREATE TABLE IF NOT EXISTS` na existující tabulce nic neudělá —
             # je idempotentní, ale ne konvergentní, takže nový sloupec by se
@@ -148,15 +219,17 @@ class Daily18Queries:
               PRIMARY KEY (feed, klic)
             );
             """)
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS daily18_seen_cas ON daily18_seen(seen_at);"
+            await conn.execute("LOCK TABLE daily18_seen IN ACCESS EXCLUSIVE MODE")
+            await _ensure_named_index(
+                conn,
+                name="daily18_seen_cas",
+                create_sql="CREATE INDEX daily18_seen_cas ON daily18_seen(seen_at)",
             )
             # All daily18_posts convergence work shares one dedicated
             # transaction. The advisory lock serializes independent bot
             # processes before CREATE/ALTER, and the first table operation
             # after CREATE takes the strongest lock once (never weak->strong).
-            async with conn.transaction():
-                await conn.fetchval("SELECT pg_advisory_xact_lock($1)", SCHEMA_MIGRATION_LOCK_ID)
+            async with _schema_section():
                 await conn.execute("""
                 CREATE TABLE IF NOT EXISTS daily18_posts(
                   message_id       BIGINT PRIMARY KEY,
@@ -300,17 +373,41 @@ class Daily18Queries:
                   END IF;
                 END $$;
                 """)
-                await conn.execute(
-                    "CREATE INDEX IF NOT EXISTS daily18_posts_scope "
-                    "ON daily18_posts(guild_id, channel_id, message_id);"
+                for name, definition in (
+                    (
+                        "daily18_posts_feed_check",
+                        "CHECK (feed IN ('holka', 'kluk', 'sranda', 'anime'))",
+                    ),
+                    ("daily18_posts_tags_array_check", "CHECK (jsonb_typeof(tags) = 'array')"),
+                    ("daily18_posts_rating_likes_check", "CHECK (rating_likes >= 0)"),
+                    ("daily18_posts_rating_dislikes_check", "CHECK (rating_dislikes >= 0)"),
+                ):
+                    await _ensure_named_constraint(
+                        conn,
+                        table="daily18_posts",
+                        name=name,
+                        definition=definition,
+                    )
+                await _ensure_named_index(
+                    conn,
+                    name="daily18_posts_scope",
+                    create_sql=(
+                        "CREATE INDEX daily18_posts_scope "
+                        "ON daily18_posts(guild_id, channel_id, message_id)"
+                    ),
                 )
-                await conn.execute(
-                    "CREATE INDEX IF NOT EXISTS daily18_posts_posted_at "
-                    "ON daily18_posts(posted_at);"
+                await _ensure_named_index(
+                    conn,
+                    name="daily18_posts_posted_at",
+                    create_sql="CREATE INDEX daily18_posts_posted_at ON daily18_posts(posted_at)",
                 )
-                await conn.execute(
-                    "CREATE INDEX IF NOT EXISTS daily18_posts_learning_scope "
-                    "ON daily18_posts(guild_id, feed, posted_at DESC);"
+                await _ensure_named_index(
+                    conn,
+                    name="daily18_posts_learning_scope",
+                    create_sql=(
+                        "CREATE INDEX daily18_posts_learning_scope "
+                        "ON daily18_posts(guild_id, feed, posted_at DESC)"
+                    ),
                 )
             await conn.execute("""
             CREATE TABLE IF NOT EXISTS daily18_votes(
@@ -323,6 +420,7 @@ class Daily18Queries:
               PRIMARY KEY (message_id, user_id)
             );
             """)
+            await conn.execute("LOCK TABLE daily18_votes IN ACCESS EXCLUSIVE MODE")
             for statement in (
                 "ALTER TABLE daily18_votes ADD COLUMN IF NOT EXISTS message_id BIGINT;",
                 "ALTER TABLE daily18_votes ADD COLUMN IF NOT EXISTS user_id BIGINT;",
@@ -369,9 +467,24 @@ class Daily18Queries:
               END IF;
             END $$;
             """)
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS daily18_votes_updated_at "
-                "ON daily18_votes(updated_at);"
+            for name, definition in (
+                ("daily18_votes_pkey", "PRIMARY KEY (message_id, user_id)"),
+                ("daily18_votes_vote_check", "CHECK (vote IN (-1, 1))"),
+                (
+                    "daily18_votes_message_id_fkey",
+                    "FOREIGN KEY (message_id) REFERENCES daily18_posts(message_id) ON DELETE CASCADE",
+                ),
+            ):
+                await _ensure_named_constraint(
+                    conn,
+                    table="daily18_votes",
+                    name=name,
+                    definition=definition,
+                )
+            await _ensure_named_index(
+                conn,
+                name="daily18_votes_updated_at",
+                create_sql="CREATE INDEX daily18_votes_updated_at ON daily18_votes(updated_at)",
             )
             await conn.execute("""
             CREATE TABLE IF NOT EXISTS daily18_learning_state (
@@ -383,6 +496,7 @@ class Daily18Queries:
               PRIMARY KEY (guild_id, feed)
             )
             """)
+            await conn.execute("LOCK TABLE daily18_learning_state IN ACCESS EXCLUSIVE MODE")
             for statement in (
                 "ALTER TABLE daily18_learning_state ADD COLUMN IF NOT EXISTS guild_id BIGINT NOT NULL DEFAULT 0;",
                 "ALTER TABLE daily18_learning_state ADD COLUMN IF NOT EXISTS feed TEXT NOT NULL DEFAULT 'holka';",
@@ -411,9 +525,19 @@ class Daily18Queries:
               END IF;
             END $$;
             """)
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS daily18_votes_learning_latest "
-                "ON daily18_votes(message_id, eligible_for_learning, updated_at DESC, user_id);"
+            await _ensure_named_constraint(
+                conn,
+                table="daily18_learning_state",
+                name="daily18_learning_state_pkey",
+                definition="PRIMARY KEY (guild_id, feed)",
+            )
+            await _ensure_named_index(
+                conn,
+                name="daily18_votes_learning_latest",
+                create_sql=(
+                    "CREATE INDEX daily18_votes_learning_latest "
+                    "ON daily18_votes(message_id, eligible_for_learning, updated_at DESC, user_id)"
+                ),
             )
             await conn.execute("""
             CREATE TABLE IF NOT EXISTS daily18_submissions(
@@ -441,6 +565,7 @@ class Daily18Queries:
                 CHECK (jsonb_typeof(tags) = 'array')
             );
             """)
+            await conn.execute("LOCK TABLE daily18_submissions IN ACCESS EXCLUSIVE MODE")
             for statement in (
                 "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS id BIGSERIAL;",
                 "ALTER TABLE daily18_submissions ADD COLUMN IF NOT EXISTS guild_id BIGINT NOT NULL DEFAULT 0;",
@@ -517,17 +642,50 @@ class Daily18Queries:
               END IF;
             END $$;
             """)
-            await conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS daily18_submissions_source_unique "
-                "ON daily18_submissions(guild_id, source_kind, source_id);"
+            for name, definition in (
+                ("daily18_submissions_pkey", "PRIMARY KEY (id)"),
+                (
+                    "daily18_submissions_status_check",
+                    "CHECK (status IN ('pending', 'approved', 'rejected', 'used'))",
+                ),
+                (
+                    "daily18_submissions_feed_check",
+                    "CHECK (feed IN ('holka', 'kluk', 'sranda', 'anime'))",
+                ),
+                (
+                    "daily18_submissions_tags_array_check",
+                    "CHECK (jsonb_typeof(tags) = 'array')",
+                ),
+            ):
+                await _ensure_named_constraint(
+                    conn,
+                    table="daily18_submissions",
+                    name=name,
+                    definition=definition,
+                )
+            await _ensure_named_index(
+                conn,
+                name="daily18_submissions_source_unique",
+                create_sql=(
+                    "CREATE UNIQUE INDEX daily18_submissions_source_unique "
+                    "ON daily18_submissions(guild_id, source_kind, source_id)"
+                ),
             )
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS daily18_submissions_pending_queue "
-                "ON daily18_submissions(guild_id, feed, status, created_at, id);"
+            await _ensure_named_index(
+                conn,
+                name="daily18_submissions_pending_queue",
+                create_sql=(
+                    "CREATE INDEX daily18_submissions_pending_queue "
+                    "ON daily18_submissions(guild_id, feed, status, created_at, id)"
+                ),
             )
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS daily18_submissions_submitter_rate "
-                "ON daily18_submissions(guild_id, submitter_id, created_at);"
+            await _ensure_named_index(
+                conn,
+                name="daily18_submissions_submitter_rate",
+                create_sql=(
+                    "CREATE INDEX daily18_submissions_submitter_rate "
+                    "ON daily18_submissions(guild_id, submitter_id, created_at)"
+                ),
             )
 
     @staticmethod

@@ -260,7 +260,7 @@ def _strict_aggregate_count(row: Mapping[str, object], key: str) -> int:
 
 def validate_vote(vote: int) -> int:
     """Return a valid stored vote or reject ambiguous numeric values."""
-    if isinstance(vote, bool) or vote not in (-1, 1):
+    if type(vote) is not int or vote not in (-1, 1):
         raise ValueError("hlas musí být -1 nebo 1")
     return vote
 
@@ -293,7 +293,7 @@ def query_multiplier(likes: int, dislikes: int) -> float:
 
 def tag_affinity(likes: int, dislikes: int, distinct_voters: int) -> float:
     """Return no tag signal until the anti-manipulation voter threshold."""
-    if isinstance(distinct_voters, bool) or distinct_voters < 0:
+    if type(distinct_voters) is not int or distinct_voters < 0:
         raise ValueError("počet hlasujících musí být nezáporný")
     if distinct_voters < MIN_TAG_DISTINCT_VOTERS:
         return 0.0

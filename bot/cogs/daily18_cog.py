@@ -7,7 +7,7 @@ import io
 import logging
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -66,17 +66,31 @@ def _escape_markdown_label(value: str) -> str:
     )
 
 
+def _redgifs_creator_value(media: RedgifsMedia) -> str | None:
+    """Build one bounded creator link from canonical metadata, or omit it safely."""
+    if (
+        type(media.id) is not str
+        or type(media.page_url) is not str
+        or type(media.author) is not str
+        or not media.author
+    ):
+        return None
+    page_url = canonical_redgifs_page_url(media.id)
+    if page_url is None or media.page_url != page_url:
+        return None
+    author = _escape_markdown_label(media.author)
+    creator = f"[{author}]({page_url}) ✅"
+    return creator if len(creator) <= DISCORD_FIELD_VALUE_LIMIT else None
+
+
 def _preview_redgifs_metadata(media: RedgifsMedia) -> tuple[str, str, str] | None:
     """Return complete safe metadata or fail closed before building an explicit preview."""
     page_url = canonical_redgifs_page_url(media.id)
     if page_url is None or media.page_url != page_url:
         return None
     tags = ", ".join(media.tags)
-    author = _escape_markdown_label(media.author)
-    creator = f"[{author}]({page_url}) ✅"
-    if not tags or not author or len(tags) > DISCORD_FIELD_VALUE_LIMIT:
-        return None
-    if len(creator) > DISCORD_FIELD_VALUE_LIMIT:
+    creator = _redgifs_creator_value(media)
+    if not tags or creator is None or len(tags) > DISCORD_FIELD_VALUE_LIMIT:
         return None
     return tags, creator, page_url
 
@@ -90,6 +104,7 @@ def _env_int(jmeno: str, vychozi: int) -> int:
 
 
 HODINA = _env_int("DAILY18_HOUR", 8)
+TARGET_GUILD_ID = _env_int("DISCORD_GUILD_ID", 631124326522945546)
 KONTROLA_MINUT = 15
 CRITICAL_LOG_TIMEOUT_S = 5.0
 RATING_COOLDOWN_S = 2.0
@@ -253,7 +268,11 @@ class Daily18Cog(commands.Cog):
         require_admin: bool = False,
     ) -> discord.TextChannel | None:
         """Recheck mutable interaction scope after every external await boundary."""
-        if interaction.guild_id is None or interaction.channel_id != krmivo.kanal_id:
+        if (
+            interaction.guild_id is None
+            or int(interaction.guild_id) != TARGET_GUILD_ID
+            or interaction.channel_id != krmivo.kanal_id
+        ):
             return None
         if require_member and not isinstance(interaction.user, discord.Member):
             return None
@@ -262,9 +281,40 @@ class Daily18Cog(commands.Cog):
         kanal = await self._overeny_kanal(krmivo.kanal_id)
         if kanal is None:
             return None
-        if int(kanal.guild.id) != int(interaction.guild_id):
+        if int(kanal.guild.id) != TARGET_GUILD_ID:
+            return None
+        if require_admin and self._cached_target_admin(interaction, krmivo) is None:
             return None
         return kanal
+
+    def _cached_target_admin(
+        self,
+        interaction: Interaction,
+        krmivo: Krmivo,
+        *,
+        require_channel: bool = True,
+    ) -> discord.TextChannel | None:
+        """Resolve current target-guild membership and permissions without trusting invoker scope."""
+        try:
+            if interaction.guild_id is None or int(interaction.guild_id) != TARGET_GUILD_ID:
+                return None
+            if not bool(getattr(interaction.permissions, "manage_guild", False)):
+                return None
+            kanal = self.bot.get_channel(krmivo.kanal_id)
+            if not isinstance(kanal, discord.TextChannel) or int(kanal.guild.id) != TARGET_GUILD_ID:
+                return None
+            if require_channel and (
+                interaction.channel_id != krmivo.kanal_id or not kanal.is_nsfw()
+            ):
+                return None
+            member = kanal.guild.get_member(int(interaction.user.id))
+            if member is None or int(member.id) != int(interaction.user.id):
+                return None
+            if not bool(getattr(member.guild_permissions, "manage_guild", False)):
+                return None
+            return kanal
+        except (AttributeError, TypeError, ValueError):
+            return None
 
     def _cached_algorithm_target(
         self, interaction: Interaction, krmivo: Krmivo
@@ -454,9 +504,9 @@ class Daily18Cog(commands.Cog):
                     color=discord.Color.dark_red(),
                 )
                 embed.add_field(name="Kategorie", value=media.query, inline=True)
-                embed.add_field(
-                    name="Tvurce", value=f"[{media.author}]({media.page_url}) ✅", inline=True
-                )
+                creator = _redgifs_creator_value(media)
+                if creator is not None:
+                    embed.add_field(name="Tvůrce", value=creator, inline=True)
                 embed.set_footer(text="RedGifs • overeny tvurce • /daily18")
             else:
                 raise ValueError("validovany navrh nema medium")
@@ -504,11 +554,9 @@ class Daily18Cog(commands.Cog):
             color=discord.Color.dark_red(),
         )
         embed.add_field(name="Kategorie", value=media.query, inline=True)
-        embed.add_field(
-            name="Tvůrce",
-            value=f"[{media.author}]({media.page_url}) ✅",
-            inline=True,
-        )
+        creator = _redgifs_creator_value(media)
+        if creator is not None:
+            embed.add_field(name="Tvůrce", value=creator, inline=True)
         if prepared.fact is not None:
             embed.add_field(
                 name="💡 Věděli jste?",
@@ -697,6 +745,7 @@ class Daily18Cog(commands.Cog):
         rucne: bool,
         source: QueueSource,
         state: _SendCommitState,
+        admin_guard: Callable[[], bool] | None,
     ) -> str:
         """Drží výběr, send i post-success commit pod jedním zámkem."""
         feed_lock = self._feed_locks.get(krmivo.klic)
@@ -705,6 +754,8 @@ class Daily18Cog(commands.Cog):
 
         async with feed_lock:
             async with self._global_post_lock:
+                if admin_guard is not None and not admin_guard():
+                    return "oprávnění nebo cílový 18+ scope už nejsou platné"
                 pool = database_service.pool
                 if pool is None:
                     return "databáze není dostupná"
@@ -733,6 +784,8 @@ class Daily18Cog(commands.Cog):
                             media_seen = await Daily18Queries.videne_pro_feed(conn, krmivo.klic)
                         fact_seen = await Daily18Queries.videne_globalne(conn, "wikimedia:%")
                         guild_id = int(kanal.guild.id)
+                        if admin_guard is not None and not admin_guard():
+                            return "oprávnění nebo cílový 18+ scope už nejsou platné"
                         navrh: SubmissionRecord | None = None
                         prepared: PreparedDailyPost | None = None
                         schvaleny = await Daily18Queries.dalsi_schvaleny(
@@ -806,6 +859,8 @@ class Daily18Cog(commands.Cog):
                         aktualni_kanal = await self._overeny_kanal(krmivo.kanal_id)
                         if aktualni_kanal is None or aktualni_kanal.id != krmivo.kanal_id:
                             return "kanál už není bezpečně označený 18+"
+                        if admin_guard is not None and not admin_guard():
+                            return "oprávnění nebo cílový 18+ scope už nejsou platné"
 
                         lifecycle = asyncio.create_task(
                             self._send_a_commit(
@@ -1027,6 +1082,7 @@ class Daily18Cog(commands.Cog):
         *,
         rucne: bool = False,
         source: QueueSource = QueueSource.AUTO,
+        admin_guard: Callable[[], bool] | None = None,
     ) -> str:
         """Sleduje celý posting task až po release zámků a bounded critical log."""
         posting_task = asyncio.current_task()
@@ -1040,6 +1096,7 @@ class Daily18Cog(commands.Cog):
                     rucne=rucne,
                     source=source,
                     state=state,
+                    admin_guard=admin_guard,
                 )
             except asyncio.CancelledError:
                 if state.critical_error is not None:
@@ -1531,12 +1588,22 @@ class Daily18Cog(commands.Cog):
         krmivo = next((item for item in _krmiva() if item.klic == feed.value), None)
         if krmivo is None:
             return await interaction.followup.send("Neznámé krmivo.", ephemeral=True)
+        if await self._interaction_target(interaction, krmivo, require_admin=True) is None:
+            await interaction.followup.send(
+                "Příkaz lze spustit jen v cílovém 18+ kanálu VŠB serveru.", ephemeral=True
+            )
+            return
         requested = (
             QueueSource.QUEUE
             if source is not None and source.value == "submission"
             else QueueSource.AUTO
         )
-        vysledek = await self.posli(krmivo, rucne=True, source=requested)
+        vysledek = await self.posli(
+            krmivo,
+            rucne=True,
+            source=requested,
+            admin_guard=lambda: self._cached_target_admin(interaction, krmivo) is not None,
+        )
         await interaction.followup.send(f"**{krmivo.nadpis}** → {vysledek}", ephemeral=True)
 
     @daily18.command(name="algorithm", description="Show or freeze bounded Daily18 learning")
@@ -1684,6 +1751,16 @@ class Daily18Cog(commands.Cog):
         feed: app_commands.Choice[str],
         paused: bool,
     ) -> None:
+        krmivo = next((item for item in _krmiva() if item.klic == feed.value), None)
+        if (
+            krmivo is None
+            or self._cached_target_admin(interaction, krmivo, require_channel=False) is None
+        ):
+            await interaction.response.send_message(
+                "Pauzu lze měnit jen jako aktuální správce cílového VŠB serveru.",
+                ephemeral=True,
+            )
+            return
         await Daily18Queries.nastav_pauzu(database_service.pool, feed.value, paused)
         await interaction.response.send_message(
             f"**{feed.value}** → {'⏸️ pozastaveno' if paused else '▶️ běží'}",
