@@ -24,8 +24,9 @@ class _Daily18VoteButton(discord.ui.Button):
         emoji: str,
         style: discord.ButtonStyle,
         vote_callback: VoteCallback,
+        label: str | None = None,
     ) -> None:
-        super().__init__(custom_id=custom_id, emoji=emoji, style=style)
+        super().__init__(custom_id=custom_id, emoji=emoji, label=label, style=style)
         self._vote = validate_vote(vote)
         self._vote_callback = vote_callback
 
@@ -36,13 +37,23 @@ class _Daily18VoteButton(discord.ui.Button):
 class Daily18RatingView(discord.ui.View):
     """One global persistent view whose static IDs survive process restarts."""
 
-    def __init__(self, vote_callback: VoteCallback) -> None:
+    def __init__(
+        self,
+        vote_callback: VoteCallback,
+        summary: VoteSummary | None = None,
+    ) -> None:
         super().__init__(timeout=None)
+        labels = (
+            (None, None)
+            if summary is None
+            else (str(summary.likes), str(summary.dislikes))
+        )
         self.add_item(
             _Daily18VoteButton(
                 vote=1,
                 custom_id=VOTE_UP_CUSTOM_ID,
                 emoji="👍",
+                label=labels[0],
                 style=discord.ButtonStyle.success,
                 vote_callback=vote_callback,
             )
@@ -52,6 +63,7 @@ class Daily18RatingView(discord.ui.View):
                 vote=-1,
                 custom_id=VOTE_DOWN_CUSTOM_ID,
                 emoji="👎",
+                label=labels[1],
                 style=discord.ButtonStyle.danger,
                 vote_callback=vote_callback,
             )

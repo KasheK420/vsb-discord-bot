@@ -31,10 +31,27 @@ def test_persistent_view_has_exactly_two_static_buttons_after_restart():
     ]
 
 
+def test_summary_view_keeps_static_ids_and_exposes_authoritative_counts():
+    view = Daily18RatingView(AsyncMock(), VoteSummary(12, 3))
+
+    assert [item.custom_id for item in view.children] == [
+        VOTE_UP_CUSTOM_ID,
+        VOTE_DOWN_CUSTOM_ID,
+    ]
+    assert [item.emoji.name for item in view.children] == ["👍", "👎"]
+    assert [item.label for item in view.children] == ["12", "3"]
+
+
+def test_global_fallback_view_remains_label_free():
+    view = Daily18RatingView(AsyncMock())
+
+    assert [item.label for item in view.children] == [None, None]
+
+
 @pytest.mark.asyncio
 async def test_buttons_dispatch_validated_vote_value_to_injected_callback():
     callback = AsyncMock()
-    view = Daily18RatingView(callback)
+    view = Daily18RatingView(callback, VoteSummary(12, 3))
     interaction = SimpleNamespace()
 
     await view.children[0].callback(interaction)
