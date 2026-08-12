@@ -14,7 +14,7 @@ from discord import app_commands
 import bot.cogs.daily18_cog as modul
 from bot.cogs.daily18_cog import Daily18Cog, Krmivo, format_diagnostics
 from bot.database.queries.daily18_queries import Daily18Queries
-from bot.utils.daily18_components import VOTE_UP_CUSTOM_ID, Daily18RatingView
+from bot.utils.daily18_components import VOTE_DOWN_CUSTOM_ID, VOTE_UP_CUSTOM_ID, Daily18RatingView
 from bot.utils.daily18_facts import DailyFact
 from bot.utils.daily18_rating import Daily18Post, LearningProfile, VoteSummary
 from bot.utils.daily18_redgifs import REDGIFS_POLICIES, RedgifsMedia, SelectionDiagnostics
@@ -1832,6 +1832,21 @@ def _rating_attachment(
     )
 
 
+@pytest.mark.parametrize(
+    ("attachments", "expected"),
+    [
+        ([_rating_attachment(filename="holka.gif", content_type="image/gif")], True),
+        ([_rating_attachment(filename="holka.GIF", content_type="image/gif")], True),
+        ([_rating_attachment(filename="holka.jpg", content_type="image/jpeg")], False),
+        ([_rating_attachment(filename="holka.gif", content_type="image/jpeg")], False),
+        ([SimpleNamespace(filename=None, content_type="image/gif")], False),
+        ([_rating_attachment(), _rating_attachment(attachment_id=100)], True),
+    ],
+)
+def test_daily18_gif_classifier_is_bounded_and_fails_toward_no_media_edit(attachments, expected):
+    assert modul._has_daily18_gif_attachment(attachments) is expected
+
+
 @pytest.mark.asyncio
 async def test_proxy_hydrated_gif_attachment_se_pri_rating_editu_vaze_zpet_do_embedu():
     cog = _cog(_FakeKanal(nsfw=True))
@@ -2065,6 +2080,69 @@ async def test_realny_payload_ma_rating_view_a_ledger_scope_metadata(monkeypatch
         "tags": ("female", "solo"),
     }
     assert {key: commit.await_args.kwargs[key] for key in expected} == expected
+
+
+@pytest.mark.asyncio
+async def test_daily18_gif_send_payload_omits_embed_rating_and_labels_votes(monkeypatch):
+    channel = _FakeKanal(nsfw=True, message_id=778)
+    cog = _cog(channel)
+    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs_with_fact)
+    monkeypatch.setattr(cog.service, "stahni_redgifs", AsyncMock(return_value=b"mp4"))
+    monkeypatch.setattr(cog.service, "video_na_gif", AsyncMock(return_value=b"gif"))
+    _db(monkeypatch)
+
+    assert await cog.posli(HOLKA, rucne=True) == "odesl\u00e1no"
+
+    sent = channel.poslano[0]
+    assert "Hodnocen\u00ed" not in [field.name for field in sent["embed"].fields]
+    assert sent["file"].filename == "holka.gif"
+    assert [item.label for item in sent["view"].children] == ["0", "0"]
+    assert [item.custom_id for item in sent["view"].children] == [
+        VOTE_UP_CUSTOM_ID,
+        VOTE_DOWN_CUSTOM_ID,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_daily18_jpg_submission_rating_stays_in_embed_with_label_free_view(monkeypatch):
+    channel = _FakeKanal(nsfw=True, message_id=779)
+    cog = _cog(channel)
+
+    async def prepared(*_args, **_kwargs):
+        return modul.PreparedDailyPost(
+            media_key="redgifs:Abc123",
+            fact=None,
+            diagnostics=SelectionDiagnostics(selected_id="Abc123"),
+            redgifs=_media(),
+            submission_attachment=b"validated-jpg",
+            submission_attachment_filename="submission-Abc123.jpg",
+        )
+
+    monkeypatch.setattr(cog, "_priprav", prepared)
+    _db(monkeypatch)
+
+    assert await cog.posli(HOLKA, rucne=True) == "odesl\u00e1no"
+
+    sent = channel.poslano[0]
+    assert "Hodnocen\u00ed" in [field.name for field in sent["embed"].fields]
+    assert sent["file"].filename == "submission-Abc123.jpg"
+    assert [item.label for item in sent["view"].children] == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_daily18_poster_rating_stays_in_embed_with_label_free_view(monkeypatch):
+    channel = _FakeKanal(nsfw=True, message_id=780)
+    cog = _cog(channel)
+    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs_with_fact)
+    monkeypatch.setattr(cog.service, "stahni_redgifs", AsyncMock(return_value=None))
+    _db(monkeypatch)
+
+    assert await cog.posli(HOLKA, rucne=True) == "odesl\u00e1no"
+
+    sent = channel.poslano[0]
+    assert "Hodnocen\u00ed" in [field.name for field in sent["embed"].fields]
+    assert sent["embed"].image.url == _media().poster
+    assert [item.label for item in sent["view"].children] == [None, None]
 
 
 @pytest.mark.asyncio

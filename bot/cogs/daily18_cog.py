@@ -7,10 +7,11 @@ import io
 import logging
 import os
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from pathlib import PurePosixPath
 from random import Random
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -135,6 +136,25 @@ def _daily18_attachment_filename(attachment: object) -> str | None:
     if suffix is None or content_type.casefold() != _DAILY18_ATTACHMENT_TYPES[suffix]:
         return None
     return filename
+
+
+def _has_daily18_gif_attachment(attachments: Iterable[object]) -> bool:
+    for attachment in attachments:
+        filename = getattr(attachment, "filename", None)
+        content_type = getattr(attachment, "content_type", None)
+        if (
+            isinstance(filename, str)
+            and PurePosixPath(filename).suffix.casefold() == ".gif"
+            and content_type == "image/gif"
+        ):
+            return True
+    return False
+
+
+def _payload_has_daily18_gif(payload: Mapping[str, object]) -> bool:
+    file = payload.get("file")
+    filename = getattr(file, "filename", None)
+    return isinstance(filename, str) and PurePosixPath(filename).suffix.casefold() == ".gif"
 
 
 def _discord_attachment_path(url: object) -> tuple[str, str, str] | None:
@@ -614,9 +634,12 @@ class Daily18Cog(commands.Cog):
                 embed.add_field(
                     name="💡 Věděli jste?", value=formatuj_fakt(prepared.fact), inline=False
                 )
-            embed.add_field(
-                name=RATING_FIELD_NAME, value=format_vote_summary(VoteSummary(0, 0)), inline=False
-            )
+            if PurePosixPath(filename).suffix.casefold() != ".gif":
+                embed.add_field(
+                    name=RATING_FIELD_NAME,
+                    value=format_vote_summary(VoteSummary(0, 0)),
+                    inline=False,
+                )
             embed.set_image(url=f"attachment://{filename}")
             return {
                 "embed": embed,
@@ -663,11 +686,6 @@ class Daily18Cog(commands.Cog):
                 value=formatuj_fakt(prepared.fact),
                 inline=False,
             )
-        embed.add_field(
-            name=RATING_FIELD_NAME,
-            value=format_vote_summary(VoteSummary(0, 0)),
-            inline=False,
-        )
         embed.set_footer(text="RedGifs • ověřený tvůrce • /daily18")
 
         payload: dict = {"embed": embed}
@@ -682,6 +700,11 @@ class Daily18Cog(commands.Cog):
         else:
             embed.set_image(url=media.poster)
             embed.description = f"▶️ **[Přehrát video]({media.page_url})**"
+            embed.add_field(
+                name=RATING_FIELD_NAME,
+                value=format_vote_summary(VoteSummary(0, 0)),
+                inline=False,
+            )
         return payload
 
     async def _kriticky_commit_log(
@@ -968,7 +991,12 @@ class Daily18Cog(commands.Cog):
                             poradi,
                             int(kanal.guild.filesize_limit),
                         )
-                        payload["view"] = Daily18RatingView(self._handle_rating_vote)
+                        initial_summary = (
+                            VoteSummary(0, 0) if _payload_has_daily18_gif(payload) else None
+                        )
+                        payload["view"] = Daily18RatingView(
+                            self._handle_rating_vote, initial_summary
+                        )
 
                         aktualni_kanal = await self._overeny_kanal(krmivo.kanal_id)
                         if aktualni_kanal is None or aktualni_kanal.id != krmivo.kanal_id:
