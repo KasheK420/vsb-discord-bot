@@ -95,7 +95,10 @@ _DARK_PREFIXES = (
 _DARK_EXECUTION_FORMS = frozenset(
     {"execute", "executed", "executes", "executing", "execution", "executions"}
 )
-_INAPPROPRIATE_PREFIXES = ("erotic", "pornograf", "porno", "sexual")
+_INAPPROPRIATE_TOKENS = frozenset(
+    {"porn", "porna", "pornem", "pornu", "sex", "sexem", "sexi", "sexu", "sexy"}
+)
+_INAPPROPRIATE_PREFIXES = ("erotic", "erotik", "pornograf", "porno", "sexual")
 _STOPWORDS = frozenset(
     {
         "a",
@@ -255,6 +258,7 @@ def _is_dark(tokens: set[str]) -> bool:
     return any(
         token in _DARK_TOPICS
         or token in _DARK_EXECUTION_FORMS
+        or token in _INAPPROPRIATE_TOKENS
         or token.startswith(_DARK_PREFIXES)
         or token.startswith(_INAPPROPRIATE_PREFIXES)
         for token in tokens

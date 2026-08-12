@@ -955,6 +955,137 @@ async def test_preview_neukaze_jiz_videne_redgifs_medium(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_preview_drzi_processovy_lock_pred_postgresem_a_uvolni_je_pred_odpovedi(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    channel = _FakeKanal(nsfw=True, channel_id=feed.kanal_id)
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    events: list[str] = []
+    pool = object()
+    conn = object()
+    monkeypatch.setattr(modul.database_service, "pool", pool)
+
+    class TrackingLock:
+        async def __aenter__(self):
+            events.append("global_enter")
+            return self
+
+        async def __aexit__(self, *_args):
+            events.append("global_exit")
+            return False
+
+    @asynccontextmanager
+    async def post_lock(actual_pool):
+        assert actual_pool is pool
+        events.append("post_enter")
+        try:
+            yield conn
+        finally:
+            events.append("post_exit")
+
+    async def seen(actual_conn, prefix):
+        assert actual_conn is conn
+        events.append(f"seen:{prefix}")
+        return set()
+
+    async def prepare(*_args, **_kwargs):
+        events.append("prepare")
+        return await _prepared_redgifs()
+
+    async def followup(content=None, *, embed=None, ephemeral=False, **_kwargs):
+        events.append("followup")
+        assert embed is not None
+        assert ephemeral is True
+        assert events == [
+            "global_enter",
+            "post_enter",
+            "seen:redgifs:%",
+            "seen:wikimedia:%",
+            "prepare",
+            "post_exit",
+            "global_exit",
+            "followup",
+        ]
+        interaction._record(content=content, embed=embed, ephemeral=ephemeral)
+
+    cog._global_post_lock = TrackingLock()
+    monkeypatch.setattr(Daily18Queries, "post_lock", staticmethod(post_lock))
+    monkeypatch.setattr(Daily18Queries, "videne_globalne", staticmethod(seen))
+    monkeypatch.setattr(cog, "_learning_profile", AsyncMock(return_value=None))
+    monkeypatch.setattr(cog, "_priprav", prepare)
+    monkeypatch.setattr(interaction.followup, "send", followup)
+
+    await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    assert interaction.last_embed is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revocation", ["permission", "member"])
+async def test_preview_po_selektoru_odmitne_odebrane_admin_opravneni_bez_drzeni_locku(
+    monkeypatch, revocation
+):
+    feed = next(item for item in modul._krmiva() if item.klic == "holka")
+    channel = _FakeKanal(nsfw=True, channel_id=feed.kanal_id)
+    member: SimpleNamespace | None = SimpleNamespace(
+        id=5678, guild_permissions=SimpleNamespace(manage_guild=True)
+    )
+    channel.guild.get_member = lambda _user_id: member
+    cog = _cog(channel)
+    interaction = _FakeInteraction(channel_id=feed.kanal_id)
+    events: list[str] = []
+    pool = object()
+    conn = object()
+    monkeypatch.setattr(modul.database_service, "pool", pool)
+
+    class TrackingLock:
+        async def __aenter__(self):
+            events.append("global_enter")
+            return self
+
+        async def __aexit__(self, *_args):
+            events.append("global_exit")
+            return False
+
+    @asynccontextmanager
+    async def post_lock(_pool):
+        events.append("post_enter")
+        try:
+            yield conn
+        finally:
+            events.append("post_exit")
+
+    async def prepare(*_args, **_kwargs):
+        nonlocal member
+        if revocation == "permission":
+            assert member is not None
+            member.guild_permissions.manage_guild = False
+        else:
+            member = None
+        return await _prepared_redgifs()
+
+    async def followup(content=None, *, embed=None, ephemeral=False, **_kwargs):
+        events.append("followup")
+        assert content is not None
+        assert embed is None
+        assert ephemeral is True
+        assert events[-3:] == ["post_exit", "global_exit", "followup"]
+        interaction._record(content=content, embed=embed, ephemeral=ephemeral)
+
+    cog._global_post_lock = TrackingLock()
+    monkeypatch.setattr(Daily18Queries, "post_lock", staticmethod(post_lock))
+    monkeypatch.setattr(Daily18Queries, "videne_globalne", AsyncMock(return_value=set()))
+    monkeypatch.setattr(cog, "_learning_profile", AsyncMock(return_value=None))
+    monkeypatch.setattr(cog, "_priprav", prepare)
+    monkeypatch.setattr(interaction.followup, "send", followup)
+
+    await cog.preview.callback(cog, interaction, app_commands.Choice(name="holka", value="holka"))
+
+    assert interaction.last_embed is None
+    assert "cílovém 18+ kanálu" in interaction.last_ephemeral
+
+
+@pytest.mark.asyncio
 async def test_preview_znovu_overi_nsfw_a_scope_pred_zobrazenim(monkeypatch):
     feed = next(item for item in modul._krmiva() if item.klic == "holka")
     channel = _FakeKanal(nsfw=True, channel_id=feed.kanal_id, nsfw_sequence=[True, False])
@@ -1038,10 +1169,12 @@ async def test_preview_soubeh_se_schedulerem_neprepise_jeho_diagnostiku(monkeypa
     )
     await preview_started.wait()
 
-    assert await cog.posli(feed) == "zdroj nevrátil nic použitelného"
-    assert cog._last_diagnostics["holka"] is scheduler_diagnostics
+    scheduler = asyncio.create_task(cog.posli(feed))
+    await asyncio.sleep(0)
+    assert scheduler.done() is False
     release_preview.set()
     await preview
+    assert await scheduler == "zdroj nevrátil nic použitelného"
 
     assert cog._last_diagnostics["holka"] is scheduler_diagnostics
 
@@ -2447,7 +2580,11 @@ async def test_schedule_zachrani_redgifs_selhani_platnym_schvalenym_navrhem(monk
         fact=None,
         diagnostics=automatic_diagnostics,
     )
-    queue_prepared = await _prepared_redgifs()
+    queue_prepared = replace(
+        await _prepared_redgifs(),
+        submission_attachment=b"rescue-validated-bytes",
+        submission_attachment_filename="rescue-validated.gif",
+    )
     queue_record = _submission_record()
     monkeypatch.setattr(
         Daily18Queries, "posledni_source", AsyncMock(return_value=QueueSource.QUEUE)
@@ -2456,7 +2593,8 @@ async def test_schedule_zachrani_redgifs_selhani_platnym_schvalenym_navrhem(monk
     monkeypatch.setattr(cog, "_priprav", AsyncMock(return_value=unusable))
     validated_queue = AsyncMock(return_value=(queue_prepared, queue_record))
     monkeypatch.setattr(cog, "_dalsi_platny_navrh", validated_queue)
-    monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+    monkeypatch.setattr(cog.service, "stahni_redgifs", AsyncMock())
+    monkeypatch.setattr(cog.service, "video_na_gif", AsyncMock())
 
     assert await cog.posli(HOLKA) == "odesláno"
 
@@ -2464,6 +2602,10 @@ async def test_schedule_zachrani_redgifs_selhani_platnym_schvalenym_navrhem(monk
     validated_queue.assert_awaited_once()
     commit.assert_awaited_once()
     assert len(channel.poslano) == 1
+    assert channel.poslano[0]["file"].filename == "rescue-validated.gif"
+    assert channel.poslano[0]["file"].fp.getvalue() == b"rescue-validated-bytes"
+    cog.service.stahni_redgifs.assert_not_awaited()
+    cog.service.video_na_gif.assert_not_awaited()
     assert commit.await_args.kwargs["source_kind"] == "submission"
     assert cog._last_diagnostics["holka"] is automatic_diagnostics
 
@@ -2490,6 +2632,52 @@ async def test_manual_automatic_post_nezachranuje_selhani_frontou(monkeypatch):
 
     validated_queue.assert_not_awaited()
     assert channel.poslano == []
+
+
+@pytest.mark.asyncio
+async def test_schedule_po_neplatne_queue_a_neuspesnem_automatu_neprohledava_frontu_podruhe(
+    monkeypatch,
+):
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=KANAL))
+    _db(monkeypatch)
+    monkeypatch.setattr(Daily18Queries, "posledni_source", AsyncMock(return_value=QueueSource.AUTO))
+    monkeypatch.setattr(
+        Daily18Queries, "dalsi_schvaleny", AsyncMock(return_value=_submission_record())
+    )
+    first_queue_attempt = AsyncMock(return_value=(None, None))
+    monkeypatch.setattr(cog, "_dalsi_platny_navrh", first_queue_attempt)
+    monkeypatch.setattr(
+        cog,
+        "_priprav",
+        AsyncMock(return_value=modul.PreparedDailyPost(None, None, SelectionDiagnostics())),
+    )
+
+    assert await cog.posli(HOLKA) == "zdroj nevrátil nic použitelného"
+
+    first_queue_attempt.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_schedule_po_neuspesnem_automatu_prohleda_frontu_prave_jednou(monkeypatch):
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=KANAL))
+    _db(monkeypatch)
+    monkeypatch.setattr(
+        Daily18Queries, "posledni_source", AsyncMock(return_value=QueueSource.QUEUE)
+    )
+    monkeypatch.setattr(
+        Daily18Queries, "dalsi_schvaleny", AsyncMock(return_value=_submission_record())
+    )
+    monkeypatch.setattr(
+        cog,
+        "_priprav",
+        AsyncMock(return_value=modul.PreparedDailyPost(None, None, SelectionDiagnostics())),
+    )
+    rescue_attempt = AsyncMock(return_value=(None, None))
+    monkeypatch.setattr(cog, "_dalsi_platny_navrh", rescue_attempt)
+
+    assert await cog.posli(HOLKA) == "zdroj nevrátil nic použitelného"
+
+    rescue_attempt.assert_awaited_once()
 
 
 @pytest.mark.asyncio

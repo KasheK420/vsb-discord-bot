@@ -789,6 +789,7 @@ class Daily18Cog(commands.Cog):
                         navrh: SubmissionRecord | None = None
                         prepared: PreparedDailyPost | None = None
                         automatic_diagnostics: SelectionDiagnostics | None = None
+                        queue_attempted = False
                         schvaleny = await Daily18Queries.dalsi_schvaleny(
                             conn,
                             guild_id=guild_id,
@@ -796,6 +797,7 @@ class Daily18Cog(commands.Cog):
                         )
                         if rucne and source is QueueSource.QUEUE:
                             if schvaleny is not None:
+                                queue_attempted = True
                                 prepared, navrh = await self._dalsi_platny_navrh(
                                     conn,
                                     krmivo,
@@ -816,6 +818,7 @@ class Daily18Cog(commands.Cog):
                             )
                             is QueueSource.QUEUE
                         ):
+                            queue_attempted = True
                             prepared, navrh = await self._dalsi_platny_navrh(
                                 conn,
                                 krmivo,
@@ -837,6 +840,7 @@ class Daily18Cog(commands.Cog):
                         if (
                             not rucne
                             and schvaleny is not None
+                            and not queue_attempted
                             and (prepared is None or prepared.media_key is None)
                         ):
                             automatic_diagnostics = (
@@ -1273,8 +1277,9 @@ class Daily18Cog(commands.Cog):
         if pool is None:
             await interaction.followup.send("Náhled teď není dostupný.", ephemeral=True)
             return
+        prepared: PreparedDailyPost | None = None
         try:
-            async with Daily18Queries.post_lock(pool) as conn:
+            async with self._global_post_lock, Daily18Queries.post_lock(pool) as conn:
                 if krmivo.druh == "redgifs":
                     media_seen = await Daily18Queries.videne_globalne(conn, "redgifs:%")
                 else:
@@ -1291,23 +1296,23 @@ class Daily18Cog(commands.Cog):
             logger.error("[Daily18] preview selection %s selhal: %s", krmivo.klic, error)
             await interaction.followup.send("Náhled teď není dostupný.", ephemeral=True)
             return
-        if prepared is None or prepared.media_key is None:
-            diagnostics = prepared.diagnostics if prepared is not None else None
-            await interaction.followup.send(
-                "Zdroj nevrátil nic použitelného. "
-                f"Důvody výběru: {format_diagnostics(diagnostics)}",
-                ephemeral=True,
-            )
-            return
-
         aktualni_kanal = await self._overeny_kanal(krmivo.kanal_id)
         if (
             interaction.channel_id != krmivo.kanal_id
             or aktualni_kanal is None
             or aktualni_kanal.id != krmivo.kanal_id
+            or self._cached_target_admin(interaction, krmivo) is None
         ):
             await interaction.followup.send(
                 "Náhled lze zobrazit jen v cílovém 18+ kanálu tohoto feedu.",
+                ephemeral=True,
+            )
+            return
+        if prepared is None or prepared.media_key is None:
+            diagnostics = prepared.diagnostics if prepared is not None else None
+            await interaction.followup.send(
+                "Zdroj nevrátil nic použitelného. "
+                f"Důvody výběru: {format_diagnostics(diagnostics)}",
                 ephemeral=True,
             )
             return

@@ -169,6 +169,24 @@ def test_sexualni_nebo_pornograficka_tematika_se_zahodi_i_kdyz_ma_vedecke_skore(
     assert vyber_wikimedia_fakt({"events": [event]}, set(), Random(1)) is None
 
 
+@pytest.mark.parametrize(
+    "topic",
+    ["porn", "porna", "pornem", "pornu", "erotika", "sex", "sexem", "sexi", "sexu", "sexy"],
+)
+def test_prime_nevhodne_tokeny_se_zahodi_i_kdyz_maji_kulturni_skore(topic):
+    event = _event(f"{topic} byl soucasti kulturni premiery zatmeni Slunce.")
+    assert vyber_wikimedia_fakt({"events": [event]}, set(), Random(1)) is None
+
+
+@pytest.mark.parametrize("benigni_token", ["Sexstant", "Sussex"])
+def test_benigni_slovo_obsahujici_sex_neni_nevhodny_token(benigni_token):
+    event = _event(
+        f"{benigni_token} pomohl astronomum pozorovat zatmeni Slunce.",
+        title=f"{benigni_token} a zatmeni Slunce",
+    )
+    assert vyber_wikimedia_fakt({"events": [event]}, set(), Random(1)) is not None
+
+
 def test_bezpecny_neutralni_fakt_bez_preferovaneho_tematu_se_muze_vybrat():
     event = _event(
         "Festival v Brne zacal.",
