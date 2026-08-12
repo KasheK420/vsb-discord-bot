@@ -800,10 +800,10 @@ class Daily18Queries:
                 INSERT INTO daily18_state(
                   feed, last_posted, poradi, last_message_id
                 )
-                VALUES ($1, CASE WHEN $3 THEN $2 ELSE NULL END, $4, $5)
+                VALUES ($1, CASE WHEN $3 THEN $2::date ELSE NULL END, $4, $5)
                 ON CONFLICT (feed) DO UPDATE SET
                   last_posted = CASE WHEN $3
-                    THEN $2
+                    THEN $2::date
                     ELSE daily18_state.last_posted
                   END,
                   poradi = $4,

@@ -625,6 +625,8 @@ async def test_uspesny_post_zapise_stav_a_oba_dedup_klice_v_transakci():
     state_sql, state_args = conn.execute_calls[0]
     assert "daily18_state" in state_sql
     assert "last_message_id" in state_sql
+    assert "VALUES ($1, CASE WHEN $3 THEN $2::date ELSE NULL END, $4, $5)" in state_sql
+    assert "last_posted = CASE WHEN $3\n                    THEN $2::date" in state_sql
     assert state_args == (
         "holka",
         date(2026, 8, 11),
@@ -673,7 +675,8 @@ async def test_rucni_post_neprepise_last_posted():
     )
 
     state_sql, state_args = conn.execute_calls[0]
-    assert "CASE WHEN $3" in state_sql
+    assert "VALUES ($1, CASE WHEN $3 THEN $2::date ELSE NULL END, $4, $5)" in state_sql
+    assert "last_posted = CASE WHEN $3\n                    THEN $2::date" in state_sql
     assert state_args[2] is False
     assert conn.seen_pairs == {("kluk", "redgifs:X")}
 

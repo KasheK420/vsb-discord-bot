@@ -11,7 +11,12 @@ import pytest
 
 from bot.database.queries.daily18_queries import Daily18Queries, _catalog_definition
 from bot.utils.daily18_rating import VoteSummary
-from bot.utils.daily18_submissions import SubmissionCreateStatus, SubmissionSource, SubmissionStatus
+from bot.utils.daily18_submissions import (
+    SubmissionCreateStatus,
+    SubmissionRetentionResult,
+    SubmissionSource,
+    SubmissionStatus,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -470,6 +475,166 @@ async def test_post_ledger_and_database_constraints_are_real(clean_db):
                 "INSERT INTO daily18_votes(message_id,user_id,vote,eligible_for_learning) "
                 "VALUES (999999, 1, 1, FALSE)"
             )
+
+
+async def test_post_ledger_pg15_date_cases_cover_manual_conflict_rating_learning_submission_and_cleanup(
+    clean_db,
+):
+    """Exercise both date CASE branches without leaving an aborted PG15 session."""
+    await _ensure(clean_db)
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+
+    async with clean_db.acquire() as conn:
+        assert await Daily18Queries.zapis_uspesny_post(
+            conn,
+            feed="holka",
+            den=date(2026, 8, 11),
+            automaticky=True,
+            poradi=1,
+            media_key="redgifs:pg15-auto",
+            fact_key=None,
+            message_id=1501,
+            guild_id=10,
+            channel_id=20,
+            source_kind="automatic",
+            query="Solo Female",
+            tags=("solo", "female"),
+        )
+        assert await Daily18Queries.zapis_uspesny_post(
+            conn,
+            feed="holka",
+            den=date(2026, 8, 12),
+            automaticky=False,
+            poradi=2,
+            media_key="redgifs:pg15-manual",
+            fact_key=None,
+            message_id=1502,
+            guild_id=10,
+            channel_id=20,
+            source_kind="automatic",
+            query="Solo Female",
+            tags=("solo", "female"),
+        )
+        assert await Daily18Queries.zapis_uspesny_post(
+            conn,
+            feed="kluk",
+            den=date(2026, 8, 12),
+            automaticky=False,
+            poradi=1,
+            media_key="redgifs:pg15-manual-null",
+            fact_key=None,
+            message_id=1504,
+            guild_id=10,
+            channel_id=20,
+            source_kind="automatic",
+            query="Solo Male",
+            tags=("solo", "male"),
+        )
+
+    async with clean_db.acquire() as conn:
+        assert dict(
+            await conn.fetchrow(
+                "SELECT last_posted, poradi, last_message_id FROM daily18_state WHERE feed='holka'"
+            )
+        ) == {
+            "last_posted": date(2026, 8, 11),
+            "poradi": 2,
+            "last_message_id": 1502,
+        }
+        assert (
+            await conn.fetchval("SELECT last_posted FROM daily18_state WHERE feed='kluk'") is None
+        )
+
+    assert await Daily18Queries.prepni_hlas(
+        clean_db,
+        message_id=1501,
+        guild_id=10,
+        channel_id=20,
+        user_id=1,
+        vote=1,
+        eligible=True,
+        now=now,
+    ) == VoteSummary(1, 0)
+    profile = await _learning_profile(clean_db, 10, "holka", now)
+    assert profile.eligible_vote_count == 1
+
+    source = SubmissionSource(
+        "holka", "redgifs", "Pg15Submission", "https://www.redgifs.com/watch/Pg15Submission"
+    )
+    created = await Daily18Queries.vytvor_navrh(
+        clean_db,
+        guild_id=10,
+        submitter_id=99,
+        source=source,
+        tags=("solo", "female"),
+        note=None,
+        now=now,
+    )
+    assert created.status is SubmissionCreateStatus.CREATED
+    assert created.submission_id is not None
+    assert (
+        await Daily18Queries.rozhodni_navrh(
+            clean_db,
+            guild_id=10,
+            submission_id=created.submission_id,
+            reviewer_id=7,
+            approve=True,
+            reason="ok",
+        )
+        is not None
+    )
+    async with clean_db.acquire() as conn:
+        assert await Daily18Queries.zapis_uspesny_post(
+            conn,
+            feed="holka",
+            den=date(2026, 8, 12),
+            automaticky=True,
+            poradi=3,
+            media_key=source.media_key,
+            fact_key=None,
+            message_id=1503,
+            guild_id=10,
+            channel_id=20,
+            source_kind="submission",
+            query=None,
+            tags=("solo", "female"),
+            submitter_id=99,
+            submission_id=created.submission_id,
+        )
+
+    async with clean_db.acquire() as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT status FROM daily18_submissions WHERE id=$1", created.submission_id
+            )
+            == "used"
+        )
+        with pytest.raises(RuntimeError, match="dedup konflikt"):
+            await Daily18Queries.zapis_uspesny_post(
+                conn,
+                feed="holka",
+                den=date(2026, 8, 13),
+                automaticky=True,
+                poradi=4,
+                media_key="redgifs:pg15-auto",
+                fact_key=None,
+                message_id=1505,
+                guild_id=10,
+                channel_id=20,
+                source_kind="automatic",
+                query="Solo Female",
+                tags=("solo", "female"),
+            )
+        assert dict(
+            await conn.fetchrow(
+                "SELECT last_posted, poradi, last_message_id FROM daily18_state WHERE feed='holka'"
+            )
+        ) == {
+            "last_posted": date(2026, 8, 12),
+            "poradi": 3,
+            "last_message_id": 1503,
+        }
+        assert await Daily18Queries.anonymizuj_navrhy(conn, now=now) == SubmissionRetentionResult()
 
 
 async def test_two_identical_first_clicks_serialize_to_toggle_delete(clean_db):
