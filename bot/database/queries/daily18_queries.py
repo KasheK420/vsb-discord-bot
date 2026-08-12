@@ -62,6 +62,12 @@ _PARENTHESIZED_NUMERIC_LIST_ITEM = re.compile(
     r"(?P<literal>[+-]?(?:(?:\d+(?:\.\d*)?)|(?:\.\d+))(?:e[+-]?\d+)?)\s*\)"
     r"(?=\s*[,\)\]])"
 )
+_QUOTED_NUMERIC_WITH_NUMERIC_CAST = re.compile(
+    r"(?P<prefix>[\[(,])(?P<leading>\s*)'"
+    r"(?P<literal>[+-]?(?:(?:\d+(?:\.\d*)?)|(?:\.\d+))(?:e[+-]?\d+)?)'\s*::\s*"
+    r"(?:smallint|integer|bigint|decimal|numeric|real|double precision)"
+    r"(?=\s*[,\)\]])"
+)
 
 
 class Daily18Connection(Protocol):
@@ -127,6 +133,12 @@ def _catalog_definition(value: str | None) -> str:
         return expression
 
     expression = strip_outer_parentheses(normalized.removeprefix("check").strip())
+    # Only numeric casts make a quoted numeric literal semantically numeric.
+    # Preserve quoted values with text or other casts so string checks stay
+    # distinct from numeric checks.
+    expression = _QUOTED_NUMERIC_WITH_NUMERIC_CAST.sub(
+        lambda match: f"{match['prefix']}{match['leading']}{match['literal']}", expression
+    )
     expression = re.sub(r"::[a-z_][a-z0-9_]*(?:\[\])?", "", expression)
     # pg_get_constraintdef retains parentheses around individual boolean
     # predicates, even where the source DDL did not have them.
@@ -883,7 +895,7 @@ class Daily18Queries:
                 """
                 SELECT COUNT(*) FROM daily18_submissions
                 WHERE guild_id=$1 AND submitter_id=$2
-                  AND created_at >= $3 - INTERVAL '24 hours'
+                  AND created_at >= $3::timestamptz - INTERVAL '24 hours'
                 """,
                 guild_id,
                 submitter_id,

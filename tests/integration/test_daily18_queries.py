@@ -1181,7 +1181,8 @@ async def test_submission_gather_races_enforce_same_source_pending_and_condition
         )
 
 
-async def test_submission_limits_and_post_dedup_failure_rollback_preserve_approved(clean_db):
+async def test_submission_create_rate_and_race_use_typed_timestamp_on_postgres(clean_db):
+    """PG15 regression: create/rate/race all execute the rolling timestamp count."""
     await _ensure(clean_db)
     now = datetime(2026, 8, 11, 12, tzinfo=UTC)
 

@@ -212,6 +212,21 @@ def test_catalog_definition_uznava_postgres_zavorkovany_zaporny_numericky_litera
     assert _catalog_definition(postgres) == _catalog_definition(expected)
 
 
+def test_catalog_definition_uznava_postgres_integerovy_stringovy_literal_v_any_array():
+    expected = "CHECK (vote IN (-1, 1))"
+    postgres = "CHECK ((vote = ANY (ARRAY['-1'::integer, 1])))"
+
+    assert _catalog_definition(postgres) == _catalog_definition(expected)
+
+
+def test_catalog_definition_nemeni_textovy_numericky_literal_na_cislo():
+    text = "CHECK (label IN ('-1', '1'))"
+    postgres = "CHECK ((label = ANY (ARRAY['-1'::text, '1'::text])))"
+
+    assert _catalog_definition(postgres) == _catalog_definition(text)
+    assert _catalog_definition(postgres) != _catalog_definition("CHECK (label IN (-1, 1))")
+
+
 @pytest.mark.parametrize(
     "postgres",
     (
@@ -1019,6 +1034,30 @@ async def test_vytvor_navrh_zamkne_user_i_source_a_vynuti_oba_limity():
     assert pending.status is SubmissionCreateStatus.PENDING_LIMIT
     assert rate.status is SubmissionCreateStatus.RATE_LIMIT
     assert duplicate.status is SubmissionCreateStatus.DUPLICATE
+
+
+@pytest.mark.asyncio
+async def test_vytvor_navrh_typuje_rolling_timestamp_pro_postgres():
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    conn = _SubmissionConn()
+
+    await Daily18Queries.vytvor_navrh(
+        FakePool(conn),
+        guild_id=10,
+        submitter_id=20,
+        source=SubmissionSource(
+            "holka", "redgifs", "Timestamp", "https://www.redgifs.com/watch/Timestamp"
+        ),
+        tags=(),
+        note=None,
+        now=now,
+    )
+
+    recent_sql, recent_args = next(
+        call for call in conn.fetchval_calls if "created_at >=" in call[0]
+    )
+    assert "$3::timestamptz - INTERVAL '24 hours'" in recent_sql
+    assert recent_args == (10, 20, now)
 
 
 @pytest.mark.asyncio
