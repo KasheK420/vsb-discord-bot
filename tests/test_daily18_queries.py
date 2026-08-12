@@ -307,6 +307,25 @@ async def test_learning_profile_uses_bound_window_latest_votes_and_allowlisted_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raw_count", [True, "1", 1.5, -1, None])
+async def test_learning_profile_rejects_non_exact_eligible_vote_count_from_database(raw_count):
+    """The database aggregate must reach LearningProfile's exact-int boundary unchanged."""
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    conn = FakeConn(
+        learning_query_rows=[{"query": "Solo Female", "likes": 8, "dislikes": 0}],
+        learning_tag_rows=[{"tag": "solo", "likes": 5, "dislikes": 0, "voters": 5}],
+        learning_count=raw_count,
+        learning_state={"frozen": False},
+    )
+
+    profile = await Daily18Queries.nacti_learning_profile(conn, 10, "holka", now)
+
+    assert profile.is_active_for("holka") is False
+    assert profile.frozen is True
+    assert profile.fallback_reason == "invalid"
+
+
+@pytest.mark.asyncio
 async def test_learning_freeze_is_atomic_upsert_and_persists_actor():
     conn = FakeConn()
 

@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from random import Random
+from typing import Any
 
 import discord
 from discord import Interaction, app_commands
@@ -184,7 +185,7 @@ class Daily18Cog(commands.Cog):
         self._last_retention_cleanup: date | None = None
         self._learning_failure_logged: set[tuple[int, str]] = set()
 
-    async def cog_load(self):
+    async def cog_load(self) -> None:
         await Daily18Queries.ensure_schema(database_service.pool)
         self._accepting_rating_votes = True
         self.bot.add_view(self._rating_view)
@@ -193,7 +194,7 @@ class Daily18Cog(commands.Cog):
         if not self.submission_cleanup_loop.is_running():
             self.submission_cleanup_loop.start()
 
-    async def cog_unload(self):
+    async def cog_unload(self) -> None:
         self._rating_view.stop()
         self._accepting_rating_votes = False
         loop_task = self.smycka.get_task()
@@ -330,7 +331,7 @@ class Daily18Cog(commands.Cog):
         raise ValueError(f"neznámý druh krmiva {krmivo.druh!r}")
 
     async def _learning_profile(
-        self, conn, krmivo: Krmivo, guild_id: int
+        self, conn: Any, krmivo: Krmivo, guild_id: int
     ) -> LearningProfile | None:
         """Read bounded adaptation immediately before selection, failing back to base policy."""
         if krmivo.druh != "redgifs":
@@ -386,7 +387,7 @@ class Daily18Cog(commands.Cog):
 
     async def _dalsi_platny_navrh(
         self,
-        conn,
+        conn: Any,
         krmivo: Krmivo,
         guild_id: int,
         media_seen: set[str],
@@ -586,7 +587,7 @@ class Daily18Cog(commands.Cog):
     async def _send_a_commit(
         self,
         *,
-        conn,
+        conn: Any,
         kanal: discord.TextChannel,
         payload: dict,
         krmivo: Krmivo,
@@ -1071,7 +1072,7 @@ class Daily18Cog(commands.Cog):
         return f"{vysledek}\nDůvody výběru: {format_diagnostics(diagnostics)}"
 
     @tasks.loop(minutes=KONTROLA_MINUT)
-    async def smycka(self):
+    async def smycka(self) -> None:
         pool = database_service.pool
         ted = datetime.now()
         for krmivo in _krmiva():
@@ -1099,11 +1100,11 @@ class Daily18Cog(commands.Cog):
             logger.debug("[Daily18] úklid selhal: %s", error)
 
     @smycka.before_loop
-    async def _pockej(self):
+    async def _pockej(self) -> None:
         await self.bot.wait_until_ready()
 
     @tasks.loop(hours=24)
-    async def submission_cleanup_loop(self):
+    async def submission_cleanup_loop(self) -> None:
         """Run submission and rating retention once per day from one bot instance."""
         pool = database_service.pool
         now = datetime.now(UTC)
@@ -1129,7 +1130,7 @@ class Daily18Cog(commands.Cog):
             )
 
     @submission_cleanup_loop.before_loop
-    async def _pockej_na_submission_cleanup(self):
+    async def _pockej_na_submission_cleanup(self) -> None:
         await self.bot.wait_until_ready()
 
     daily18 = app_commands.Group(
@@ -1140,7 +1141,7 @@ class Daily18Cog(commands.Cog):
 
     @daily18.command(name="status", description="Show configuration and state")
     @app_commands.checks.has_permissions(manage_guild=True)
-    async def status(self, interaction: Interaction):
+    async def status(self, interaction: Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
         pool = database_service.pool
         embed = discord.Embed(title="🔞 Denní příspěvky", color=discord.Color.blurple())
@@ -1179,7 +1180,7 @@ class Daily18Cog(commands.Cog):
             app_commands.Choice(name="anime", value="anime"),
         ]
     )
-    async def preview(self, interaction: Interaction, feed: app_commands.Choice[str]):
+    async def preview(self, interaction: Interaction, feed: app_commands.Choice[str]) -> None:
         """Run the normal side-effect-free selector only in its target NSFW channel."""
         await interaction.response.defer(ephemeral=True)
         krmivo = next((item for item in _krmiva() if item.klic == feed.value), None)
@@ -1290,7 +1291,7 @@ class Daily18Cog(commands.Cog):
         feed: app_commands.Choice[str],
         url: str,
         note: str | None = None,
-    ):
+    ) -> None:
         """Validate a canonical live source before storing a pending moderation record."""
         await interaction.response.defer(ephemeral=True)
         if interaction.guild_id is None or bool(getattr(interaction.user, "bot", False)):
@@ -1369,7 +1370,7 @@ class Daily18Cog(commands.Cog):
 
     @daily18.command(name="queue", description="Show pending submissions in this target channel")
     @app_commands.checks.has_permissions(manage_guild=True)
-    async def queue(self, interaction: Interaction, page: int = 1):
+    async def queue(self, interaction: Interaction, page: int = 1) -> None:
         await interaction.response.defer(ephemeral=True)
         if interaction.guild_id is None:
             await interaction.followup.send("Fronta je dostupná jen na serveru.", ephemeral=True)
@@ -1433,7 +1434,7 @@ class Daily18Cog(commands.Cog):
         submission_id: int,
         decision: app_commands.Choice[str],
         reason: str | None = None,
-    ):
+    ) -> None:
         await interaction.response.defer(ephemeral=True)
         if interaction.guild_id is None:
             await interaction.followup.send("Kontrola je dostupná jen na serveru.", ephemeral=True)
@@ -1525,7 +1526,7 @@ class Daily18Cog(commands.Cog):
         interaction: Interaction,
         feed: app_commands.Choice[str],
         source: app_commands.Choice[str] | None = None,
-    ):
+    ) -> None:
         await interaction.response.defer(ephemeral=True)
         krmivo = next((item for item in _krmiva() if item.klic == feed.value), None)
         if krmivo is None:
@@ -1553,7 +1554,7 @@ class Daily18Cog(commands.Cog):
         interaction: Interaction,
         feed: app_commands.Choice[str],
         frozen: bool | None = None,
-    ):
+    ) -> None:
         """Expose bounded weights without exposing individual voters."""
         await interaction.response.defer(ephemeral=True)
         krmivo = next((item for item in _krmiva() if item.klic == feed.value), None)
@@ -1682,7 +1683,7 @@ class Daily18Cog(commands.Cog):
         interaction: Interaction,
         feed: app_commands.Choice[str],
         paused: bool,
-    ):
+    ) -> None:
         await Daily18Queries.nastav_pauzu(database_service.pool, feed.value, paused)
         await interaction.response.send_message(
             f"**{feed.value}** → {'⏸️ pozastaveno' if paused else '▶️ běží'}",
@@ -1690,5 +1691,5 @@ class Daily18Cog(commands.Cog):
         )
 
 
-async def setup(bot: commands.Bot):
+async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Daily18Cog(bot))

@@ -252,6 +252,17 @@ async def test_redgifs_zkusi_dalsi_pravidlo_ale_ne_trending():
         call["order"] == "trending" and call["count"] == "80" and call["page"] in {"1", "2", "3"}
         for call in calls
     )
+    first_query = calls[0]["tags"]
+    first_query_calls = []
+    for call in calls:
+        if call["tags"] != first_query:
+            break
+        first_query_calls.append(call)
+    assert first_query in {"Solo Female", "Natural Tits", "MILF", "Boobs"}
+    assert len(first_query_calls) == 3
+    assert sorted(call["page"] for call in first_query_calls) == ["1", "2", "3"]
+    assert all(call["tags"] == first_query for call in first_query_calls)
+    assert all(call["order"] == "trending" and call["count"] == "80" for call in first_query_calls)
     assert diag.rejected["unsafe_age"] == 1
 
 
@@ -329,19 +340,37 @@ async def test_fakt_pri_neplatnem_jsonu_skonci_bez_fallbacku():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "error", [aiohttp.ClientConnectionError("offline"), ValueError("bad JSON")]
-)
-async def test_fakt_transport_nebo_json_vyjimka_nema_fallback(error):
-    """Wikimedia transport/parser exceptions are optional-fact failures, never a source swap."""
+async def test_fakt_transport_vyjimka_nema_fallback():
+    """A connection failure before a response context is optional, never a source swap."""
     service = Daily18Service()
 
     class FailingSession:
         def get(self, *_args, **_kwargs):
-            return _RaisingContext(error)
+            return _RaisingContext(aiohttp.ClientConnectionError("offline"))
 
     async def _sess():
         return FailingSession()
+
+    service._sess = _sess
+
+    assert await service.fakt(set(), Random(1), today=date(2026, 8, 11)) is None
+
+
+@pytest.mark.asyncio
+async def test_fakt_json_vyjimka_nema_fallback():
+    """A parser failure inside an entered HTTP response must be caught separately."""
+    service = Daily18Service()
+
+    class InvalidJsonResponse(_FakeJsonResponse):
+        async def json(self):
+            raise ValueError("bad JSON")
+
+    class InvalidJsonSession:
+        def get(self, *_args, **_kwargs):
+            return InvalidJsonResponse({})
+
+    async def _sess():
+        return InvalidJsonSession()
 
     service._sess = _sess
 
@@ -572,6 +601,17 @@ async def test_stahni_redgifs_vyzaduje_presne_mp4_mime(content_type):
     service = _download_service(_DownloadSession([response]))
 
     assert await service.stahni_redgifs("https://media.redgifs.com/A.mp4", max_bytes=100) is None
+
+
+@pytest.mark.asyncio
+async def test_stahni_redgifs_normalizuje_validni_mp4_mime_s_parametrem():
+    response = _FakeOdpoved(b"mp4-data", headers={"Content-Type": "Video/MP4; charset=binary"})
+    service = _download_service(_DownloadSession([response]))
+
+    assert (
+        await service.stahni_redgifs("https://media.redgifs.com/A.mp4", max_bytes=100)
+        == b"mp4-data"
+    )
 
 
 @pytest.mark.asyncio

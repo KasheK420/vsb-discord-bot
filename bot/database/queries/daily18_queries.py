@@ -19,8 +19,7 @@ import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
-
-import asyncpg
+from typing import Any, Protocol
 
 from bot.utils.daily18_rating import (
     LEARNABLE_TAGS,
@@ -59,6 +58,26 @@ SUBMISSION_CLEANUP_LOCK_ID = 18_018_091
 SUBMISSION_PAGE_MAX = 25
 
 
+class Daily18Connection(Protocol):
+    """Minimal async database boundary used by the Daily18 query layer."""
+
+    async def execute(self, query: str, *args: object) -> Any: ...
+
+    async def fetch(self, query: str, *args: object) -> Any: ...
+
+    async def fetchrow(self, query: str, *args: object) -> Any: ...
+
+    async def fetchval(self, query: str, *args: object) -> Any: ...
+
+    def transaction(self, *args: object, **kwargs: object) -> Any: ...
+
+
+class Daily18Pool(Protocol):
+    """Pool boundary; concrete asyncpg types remain an application dependency."""
+
+    def acquire(self) -> Any: ...
+
+
 def _affected_rows(command: str) -> int:
     try:
         return int(command.rsplit(" ", 1)[-1])
@@ -71,7 +90,7 @@ def _advisory_key(namespace: str, *parts: object) -> int:
     return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "big", signed=True)
 
 
-def _submission_record(row) -> SubmissionRecord:
+def _submission_record(row: Any) -> SubmissionRecord:
     raw_tags = row["tags"]
     if isinstance(raw_tags, str):
         raw_tags = json.loads(raw_tags)
@@ -99,7 +118,7 @@ def _submission_record(row) -> SubmissionRecord:
 
 class Daily18Queries:
     @staticmethod
-    async def ensure_schema(pool: asyncpg.Pool | None) -> None:
+    async def ensure_schema(pool: Daily18Pool | None) -> None:
         if pool is None:
             return
         async with pool.acquire() as conn:
@@ -512,7 +531,7 @@ class Daily18Queries:
             )
 
     @staticmethod
-    async def stav(pool: asyncpg.Pool | None, feed: str) -> tuple[date | None, bool]:
+    async def stav(pool: Daily18Pool | None, feed: str) -> tuple[date | None, bool]:
         """(kdy naposledy, je pozastaveno). Bez DB se tváří jako pozastaveno."""
         if pool is None:
             return None, True
@@ -525,7 +544,7 @@ class Daily18Queries:
         return row["last_posted"], bool(row["paused"])
 
     @staticmethod
-    async def stav_na_conn(conn: asyncpg.Connection, feed: str) -> tuple[date | None, bool]:
+    async def stav_na_conn(conn: Daily18Connection, feed: str) -> tuple[date | None, bool]:
         """Na caller-owned spojení znovu načte stav pod post advisory lockem."""
         row = await conn.fetchrow(
             "SELECT last_posted, paused FROM daily18_state WHERE feed=$1", feed
@@ -535,19 +554,19 @@ class Daily18Queries:
         return row["last_posted"], bool(row["paused"])
 
     @staticmethod
-    async def videne_globalne(conn: asyncpg.Connection, prefix: str) -> set[str]:
+    async def videne_globalne(conn: Daily18Connection, prefix: str) -> set[str]:
         """Vrati klice se zadanym LIKE prefixem napric vsemi feedy."""
         rows = await conn.fetch("SELECT klic FROM daily18_seen WHERE klic LIKE $1", prefix)
         return {row["klic"] for row in rows}
 
     @staticmethod
-    async def videne_pro_feed(conn: asyncpg.Connection, feed: str) -> set[str]:
+    async def videne_pro_feed(conn: Daily18Connection, feed: str) -> set[str]:
         """Vrátí dedup klíče jednoho feedu na caller-owned spojení."""
         rows = await conn.fetch("SELECT klic FROM daily18_seen WHERE feed=$1", feed)
         return {row["klic"] for row in rows}
 
     @staticmethod
-    async def nahled_poradi(conn: asyncpg.Connection, feed: str) -> int:
+    async def nahled_poradi(conn: Daily18Connection, feed: str) -> int:
         """Vrati dalsi poradi bez zmeny stavu."""
         poradi = await conn.fetchval(
             """
@@ -563,8 +582,8 @@ class Daily18Queries:
     @staticmethod
     @asynccontextmanager
     async def post_lock(
-        pool: asyncpg.Pool | None,
-    ) -> AsyncIterator[asyncpg.Connection]:
+        pool: Daily18Pool | None,
+    ) -> AsyncIterator[Daily18Connection]:
         """Drzi session advisory lock na jednom vyhrazenem DB spojeni."""
         if pool is None:
             raise RuntimeError("daily18 post vyzaduje databazovy pool")
@@ -579,8 +598,8 @@ class Daily18Queries:
     @staticmethod
     @asynccontextmanager
     async def submission_cleanup_lock(
-        pool: asyncpg.Pool | None,
-    ) -> AsyncIterator[asyncpg.Connection | None]:
+        pool: Daily18Pool | None,
+    ) -> AsyncIterator[Daily18Connection | None]:
         """Acquire a dedicated session lock, or yield ``None`` when another bot owns it."""
         if pool is None:
             yield None
@@ -599,7 +618,7 @@ class Daily18Queries:
 
     @staticmethod
     async def zapis_uspesny_post(
-        conn: asyncpg.Connection,
+        conn: Daily18Connection,
         *,
         feed: str,
         den: date,
@@ -707,7 +726,7 @@ class Daily18Queries:
 
     @staticmethod
     async def vytvor_navrh(
-        pool: asyncpg.Pool | None,
+        pool: Daily18Pool | None,
         *,
         guild_id: int,
         submitter_id: int,
@@ -780,7 +799,7 @@ class Daily18Queries:
 
     @staticmethod
     async def cekajici_navrhy(
-        pool: asyncpg.Pool | None,
+        pool: Daily18Pool | None,
         *,
         guild_id: int,
         feed: str,
@@ -808,7 +827,7 @@ class Daily18Queries:
 
     @staticmethod
     async def nacti_navrh(
-        pool: asyncpg.Pool | None,
+        pool: Daily18Pool | None,
         *,
         guild_id: int,
         submission_id: int,
@@ -825,7 +844,7 @@ class Daily18Queries:
 
     @staticmethod
     async def rozhodni_navrh(
-        pool: asyncpg.Pool | None,
+        pool: Daily18Pool | None,
         *,
         guild_id: int,
         submission_id: int,
@@ -854,7 +873,7 @@ class Daily18Queries:
 
     @staticmethod
     async def dalsi_schvaleny(
-        conn: asyncpg.Connection,
+        conn: Daily18Connection,
         *,
         guild_id: int,
         feed: str,
@@ -888,7 +907,7 @@ class Daily18Queries:
 
     @staticmethod
     async def systemove_odmitni(
-        conn: asyncpg.Connection,
+        conn: Daily18Connection,
         *,
         guild_id: int,
         submission_id: int,
@@ -908,7 +927,7 @@ class Daily18Queries:
 
     @staticmethod
     async def posledni_source(
-        conn: asyncpg.Connection,
+        conn: Daily18Connection,
         *,
         guild_id: int,
         feed: str,
@@ -931,7 +950,7 @@ class Daily18Queries:
 
     @staticmethod
     async def anonymizuj_navrhy(
-        conn: asyncpg.Connection,
+        conn: Daily18Connection,
         *,
         now: datetime | None = None,
     ) -> SubmissionRetentionResult:
@@ -1000,7 +1019,7 @@ class Daily18Queries:
 
     @staticmethod
     async def nacti_post(
-        pool: asyncpg.Pool | None,
+        pool: Daily18Pool | None,
         message_id: int,
     ) -> Daily18Post | None:
         """Read authoritative post scope, age and anonymous totals."""
@@ -1031,7 +1050,7 @@ class Daily18Queries:
 
     @staticmethod
     async def prepni_hlas(
-        pool: asyncpg.Pool | None,
+        pool: Daily18Pool | None,
         *,
         message_id: int,
         guild_id: int,
@@ -1146,7 +1165,7 @@ class Daily18Queries:
 
     @staticmethod
     async def uklid_retenci(
-        pool: asyncpg.Pool | None,
+        pool: Daily18Pool | None,
         *,
         now: datetime | None = None,
     ) -> int:
@@ -1176,7 +1195,7 @@ class Daily18Queries:
 
     @staticmethod
     async def nacti_learning_profile(
-        conn: asyncpg.Connection | None,
+        conn: Daily18Connection | None,
         guild_id: int,
         feed: str,
         now: datetime,
@@ -1264,13 +1283,13 @@ class Daily18Queries:
             configured_queries=tuple(rule.query for rule in policy.rules),
             query_rows=query_rows,
             tag_rows=tag_rows,
-            eligible_vote_count=int(eligible_vote_count or 0),
+            eligible_vote_count=eligible_vote_count,
             frozen=frozen,
         )
 
     @staticmethod
     async def nastav_learning_frozen(
-        conn: asyncpg.Connection | None,
+        conn: Daily18Connection | None,
         *,
         guild_id: int,
         feed: str,
@@ -1296,7 +1315,7 @@ class Daily18Queries:
         )
 
     @staticmethod
-    async def nastav_pauzu(pool: asyncpg.Pool | None, feed: str, pauza: bool) -> None:
+    async def nastav_pauzu(pool: Daily18Pool | None, feed: str, pauza: bool) -> None:
         if pool is None:
             return
         async with pool.acquire() as conn:
@@ -1311,7 +1330,7 @@ class Daily18Queries:
             )
 
     @staticmethod
-    async def uklid(pool: asyncpg.Pool | None) -> int:
+    async def uklid(pool: Daily18Pool | None) -> int:
         """Zahodí záznamy starší než ``HISTORIE_DNI``. Vrací počet smazaných."""
         if pool is None:
             return 0

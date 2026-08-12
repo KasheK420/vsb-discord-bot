@@ -38,8 +38,9 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, cast
 from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 
@@ -180,7 +181,7 @@ ZDROJE = [
 class Daily18Service:
     """Shání obrázky a videa pro denní příspěvky. Nikdy nevyhazuje ven."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._session: aiohttp.ClientSession | None = None
 
     async def _sess(self) -> aiohttp.ClientSession:
@@ -865,7 +866,10 @@ class Daily18Service:
         """Jedno kolo převodu. Blokující — volá se přes vlákno."""
         import subprocess
 
-        import imageio_ffmpeg
+        class _ImageioFfmpeg(Protocol):
+            def get_ffmpeg_exe(self) -> str: ...
+
+        imageio_ffmpeg = cast(_ImageioFfmpeg, import_module("imageio_ffmpeg"))
 
         gif = mp4.with_suffix(f".{sirka}.gif")
         # Dvouprůchodová paleta: bez `palettegen`/`paletteuse` vypadá GIF
