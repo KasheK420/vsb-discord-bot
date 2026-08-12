@@ -170,6 +170,12 @@ class FakeConn:
         return {"klic": args[1]}
 
 
+def test_legacy_mutating_daily18_helpers_are_not_exposed():
+    """Old independent order/seen writes would bypass the post-success transaction."""
+    for name in ("zapis_odeslani", "dalsi_poradi", "videne", "zapamatuj"):
+        assert not hasattr(Daily18Queries, name)
+
+
 @pytest.mark.asyncio
 async def test_schema_prida_id_discord_zpravy_idempotentnim_alterem():
     conn = FakeConn()

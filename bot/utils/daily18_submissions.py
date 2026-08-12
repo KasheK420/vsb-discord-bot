@@ -115,6 +115,10 @@ _ANIME_PATHS = {
 def _strict_parts(value: str) -> tuple[str, tuple[str, ...]]:
     if not isinstance(value, str) or not value:
         raise ValueError("URL chybi")
+    if any(
+        character.isspace() or ord(character) < 32 or ord(character) == 127 for character in value
+    ):
+        raise ValueError("URL nesmi obsahovat whitespace ani control znaky")
     parsed = urlsplit(value)
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError("povoleno je pouze HTTPS")

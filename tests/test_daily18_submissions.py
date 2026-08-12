@@ -108,6 +108,21 @@ def test_parser_vynuti_feed_a_presny_allowlist(feed, raw):
         parse_submission_url(feed, raw)
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        " https://www.redgifs.com/watch/Abc123",
+        "https://www.redgifs.com/watch/Abc123 ",
+        "\x00https://www.redgifs.com/watch/Abc123",
+        "https://www.redgifs.com/watch/Abc123\n",
+    ],
+)
+def test_parser_odmitne_whitespace_a_control_znaky_pred_url(raw):
+    """URL parser must not inherit urlsplit's permissive whitespace normalization."""
+    with pytest.raises(ValueError):
+        parse_submission_url("holka", raw)
+
+
 def test_poznamka_se_trimuje_a_ma_hard_limit():
     assert validate_note("  ahoj **moderatore**  ") == "ahoj **moderatore**"
     assert validate_note("   ") is None

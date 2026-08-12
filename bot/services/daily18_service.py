@@ -806,7 +806,7 @@ class Daily18Service:
                             .strip()
                             .casefold()
                         )
-                        if not content_type.startswith("video/"):
+                        if content_type != "video/mp4":
                             logger.warning("[Daily18] RedGIFs médium má MIME %r", content_type)
                             return None
                         raw_length = response.headers.get("Content-Length")

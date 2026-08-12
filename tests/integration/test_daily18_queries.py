@@ -10,11 +10,7 @@ import pytest
 
 from bot.database.queries.daily18_queries import Daily18Queries
 from bot.utils.daily18_rating import VoteSummary
-from bot.utils.daily18_submissions import (
-    SubmissionCreateStatus,
-    SubmissionSource,
-    SubmissionStatus,
-)
+from bot.utils.daily18_submissions import SubmissionCreateStatus, SubmissionSource, SubmissionStatus
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -650,6 +646,22 @@ async def test_freeze_waits_for_lifecycle_profile_snapshot_and_releases_post_loc
         assert profile.is_active_for("holka") is True
     await freeze
     assert (await _learning_profile(clean_db, 10, "holka", now)).frozen is True
+
+    async with Daily18Queries.post_lock(clean_db):
+        pass
+
+
+async def test_cancelled_freeze_waiting_for_post_lock_releases_its_connection(clean_db):
+    await _ensure(clean_db)
+    async with Daily18Queries.post_lock(clean_db):
+        freeze = asyncio.create_task(
+            _freeze_under_post_lock(clean_db, guild_id=10, feed="holka", frozen=True, updated_by=77)
+        )
+        await asyncio.sleep(0.05)
+        assert not freeze.done()
+        freeze.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await freeze
 
     async with Daily18Queries.post_lock(clean_db):
         pass

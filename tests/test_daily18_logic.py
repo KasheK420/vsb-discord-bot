@@ -18,9 +18,9 @@ import pytest
 from bot.utils.daily18_logic import (
     ZAKAZANE_TAGY,
     dedup_klic,
-    je_zakazany_tag,
     je_pouzitelny,
     je_zakazany,
+    je_zakazany_tag,
     ma_se_poslat,
 )
 

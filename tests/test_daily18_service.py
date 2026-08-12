@@ -248,6 +248,10 @@ async def test_redgifs_zkusi_dalsi_pravidlo_ale_ne_trending():
         "Boobs",
     }
     assert all(call["type"] == "g" for call in calls)
+    assert all(
+        call["order"] == "trending" and call["count"] == "80" and call["page"] in {"1", "2", "3"}
+        for call in calls
+    )
     assert diag.rejected["unsafe_age"] == 1
 
 
@@ -318,6 +322,26 @@ async def test_fakt_pri_neplatnem_jsonu_skonci_bez_fallbacku():
 
     async def _sess():
         return session
+
+    service._sess = _sess
+
+    assert await service.fakt(set(), Random(1), today=date(2026, 8, 11)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [aiohttp.ClientConnectionError("offline"), ValueError("bad JSON")]
+)
+async def test_fakt_transport_nebo_json_vyjimka_nema_fallback(error):
+    """Wikimedia transport/parser exceptions are optional-fact failures, never a source swap."""
+    service = Daily18Service()
+
+    class FailingSession:
+        def get(self, *_args, **_kwargs):
+            return _RaisingContext(error)
+
+    async def _sess():
+        return FailingSession()
 
     service._sess = _sess
 
@@ -542,6 +566,15 @@ async def test_stahni_redgifs_timeout_skonci_bez_prilohy():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["video/webm", "application/octet-stream"])
+async def test_stahni_redgifs_vyzaduje_presne_mp4_mime(content_type):
+    response = _FakeOdpoved(b"not-mp4", headers={"Content-Type": content_type})
+    service = _download_service(_DownloadSession([response]))
+
+    assert await service.stahni_redgifs("https://media.redgifs.com/A.mp4", max_bytes=100) is None
+
+
+@pytest.mark.asyncio
 async def test_stahni_submission_media_streamuje_pouze_image_bez_redirectu_a_s_limitem():
     response = _FakeOdpoved(b"image-data", headers={"Content-Type": "image/jpeg"})
     session = _DownloadSession([response])
@@ -660,6 +693,55 @@ async def test_video_na_gif_odmitne_vystup_na_limitu(monkeypatch):
 
     assert await service.video_na_gif(b"mp4", max_output_bytes=16) is None
     assert converted == [16, 16, 16]
+
+
+def test_preved_ffmpeg_ma_hard_limit_timeout_a_uklidi_presny_limit(tmp_path, monkeypatch):
+    """A byte-exact FFmpeg result must be rejected and its temporary GIF removed."""
+    import subprocess
+
+    import imageio_ffmpeg
+
+    service = Daily18Service()
+    mp4 = tmp_path / "input.mp4"
+    mp4.write_bytes(b"mp4")
+    gif = mp4.with_suffix(".400.gif")
+    observed = {}
+
+    def fake_run(command, **kwargs):
+        observed["command"] = command
+        observed["kwargs"] = kwargs
+        gif.write_bytes(b"x" * 12)
+
+    monkeypatch.setattr(imageio_ffmpeg, "get_ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert service._preved(mp4, 6, 400, 12, 12) is None
+    assert observed["command"][observed["command"].index("-fs") + 1] == "12"
+    assert observed["kwargs"]["timeout"] == 45
+    assert not gif.exists()
+
+
+@pytest.mark.asyncio
+async def test_video_na_gif_propaguje_cancelled_error_bez_vysledku(monkeypatch):
+    """Cancelling the caller must not turn a partially converted file into a postable result."""
+    import threading
+
+    service = Daily18Service()
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocked_convert(*_args):
+        started.set()
+        release.wait(timeout=1)
+        return b"gif"
+
+    monkeypatch.setattr(service, "_preved", blocked_convert)
+    task = asyncio.create_task(service.video_na_gif(b"mp4", max_output_bytes=16))
+    await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=0.5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
 
 
 class _ExactItemSession:

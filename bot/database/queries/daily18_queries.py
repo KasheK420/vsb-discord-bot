@@ -535,47 +535,6 @@ class Daily18Queries:
         return row["last_posted"], bool(row["paused"])
 
     @staticmethod
-    async def zapis_odeslani(pool: asyncpg.Pool | None, feed: str, den: date) -> None:
-        if pool is None:
-            return
-        async with pool.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO daily18_state(feed, last_posted) VALUES ($1, $2)
-                ON CONFLICT (feed) DO UPDATE
-                  SET last_posted = EXCLUDED.last_posted, updated_at = now()
-                """,
-                feed,
-                den,
-            )
-
-    @staticmethod
-    async def dalsi_poradi(pool: asyncpg.Pool | None, feed: str) -> int:
-        """Zvýší a vrátí pořadové číslo příspěvku.
-
-        Číslo se zvyšuje **jen při skutečném odeslání**, ne při pokusu — jinak
-        by v kanálu chyběla čísla po každém dni, kdy zdroj nic nevrátil, a
-        vypadalo by to, že se příspěvky ztrácejí.
-
-        Bez databáze vrací 0, což volající pozná a číslo neukáže. Vymyslet si ho
-        by bylo horší než ho neuvést: dvakrát stejné číslo je matoucí víc než
-        žádné.
-        """
-        if pool is None:
-            return 0
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO daily18_state(feed, poradi) VALUES ($1, 1)
-                ON CONFLICT (feed) DO UPDATE
-                  SET poradi = daily18_state.poradi + 1, updated_at = now()
-                RETURNING poradi
-                """,
-                feed,
-            )
-        return int(row["poradi"]) if row else 0
-
-    @staticmethod
     async def videne_globalne(conn: asyncpg.Connection, prefix: str) -> set[str]:
         """Vrati klice se zadanym LIKE prefixem napric vsemi feedy."""
         rows = await conn.fetch("SELECT klic FROM daily18_seen WHERE klic LIKE $1", prefix)
@@ -1349,28 +1308,6 @@ class Daily18Queries:
                 """,
                 feed,
                 pauza,
-            )
-
-    @staticmethod
-    async def videne(pool: asyncpg.Pool | None, feed: str) -> set[str]:
-        if pool is None:
-            return set()
-        async with pool.acquire() as conn:
-            rows = await conn.fetch("SELECT klic FROM daily18_seen WHERE feed=$1", feed)
-        return {r["klic"] for r in rows}
-
-    @staticmethod
-    async def zapamatuj(pool: asyncpg.Pool | None, feed: str, klic: str) -> None:
-        if pool is None:
-            return
-        async with pool.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO daily18_seen(feed, klic) VALUES ($1, $2)
-                ON CONFLICT DO NOTHING
-                """,
-                feed,
-                klic,
             )
 
     @staticmethod

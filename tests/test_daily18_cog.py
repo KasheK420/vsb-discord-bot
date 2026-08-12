@@ -1372,6 +1372,17 @@ async def test_scheduler_loguje_agregovane_duvody_neuspesneho_vyberu(monkeypatch
     assert any("unsafe_age=2, already_seen=1" in description for description in descriptions)
 
 
+def test_scheduler_nonselection_failure_nezdedi_stale_diagnostiku():
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=HOLKA.kanal_id))
+    diagnostics = SelectionDiagnostics()
+    diagnostics.reject("unsafe_age")
+    cog._last_diagnostics[HOLKA.klic] = diagnostics
+
+    assert (
+        cog._popis_neuspesneho_vyberu(HOLKA, "databáze není dostupná") == "databáze není dostupná"
+    )
+
+
 class _RatingMember:
     def __init__(self, user_id: int, *, joined_at: datetime | None, bot: bool = False):
         self.id = user_id
@@ -1454,6 +1465,7 @@ async def test_cog_startup_registruje_jednu_persistentni_rating_view(monkeypatch
     ensure = AsyncMock()
     monkeypatch.setattr(Daily18Queries, "ensure_schema", ensure)
     monkeypatch.setattr(modul.database_service, "pool", object())
+    _cleanup_loop = cog.submission_cleanup_loop
     monkeypatch.setattr(type(cog.smycka), "is_running", lambda _self: True)
 
     await cog.cog_load()
@@ -1461,6 +1473,24 @@ async def test_cog_startup_registruje_jednu_persistentni_rating_view(monkeypatch
     ensure.assert_awaited_once()
     assert cog.bot.added_views == [cog._rating_view]
     assert isinstance(cog._rating_view, Daily18RatingView)
+
+
+@pytest.mark.asyncio
+async def test_cog_load_spusti_submission_cleanup_i_kdyz_scheduler_uz_bezi(monkeypatch):
+    cog = _cog(_FakeKanal(nsfw=True))
+    starts = []
+    monkeypatch.setattr(Daily18Queries, "ensure_schema", AsyncMock())
+    monkeypatch.setattr(modul.database_service, "pool", object())
+
+    def is_running(loop):
+        return loop is cog.smycka
+
+    monkeypatch.setattr(type(cog.smycka), "is_running", is_running)
+    monkeypatch.setattr(type(cog.smycka), "start", lambda loop: starts.append(loop))
+
+    await cog.cog_load()
+
+    assert starts == [cog.submission_cleanup_loop]
 
 
 @pytest.mark.asyncio
@@ -1892,6 +1922,8 @@ async def test_submit_uklada_jen_live_overeny_kanonicky_navrh(monkeypatch):
     )
 
     assert "#91" in interaction.last_ephemeral
+    assert "holka" in interaction.last_ephemeral
+    assert "\u010dek\u00e1" in interaction.last_ephemeral
     assert "https://" not in interaction.last_ephemeral
     assert seen.await_args.args[0] is submit_conn
     assert (

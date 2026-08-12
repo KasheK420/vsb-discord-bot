@@ -21,11 +21,7 @@ from bot.database.database_service import database_service
 from bot.database.queries.daily18_queries import Daily18Queries
 from bot.services.daily18_service import Daily18Service
 from bot.services.logging_service import LogLevel
-from bot.utils.daily18_components import (
-    RATING_FIELD_NAME,
-    Daily18RatingView,
-    replace_rating_field,
-)
+from bot.utils.daily18_components import RATING_FIELD_NAME, Daily18RatingView, replace_rating_field
 from bot.utils.daily18_facts import DailyFact, formatuj_fakt
 from bot.utils.daily18_logic import ma_se_poslat
 from bot.utils.daily18_rating import (
@@ -194,8 +190,8 @@ class Daily18Cog(commands.Cog):
         self.bot.add_view(self._rating_view)
         if not self.smycka.is_running():
             self.smycka.start()
-            if not self.submission_cleanup_loop.is_running():
-                self.submission_cleanup_loop.start()
+        if not self.submission_cleanup_loop.is_running():
+            self.submission_cleanup_loop.start()
 
     async def cog_unload(self):
         self._rating_view.stop()
@@ -1362,7 +1358,9 @@ class Daily18Cog(commands.Cog):
             note=normalized_note,
         )
         messages = {
-            SubmissionCreateStatus.CREATED: f"Návrh #{result.submission_id} je ve frontě moderace.",
+            SubmissionCreateStatus.CREATED: (
+                f"Návrh #{result.submission_id} pro **{krmivo.klic}** čeká ve frontě moderace."
+            ),
             SubmissionCreateStatus.DUPLICATE: "Tento zdroj už byl někdy navržen nebo použit.",
             SubmissionCreateStatus.PENDING_LIMIT: "Máš už maximální počet čekajících návrhů.",
             SubmissionCreateStatus.RATE_LIMIT: "Za posledních 24 hodin už máš pět návrhů.",
