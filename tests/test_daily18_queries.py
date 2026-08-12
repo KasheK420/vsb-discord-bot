@@ -205,6 +205,27 @@ def test_catalog_definition_uznava_postgres_btree_index_bez_ddl_churnu():
     assert _catalog_definition(postgres) == _catalog_definition(expected)
 
 
+def test_catalog_definition_uznava_postgres_zavorkovany_zaporny_numericky_literal():
+    expected = "CHECK (vote IN (-1, 1))"
+    postgres = "CHECK ((vote = ANY (ARRAY[(-1), 1])))"
+
+    assert _catalog_definition(postgres) == _catalog_definition(expected)
+
+
+@pytest.mark.parametrize(
+    "postgres",
+    (
+        "CHECK ((other_vote = ANY (ARRAY[(-1), 1])))",
+        "CHECK ((vote = ANY (ARRAY[(-2), 1])))",
+        "CHECK ((vote <> ALL (ARRAY[(-1), 1])))",
+    ),
+)
+def test_catalog_definition_zachova_rozliseni_sloupce_operatoru_a_hodnoty(postgres):
+    expected = _catalog_definition("CHECK (vote IN (-1, 1))")
+
+    assert _catalog_definition(postgres) != expected
+
+
 def test_legacy_mutating_daily18_helpers_are_not_exposed():
     """Old independent order/seen writes would bypass the post-success transaction."""
     for name in ("zapis_odeslani", "dalsi_poradi", "videne", "zapamatuj"):

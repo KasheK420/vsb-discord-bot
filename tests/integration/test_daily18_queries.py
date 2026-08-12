@@ -430,7 +430,9 @@ async def test_all_owned_schema_objects_repair_from_malformed_definitions_withou
     first_oids = await _daily18_object_oids(clean_db)
 
     await _ensure(clean_db)
-    assert await _daily18_object_oids(clean_db) == first_oids
+    second_oids = await _daily18_object_oids(clean_db)
+    assert second_oids[0]["daily18_votes_vote_check"] == first_oids[0]["daily18_votes_vote_check"]
+    assert second_oids == first_oids
 
 
 async def test_post_ledger_and_database_constraints_are_real(clean_db):

@@ -57,6 +57,11 @@ SCHEMA_MIGRATION_LOCK_ID = 18_018_001
 RETENTION_LOCK_ID = 18_018_090
 SUBMISSION_CLEANUP_LOCK_ID = 18_018_091
 SUBMISSION_PAGE_MAX = 25
+_PARENTHESIZED_NUMERIC_LIST_ITEM = re.compile(
+    r"(?P<prefix>[\[(,])(?P<leading>\s*)\(\s*"
+    r"(?P<literal>[+-]?(?:(?:\d+(?:\.\d*)?)|(?:\.\d+))(?:e[+-]?\d+)?)\s*\)"
+    r"(?=\s*[,\)\]])"
+)
 
 
 class Daily18Connection(Protocol):
@@ -133,6 +138,12 @@ def _catalog_definition(value: str | None) -> str:
     )
     if any_array is not None:
         expression = f"{any_array['left'].strip()} in ({any_array['values'].strip()})"
+    # PostgreSQL may preserve grouping around scalar negative (or decimal)
+    # array/list literals. Strip only list-delimited numeric atoms: function
+    # calls and other parenthesized SQL remain structurally distinct.
+    expression = _PARENTHESIZED_NUMERIC_LIST_ITEM.sub(
+        lambda match: f"{match['prefix']}{match['leading']}{match['literal']}", expression
+    )
     return f"check ({expression})"
 
 
