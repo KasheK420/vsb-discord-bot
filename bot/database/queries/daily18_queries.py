@@ -1099,7 +1099,7 @@ class Daily18Queries:
                     UPDATE daily18_submissions
                     SET status='rejected', review_reason='expired', reviewed_at=$1
                     WHERE status='pending'
-                      AND created_at <= $1 - INTERVAL '30 days'
+                      AND created_at <= $1::timestamptz - INTERVAL '30 days'
                     """,
                     current_time,
                 ),
@@ -1108,7 +1108,7 @@ class Daily18Queries:
                     UPDATE daily18_submissions
                     SET status='rejected', review_reason='expired', reviewed_at=$1
                     WHERE status='approved'
-                      AND COALESCE(reviewed_at, created_at) <= $1 - INTERVAL '90 days'
+                      AND COALESCE(reviewed_at, created_at) <= $1::timestamptz - INTERVAL '90 days'
                     """,
                     current_time,
                 ),
@@ -1117,7 +1117,7 @@ class Daily18Queries:
                     UPDATE daily18_submissions
                     SET submitter_id=NULL, reviewer_id=NULL, note=NULL, review_reason=NULL
                     WHERE status='rejected'
-                      AND reviewed_at <= $1 - INTERVAL '30 days'
+                      AND reviewed_at <= $1::timestamptz - INTERVAL '30 days'
                       AND (submitter_id IS NOT NULL OR reviewer_id IS NOT NULL
                            OR note IS NOT NULL OR review_reason IS NOT NULL)
                     """,
@@ -1128,7 +1128,7 @@ class Daily18Queries:
                     UPDATE daily18_submissions
                     SET submitter_id=NULL, reviewer_id=NULL, note=NULL, review_reason=NULL
                     WHERE status='used'
-                      AND used_at <= $1 - INTERVAL '180 days'
+                      AND used_at <= $1::timestamptz - INTERVAL '180 days'
                       AND (submitter_id IS NOT NULL OR reviewer_id IS NOT NULL
                            OR note IS NOT NULL OR review_reason IS NOT NULL)
                     """,
@@ -1141,7 +1141,7 @@ class Daily18Queries:
                     FROM daily18_submissions AS submission
                     WHERE post.submission_id=submission.id
                       AND submission.status='used'
-                      AND submission.used_at <= $1 - INTERVAL '180 days'
+                      AND submission.used_at <= $1::timestamptz - INTERVAL '180 days'
                       AND post.submitter_id IS NOT NULL
                     """,
                     current_time,
@@ -1317,7 +1317,7 @@ class Daily18Queries:
                 DELETE FROM daily18_votes AS vote
                 USING daily18_posts AS post
                 WHERE vote.message_id = post.message_id
-                  AND post.posted_at <= $1 - INTERVAL '90 days'
+                  AND post.posted_at <= $1::timestamptz - INTERVAL '90 days'
                 """,
                 current_time,
             )
@@ -1353,7 +1353,7 @@ class Daily18Queries:
                 JOIN daily18_posts AS post ON post.message_id = vote.message_id
                 WHERE vote.eligible_for_learning = TRUE
                   AND post.guild_id = $1 AND post.feed = $2
-                  AND post.posted_at >= $3 - INTERVAL '90 days'
+                  AND post.posted_at >= $3::timestamptz - INTERVAL '90 days'
                 """,
                 guild_id,
                 feed,
@@ -1368,7 +1368,7 @@ class Daily18Queries:
                   JOIN daily18_posts AS post ON post.message_id = vote.message_id
                   WHERE vote.eligible_for_learning = TRUE
                     AND post.guild_id = $1 AND post.feed = $2
-                    AND post.posted_at >= $3 - INTERVAL '90 days'
+                    AND post.posted_at >= $3::timestamptz - INTERVAL '90 days'
                     AND post.query IS NOT NULL
                     AND post.source_kind = 'automatic'
                   ORDER BY vote.user_id, post.guild_id, post.feed, post.query,
@@ -1394,7 +1394,7 @@ class Daily18Queries:
                   CROSS JOIN LATERAL jsonb_array_elements_text(post.tags) AS tag(value)
                   WHERE vote.eligible_for_learning = TRUE
                     AND post.guild_id = $1 AND post.feed = $2
-                    AND post.posted_at >= $3 - INTERVAL '90 days'
+                    AND post.posted_at >= $3::timestamptz - INTERVAL '90 days'
                     AND tag.value = ANY($4::text[])
                   ORDER BY vote.user_id, post.guild_id, post.feed, tag.value,
                            vote.updated_at DESC, vote.message_id DESC

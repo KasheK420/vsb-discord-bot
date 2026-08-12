@@ -634,7 +634,47 @@ async def test_post_ledger_pg15_date_cases_cover_manual_conflict_rating_learning
             "poradi": 3,
             "last_message_id": 1503,
         }
-        assert await Daily18Queries.anonymizuj_navrhy(conn, now=now) == SubmissionRetentionResult()
+        await conn.execute(
+            "UPDATE daily18_submissions SET used_at=$2 WHERE id=$1",
+            created.submission_id,
+            now - timedelta(days=181),
+        )
+        assert await Daily18Queries.anonymizuj_navrhy(conn, now=now) == SubmissionRetentionResult(
+            anonymized_used=1,
+            unlinked_posts=1,
+        )
+        assert dict(
+            await conn.fetchrow(
+                "SELECT submitter_id, reviewer_id, note, review_reason "
+                "FROM daily18_submissions WHERE id=$1",
+                created.submission_id,
+            )
+        ) == {
+            "submitter_id": None,
+            "reviewer_id": None,
+            "note": None,
+            "review_reason": None,
+        }
+        assert (
+            await conn.fetchval("SELECT submitter_id FROM daily18_posts WHERE message_id=1503")
+            is None
+        )
+        assert await conn.fetchval("SELECT count(*) FROM daily18_posts") == 4
+        assert (
+            await conn.fetchval("SELECT rating_likes FROM daily18_posts WHERE message_id=1501") == 1
+        )
+        await conn.execute(
+            "UPDATE daily18_posts SET posted_at=$2 WHERE message_id=$1",
+            1501,
+            now - timedelta(days=91),
+        )
+
+    assert await Daily18Queries.uklid_retenci(clean_db, now=now) == 1
+    async with clean_db.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM daily18_votes WHERE message_id=1501") == 0
+        assert (
+            await conn.fetchval("SELECT rating_likes FROM daily18_posts WHERE message_id=1501") == 1
+        )
 
 
 async def test_two_identical_first_clicks_serialize_to_toggle_delete(clean_db):

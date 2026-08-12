@@ -394,7 +394,7 @@ async def test_learning_profile_uses_bound_window_latest_votes_and_allowlisted_t
     sql = "\n".join(query for query, _args in conn.fetch_calls)
     assert "DISTINCT ON (vote.user_id, post.guild_id, post.feed, post.query)" in sql
     assert "DISTINCT ON (vote.user_id, post.guild_id, post.feed, tag.value)" in sql
-    assert "post.posted_at >= $3 - INTERVAL '90 days'" in sql
+    assert "post.posted_at >= $3::timestamptz - INTERVAL '90 days'" in sql
     assert all(args[2] == now for _query, args in conn.fetch_calls)
     assert conn.transaction_entered == 1
 
@@ -887,6 +887,54 @@ async def test_retence_bez_ziskaneho_locku_nedela_praci():
     assert not any("DELETE FROM daily18_votes" in sql for sql, _args in conn.execute_calls)
 
 
+@pytest.mark.asyncio
+async def test_datetime_aritmetika_typuje_vsechny_postgres_parametry():
+    """Every parameter participating in timestamp arithmetic must be explicit."""
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    submission_conn = _SubmissionConn()
+    await Daily18Queries.vytvor_navrh(
+        FakePool(submission_conn),
+        guild_id=10,
+        submitter_id=20,
+        source=SubmissionSource(
+            "holka", "redgifs", "TypedClock", "https://www.redgifs.com/watch/TypedClock"
+        ),
+        tags=(),
+        note=None,
+        now=now,
+    )
+    cleanup_conn = _SubmissionConn(update_counts=[0, 0, 0, 0, 0])
+    assert (
+        await Daily18Queries.anonymizuj_navrhy(cleanup_conn, now=now) == SubmissionRetentionResult()
+    )
+    retention_conn = FakeConn(fetchval_result=True)
+    assert await Daily18Queries.uklid_retenci(FakePool(retention_conn), now=now) == 0
+    learning_conn = FakeConn(fetchval_result=0, learning_state={"frozen": False})
+    assert (
+        await Daily18Queries.nacti_learning_profile(learning_conn, 10, "holka", now)
+    ).frozen is False
+
+    recent_sql = next(
+        sql for sql, _args in submission_conn.fetchval_calls if "created_at >=" in sql
+    )
+    cleanup_sql = [sql for sql, _args in cleanup_conn.execute_calls if "INTERVAL" in sql]
+    retention_sql = next(
+        sql for sql, _args in retention_conn.execute_calls if "posted_at <=" in sql
+    )
+    learning_sql = [
+        sql
+        for sql, _args in [*learning_conn.fetchval_calls, *learning_conn.fetch_calls]
+        if "posted_at >=" in sql
+    ]
+
+    assert "$3::timestamptz - INTERVAL '24 hours'" in recent_sql
+    assert len(cleanup_sql) == 5
+    assert all("$1::timestamptz - INTERVAL" in sql for sql in cleanup_sql)
+    assert "$1::timestamptz - INTERVAL '90 days'" in retention_sql
+    assert len(learning_sql) == 3
+    assert all("$3::timestamptz - INTERVAL '90 days'" in sql for sql in learning_sql)
+
+
 class _DuplicateSubmissionError(Exception):
     sqlstate = "23505"
 
@@ -1221,8 +1269,8 @@ async def test_retence_exspiruje_a_anonymizuje_v_jedne_transakci():
     assert result == SubmissionRetentionResult(2, 1, 3, 4, 2)
     assert conn.transaction_committed == 1
     all_sql = "\n".join(sql for sql, _args in conn.execute_calls)
-    assert "created_at <= $1 - INTERVAL '30 days'" in all_sql
-    assert "COALESCE(reviewed_at, created_at) <= $1 - INTERVAL '90 days'" in all_sql
+    assert "created_at <= $1::timestamptz - INTERVAL '30 days'" in all_sql
+    assert "COALESCE(reviewed_at, created_at) <= $1::timestamptz - INTERVAL '90 days'" in all_sql
     assert "review_reason='expired'" in all_sql
     assert "submitter_id=NULL" in all_sql
     assert "UPDATE daily18_posts" in all_sql
