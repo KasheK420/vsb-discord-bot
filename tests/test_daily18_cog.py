@@ -1783,6 +1783,190 @@ class _RatingMessage:
         self.edit = AsyncMock()
 
 
+@pytest.mark.asyncio
+async def test_hydrated_gif_attachment_se_pri_rating_editu_vaze_zpet_do_embedu():
+    """A hydrated CDN image must retain its existing upload through the rating PATCH."""
+    cog = _cog(_FakeKanal(nsfw=True))
+    message = _RatingMessage()
+    attachment = SimpleNamespace(
+        id=99,
+        filename="holka.gif",
+        content_type="image/gif",
+        url="https://cdn.discordapp.com/attachments/878010659424583711/99/holka.gif?ex=old",
+        proxy_url="https://media.discordapp.net/attachments/878010659424583711/99/holka.gif?ex=old",
+    )
+    message.attachments = [attachment]
+    message.embeds[0].set_image(
+        url="https://cdn.discordapp.com/attachments/878010659424583711/99/holka.gif?ex=new&is=1"
+    )
+
+    cog._schedule_rating_edit(message.id, message, VoteSummary(3, 1))
+    await asyncio.sleep(0.1)
+
+    message.edit.assert_awaited_once()
+    edited = message.edit.await_args.kwargs["embed"]
+    assert edited.image.url == "attachment://holka.gif"
+    assert message.edit.await_args.kwargs["attachments"] == [attachment]
+    assert (
+        next(field.value for field in edited.fields if field.name == "Hodnocení")
+        == "👍 3 · 👎 1 · 75 %"
+    )
+
+
+def _rating_attachment(
+    *,
+    attachment_id: int = 99,
+    filename: str = "holka.gif",
+    content_type: str = "image/gif",
+    url: str | None = None,
+    proxy_url: str | None = None,
+):
+    path = f"https://cdn.discordapp.com/attachments/{KANAL}/{attachment_id}/{filename}"
+    return SimpleNamespace(
+        id=attachment_id,
+        filename=filename,
+        content_type=content_type,
+        url=url or path,
+        proxy_url=proxy_url or path.replace("cdn.discordapp.com", "media.discordapp.net"),
+        read=AsyncMock(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_proxy_hydrated_gif_attachment_se_pri_rating_editu_vaze_zpet_do_embedu():
+    cog = _cog(_FakeKanal(nsfw=True))
+    message = _RatingMessage()
+    attachment = _rating_attachment(
+        proxy_url=f"https://media.discordapp.net/attachments/{KANAL}/99/holka.gif?ex=old"
+    )
+    message.attachments = [attachment]
+    message.embeds[0].set_image(
+        url=f"https://media.discordapp.net/attachments/{KANAL}/99/holka.gif?ex=new&hm=changed"
+    )
+
+    cog._schedule_rating_edit(message.id, message, VoteSummary(1, 1))
+    await asyncio.sleep(0.1)
+
+    assert message.edit.await_args.kwargs["embed"].image.url == "attachment://holka.gif"
+    assert message.edit.await_args.kwargs["attachments"] == [attachment]
+
+
+@pytest.mark.asyncio
+async def test_hydrated_attachment_ignoruje_pouze_podpis_v_dotazu_na_stejne_ceste():
+    cog = _cog(_FakeKanal(nsfw=True))
+    message = _RatingMessage()
+    attachment = _rating_attachment(
+        url=f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.gif?ex=one"
+    )
+    message.attachments = [attachment]
+    message.embeds[0].set_image(
+        url=f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.gif?ex=two&is=signature&hm=other"
+    )
+
+    cog._schedule_rating_edit(message.id, message, VoteSummary(2, 0))
+    await asyncio.sleep(0.1)
+
+    assert message.edit.await_args.kwargs["embed"].image.url == "attachment://holka.gif"
+    assert message.edit.await_args.kwargs["attachments"] == [attachment]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("image_url", "attachments"),
+    [
+        ("https://images.example.test/poster.gif", [_rating_attachment()]),
+        (
+            f"https://cdn.discordapp.com.example.test/attachments/{KANAL}/99/holka.gif",
+            [_rating_attachment()],
+        ),
+        (f"https://cdn.discordapp.com/attachments/{KANAL}/98/holka.gif", [_rating_attachment()]),
+        (
+            f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.gif",
+            [_rating_attachment(filename="other.gif")],
+        ),
+        (
+            f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.txt",
+            [_rating_attachment(filename="holka.txt", content_type="text/plain")],
+        ),
+        (
+            f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.gif",
+            [SimpleNamespace(id=99, filename=None, content_type="image/gif", url="", proxy_url="")],
+        ),
+        (
+            f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.gif",
+            [_rating_attachment(), _rating_attachment()],
+        ),
+    ],
+    ids=(
+        "external",
+        "lookalike-host",
+        "mismatched-path",
+        "mismatched-filename",
+        "non-image",
+        "missing-filename",
+        "ambiguous",
+    ),
+)
+async def test_nebezpecne_nebo_nejednoznacne_obrazky_nevazi_na_prilohu(image_url, attachments):
+    cog = _cog(_FakeKanal(nsfw=True))
+    message = _RatingMessage()
+    message.attachments = attachments
+    message.embeds[0].set_image(url=image_url)
+
+    cog._schedule_rating_edit(message.id, message, VoteSummary(2, 1))
+    await asyncio.sleep(0.1)
+
+    assert set(message.edit.await_args.kwargs) == {"embed"}
+    assert message.edit.await_args.kwargs["embed"].image.url == image_url
+
+
+@pytest.mark.asyncio
+async def test_puvodni_attachment_url_zustava_a_jedina_validni_priloha_se_zachova():
+    cog = _cog(_FakeKanal(nsfw=True))
+    message = _RatingMessage()
+    attachment = _rating_attachment()
+    message.attachments = [attachment]
+
+    cog._schedule_rating_edit(message.id, message, VoteSummary(0, 1))
+    await asyncio.sleep(0.1)
+
+    assert message.edit.await_args.kwargs["embed"].image.url == "attachment://holka.gif"
+    assert message.edit.await_args.kwargs["attachments"] == [attachment]
+
+
+@pytest.mark.asyncio
+async def test_neplatna_hydratovana_url_neblokuje_rating_edit():
+    cog = _cog(_FakeKanal(nsfw=True))
+    message = _RatingMessage()
+    message.attachments = [_rating_attachment()]
+    invalid_url = "https://[not-a-host/attachments/878010659424583711/99/holka.gif"
+    message.embeds[0].set_image(url=invalid_url)
+
+    cog._schedule_rating_edit(message.id, message, VoteSummary(1, 0))
+    await asyncio.sleep(0.1)
+
+    message.edit.assert_awaited_once()
+    assert set(message.edit.await_args.kwargs) == {"embed"}
+    assert message.edit.await_args.kwargs["embed"].image.url == invalid_url
+
+
+@pytest.mark.asyncio
+async def test_slouceny_rating_edit_necte_ani_nenahrava_existujici_bajty_prilohy():
+    cog = _cog(_FakeKanal(nsfw=True))
+    message = _RatingMessage()
+    attachment = _rating_attachment()
+    message.attachments = [attachment]
+    message.embeds[0].set_image(url=f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.gif")
+
+    cog._schedule_rating_edit(message.id, message, VoteSummary(1, 0))
+    cog._schedule_rating_edit(message.id, message, VoteSummary(2, 0))
+    await asyncio.sleep(0.1)
+
+    message.edit.assert_awaited_once()
+    assert set(message.edit.await_args.kwargs) == {"embed", "attachments"}
+    assert attachment.read.await_count == 0
+
+
 class _RatingInteraction:
     def __init__(
         self,

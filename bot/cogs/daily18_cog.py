@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from random import Random
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import discord
 from discord import Interaction, app_commands
@@ -112,6 +113,105 @@ RATING_COOLDOWN_CACHE_TTL_S = 60.0
 RATING_EDIT_COALESCE_S = 0.05
 DISCORD_FIELD_VALUE_LIMIT = 1024
 _MARKDOWN_LABEL_CHARS = frozenset("\\`*_~[]()<>#+-!|")
+_DISCORD_ATTACHMENT_HOSTS = frozenset({"cdn.discordapp.com", "media.discordapp.net"})
+_DAILY18_ATTACHMENT_TYPES = {".gif": "image/gif", ".jpg": "image/jpeg"}
+
+
+def _daily18_attachment_filename(attachment: object) -> str | None:
+    """Return only an existing Daily18 image attachment filename, or fail closed."""
+    filename = getattr(attachment, "filename", None)
+    content_type = getattr(attachment, "content_type", None)
+    if (
+        type(filename) is not str
+        or type(content_type) is not str
+        or not filename
+        or filename != filename.strip()
+        or any(character in filename for character in "/\\?#")
+    ):
+        return None
+    suffix = next(
+        (suffix for suffix in _DAILY18_ATTACHMENT_TYPES if filename.endswith(suffix)), None
+    )
+    if suffix is None or content_type.casefold() != _DAILY18_ATTACHMENT_TYPES[suffix]:
+        return None
+    return filename
+
+
+def _discord_attachment_path(url: object) -> tuple[str, str, str] | None:
+    """Normalize one trusted Discord attachment URL without trusting its signature query."""
+    if type(url) is not str:
+        return None
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+        if (
+            parsed.scheme.casefold() != "https"
+            or hostname is None
+            or parsed.netloc.casefold() != hostname.casefold()
+            or hostname.casefold() not in _DISCORD_ATTACHMENT_HOSTS
+            or parsed.port is not None
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+        ):
+            return None
+    except ValueError:
+        return None
+    parts = tuple(unquote(part) for part in parsed.path.split("/"))
+    if (
+        len(parts) != 5
+        or parts[0]
+        or parts[1] != "attachments"
+        or not all(parts[2:])
+        or any("/" in part or "\\" in part for part in parts[2:])
+    ):
+        return None
+    return parts[2], parts[3], parts[4]
+
+
+def _rating_attachment_filename(image_url: object, attachments: list[object]) -> str | None:
+    """Find exactly one trusted existing Daily18 attachment backing an embed image."""
+    if type(image_url) is not str:
+        return None
+    try:
+        parsed = urlsplit(image_url)
+    except ValueError:
+        return None
+    if parsed.scheme.casefold() == "attachment":
+        if parsed.path or parsed.query or parsed.fragment or not parsed.netloc:
+            return None
+        image_filename = unquote(parsed.netloc)
+        image_path = None
+    else:
+        image_filename = None
+        image_path = _discord_attachment_path(image_url)
+        if image_path is None:
+            return None
+
+    matches: list[str] = []
+    for attachment in attachments:
+        filename = _daily18_attachment_filename(attachment)
+        attachment_id = getattr(attachment, "id", None)
+        if filename is None or type(attachment_id) is not int or attachment_id < 0:
+            continue
+        if image_filename is not None:
+            if filename == image_filename:
+                matches.append(filename)
+            continue
+        for candidate_url in (
+            getattr(attachment, "url", None),
+            getattr(attachment, "proxy_url", None),
+        ):
+            attachment_path = _discord_attachment_path(candidate_url)
+            if (
+                attachment_path is not None
+                and attachment_path[1] == str(attachment_id)
+                and attachment_path[2] == filename
+                and attachment_path == image_path
+            ):
+                matches.append(filename)
+                break
+    return matches[0] if len(matches) == 1 else None
 
 
 class Krmivo:
@@ -980,7 +1080,13 @@ class Daily18Cog(commands.Cog):
                 if not message.embeds:
                     raise ValueError("Daily18 zpráva nemá embed")
                 updated = replace_rating_field(message.embeds[0], summary)
-                await message.edit(embed=updated)
+                attachments = list(message.attachments)
+                filename = _rating_attachment_filename(updated.image.url, attachments)
+                if filename is None:
+                    await message.edit(embed=updated)
+                else:
+                    updated.set_image(url=f"attachment://{filename}")
+                    await message.edit(embed=updated, attachments=attachments)
         except asyncio.CancelledError:
             raise
         except Exception as error:
