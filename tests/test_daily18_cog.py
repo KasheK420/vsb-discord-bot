@@ -1930,10 +1930,12 @@ async def test_external_image_obnovi_pouze_embed():
 async def test_transient_view_se_zastavi_kdyz_discord_edit_selhne(monkeypatch):
     class RaisingEditMessage:
         id = 556
-        embeds = _RatingMessage().embeds
-        attachments = [_rating_attachment()]
-        received_view = None
-        received_kwargs = None
+
+        def __init__(self):
+            self.embeds = _RatingMessage().embeds
+            self.attachments = [_rating_attachment()]
+            self.received_view = None
+            self.received_kwargs = None
 
         async def edit(self, **kwargs):
             self.received_kwargs = kwargs
@@ -1960,10 +1962,10 @@ async def test_transient_view_se_zastavi_kdyz_discord_edit_selhne(monkeypatch):
 async def test_transient_view_se_zastavi_a_cancelled_error_se_propaguje():
     class CancellingEditMessage:
         id = 557
-        embeds = _RatingMessage().embeds
-        attachments = [_rating_attachment()]
 
         def __init__(self):
+            self.embeds = _RatingMessage().embeds
+            self.attachments = [_rating_attachment()]
             self.received_view = None
             self.received_kwargs = None
             self.edit_started = asyncio.Event()
@@ -2004,9 +2006,11 @@ async def test_transient_view_nezanecha_message_route_v_realnem_view_store():
 
     class StoreEditMessage:
         id = 558
-        embeds = []
-        attachments = [_rating_attachment()]
-        received_view = None
+
+        def __init__(self):
+            self.embeds = []
+            self.attachments = [_rating_attachment()]
+            self.received_view = None
 
         async def edit(self, **kwargs):
             assert set(kwargs) == {"view"}
