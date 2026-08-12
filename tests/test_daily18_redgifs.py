@@ -6,6 +6,7 @@ from bot.utils.daily18_logic import ZAKAZANE_TAGY
 from bot.utils.daily18_rating import LearningProfile
 from bot.utils.daily18_redgifs import (
     REDGIFS_POLICIES,
+    _bezpecnostni_vyrazy,
     normalizuj_tag,
     posud_kandidata,
     serad_pravidla,
@@ -183,6 +184,15 @@ def test_delimiterovy_blocklist_nedelal_substring_false_positive_z_hololive():
     )
 
     assert result.reason is None
+
+
+def test_bezpecnostni_tokenizace_ma_linearni_strop_i_pro_nepratelsky_dlouhy_tag():
+    words = [f"safe{index}" for index in range(250)]
+    terms = _bezpecnostni_vyrazy(frozenset({"/".join(words)}))
+
+    assert set(words) <= terms
+    assert {f"{words[index]} {words[index + 1]}" for index in range(len(words) - 1)} <= terms
+    assert len(terms) == len(words) * 2
 
 
 @pytest.mark.parametrize("blocked", ["x-(shota)", "foo/[loli]", "aged-down-girl"])

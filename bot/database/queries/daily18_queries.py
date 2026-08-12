@@ -100,8 +100,40 @@ def _catalog_definition(value: str | None) -> str:
     if value is None:
         return ""
     normalized = value.replace("public.", "").replace('"', "")
-    normalized = re.sub(r"\s+", " ", normalized).strip().rstrip(";")
-    return normalized.casefold().replace(" using btree", "")
+    normalized = re.sub(r"\s+", " ", normalized).strip().rstrip(";").casefold()
+    normalized = normalized.replace(" using btree", "")
+    if not normalized.startswith("check"):
+        return re.sub(r"\s+\(", "(", normalized)
+
+    def strip_outer_parentheses(expression: str) -> str:
+        while expression.startswith("(") and expression.endswith(")"):
+            depth = 0
+            for index, character in enumerate(expression):
+                if character == "(":
+                    depth += 1
+                elif character == ")":
+                    depth -= 1
+                    if depth == 0 and index != len(expression) - 1:
+                        break
+            else:
+                expression = expression[1:-1].strip()
+                continue
+            break
+        return expression
+
+    expression = strip_outer_parentheses(normalized.removeprefix("check").strip())
+    expression = re.sub(r"::[a-z_][a-z0-9_]*(?:\[\])?", "", expression)
+    # pg_get_constraintdef retains parentheses around individual boolean
+    # predicates, even where the source DDL did not have them.
+    expression = re.sub(r"\(([^()]+(?:<>|>=|<=|=|>|<)[^()]*)\)", r"\1", expression)
+    expression = re.sub(r"\(([a-z_][a-z0-9_]*\s+is\s+(?:not\s+)?null)\)", r"\1", expression)
+    expression = strip_outer_parentheses(expression)
+    any_array = re.fullmatch(
+        r"(?P<left>.+?)\s*=\s*any\s*\(\s*array\s*\[(?P<values>.*)\]\s*\)", expression
+    )
+    if any_array is not None:
+        expression = f"{any_array['left'].strip()} in ({any_array['values'].strip()})"
+    return f"check ({expression})"
 
 
 async def _ensure_named_constraint(
@@ -121,6 +153,33 @@ async def _ensure_named_constraint(
     if _catalog_definition(current) == _catalog_definition(definition):
         return
     await conn.execute(f"ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {name}")
+    await conn.execute(f"ALTER TABLE {table} ADD CONSTRAINT {name} {definition}")
+
+
+async def _ensure_primary_key(
+    conn: Daily18Connection,
+    *,
+    table: str,
+    name: str,
+    columns: tuple[str, ...],
+) -> None:
+    """Converge a table's sole primary key by its exact ordered columns."""
+    definition = f"PRIMARY KEY ({', '.join(columns)})"
+    current = await conn.fetchrow(
+        "SELECT conname, pg_get_constraintdef(oid, true) AS definition "
+        "FROM pg_constraint WHERE conrelid=$1::regclass AND contype='p'",
+        table,
+    )
+    if current is not None and _catalog_definition(current["definition"]) == _catalog_definition(
+        definition
+    ):
+        if current["conname"] != name:
+            await conn.execute(
+                f"ALTER TABLE {table} RENAME CONSTRAINT {current['conname']} TO {name}"
+            )
+        return
+    if current is not None:
+        await conn.execute(f"ALTER TABLE {table} DROP CONSTRAINT {current['conname']}")
     await conn.execute(f"ALTER TABLE {table} ADD CONSTRAINT {name} {definition}")
 
 
@@ -211,6 +270,12 @@ class Daily18Queries:
             await conn.execute(
                 "ALTER TABLE daily18_state ADD COLUMN IF NOT EXISTS last_message_id BIGINT;"
             )
+            await _ensure_primary_key(
+                conn,
+                table="daily18_state",
+                name="daily18_state_pkey",
+                columns=("feed",),
+            )
             await conn.execute("""
             CREATE TABLE IF NOT EXISTS daily18_seen(
               feed     TEXT NOT NULL,
@@ -220,6 +285,12 @@ class Daily18Queries:
             );
             """)
             await conn.execute("LOCK TABLE daily18_seen IN ACCESS EXCLUSIVE MODE")
+            await _ensure_primary_key(
+                conn,
+                table="daily18_seen",
+                name="daily18_seen_pkey",
+                columns=("feed", "klic"),
+            )
             await _ensure_named_index(
                 conn,
                 name="daily18_seen_cas",
@@ -309,74 +380,26 @@ class Daily18Queries:
                 await conn.execute(
                     "UPDATE daily18_posts SET query = NULL WHERE source_kind = 'submission'"
                 )
-                # Recreate these owned names to repair a partial/incorrect
-                # deployment too. Table-qualified operations cannot affect
-                # equally named constraints elsewhere.
-                await conn.execute(
-                    "ALTER TABLE daily18_posts DROP CONSTRAINT IF EXISTS "
-                    "daily18_posts_source_kind_check"
+                # The post primary key must be exact before the dependent votes
+                # foreign key is considered below.
+                await _ensure_primary_key(
+                    conn,
+                    table="daily18_posts",
+                    name="daily18_posts_pkey",
+                    columns=("message_id",),
                 )
-                await conn.execute(
-                    "ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_source_kind_check "
-                    "CHECK (source_kind IN ('automatic', 'submission'))"
-                )
-                await conn.execute(
-                    "ALTER TABLE daily18_posts DROP CONSTRAINT IF EXISTS "
-                    "daily18_posts_submission_query_check"
-                )
-                await conn.execute(
-                    "ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_submission_query_check "
-                    "CHECK (source_kind <> 'submission' OR query IS NULL)"
-                )
-                await conn.execute("""
-                DO $$
-                BEGIN
-                  IF NOT EXISTS (
-                    SELECT 1 FROM pg_constraint
-                    WHERE conrelid = 'daily18_posts'::regclass AND contype = 'p'
-                  ) THEN
-                    ALTER TABLE daily18_posts
-                      ADD CONSTRAINT daily18_posts_pkey PRIMARY KEY (message_id);
-                  END IF;
-                  IF NOT EXISTS (
-                    SELECT 1 FROM pg_constraint
-                    WHERE conname = 'daily18_posts_feed_check'
-                      AND conrelid = 'daily18_posts'::regclass
-                  ) THEN
-                    ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_feed_check
-                      CHECK (feed IN ('holka', 'kluk', 'sranda', 'anime'));
-                  END IF;
-                  IF NOT EXISTS (
-                    SELECT 1 FROM pg_constraint
-                    WHERE conname = 'daily18_posts_tags_array_check'
-                      AND conrelid = 'daily18_posts'::regclass
-                  ) THEN
-                    ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_tags_array_check
-                      CHECK (jsonb_typeof(tags) = 'array');
-                  END IF;
-                  IF NOT EXISTS (
-                    SELECT 1 FROM pg_constraint
-                    WHERE conname = 'daily18_posts_rating_likes_check'
-                      AND conrelid = 'daily18_posts'::regclass
-                  ) THEN
-                    ALTER TABLE daily18_posts ADD CONSTRAINT daily18_posts_rating_likes_check
-                      CHECK (rating_likes >= 0);
-                  END IF;
-                  IF NOT EXISTS (
-                    SELECT 1 FROM pg_constraint
-                    WHERE conname = 'daily18_posts_rating_dislikes_check'
-                      AND conrelid = 'daily18_posts'::regclass
-                  ) THEN
-                    ALTER TABLE daily18_posts
-                      ADD CONSTRAINT daily18_posts_rating_dislikes_check
-                      CHECK (rating_dislikes >= 0);
-                  END IF;
-                END $$;
-                """)
                 for name, definition in (
                     (
                         "daily18_posts_feed_check",
                         "CHECK (feed IN ('holka', 'kluk', 'sranda', 'anime'))",
+                    ),
+                    (
+                        "daily18_posts_source_kind_check",
+                        "CHECK (source_kind IN ('automatic', 'submission'))",
+                    ),
+                    (
+                        "daily18_posts_submission_query_check",
+                        "CHECK (source_kind <> 'submission' OR query IS NULL)",
                     ),
                     ("daily18_posts_tags_array_check", "CHECK (jsonb_typeof(tags) = 'array')"),
                     ("daily18_posts_rating_likes_check", "CHECK (rating_likes >= 0)"),
@@ -437,38 +460,13 @@ class Daily18Queries:
                 "updated_at",
             ):
                 await conn.execute(f"ALTER TABLE daily18_votes ALTER COLUMN {column} SET NOT NULL;")
-            await conn.execute("""
-            DO $$
-            BEGIN
-              IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'daily18_votes'::regclass AND contype = 'p'
-              ) THEN
-                ALTER TABLE daily18_votes ADD CONSTRAINT daily18_votes_pkey
-                  PRIMARY KEY (message_id, user_id);
-              END IF;
-              IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conname = 'daily18_votes_vote_check'
-                  AND conrelid = 'daily18_votes'::regclass
-              ) THEN
-                ALTER TABLE daily18_votes
-                  ADD CONSTRAINT daily18_votes_vote_check CHECK (vote IN (-1, 1));
-              END IF;
-              IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conname = 'daily18_votes_message_id_fkey'
-                  AND conrelid = 'daily18_votes'::regclass
-              ) THEN
-                ALTER TABLE daily18_votes
-                  ADD CONSTRAINT daily18_votes_message_id_fkey
-                  FOREIGN KEY (message_id) REFERENCES daily18_posts(message_id)
-                  ON DELETE CASCADE;
-              END IF;
-            END $$;
-            """)
+            await _ensure_primary_key(
+                conn,
+                table="daily18_votes",
+                name="daily18_votes_pkey",
+                columns=("message_id", "user_id"),
+            )
             for name, definition in (
-                ("daily18_votes_pkey", "PRIMARY KEY (message_id, user_id)"),
                 ("daily18_votes_vote_check", "CHECK (vote IN (-1, 1))"),
                 (
                     "daily18_votes_message_id_fkey",
@@ -513,23 +511,11 @@ class Daily18Queries:
                 await conn.execute(
                     f"ALTER TABLE daily18_learning_state ALTER COLUMN {column} DROP DEFAULT;"
                 )
-            await conn.execute("""
-            DO $$
-            BEGIN
-              IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'daily18_learning_state'::regclass AND contype = 'p'
-              ) THEN
-                ALTER TABLE daily18_learning_state
-                  ADD CONSTRAINT daily18_learning_state_pkey PRIMARY KEY (guild_id, feed);
-              END IF;
-            END $$;
-            """)
-            await _ensure_named_constraint(
+            await _ensure_primary_key(
                 conn,
                 table="daily18_learning_state",
                 name="daily18_learning_state_pkey",
-                definition="PRIMARY KEY (guild_id, feed)",
+                columns=("guild_id", "feed"),
             )
             await _ensure_named_index(
                 conn,
@@ -603,47 +589,13 @@ class Daily18Queries:
                 await conn.execute(
                     f"ALTER TABLE daily18_submissions ALTER COLUMN {column} DROP DEFAULT;"
                 )
-            await conn.execute("""
-            DO $$
-            BEGIN
-              IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'daily18_submissions'::regclass AND contype = 'p'
-              ) THEN
-                ALTER TABLE daily18_submissions ADD CONSTRAINT daily18_submissions_pkey
-                  PRIMARY KEY (id);
-              END IF;
-              IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conname = 'daily18_submissions_status_check'
-                  AND conrelid = 'daily18_submissions'::regclass
-              ) THEN
-                ALTER TABLE daily18_submissions
-                  ADD CONSTRAINT daily18_submissions_status_check
-                  CHECK (status IN ('pending', 'approved', 'rejected', 'used'));
-              END IF;
-              IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conname = 'daily18_submissions_feed_check'
-                  AND conrelid = 'daily18_submissions'::regclass
-              ) THEN
-                ALTER TABLE daily18_submissions
-                  ADD CONSTRAINT daily18_submissions_feed_check
-                  CHECK (feed IN ('holka', 'kluk', 'sranda', 'anime'));
-              END IF;
-              IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conname = 'daily18_submissions_tags_array_check'
-                  AND conrelid = 'daily18_submissions'::regclass
-              ) THEN
-                ALTER TABLE daily18_submissions
-                  ADD CONSTRAINT daily18_submissions_tags_array_check
-                  CHECK (jsonb_typeof(tags) = 'array');
-              END IF;
-            END $$;
-            """)
+            await _ensure_primary_key(
+                conn,
+                table="daily18_submissions",
+                name="daily18_submissions_pkey",
+                columns=("id",),
+            )
             for name, definition in (
-                ("daily18_submissions_pkey", "PRIMARY KEY (id)"),
                 (
                     "daily18_submissions_status_check",
                     "CHECK (status IN ('pending', 'approved', 'rejected', 'used'))",

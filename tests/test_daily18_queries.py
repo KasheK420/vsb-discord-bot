@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import json
-import re
 from datetime import UTC, date, datetime
 
 import pytest
 
-from bot.database.queries.daily18_queries import Daily18Queries
+from bot.database.queries.daily18_queries import Daily18Queries, _catalog_definition
 from bot.utils.daily18_rating import LEARNING_PROFILE_VERSION, Daily18Post, VoteSummary
 from bot.utils.daily18_submissions import (
     QueueSource,
@@ -146,6 +145,8 @@ class FakeConn:
 
     async def fetchrow(self, sql: str, *args):
         self.fetchrow_calls.append((sql, args))
+        if "FROM pg_constraint" in sql and "contype='p'" in sql:
+            return None
         if "UPDATE daily18_submissions" in sql and "RETURNING feed" in sql:
             return (
                 self.submission_transition
@@ -178,6 +179,30 @@ class FakeConn:
             return None
         self.seen_pairs.add(pair)
         return {"klic": args[1]}
+
+
+def test_catalog_definition_uznava_postgres_deparse_in_checku_bez_ddl_churnu():
+    expected = "CHECK (feed IN ('holka', 'kluk', 'sranda', 'anime'))"
+    postgres = (
+        "CHECK ((feed = ANY (ARRAY['holka'::text, 'kluk'::text, "
+        "'sranda'::text, 'anime'::text])))"
+    )
+
+    assert _catalog_definition(postgres) == _catalog_definition(expected)
+
+
+def test_catalog_definition_uznava_postgres_deparse_slozeneho_checku_bez_ddl_churnu():
+    expected = "CHECK (source_kind <> 'submission' OR query IS NULL)"
+    postgres = "CHECK (((source_kind <> 'submission'::text) OR (query IS NULL)))"
+
+    assert _catalog_definition(postgres) == _catalog_definition(expected)
+
+
+def test_catalog_definition_uznava_postgres_btree_index_bez_ddl_churnu():
+    expected = "CREATE INDEX daily18_seen_cas ON daily18_seen(seen_at)"
+    postgres = "CREATE INDEX daily18_seen_cas ON daily18_seen USING btree (seen_at)"
+
+    assert _catalog_definition(postgres) == _catalog_definition(expected)
 
 
 def test_legacy_mutating_daily18_helpers_are_not_exposed():
@@ -422,21 +447,18 @@ async def test_schema_constraint_repair_nezameni_shodne_jmeno_z_jine_tabulky():
 
     await Daily18Queries.ensure_schema(FakePool(conn))
 
-    repair_sql = re.sub(
-        r"\s+",
-        " ",
-        "\n".join(
-            statement for statement, _args in conn.execute_calls if "pg_constraint" in statement
-        ),
-    )
+    constraint_lookups = {
+        args
+        for statement, args in conn.fetchval_calls
+        if "pg_get_constraintdef" in statement and len(args) == 2
+    }
     for table, constraint in (
         ("daily18_posts", "daily18_posts_feed_check"),
         ("daily18_posts", "daily18_posts_tags_array_check"),
         ("daily18_votes", "daily18_votes_vote_check"),
         ("daily18_votes", "daily18_votes_message_id_fkey"),
     ):
-        expected = f"conname = '{constraint}' AND conrelid = '{table}'::regclass"
-        assert expected in repair_sql
+        assert (table, constraint) in constraint_lookups
 
 
 @pytest.mark.asyncio

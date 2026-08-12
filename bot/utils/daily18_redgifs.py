@@ -11,6 +11,7 @@ import re
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
+from itertools import pairwise
 from random import Random
 from typing import Any
 from urllib.parse import urlparse
@@ -139,12 +140,12 @@ def normalizuj_tag(value: str) -> str:
 
 
 def _bezpecnostni_vyrazy(tags: frozenset[str]) -> frozenset[str]:
-    """Extract every delimiter-bounded span without changing feed tag matching."""
+    """Extract bounded safety words and adjacent phrases without changing feed matching."""
     terms = set(tags)
     for tag in tags:
         words = re.findall(r"[a-z0-9]+", tag)
-        for start in range(len(words)):
-            terms.update(" ".join(words[start : end + 1]) for end in range(start, len(words)))
+        terms.update(words)
+        terms.update(f"{left} {right}" for left, right in pairwise(words))
     return frozenset(terms)
 
 
