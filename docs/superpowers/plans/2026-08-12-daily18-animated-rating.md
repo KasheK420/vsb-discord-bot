@@ -353,7 +353,7 @@ git -c safe.directory="$PWD" commit -m "fix: refresh animated daily18 ratings vi
 - Review: `bot/cogs/daily18_cog.py`
 - Review: `tests/test_daily18_components.py`
 - Review: `tests/test_daily18_cog.py`
-- Create ignored evidence: `.superpowers/sdd/2026-08-11-daily18-content-quality/task-15-report.md`
+- Create ignored evidence: `.superpowers/sdd/2026-08-12-daily18-animated-rating/task-4-report.md`
 
 **Interfaces:**
 - Consumes: focused commits from Tasks 1-3.
@@ -382,7 +382,7 @@ Expected: all tests pass.
 & $py -m black . --check --diff
 & $py -m isort . --check-only --diff
 & $py -m ruff check bot/cogs/daily18_cog.py bot/utils/daily18_components.py tests/test_daily18_cog.py tests/test_daily18_components.py
-& $py -m mypy bot/cogs/daily18_cog.py bot/utils/daily18_components.py bot/utils/daily18_rating.py bot/utils/daily18_redgifs.py bot/utils/daily18_facts.py bot/utils/daily18_service.py bot/database/queries/daily18_queries.py bot/utils/daily18_submissions.py
+& $py -m mypy bot/cogs/daily18_cog.py bot/utils/daily18_components.py bot/utils/daily18_rating.py bot/utils/daily18_redgifs.py bot/utils/daily18_facts.py bot/services/daily18_service.py bot/database/queries/daily18_queries.py bot/utils/daily18_submissions.py
 & $py -m pre_commit run --all-files
 git -c safe.directory="$PWD" diff --check
 ```

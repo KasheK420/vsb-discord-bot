@@ -1911,6 +1911,78 @@ async def test_jpg_attachment_obnovi_embed_a_zachova_prilohu():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("image_url", "attachments"),
+    [
+        (
+            "https://images.example.test/poster.jpg",
+            [_rating_attachment(filename="holka.jpg", content_type="image/jpeg")],
+        ),
+        (
+            f"https://cdn.discordapp.com.example.test/attachments/{KANAL}/99/holka.jpg",
+            [_rating_attachment(filename="holka.jpg", content_type="image/jpeg")],
+        ),
+        (
+            f"https://cdn.discordapp.com/attachments/{KANAL}/98/holka.jpg",
+            [_rating_attachment(filename="holka.jpg", content_type="image/jpeg")],
+        ),
+        (
+            f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.jpg",
+            [_rating_attachment(filename="other.jpg", content_type="image/jpeg")],
+        ),
+        (
+            f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.jpg",
+            [_rating_attachment(filename="holka.jpg", content_type="text/plain")],
+        ),
+        (
+            f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.jpg",
+            [
+                SimpleNamespace(
+                    id=99,
+                    filename=None,
+                    content_type="image/jpeg",
+                    url=f"https://cdn.discordapp.com/attachments/{KANAL}/99/holka.jpg",
+                    proxy_url=(f"https://media.discordapp.net/attachments/{KANAL}/99/holka.jpg"),
+                )
+            ],
+        ),
+        (
+            "attachment://holka.jpg",
+            [
+                _rating_attachment(filename="holka.jpg", content_type="image/jpeg"),
+                _rating_attachment(
+                    attachment_id=100,
+                    filename="holka.jpg",
+                    content_type="image/jpeg",
+                ),
+            ],
+        ),
+    ],
+    ids=(
+        "external",
+        "lookalike-host",
+        "mismatched-path",
+        "mismatched-filename",
+        "mismatched-content-type",
+        "missing-filename",
+        "ambiguous",
+    ),
+)
+async def test_nebezpecne_nebo_nejednoznacne_jpg_obrazky_nevazi_na_prilohu(image_url, attachments):
+    cog = _cog(_FakeKanal(nsfw=True))
+    message = _RatingMessage()
+    message.attachments = attachments
+    message.embeds[0].set_image(url=image_url)
+
+    cog._schedule_rating_edit(message.id, message, VoteSummary(2, 1))
+    await asyncio.sleep(0.1)
+
+    message.edit.assert_awaited_once()
+    assert set(message.edit.await_args.kwargs) == {"embed"}
+    assert message.edit.await_args.kwargs["embed"].image.url == image_url
+
+
+@pytest.mark.asyncio
 async def test_external_image_obnovi_pouze_embed():
     cog = _cog(_FakeKanal(nsfw=True))
     message = _RatingMessage()
