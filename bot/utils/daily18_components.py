@@ -43,11 +43,7 @@ class Daily18RatingView(discord.ui.View):
         summary: VoteSummary | None = None,
     ) -> None:
         super().__init__(timeout=None)
-        labels = (
-            (None, None)
-            if summary is None
-            else (str(summary.likes), str(summary.dislikes))
-        )
+        labels = (None, None) if summary is None else (str(summary.likes), str(summary.dislikes))
         self.add_item(
             _Daily18VoteButton(
                 vote=1,
