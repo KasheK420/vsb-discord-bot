@@ -1815,6 +1815,49 @@ async def test_hydrated_gif_attachment_obnovi_hodnoceni_pouze_pres_view():
     assert view.is_finished()
 
 
+@pytest.mark.asyncio
+async def test_hydrated_discord_gif_bez_visible_attachmentu_obnovi_pouze_view():
+    """Discord hides an attachment while its GIF is still referenced by the embed."""
+    cog = _cog(_FakeKanal(nsfw=True))
+    message = _RatingMessage()
+    message.attachments = []
+    message.embeds = [
+        discord.Embed.from_dict(
+            {
+                "title": "Holka dne #11",
+                "fields": [
+                    {"name": "Kategorie", "value": "Solo Female", "inline": True},
+                    {"name": "💡 Věděli jste?", "value": "Celý fakt", "inline": False},
+                ],
+                "image": {
+                    "url": (
+                        "https://cdn.discordapp.com/attachments/"
+                        f"{KANAL}/1537395476289036390/holka.gif?ex=live&is=1"
+                    ),
+                    "proxy_url": (
+                        "https://media.discordapp.net/attachments/"
+                        f"{KANAL}/1537395476289036390/holka.gif?ex=live&is=1"
+                    ),
+                    "content_type": "image/gif",
+                },
+            }
+        )
+    ]
+
+    cog._schedule_rating_edit(message.id, message, VoteSummary(1, 0))
+    await asyncio.sleep(0.1)
+
+    message.edit.assert_awaited_once()
+    assert set(message.edit.await_args.kwargs) == {"view"}
+    view = message.edit.await_args.kwargs["view"]
+    assert [item.label for item in view.children] == ["1", "0"]
+    assert [item.custom_id for item in view.children] == [
+        VOTE_UP_CUSTOM_ID,
+        VOTE_DOWN_CUSTOM_ID,
+    ]
+    assert view.is_finished()
+
+
 def _rating_attachment(
     *,
     attachment_id: int = 99,

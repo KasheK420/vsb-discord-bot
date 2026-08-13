@@ -189,6 +189,23 @@ def _discord_attachment_path(url: object) -> tuple[str, str, str] | None:
     return parts[2], parts[3], parts[4]
 
 
+def _has_hidden_daily18_gif_embed(embeds: Iterable[object]) -> bool:
+    """Recognize one GIF attachment that Discord exposes only through its embed."""
+    matches = 0
+    for embed in embeds:
+        image = getattr(embed, "image", None)
+        content_type = getattr(image, "content_type", None)
+        path = _discord_attachment_path(getattr(image, "url", None))
+        if (
+            type(content_type) is str
+            and content_type.casefold() == "image/gif"
+            and path is not None
+            and PurePosixPath(path[2]).suffix.casefold() == ".gif"
+        ):
+            matches += 1
+    return matches == 1
+
+
 def _rating_attachment_filename(image_url: object, attachments: list[object]) -> str | None:
     """Find exactly one trusted existing Daily18 attachment backing an embed image."""
     if type(image_url) is not str:
@@ -1105,7 +1122,9 @@ class Daily18Cog(commands.Cog):
                 if dirty is None:
                     return
                 message, summary = dirty
-                if _has_daily18_gif_attachment(message.attachments):
+                if _has_daily18_gif_attachment(
+                    message.attachments
+                ) or _has_hidden_daily18_gif_embed(message.embeds):
                     updated_view = Daily18RatingView(self._handle_rating_vote, summary)
                     try:
                         await message.edit(view=updated_view)
