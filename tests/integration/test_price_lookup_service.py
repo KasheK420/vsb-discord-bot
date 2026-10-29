@@ -471,3 +471,96 @@ async def test_exception_message_is_absent_from_logs_and_persisted_error(
     assert "RuntimeError" in caplog.text
     snapshot = await Q.get_snapshot(clean_db, product["id"])
     assert snapshot is not None and snapshot["error"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_locality_change_refreshes_recent_nonempty_snapshot(
+    clean_db: asyncpg.Pool, source: SyntheticSource
+) -> None:
+    price_service, product, now = await seed(clean_db, source)
+    old_offer = active_offer(now)
+    await Q.snapshot(clean_db, product["id"], encode([old_offer]))
+    price_service.settings_provider = lambda: {"locality": "9413951"}
+    source.offers = [replace(old_offer, locality="9413951", shop="New locality")]
+
+    result = await lookup.PriceLookupService(price_service).lookup("monster", now=now)
+
+    assert result.available and not result.stale
+    assert [(offer.shop, offer.locality) for offer in result.offers] == [
+        ("New locality", "9413951")
+    ]
+    assert source.requests == [(MONSTER_URL, "9413951")]
+    snapshot = await Q.get_snapshot(clean_db, product["id"])
+    assert snapshot is not None and snapshot["offers"][0]["locality"] == "9413951"
+
+
+@pytest.mark.asyncio
+async def test_wrong_locality_cached_offers_are_absent_from_failure_and_backoff_fallback(
+    clean_db: asyncpg.Pool, source: SyntheticSource
+) -> None:
+    price_service, product, now = await seed(clean_db, source)
+    old_offer = active_offer(now)
+    current_offer = replace(old_offer, locality="9413951", shop="Current locality")
+    await Q.snapshot(clean_db, product["id"], encode([old_offer, current_offer]))
+    before = await Q.get_snapshot(clean_db, product["id"])
+    price_service.settings_provider = lambda: {"locality": "9413951"}
+    source.status = 503
+    service = lookup.PriceLookupService(price_service)
+
+    first = await service.lookup("monster", now=now)
+    second = await service.lookup("monster", now=now)
+
+    for result in (first, second):
+        assert not result.available and result.stale
+        assert [(offer.shop, offer.locality) for offer in result.offers] == [
+            ("Current locality", "9413951")
+        ]
+    assert source.requests == [(MONSTER_URL, "9413951")]
+    after = await Q.get_snapshot(clean_db, product["id"])
+    assert before is not None and after is not None
+    assert after["offers"] == before["offers"] and after["checked_at"] == before["checked_at"]
+    assert after["error"] == "ClientResponseError"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior_success", [False, True])
+async def test_source_response_with_any_wrong_locality_is_rejected_without_overwriting_success(
+    clean_db: asyncpg.Pool, source: SyntheticSource, prior_success: bool
+) -> None:
+    price_service, product, now = await seed(clean_db, source)
+    offer = active_offer(now)
+    if prior_success:
+        await Q.snapshot(clean_db, product["id"], encode([replace(offer, shop="Prior success")]))
+        await clean_db.execute(
+            "UPDATE price_snapshots SET checked_at=$2 WHERE product_id=$1",
+            product["id"],
+            now - timedelta(hours=7),
+        )
+    before = await Q.get_snapshot(clean_db, product["id"])
+    source.offers = [offer, replace(offer, locality="9413999", shop="Wrong locality")]
+
+    result = await lookup.PriceLookupService(price_service).lookup("monster", now=now)
+
+    assert not result.available and result.stale
+    assert [offer.shop for offer in result.offers] == (["Prior success"] if prior_success else [])
+    after = await Q.get_snapshot(clean_db, product["id"])
+    assert after is not None and after["error"] == "PriceSourceError"
+    if before is None:
+        assert after["offers"] == [] and after["checked_at"] is None
+    else:
+        assert after["offers"] == before["offers"] and after["checked_at"] == before["checked_at"]
+    assert source.requests == [(MONSTER_URL, "9413950")]
+
+
+@pytest.mark.asyncio
+async def test_recent_empty_snapshot_keeps_ttl_when_locality_metadata_is_unavailable(
+    clean_db: asyncpg.Pool, source: SyntheticSource
+) -> None:
+    price_service, product, now = await seed(clean_db, source)
+    await Q.snapshot(clean_db, product["id"], [])
+    price_service.settings_provider = lambda: {"locality": "9413951"}
+
+    result = await lookup.PriceLookupService(price_service).lookup("monster", now=now)
+
+    assert result.available and not result.stale and result.offers == []
+    assert source.requests == []

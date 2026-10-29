@@ -10,6 +10,7 @@ from time import monotonic
 
 from bot.database.queries.price_watch_queries import PriceWatchQueries as Q
 from bot.database.queries.price_watch_queries import Row
+from bot.services.price_source import PriceSourceError
 from bot.services.price_watch_service import (
     BUILTINS,
     PRAGUE,
@@ -59,6 +60,7 @@ class PriceLookupService:
             cfg = self.price_service.settings()
             if not cfg["enabled"]:
                 raise ValueError("Hlídače jsou vypnuté.")
+            locality = str(cfg["locality"])
             pool = self.price_service.pool
             row = await pool.fetchrow(
                 """SELECT id,guild_id,owner_id,title,url,public,enabled FROM price_products
@@ -79,8 +81,13 @@ class PriceLookupService:
             valid_cache = False
             if snapshot and checked_at is not None:
                 try:
-                    cached = _active([decode_offer(value) for value in snapshot["offers"]], today)
-                    valid_cache = True
+                    decoded = [decode_offer(value) for value in snapshot["offers"]]
+                    cached = _active(
+                        [offer for offer in decoded if offer.locality == locality], today
+                    )
+                    # Empty snapshots have no locality metadata; retain their
+                    # existing TTL until the normal source refresh.
+                    valid_cache = all(offer.locality == locality for offer in decoded)
                 except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
                     logger.warning("Price lookup cache invalid: %s", type(exc).__name__)
             if (
@@ -100,7 +107,9 @@ class PriceLookupService:
                 fetcher = fetch_offers
             try:
                 async with asyncio.timeout(LOOKUP_TIMEOUT_SECONDS):
-                    offers = await fetcher(product["url"], str(cfg["locality"]))
+                    offers = await fetcher(product["url"], locality)
+                    if any(offer.locality != locality for offer in offers):
+                        raise PriceSourceError("Price source returned a different locality")
                     offers = list({offer_key(offer): offer for offer in offers}.values())
                 await Q.snapshot(pool, product["id"], encode(offers))
             except Exception as exc:
