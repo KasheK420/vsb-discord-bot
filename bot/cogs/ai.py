@@ -300,7 +300,9 @@ class AICog(commands.Cog):
 
     # ---- serious / persona gating helpers ----
 
-    def _reply_persona(self, service: Any, guild_id: int | None, user_id: int) -> dict[str, str] | None:
+    def _reply_persona(
+        self, service: Any, guild_id: int | None, user_id: int
+    ) -> dict[str, str] | None:
         """Resolve only this author's explicit style; auto leaves safe rotation."""
         key = self._reply_styles.get((int(guild_id or 0), int(user_id)))
         return service.choose_persona(key) if key and key != "off" else None
