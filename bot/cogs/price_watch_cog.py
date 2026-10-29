@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections import defaultdict
 from collections.abc import Iterable
+from decimal import Decimal
 from typing import Any, Protocol, cast
 
 import discord
@@ -17,6 +19,7 @@ from bot.database.queries.price_watch_queries import PriceWatchQueries as Q
 from bot.database.queries.price_watch_queries import Row
 from bot.services.bot_config_service import get_config_service
 from bot.services.gif_service import GifClient
+from bot.services.price_lookup_service import PriceLookupService
 from bot.services.price_source import validate_product_url
 from bot.services.price_watch_service import (
     DEFAULTS,
@@ -33,6 +36,8 @@ from bot.services.price_watch_service import (
 from bot.utils.channel_guard import may_send_to
 from bot.utils.mention_guard import neutralize_mentions
 from bot.utils.price_gifs import add_price_gif
+from bot.utils.price_triggers import TriggerCooldown, trigger_products
+from bot.utils.price_watch import unit_price
 
 logger = logging.getLogger(__name__)
 FALLBACK_LINE = "Dneska má kofein studentskou slevu. Peněženka souhlasí."
@@ -79,6 +84,9 @@ class PriceWatchCog(commands.Cog):
     def __init__(self, bot: Any) -> None:
         self.bot = bot
         self._service: PriceWatchService | None = None
+        self._lookup_service: PriceLookupService | None = None
+        self.trigger_cooldown = TriggerCooldown()
+        self._trigger_messages: dict[int, float] = {}
         self.last_check: float | None = None
         self.gifs = GifClient(
             getattr(bot.config, "klipy_api_key", "") or "",
@@ -93,6 +101,7 @@ class PriceWatchCog(commands.Cog):
     @service.setter
     def service(self, value: PriceWatchService | None) -> None:
         self._service = value
+        self._lookup_service = None
 
     async def cog_load(self) -> None:
         cfg = get_config_service()
@@ -113,6 +122,130 @@ class PriceWatchCog(commands.Cog):
         self.bot.tree.remove_command(
             self.group.name, guild=discord.Object(id=self.bot.config.guild_id)
         )
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message) -> None:
+        try:
+            await self.reply_to_keywords(message)
+        except Exception as exc:
+            logger.warning("Price keyword handler unavailable: %s", type(exc).__name__)
+
+    async def reply_to_keywords(self, message: discord.Message) -> bool:
+        """Reply locally to a brand mention; also coordinates with AI's mention handler."""
+        if (
+            self._service is None
+            or message.guild is None
+            or message.guild.id != self.bot.config.guild_id
+            or message.author.bot
+            or message.webhook_id is not None
+            or message.type not in {discord.MessageType.default, discord.MessageType.reply}
+            or (message.content or "").lstrip().startswith(("!", "/"))
+        ):
+            return False
+        keys = trigger_products(message.content or "")
+        if not keys or not self.service.settings()["enabled"]:
+            return False
+        channel = message.channel
+        parent_id = getattr(channel, "parent_id", None)
+        if (
+            not may_send_to(channel.id, self.bot.config)
+            or not may_send_to(parent_id, self.bot.config)
+            or getattr(channel, "archived", False)
+            or getattr(channel, "locked", False)
+            or message.guild.me is None
+        ):
+            return False
+        permissions = channel.permissions_for(message.guild.me)
+        if not (
+            permissions.view_channel
+            and permissions.embed_links
+            and (permissions.send_messages_in_threads if parent_id else permissions.send_messages)
+        ):
+            return False
+        now = time.monotonic()
+        self._trigger_messages = {
+            mid: expiry for mid, expiry in self._trigger_messages.items() if expiry > now
+        }
+        if message.id in self._trigger_messages:
+            return True
+        keys = self.trigger_cooldown.claim(channel.id, message.author.id, keys)
+        if not keys:
+            return False
+        if len(self._trigger_messages) >= 1024:
+            self._trigger_messages.pop(next(iter(self._trigger_messages)))
+        # Reserve before the first await: both gateway listeners may see this
+        # message, but only one is allowed to send or start a price lookup.
+        self._trigger_messages[message.id] = now + 120
+        try:
+            embed, included = await self._keyword_embed(keys)
+            await add_price_gif(embed, included, self.gifs)
+            await channel.send(
+                embed=embed,
+                mention_author=False,
+                allowed_mentions=SAFE_MENTIONS,
+                reference=message.to_reference(fail_if_not_exists=False),
+            )
+        except Exception as exc:
+            logger.warning("Price keyword reply failed: %s", type(exc).__name__)
+        return True
+
+    async def _keyword_embed(
+        self, keys: tuple[str, ...]
+    ) -> tuple[discord.Embed, list[Notification]]:
+        if self._lookup_service is None:
+            self._lookup_service = PriceLookupService(self.service)
+        results = await asyncio.gather(
+            *(self._lookup_service.lookup(key) for key in keys), return_exceptions=True
+        )
+        statuses = []
+        notes = []
+        stale = False
+        for key, result in zip(keys, results, strict=True):
+            title = "Monster" if key == "monster" else "Kofola"
+            if isinstance(result, BaseException):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                stale = True
+                statuses.append(f"**{title}** · přehled teď není dostupný. Zkus to za chvíli.")
+                continue
+            checked = (
+                f"<t:{int(result.checked_at.timestamp())}:R>" if result.checked_at else "neověřeno"
+            )
+            if not result.available:
+                stale = True
+                status = f"**{title}** · Kupi teď nedostupné."
+                status += (
+                    f" Zobrazuji starší data; ověřeno {checked}."
+                    if result.offers
+                    else f" Aktuální ceny nemám ověřené. Poslední kontrola: {checked}."
+                )
+            else:
+                status = f"**{title}** · ověřeno {checked}."
+                if not result.offers:
+                    status += " Teď žádné platné nabídky."
+            statuses.append(status)
+            # Comparable per-litre prices first; every field still states the
+            # actual package price, volume and membership condition explicitly.
+            offers = sorted(
+                result.offers,
+                key=lambda offer: (
+                    unit_price(offer, "litr") or Decimal("Infinity"),
+                    offer.price_czk,
+                ),
+            )[:3]
+            for offer in offers:
+                notes.append(Notification(result.product, offer, [], 0, None, "baleni"))
+        embed, included = build_digest(notes)
+        embed.title = (
+            " + ".join("Monster" if key == "monster" else "Kofola" for key in keys) + " · ceny"
+        )
+        embed.set_footer(text="Na vyžádání · všechny nabídky: /slevy prehled")
+        description = "\n".join(statuses)
+        budget = 6000 - (len(embed) - len(embed.description or ""))
+        embed.description = description[:budget]
+        if stale:
+            embed.color = discord.Color(0xD9A441)
+        return embed, included
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.guild_id != self.bot.config.guild_id or not hasattr(

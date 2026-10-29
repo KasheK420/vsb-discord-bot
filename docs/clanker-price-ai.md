@@ -62,6 +62,39 @@ The public digest is at most one message per refresh with up to8 offers and
 bounded total embed size; omitted offers remain eligible next time. All price
 messages explicitly disable mentions and preserve the existing channel guard.
 
+### Brand words in chat
+
+Ordinary messages containing whole words `monster` or `kofola` (including common
+Czech case forms, case insensitive) request a price embed in the same guild
+channel or thread. Both brands share one embed and at most one approved GIF.
+This read-only preview includes up to three active offers per brand, ordered
+by comparable litre price, even when no automatic alert threshold is met.
+Every offer still states its package price, volume, shop, validity and club
+conditions. No subscription or delivery claim is created.
+
+Recent successful snapshots are reused up to the configured check interval;
+missing/stale/error snapshots refresh only the requested public builtin.
+Concurrent lookups share a per-product lock and failed sources have a 60s
+backoff. Empty success and source failure have different visible states.
+Retained active offers after an outage are explicitly labelled older data and
+show the actual last successful check time. Private/custom product records are
+never selected through a brand trigger. Offers from a different locality are
+refreshed or excluded; snapshots with no offers have no locality metadata and
+retain the existing cache TTL until the next regular refresh.
+
+Cooldowns are process-local: 10 minutes per product/channel and 30 seconds per
+user across channels. Bot/webhook/system messages, DMs, other guilds, code,
+quotes, URLs and prefix commands do not trigger a response. Existing honeypot
+and parent-thread guards, channel visibility, embed/send permissions and thread
+archive/lock state are respected. Replies suppress mentions and remain in the
+origin channel; a send failure never redirects to DM or general.
+
+The AI mention listener delegates matching messages to the price cog before
+acquiring an AI service or charging quota. A bounded reservation keyed by
+message ID prevents duplicate replies when both gateway listeners run in either
+order. Brand replies make no inference request and remain usable without AI
+credit. Disabling price watching also disables these triggers.
+
 ### Approved GIF thumbnails
 
 Each public/DM digest may contain one random GIF thumbnail in its top-right
