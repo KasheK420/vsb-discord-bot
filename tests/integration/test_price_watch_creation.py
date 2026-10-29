@@ -77,6 +77,45 @@ async def test_repeated_private_submission_reactivates_one_subscription(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("other_watches", [0, 4])
+async def test_repeat_keeps_active_private_watch_when_public_product_appears(
+    clean_db: asyncpg.Pool, other_watches: int
+) -> None:
+    await Q.ensure_schema(clean_db)
+    private, first_subscription = await Q.create_watch(
+        clean_db, 1, 10, "My product", URL, {"price_limit": "30"}, OFFERS
+    )
+    public, _ = await Q.create_watch(
+        clean_db, 1, 11, "Public product", URL, {"price_limit": "20"}, OFFERS, public=True
+    )
+    assert private["id"] != public["id"]
+    for i in range(other_watches):
+        product = await Q.add_product(clean_db, 1, 0, "Other", f"{URL}-{i}", public=True)
+        await Q.subscribe(clean_db, 1, 10, product["id"], {})
+
+    product, subscription = await Q.create_watch(
+        clean_db, 1, 10, "My product", URL, {"price_limit": "27"}, OFFERS
+    )
+
+    assert product["id"] == private["id"]
+    assert subscription is not None and first_subscription is not None
+    assert subscription["id"] == first_subscription["id"]
+    assert subscription["rule"] == {"price_limit": "27"}
+    assert (
+        await clean_db.fetchval("SELECT count(*) FROM price_subscriptions WHERE enabled")
+        == 1 + other_watches
+    )
+    assert (
+        await clean_db.fetchval(
+            """SELECT count(*) FROM price_subscriptions s JOIN price_products p ON p.id=s.product_id
+        WHERE s.user_id=10 AND s.enabled AND p.url=$1""",
+            URL,
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("public", [False, True])
 async def test_foreign_private_product_is_never_reused_or_promoted(
     clean_db: asyncpg.Pool, public: bool

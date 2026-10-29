@@ -141,14 +141,28 @@ class PriceWatchQueries:
                 "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
                 f"price-watch:{guild_id}:{user_id}",
             )
-            product = _row(
-                await conn.fetchrow(
-                    """SELECT * FROM price_products WHERE guild_id=$1 AND url=$2
-                    AND public AND enabled ORDER BY id LIMIT 1""",
-                    guild_id,
-                    url,
+            product = None
+            if not public:
+                product = _row(
+                    await conn.fetchrow(
+                        """SELECT p.* FROM price_products p JOIN price_subscriptions s
+                        ON s.product_id=p.id WHERE p.guild_id=$1 AND s.guild_id=$1
+                        AND s.user_id=$2 AND p.url=$3 AND s.enabled AND p.enabled
+                        AND (p.public OR p.owner_id=$2) ORDER BY p.public DESC,s.id LIMIT 1""",
+                        guild_id,
+                        user_id,
+                        url,
+                    )
                 )
-            )
+            if product is None:
+                product = _row(
+                    await conn.fetchrow(
+                        """SELECT * FROM price_products WHERE guild_id=$1 AND url=$2
+                        AND public AND enabled ORDER BY id LIMIT 1""",
+                        guild_id,
+                        url,
+                    )
+                )
             if public and product is not None and product["owner_id"] == 0:
                 raise ValueError("Vestavěný produkt nastav přes /slevy nastaveni.")
             if product is None:
