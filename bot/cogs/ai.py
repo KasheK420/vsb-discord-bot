@@ -1555,6 +1555,13 @@ class AICog(commands.Cog):
             if not mentioned:
                 return
 
+            # A price trigger owns this mention before any AI quota or inference.
+            get_cog = getattr(self.bot, "get_cog", None)
+            price_cog = get_cog("PriceWatchCog") if callable(get_cog) else None
+            reply_to_keywords = getattr(price_cog, "reply_to_keywords", None)
+            if callable(reply_to_keywords) and await reply_to_keywords(message):
+                return
+
             # Optional: give moderation a breath (uncomment if needed)
             # await asyncio.sleep(0.15)
 
