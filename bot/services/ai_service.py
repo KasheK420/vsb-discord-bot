@@ -85,7 +85,7 @@ class RateLimitError(Exception):
 #
 # Module-level (not per-instance) so tests can assert on it without building an
 # AIService, and so there is exactly one place to edit when Groq retires a
-# model. Verified against GET /openai/v1/models on 2026-07-26.
+# model. Verified against GET /openai/v1/models on 2026-10-30.
 #
 # IMPORTANT: only add models this Groq account actually serves. Groq answers an
 # unknown model with `404 model_not_found`, not with a graceful degradation.
@@ -107,22 +107,6 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "tps": 1000,
         "in_price": 0.075,
         "out_price": 0.30,
-    },
-    "llama-3-3-70b-128k": {
-        "display": "Llama 3.3 70B Versatile 128k",
-        "api_name": "llama-3.3-70b-versatile",
-        "ctx": 131_072,
-        "tps": 394,
-        "in_price": 0.59,
-        "out_price": 0.79,
-    },
-    "llama-3-1-8b-128k": {
-        "display": "Llama 3.1 8B Instant 128k",
-        "api_name": "llama-3.1-8b-instant",
-        "ctx": 131_072,
-        "tps": 840,
-        "in_price": 0.05,
-        "out_price": 0.08,
     },
     "qwen3-6-27b": {
         "display": "Qwen3.6 27B",
@@ -148,17 +132,18 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
 # Friendly key of the model used whenever a caller does not name one.
 # --- Odstupňování modelu podle vyčerpaného rozpočtu ------------------------- #
 #
-# Dokud je rozpočet volný, chatuje se na dražším modelu s lepší češtinou;
-# po překročení prahu se přepne na levnější, aby se neutratil celý měsíc.
+# Legacy volba modelu pro explicitní Groq volání. Běžný chat používá
+# provider routing s primárním Claude; tento helper ho nepřepisuje.
+# Po překročení prahu se volí levnější Groq model.
 # Skutečné ceny na typický chat (1 800 vstupních + 350 výstupních tokenů):
 #
-#   llama-3.3-70b   0,134 ct/volání   →   8 965 volání za $12
-#   gpt-oss-120b    0,053 ct/volání   →  22 535 volání za $12
+#   gpt-oss-120b    0,048 ct/volání   →  25 000 volání za $12
+#   gpt-oss-20b     0,024 ct/volání   →  50 000 volání za $12
 #
 # Při současném provozu (~120 chatů měsíčně) se k prahu nikdo nepřiblíží;
 # je to pojistka pro případ, že se bot chytne, ne úspora pro dnešek.
-CHAT_MODEL_PREMIUM = os.getenv("AI_CHAT_MODEL_PREMIUM", "llama-3-3-70b-128k")
-CHAT_MODEL_ECONOMY = os.getenv("AI_CHAT_MODEL_ECONOMY", "gpt-oss-120b")
+CHAT_MODEL_PREMIUM = os.getenv("AI_CHAT_MODEL_PREMIUM", "gpt-oss-120b")
+CHAT_MODEL_ECONOMY = os.getenv("AI_CHAT_MODEL_ECONOMY", "gpt-oss-20b")
 try:
     BUDGET_DOWNGRADE_AT = float(os.getenv("AI_BUDGET_DOWNGRADE_AT", "0.7") or "0.7")
 except ValueError:
@@ -194,7 +179,7 @@ DEFAULT_MODEL_KEY = "gpt-oss-120b"
 # `fallback_key = self.default_model`, so when the default (Llama 4 Scout) was
 # decommissioned the safety net pointed straight back at the dead model. The
 # chain must always contain an alternative to the default.
-FALLBACK_CHAIN: list[str] = ["gpt-oss-120b", "llama-3-3-70b-128k", "llama-3-1-8b-128k"]
+FALLBACK_CHAIN: list[str] = ["gpt-oss-120b", "gpt-oss-20b"]
 
 # Retired registry keys → live replacement key.
 #
@@ -205,18 +190,22 @@ FALLBACK_CHAIN: list[str] = ["gpt-oss-120b", "llama-3-3-70b-128k", "llama-3-1-8b
 RETIRED_MODEL_ALIASES: dict[str, str] = {
     "llama4-scout": "gpt-oss-120b",
     "llama4-maverick": "gpt-oss-120b",
-    "deepseek-r1-llama70b": "llama-3-3-70b-128k",
+    "llama-3-3-70b-128k": "gpt-oss-120b",
+    "llama-3-1-8b-128k": "gpt-oss-20b",
+    "deepseek-r1-llama70b": "gpt-oss-120b",
     "qwen3-32b": "qwen3-6-27b",
     "llama-guard-4-12b": "gpt-oss-safeguard-20b",
-    "llama3-8b-8192": "llama-3-1-8b-128k",
-    "llama3-70b-8192": "llama-3-3-70b-128k",
-    "mixtral-8x7b-32768": "llama-3-1-8b-128k",
-    "gemma-7b-it": "llama-3-1-8b-128k",
+    "llama3-8b-8192": "gpt-oss-20b",
+    "llama3-70b-8192": "gpt-oss-120b",
+    "mixtral-8x7b-32768": "gpt-oss-20b",
+    "gemma-7b-it": "gpt-oss-20b",
     # Raw API names of retired models, so a raw-name caller is also caught.
     "meta-llama/llama-4-scout-17b-16e-instruct": "gpt-oss-120b",
     "meta-llama/llama-4-maverick-17b-128e-instruct": "gpt-oss-120b",
+    "llama-3.3-70b-versatile": "gpt-oss-120b",
+    "llama-3.1-8b-instant": "gpt-oss-20b",
     "meta-llama/llama-guard-4-12b": "gpt-oss-safeguard-20b",
-    "deepseek-r1-distill-llama-70b": "llama-3-3-70b-128k",
+    "deepseek-r1-distill-llama-70b": "gpt-oss-120b",
     "qwen/qwen3-32b": "qwen3-6-27b",
 }
 
@@ -524,7 +513,7 @@ class AIService:
     # se do system promptu, takže rozpočet drží dvě tvrdé meze níž — profil se
     # nikdy nerozroste přes ~200 tokenů.
     #
-    # Aktualizuje ho levný model (llama-3-1-8b) a jen tehdy, když je proč:
+    # Aktualizuje ho levný model (gpt-oss-20b) a jen tehdy, když je proč:
     # okamžitě po instrukční větě (viz _MEMORY_CUES), jinak nejdřív po
     # MEMORY_UPDATE_EVERY_TURNS výměnách. Fire-and-forget — uživatel na zápis
     # paměti nikdy nečeká.
@@ -532,7 +521,7 @@ class AIService:
     MEMORY_MAX_PROFILE_CHARS = 700
     MEMORY_MAX_TOPICS = 10
     MEMORY_UPDATE_EVERY_TURNS = 6
-    MEMORY_MODEL_KEY = "llama-3-1-8b-128k"
+    MEMORY_MODEL_KEY = "gpt-oss-20b"
 
     _MEMORY_CUES = re.compile(
         r"od\s?teď|odted|pamatuj|zapamatuj|chovej se|říkej mi|rikej mi|oslovuj|"

@@ -4,8 +4,8 @@ Volba modelu podle vyčerpaného rozpočtu a hláška při osobním limitu.
 Ceny na typický chat (1 800 vstupních + 350 výstupních tokenů), změřeno
 z `MODEL_PRICING_USD_PER_MTOK`:
 
-    llama-3.3-70b   0,134 ct/volání  ->   8 965 volání za $12
-    gpt-oss-120b    0,053 ct/volání  ->  22 535 volání za $12
+    gpt-oss-120b    0,048 ct/volání  ->  25 000 volání za $12
+    gpt-oss-20b     0,024 ct/volání  ->  50 000 volání za $12
 
 Při provozu ~120 chatů měsíčně se k prahu nikdo nepřiblíží — je to pojistka
 pro případ, že se bot chytne, ne úspora pro dnešek.
@@ -26,6 +26,14 @@ from bot.services.ai_service import pick_chat_model  # noqa: E402
 
 PREMIUM = "premium-model"
 ECONOMY = "levny-model"
+
+
+@pytest.mark.parametrize(
+    "fraction,expected_key",
+    [(0.0, "gpt-oss-120b"), (0.7, "gpt-oss-20b"), (1.0, "gpt-oss-20b")],
+)
+def test_legacy_chat_defaults_use_live_premium_and_economy_models(fraction, expected_key):
+    assert pick_chat_model(fraction) == expected_key
 
 
 def _pick(frac):
