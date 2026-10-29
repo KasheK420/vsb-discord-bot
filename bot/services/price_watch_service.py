@@ -179,6 +179,35 @@ class Notification:
         return (-history, -source, self.relative_price, self.offer.valid_to, self.offer.price_czk)
 
 
+@dataclass(frozen=True)
+class CreatedWatch:
+    product: Row
+    subscription: Row | None
+    rule: Rule
+    offers: list[Offer]
+    matches: list[Notification]
+
+
+def describe_rule(rule: Rule) -> str:
+    parts = []
+    if rule.price_limit is not None:
+        unit = "l" if rule.unit == "litr" else "balení"
+        volume = (
+            f" ({str(rule.required_volume_l).replace('.', ',')} l)"
+            if rule.required_volume_l is not None
+            else ""
+        )
+        parts.append(f"cena ≤ {_money(rule.price_limit)} Kč/{unit}{volume}")
+    references = {"kupi": "Kupi", "historie": "naší historii", "oboji": "Kupi nebo naší historii"}
+    if rule.drop_percent is not None:
+        parts.append(f"pokles ≥ {rule.drop_percent:f} % proti {references[rule.reference]}")
+    if rule.kupi_drop_percent is not None:
+        parts.append(f"ověřená sleva Kupi ≥ {rule.kupi_drop_percent:f} %")
+    if rule.history_drop_percent is not None:
+        parts.append(f"pokles proti naší historii ≥ {rule.history_drop_percent:f} %")
+    return " **NEBO** ".join(parts)
+
+
 def _positive_int(value: Any) -> int:
     if isinstance(value, bool) or not str(value).isdigit() or int(value) <= 0:
         raise ValueError("Očekáváno kladné celé číslo, nikoli boolean nebo desetinné číslo.")
@@ -238,6 +267,92 @@ class PriceWatchService:
                 }
             )
         return parse_rule(product["rule"])
+
+    def default_watch_rule(self, url: str) -> Rule:
+        cfg = self.settings()
+        if url in {u for _, u in BUILTINS}:
+            return self.public_rule({"owner_id": 0, "url": url}, cfg)
+        return parse_rule(
+            {
+                "kupi_drop_percent": cfg["source_drop_percent"],
+                "history_drop_percent": cfg["history_drop_percent"],
+            }
+        )
+
+    async def create_watch(
+        self,
+        user_id: int,
+        url: str,
+        rule: Rule | None = None,
+        *,
+        public: bool = False,
+        now: datetime | None = None,
+    ) -> CreatedWatch:
+        """Verify the source, then atomically activate a watch with its first snapshot.
+
+        The initial result is a private command preview, not a delivery claim.
+        Normal refresh/delivery can still notify its selected recipient later.
+        Public-posting authorization belongs to the Discord command boundary.
+        """
+        from bot.services.price_source import fetch_offers, validate_product_url
+
+        url = validate_product_url(url)
+        cfg = self.settings()
+        if not cfg["enabled"]:
+            raise ValueError("Hlídače jsou vypnuté. Admin je zapne přes /slevy nastaveni.")
+        if public and url in {u for _, u in BUILTINS}:
+            raise ValueError("Společné limity Monsteru a Kofoly uprav přes /slevy nastaveni.")
+        rule = parse_rule(encode(rule)) if rule is not None else self.default_watch_rule(url)
+        fetcher = self.fetcher or fetch_offers
+        try:
+            offers = await fetcher(url, str(cfg["locality"]))
+            offers = list({offer_key(o): o for o in offers}.values())
+        except Exception as exc:
+            logger.warning("Initial price lookup failed: %s", type(exc).__name__)
+            raise ValueError(
+                "Kupi teď nešlo ověřit. Hlídač nebyl změněn; zkus přidání znovu za chvíli."
+            ) from exc
+        title = (offers[0].title if offers else "") or url.rsplit("/", 1)[-1].replace(
+            "-", " "
+        ).capitalize()
+        product, subscription = await Q.create_watch(
+            self.pool,
+            self.guild_id,
+            user_id,
+            title[:150],
+            url,
+            encode(rule),
+            encode(offers),
+            public=public,
+        )
+        today = (now or datetime.now(PRAGUE)).astimezone(PRAGUE).date()
+        history = [
+            HistoryPoint(decode_offer(r["payload"]), r["day"])
+            for r in await Q.history(self.pool, product["id"], today)
+        ]
+        matches = []
+        for offer in offers:
+            reasons = qualify_offer(offer, rule, history, today)
+            if reasons:
+                price = unit_price(offer, rule.unit)
+                relative = (
+                    price / rule.price_limit
+                    if price is not None and rule.price_limit
+                    else Decimal("Infinity")
+                )
+                matches.append(
+                    Notification(
+                        product,
+                        offer,
+                        reasons,
+                        0 if public else user_id,
+                        subscription["id"] if subscription else None,
+                        rule.unit,
+                        relative,
+                    )
+                )
+        matches.sort(key=lambda note: note.priority)
+        return CreatedWatch(product, subscription, rule, offers, matches)
 
     async def refresh(self, *, now: datetime | None = None) -> list[Notification]:
         now = now or datetime.now(PRAGUE)

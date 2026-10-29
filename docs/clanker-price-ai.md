@@ -34,8 +34,23 @@ time; inferred campaign starts are displayed as "valid until" only.
   personal DM watch; price OR percentage. Reference is `kupi`, `historie` or
   `oboji` and mandatory when specifying a percentage. At most five watches.
 - `/slevy moje`, `/slevy zrusit id`: manage only your own subscriptions.
-- `/slevy pridat url`: VIP/allowed roles can add an exact Kupi product URL
-  privately. It does not grant public-posting rights; subscribe separately.
+- `/slevy pridat url [limit] [jednotka] [pokles_procent] [reference] [verejne]`:
+  VIP/allowed roles/admins can paste an exact Kupi product URL, set price OR
+  percentage limits and immediately activate a personal DM watch. Percentage
+  reference is mandatory when specifying a percentage. Admin-only `verejne:true`
+  creates/updates a shared watch in the configured general channel, without
+  also creating a personal DM subscription. Shared builtin Monster/Kofola rules
+  stay under `/slevy nastaveni`; personal limits can differ independently.
+  Omitting both limits uses Monster/Kofola defaults for those two products, or
+  the configured source/history percentage thresholds for a custom product.
+  The command fetches and evaluates current offers immediately and returns a
+  private confirmation embed; recurring alerts begin at the next scheduled
+  check. This preview does not consume a notification's delivery claim.
+  A source failure leaves the watch unchanged. Product, active subscription
+  and first snapshot are stored in one transaction. Repeating an existing URL
+  updates the watch; public URLs are reused across admins. The guild product
+  lock and user watch lock protect quotas under concurrent commands, including
+  rollback when a new private product would exceed the five-watch limit.
 - `/slevy nastaveni`: admin config; specifying a role toggles that role in
   the allowlist. A VIP role ID of0 grants nobody access.
 - `/slevy sdilet`: admin promotion of a custom product with public rules.

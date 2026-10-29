@@ -6,7 +6,7 @@ import logging
 import time
 from collections import defaultdict
 from collections.abc import Iterable
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 import discord
 from discord import app_commands
@@ -24,6 +24,7 @@ from bot.services.price_watch_service import (
     PriceWatchService,
     can_add_custom,
     decode_offer,
+    describe_rule,
     encode,
     is_admin,
     notification_text,
@@ -36,6 +37,12 @@ from bot.utils.price_gifs import add_price_gif
 logger = logging.getLogger(__name__)
 FALLBACK_LINE = "Dneska má kofein studentskou slevu. Peněženka souhlasí."
 SAFE_MENTIONS = discord.AllowedMentions.none()
+
+
+class PriceTarget(Protocol):
+    id: int
+
+    async def send(self, **kwargs: Any) -> discord.Message: ...
 
 
 def build_digest(notes: Iterable[Notification]) -> tuple[discord.Embed, list[Notification]]:
@@ -278,21 +285,85 @@ class PriceWatchCog(commands.Cog):
         )
 
     @group.command(
-        name="pridat", description="VIP a povolené role mohou přidat vlastní soukromý produkt."
+        name="pridat", description="Vlož Kupi odkaz a rovnou spusť hlídání. Veřejně jen admin."
     )
-    async def pridat(self, interaction: discord.Interaction, url: str) -> None:
+    @app_commands.describe(
+        url="Přímý odkaz https://www.kupi.cz/sleva/produkt",
+        limit="Nejvyšší cena v Kč; stačí splnit cenu NEBO pokles",
+        jednotka="Cenový limit za balení nebo litr",
+        pokles_procent="Pokles 1-99 %; vyber také referenci",
+        reference="Zdroj ceny, vůči které měříme pokles",
+        verejne="Admin: společný hlídač do generalu místo osobních DM",
+    )
+    @app_commands.choices(
+        jednotka=[
+            app_commands.Choice(name="Za balení", value="baleni"),
+            app_commands.Choice(name="Za litr", value="litr"),
+        ],
+        reference=[
+            app_commands.Choice(name="Sleva podle Kupi", value="kupi"),
+            app_commands.Choice(name="Naše historie", value="historie"),
+            app_commands.Choice(name="Oba zdroje (stačí jeden)", value="oboji"),
+        ],
+    )
+    async def pridat(
+        self,
+        interaction: discord.Interaction,
+        url: str,
+        limit: float | None = None,
+        jednotka: str = "baleni",
+        pokles_procent: int | None = None,
+        reference: str | None = None,
+        verejne: bool = False,
+    ) -> None:
         await interaction.response.defer(ephemeral=True)
         cfg = self.service.settings()
         if not can_add_custom(interaction.user, self.bot.config, cfg["allowed_role_ids"]):
             raise ValueError("Vlastní produkty mohou přidávat VIP a povolené role.")
+        if verejne and not is_admin(interaction.user, self.bot.config):
+            raise ValueError("Společného hlídače do generalu může přidat jen admin.")
         url = validate_product_url(url)
-        title = url.rsplit("/", 1)[-1].replace("-", " ").capitalize()
-        product = await Q.add_product(
-            self.service.pool, cast(int, interaction.guild_id), interaction.user.id, title, url
+        if pokles_procent is not None and reference is None:
+            raise ValueError("U procentního poklesu vyber referenci: kupi, historie nebo oboji.")
+        rule = (
+            parse_rule(
+                {
+                    "price_limit": str(limit) if limit is not None else None,
+                    "unit": jednotka,
+                    "drop_percent": str(pokles_procent) if pokles_procent is not None else None,
+                    "reference": reference or "oboji",
+                }
+            )
+            if limit is not None or pokles_procent is not None
+            else None
         )
+        result = await self.service.create_watch(interaction.user.id, url, rule, public=verejne)
+        embed, included = build_digest(result.matches)
+        embed.title = "Hlídač běží"
+        destination = (
+            f"společně do <#{cfg['channel_id']}>"
+            if verejne
+            else "osobně do DM (musíš je mít povolené)"
+        )
+        status = (
+            f"Teď vyhovuje {len(result.matches)} z {len(result.offers)} nabídek."
+            if result.offers
+            else "Teď není dostupná žádná nabídka."
+        )
+        description = neutralize_mentions(
+            f"**#{result.product['id']} {result.product['title']}** · {destination}\n"
+            f"{describe_rule(result.rule)}\n\n"
+            f"{status} První kontrola hotová.\n"
+            f"Automatické kontroly každých {cfg['interval_hours']} h; upozornění od další kontroly."
+        )[:1000]
+        embed.set_footer(text=f"/slevy prehled produkt:{result.product['id']} · /slevy moje")
+        description_budget = 6000 - (len(embed) - len(embed.description or ""))
+        embed.description = description[:description_budget]
+        await add_price_gif(embed, included, self.gifs)
         await interaction.followup.send(
-            f"Přidáno soukromě jako **#{product['id']} {title}**. Nastav si /slevy hlidat; nabídky se načtou při příští kontrole.",
+            embed=embed,
             ephemeral=True,
+            allowed_mentions=SAFE_MENTIONS,
         )
 
     @group.command(name="nastaveni", description="Admin: společné limity, lokalita, kanál a role.")
@@ -393,14 +464,14 @@ class PriceWatchCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         if not is_admin(interaction.user, self.bot.config):
             raise ValueError("Přehled doručení smí číst jen správce.")
-        records = await Q.uncertain(self.service.pool, interaction.guild_id)
+        records = await Q.uncertain(self.service.pool, cast(int, interaction.guild_id))
         text = "\n".join(
             f"#{r['id']} · kanál {r['payload']['channel_id']} · {r['error'] or 'ruční ověření'}"
             for r in records
         )
         await interaction.followup.send(text[:1800] or "Žádná nejistá doručení.", ephemeral=True)
 
-    async def _target(self, recipient_id: int) -> discord.abc.Messageable:
+    async def _target(self, recipient_id: int) -> PriceTarget:
         guild = self.bot.get_guild(self.bot.config.guild_id)
         if guild is None:
             raise RuntimeError("Guild unavailable")
