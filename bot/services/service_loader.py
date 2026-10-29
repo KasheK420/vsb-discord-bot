@@ -632,7 +632,7 @@ async def get_service_status() -> dict:
                 "requests_last_hour": usage_stats.get("requests_last_hour", 0),
                 "available_models": usage_stats.get("available_models", 0),
                 "provider": usage_stats.get("provider", "local"),
-                "model": usage_stats.get("model"),
+                "model": str(usage_stats.get("model") or "unavailable"),
                 "fallback_reason": usage_stats.get("fallback_reason", ""),
             }
     except Exception as e:

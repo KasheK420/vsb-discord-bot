@@ -245,6 +245,7 @@ class PriceWatchService:
         cfg = self.settings()
         if not cfg["enabled"]:
             return []
+        fetcher: OfferFetcher
         if self.fetcher is None:
             from bot.services.price_source import fetch_offers
 
