@@ -13,3 +13,5 @@ tzdata>=2024.1
 # balík dodá na obojí stejnou verzi binárky — jinak by "u mě to jde" mohlo být
 # rozdílem verzí ffmpegu.
 imageio-ffmpeg>=0.5
+# Pinned locality-aware parser; price_source bounds HTTP and isolates parsing.
+kupiapi @ https://github.com/vorava/kupiapi/archive/316503712b79daa1fbc9485a28ef4cbd6b01d080.zip
