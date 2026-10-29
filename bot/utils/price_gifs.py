@@ -34,10 +34,10 @@ async def add_price_gif(
     """Best-effort one thumbnail, based only on the offers actually being sent."""
     brands = set()
     for note in notes:
-        url = urlsplit(note.offer.source_url)
-        if url.hostname != "www.kupi.cz" or not url.path.startswith("/sleva/"):
+        parsed_url = urlsplit(note.offer.source_url)
+        if parsed_url.hostname != "www.kupi.cz" or not parsed_url.path.startswith("/sleva/"):
             continue
-        slug = url.path.removeprefix("/sleva/")
+        slug = parsed_url.path.removeprefix("/sleva/")
         if "monster-energy" in slug:
             brands.add("monster")
         elif slug == "kofola" or slug.startswith("kofola-"):
