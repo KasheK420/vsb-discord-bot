@@ -10,12 +10,29 @@ import logging
 import os
 import random
 import re
+import time
+import uuid
 from collections import defaultdict, deque  # <-- added
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
 
 import aiohttp
 
+from bot.services.ai_budget_service import (
+    AIBudgetService,
+    BudgetUnavailable,
+    LimitReached,
+    UnknownPrice,
+)
+from bot.services.ai_routing import (
+    GROQ_MODELS,
+    SHORT_PURPOSES,
+    bound_history,
+    select_route,
+    with_model,
+)
+from bot.services.anthropic_client import AnthropicClient, ProviderError, classify_error
 from bot.services.logging_service import EmbedLogger, LogCategory, LogLevel
 from bot.utils.mention_guard import contains_mention, neutralize_mentions
 
@@ -81,15 +98,15 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "ctx": 131_072,
         "tps": 500,
         "in_price": 0.15,
-        "out_price": 0.75,
+        "out_price": 0.60,
     },
     "gpt-oss-20b": {
         "display": "OpenAI GPT-OSS 20B",
         "api_name": "openai/gpt-oss-20b",
         "ctx": 131_072,
         "tps": 1000,
-        "in_price": 0.10,
-        "out_price": 0.50,
+        "in_price": 0.075,
+        "out_price": 0.30,
     },
     "llama-3-3-70b-128k": {
         "display": "Llama 3.3 70B Versatile 128k",
@@ -220,6 +237,13 @@ class AIService:
         self.config = Config()
         self.embed_logger: EmbedLogger | None = None
         self.groq_api_key: str | None = None
+        self.anthropic_api_key: str | None = None
+        self.supported_anthropic_models: set[str] = set()
+        self.budget_service = AIBudgetService(config=self.config)
+        self.active_provider = "local"
+        self.last_model: str | None = None
+        self.fallback_reason = "not_initialized"
+        self._model_override: str | None = None
         self.supported_api_models: set[str] = set()
         self.groq_base_url = "https://api.groq.com/openai/v1"
 
@@ -239,7 +263,7 @@ class AIService:
         # Per-user usage limits (rolling windows)  <-- NEW
         self.user_limits = {
             "per_hour": 10,
-            "per_day": 50,
+            "per_day": getattr(self.config, "ai_daily_user_limit", 30),
             "per_week": 200,
         }
         self.user_events = defaultdict(
@@ -312,6 +336,20 @@ class AIService:
     def attach_usage_service(self, usage_service) -> None:
         """Attach a GroqUsageService used for cost recording + budget cut-off."""
         self.usage_service = usage_service
+
+    def attach_budget_service(self, budget_service: Any) -> None:
+        """Inject durable provider accounting (also the test transport seam)."""
+        self.budget_service = budget_service
+
+    def provider_snapshot(self) -> dict[str, Any]:
+        return {
+            "provider": self.active_provider,
+            "model": self.last_model,
+            "fallback_reason": self.fallback_reason,
+            "configured_provider": (
+                "anthropic" if self.anthropic_api_key else "groq" if self.groq_api_key else "local"
+            ),
+        }
 
     # ---------------------------------------------------------------- #
     # Language selection helpers (pure, testable)
@@ -759,10 +797,12 @@ class AIService:
                 system_prompt=system,
                 max_tokens=400,
                 temperature=0.0,
-                model=self.MEMORY_MODEL_KEY,
+                model=None,
                 respect_input_language=False,
                 purpose="memory",
             )
+            if result.get("finish_reason") in ("max_tokens", "length", "refusal", "unavailable"):
+                return
             parsed = self.parse_memory_json(result.get("content") or "")
             if parsed is None:
                 return
@@ -985,203 +1025,88 @@ class AIService:
         return "\n".join(parts)
 
     def get_default_personas(self) -> list[dict[str, str]]:
-        """Built-in personas for fun tag replies."""
+        """Natural Discord reply styles; stronger teasing is explicit opt-in."""
+        common = (
+            "Piš přirozeně jako spolužák na Discordu. Žádný hraný přízvuk, roleplay, "
+            "nucený slang, catchphrase ani náhodné memy. Vtip jen když se hodí; "
+            "užitečná odpověď má přednost. Délku přizpůsob otázce, neopakuj pozdrav. "
+            "U zdraví, závislostí, šikany, násilí, smutku nebo osobní krize vynech humor. "
+        )
         return [
             {
-                "key": "pirate",
-                "name": "Sarcastic Pirate",
-                "style": (
-                    "Answer like a witty pirate captain at sea. Sprinkle light nautical phrases, be playful "
-                    "but always helpful. Keep replies short (1-3 sentences). No profanity or insults."
-                ),
-                "prefix": "Pirate",
+                "key": "classmate",
+                "name": "Spolužák",
+                "style": common + "Mluv normálně, mile a přímo. Pomoz bez školometského tónu.",
             },
             {
-                "key": "grandma",
-                "name": "Wholesome Grandma",
-                "style": (
-                    "Answer like a kind, wholesome grandmother who bakes and gives gentle advice. "
-                    "Be warm and encouraging. Keep replies short (1-3 sentences)."
+                "key": "dry",
+                "name": "Suchý humor",
+                "style": common
+                + (
+                    "Klidný suchý humor: nanejvýš jedna nenápadná poznámka k situaci. "
+                    "Neshazuj člověka ani jeho otázku. Když vtip nesedí, prostě odpověz."
                 ),
-                "prefix": "Grandma",
             },
             {
-                "key": "cyberpunk",
-                "name": "Cyberpunk Hacker",
-                "style": (
-                    "Answer like a cool cyberpunk netrunner. Use subtle futuristic vibe, but keep practical. "
-                    "Short and helpful (1-3 sentences)."
+                "key": "concise",
+                "name": "Bez omáčky",
+                "style": common
+                + (
+                    "Začni rovnou odpovědí nebo dalším konkrétním krokem. "
+                    "Krátké věty, minimum odboček; složitou věc vysvětli pořádně."
                 ),
-                "prefix": "Netrunner",
             },
             {
-                "key": "bard",
-                "name": "Medieval Bard",
-                "style": (
-                    "Answer like a medieval bard. Light rhyme or rhythm is okay, keep it tasteful and brief "
-                    "(1-3 sentences). Focus on being helpful."
+                "key": "debugger",
+                "name": "Debug parťák",
+                "style": common
+                + (
+                    "Postupuj jako trpělivý technický parťák: co víme, nejpravděpodobnější "
+                    "příčina, jeden ověřitelný krok. Nehádej chybějící výpisy ani výsledky. "
+                    "Když nejde o techniku, odpověz normálně bez technických metafor."
                 ),
-                "prefix": "Bard",
             },
             {
-                "key": "haiku",
-                "name": "Haiku Minimalist",
-                "style": (
-                    "Answer as a minimalist poet. Use a calm tone. Prefer 1-2 short lines, haiku-like when possible. "
-                    "Keep the info correct and useful."
+                "key": "roast",
+                "name": "Lehký roast (na vlastní žádost)",
+                "style": common
+                + (
+                    "Autor dotazu si sám výslovně zapnul lehké popichování. "
+                    "Smíš přidat jednu mírnou narážku na jeho aktuální situaci, pak pomoz. "
+                    "Terčem smí být jen autor, nikdy další člověk z citace či historie. "
+                    "Žádné ponižování, vzhled, identita, intimita, trauma ani zdravotní stav. "
+                    "Nesnaž se roast vynutit, když se nehodí."
                 ),
-                "prefix": "Haiku",
-            },
-            {
-                "key": "dm",
-                "name": "Dungeon Master",
-                "style": (
-                    "Answer like a friendly tabletop Dungeon Master describing outcomes clearly and briefly. "
-                    "1-3 sentences, helpful and direct."
-                ),
-                "prefix": "DM",
-            },
-            {
-                "key": "shakespeare",
-                "name": "Shakespearean",
-                "style": (
-                    "Answer with a light Shakespearean flair. Flowery but concise (1-3 sentences). "
-                    "Clarity over theatrics."
-                ),
-                "prefix": "Shakespeare",
-            },
-            {
-                "key": "support",
-                "name": "Overly Polite Tech Support",
-                "style": (
-                    "Answer like a friendly tech support agent. Polite, concise, and solution-focused "
-                    "(1-3 sentences)."
-                ),
-                "prefix": "Support",
             },
         ]
 
     def choose_persona(self, forced_key: str | None = None) -> dict[str, str]:
+        """Select a known style; retired names fall back to a normal classmate.
+
+        Roast never enters random rotation, including stale custom rotations.
+        Custom prompt bodies are deliberately not reused from legacy roleplay.
         """
-        Return a persona dict. If forced_key matches a key or name (case-insensitive), use it;
-        otherwise choose randomly from default list.
-        """
-        personas = getattr(self, "personas", None) or self.get_default_personas()
+        personas = self.get_default_personas()
+        by_key = {p["key"]: p for p in personas}
         if forced_key:
-            k = forced_key.strip().lower()
-            for p in personas:
-                if p["key"] == k or p["name"].lower() == k:
-                    return p
-        return random.choice(personas)
+            needle = forced_key.strip().casefold()
+            for persona in personas:
+                if needle in {persona["key"], persona["name"].casefold()}:
+                    return persona
+            return by_key["classmate"]
+        safe_keys = {"classmate", "dry", "concise"}
+        custom = getattr(self, "personas", None)
+        if custom:
+            available = [by_key[p.get("key")] for p in custom if p.get("key") in safe_keys]
+            return random.choice(available) if available else by_key["classmate"]
+        return random.choice([p for p in personas if p["key"] in safe_keys])
 
-    # ---- Topic-triggered personas (NOT in the random rotation) ----
-    # Picked only when the user's message matches the persona's trigger words;
-    # the usual serious-message/serious-channel gating in the cog still applies.
     def get_topic_personas(self) -> list[dict[str, Any]]:
-        """Personas bound to a message topic via trigger word forms.
-
-        Triggers are explicit word forms (matched with word boundaries), NOT
-        stems — stems caused false positives (drogerie, trávník, fetch...).
-        """
-        return [
-            {
-                "key": "smazka",
-                "name": "Vysmátá Smažka",
-                "triggers": [
-                    "droga",
-                    "drogy",
-                    "drogu",
-                    "drogách",
-                    "drogama",
-                    "drogami",
-                    "piko",
-                    "piku",
-                    "pika",
-                    "pervitin",
-                    "perník",
-                    "tráva",
-                    "trávu",
-                    "trávy",
-                    "hulení",
-                    "hulit",
-                    "hulíme",
-                    "zahulit",
-                    "joint",
-                    "weed",
-                    "ganja",
-                    "marihuana",
-                    "marihuanu",
-                    "kokain",
-                    "heroin",
-                    "lsd",
-                    "extáze",
-                    "mdma",
-                    "houbičky",
-                    "fet",
-                    "fetka",
-                    "feťák",
-                    "smažka",
-                ],
-                "style": (
-                    "Odpověz jako přehnaně vysmátá komická karikatura 'smažky': "
-                    "pohodový chill, pomalejší chápání, občas se ztratíš v půlce "
-                    "myšlenky a máš neodolatelnou chuť na brambůrky. Jemná parodie, "
-                    "1-3 věty, odpověď musí být pořád věcně správná a užitečná. "
-                    "PŘÍSNÉ HRANICE: NIKDY neschvaluj, nedoporučuj ani nenaváděj "
-                    "k užívání či shánění drog, žádné návody, dávkování ani "
-                    "romantizace. Pokud je dotaz vážný (závislost, zdraví, prosba "
-                    "o pomoc), personu úplně vypni a odpověz normálně, věcně "
-                    "a doporuč odbornou pomoc."
-                ),
-                "prefix": "Smažka",
-            },
-            {
-                "key": "roadman",
-                "name": "UK Roadman",
-                "triggers": [
-                    "roadman",
-                    "grime",
-                    "drill",
-                    "innit",
-                    "bruv",
-                    "mandem",
-                    "wagwan",
-                    "peng",
-                    "skeng",
-                    "london",
-                ],
-                "style": (
-                    "Answer like a friendly Gen Z London roadman — light slang "
-                    "('bruv', 'innit', 'peak', 'mandem', 'wagwan'), playful energy. "
-                    "Pokud uživatel píše česky, odpověz česky a slang jen lehce "
-                    "přimíchej. 1-3 věty, vždy užitečné a správné. Je to parodie "
-                    "SUBKULTURY (UK drill/grime scéna), nikdy parodie etnika — "
-                    "žádné slury, žádné rasové stereotypy."
-                ),
-                "prefix": "Roadman",
-            },
-        ]
+        """Legacy API: topic keywords no longer force a subculture caricature."""
+        return []
 
     def match_topic_persona(self, text: str) -> dict[str, Any] | None:
-        """Return the first topic persona whose trigger words appear in ``text``
-        (word-boundary match, case-insensitive), or None."""
-        if not text:
-            return None
-        regexes = getattr(self, "_topic_persona_regexes", None)
-        if regexes is None:
-            regexes = self._topic_persona_regexes = [
-                (
-                    re.compile(
-                        r"\b(?:" + "|".join(map(re.escape, p["triggers"])) + r")\b",
-                        re.IGNORECASE,
-                    ),
-                    p,
-                )
-                for p in self.get_topic_personas()
-            ]
-        for rx, persona in regexes:
-            if rx.search(text):
-                return persona
+        """Keep old callers compatible without making sensitive topics a joke."""
         return None
 
     # Registry helpers
@@ -1427,7 +1352,7 @@ class AIService:
             self._cache_misses += 1
             return None
         ts, value = entry
-        if (datetime.now(UTC).timestamp() - ts) > self.cache_ttl_seconds:
+        if (datetime.now(UTC).timestamp() - ts) >= self.cache_ttl_seconds:
             self._response_cache.pop(key, None)
             self._cache_misses += 1
             return None
@@ -1477,7 +1402,7 @@ class AIService:
         if not dead:
             return
 
-        default_api = self.MODEL_REGISTRY[self.default_model]["api_name"]
+        default_api = self.resolve_model_name(self._model_override or DEFAULT_MODEL_KEY)
         default_is_dead = default_api not in self.supported_api_models
 
         logger.error(
@@ -1509,7 +1434,13 @@ class AIService:
         while True:
             try:
                 await asyncio.sleep(MODEL_REFRESH_INTERVAL_SECONDS)
-                await self.refresh_supported_models()
+                if self.groq_api_key:
+                    await self.refresh_supported_models()
+                if self.anthropic_api_key:
+                    try:
+                        self.supported_anthropic_models = await self._anthropic_client().models()
+                    except (ProviderError, aiohttp.ClientError, TimeoutError):
+                        self.supported_anthropic_models = set()
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # never let this loop kill itself
@@ -1535,6 +1466,9 @@ class AIService:
                     },
                 ) as r,
             ):
+                if r.status != 200:
+                    self.supported_api_models = set()
+                    raise ProviderError("models_unavailable", r.status)
                 data = await r.json()
                 self.supported_api_models = {m["id"] for m in data.get("data", [])}
                 logger.info(f"[AI] Groq account can use {len(self.supported_api_models)} models.")
@@ -1556,6 +1490,7 @@ class AIService:
 
         except Exception as e:
             logger.warning(f"[AI] Could not refresh supported models: {e}")
+            self.supported_api_models = set()
             if self.embed_logger:
                 await self.embed_logger.log_error(
                     service="AI Service",
@@ -1563,279 +1498,397 @@ class AIService:
                     context="Failed to refresh supported models from Groq API",
                 )
 
-    async def setup(self, embed_logger: EmbedLogger | None = None):
-        """Initialize AI service"""
+    async def setup(self, embed_logger: EmbedLogger | None = None) -> None:
         self.embed_logger = embed_logger
-
-        # Register a periodic flush job that turns the per-request aggregation
-        # counters (bumped in generate_response) into ONE self-updating
-        # "AI aktivita (dnes)" embed instead of an embed per request.
-        # Graceful: older loggers without register_flush_job simply skip this
-        # (and per-request bump() calls become no-ops via hasattr checks).
-        if self.embed_logger is not None and hasattr(self.embed_logger, "register_flush_job"):
-            try:
-                self.embed_logger.register_flush_job(
-                    LogCategory.AI,
-                    "ai_activity_summary",
-                    "🤖 AI aktivita (dnes)",
-                )
-            except Exception as e:
-                logger.debug("AI activity flush job registration failed (non-fatal): %s", e)
-
-        # Get Groq API key from config
         self.groq_api_key = getattr(self.config, "groq_api_key", None)
-
-        if not self.groq_api_key:
-            logger.error("GROQ_API_KEY not configured")
-            if self.embed_logger:
-                await self.embed_logger.log_error(
-                    service="AI Service",
-                    error=Exception("GROQ_API_KEY not configured"),
-                    context="Service initialization - missing API key",
-                )
-            return
-
-        if self.embed_logger:
-            await self.embed_logger.log_system_event(
-                title="AI Service Started",
-                description="Groq API service initialized successfully",
-                level=LogLevel.SUCCESS,
-                fields=[
-                    ("API Provider", "Groq", True),
-                    (
-                        "Default Model",
-                        f"{self.MODEL_REGISTRY[self.default_model]['display']}",
-                        True,
-                    ),
-                    ("API Model", f"`{self.MODEL_REGISTRY[self.default_model]['api_name']}`", True),
-                    ("Rate Limit", f"{self.requests_per_minute} req/min", True),
-                    ("Available Models", f"{len(self.MODEL_REGISTRY)} registered", True),
-                    ("Status", "🟢 Ready", True),
-                ],
+        self.anthropic_api_key = getattr(self.config, "anthropic_api_key", None)
+        if embed_logger is not None and hasattr(embed_logger, "register_flush_job"):
+            embed_logger.register_flush_job(
+                LogCategory.AI, "ai_activity_summary", "🤖 AI aktivita (dnes)"
             )
-
-        # Refresh supported models from Groq (also audits the registry).
-        await self.refresh_supported_models()
-
-        # Keep that list fresh — Groq retires models on announced dates and a
-        # long-running container would otherwise trust a stale snapshot forever.
-        if self._model_refresh_task is None:
+        try:
+            await self.budget_service.setup(embed_logger)
+        except BudgetUnavailable:
+            logger.warning("AI ledger unavailable; paid calls remain blocked")
+        # Model listing is read-only and does not spend inference credit.
+        if self.anthropic_api_key:
+            try:
+                self.supported_anthropic_models = await self._anthropic_client().models()
+            except (ProviderError, aiohttp.ClientError, TimeoutError):
+                self.supported_anthropic_models = set()
+                logger.warning("Anthropic model validation unavailable; Claude calls blocked")
+        if self.groq_api_key:
+            await self.refresh_supported_models()
+        if (self.groq_api_key or self.anthropic_api_key) and self._model_refresh_task is None:
             self._model_refresh_task = asyncio.create_task(
                 self._model_refresh_loop(), name="ai-model-refresh-loop"
             )
+        self.fallback_reason = (
+            "awaiting_first_request"
+            if self.anthropic_api_key or self.groq_api_key
+            else "missing_keys"
+        )
+        logger.info(
+            "AI initialized: Claude=%s, Groq=%s; actual provider=%s",
+            bool(self.anthropic_api_key),
+            bool(self.groq_api_key),
+            self.active_provider,
+        )
 
-        logger.info("AI service initialized with Groq API")
+    def _anthropic_client(self) -> AnthropicClient:
+        return AnthropicClient(
+            self.anthropic_api_key or "",
+            workspace_id=getattr(self.config, "anthropic_workspace_id", ""),
+            timeout=getattr(self.config, "anthropic_timeout_seconds", 20),
+        )
+
+    async def _generate_anthropic(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._anthropic_client().generate(**kwargs)
+
+    async def _generate_groq(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        model: str,
+        max_tokens: int,
+        temperature: float,
+        timeout: float,
+    ) -> dict[str, Any]:
+        started = time.monotonic()
+        # gpt-oss uses max_completion_tokens for visible + reasoning output.
+        body = {
+            "model": model,
+            "messages": messages,
+            "max_completion_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }
+        try:
+            async with (
+                aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session,
+                session.post(
+                    f"{self.groq_base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self.groq_api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=body,
+                ) as response,
+            ):
+                try:
+                    data = await response.json()
+                except (ValueError, aiohttp.ContentTypeError):
+                    raise ProviderError("malformed", response.status, uncertain=True) from None
+                if response.status != 200:
+                    raise ProviderError(
+                        classify_error(response.status, data),
+                        response.status,
+                        uncertain=response.status >= 500,
+                    )
+                choices = data.get("choices") or []
+                if not choices or not isinstance(choices[0].get("message"), dict):
+                    raise ProviderError("empty", uncertain=True)
+                content = choices[0]["message"].get("content") or ""
+                if not content and not choices[0]["message"].get("refusal"):
+                    raise ProviderError("empty", uncertain=True)
+                return {
+                    "content": content or choices[0]["message"].get("refusal", ""),
+                    "usage": data.get("usage"),
+                    "model": data.get("model") or model,
+                    "provider": "groq",
+                    "finish_reason": (
+                        "refusal"
+                        if choices[0]["message"].get("refusal")
+                        else choices[0].get("finish_reason")
+                    ),
+                    "response_time": time.monotonic() - started,
+                }
+        except (TimeoutError, aiohttp.ClientError):
+            raise ProviderError("transient", uncertain=True) from None
+
+    async def _provider_transition(self, provider: str, state: str, reason: str = "") -> None:
+        changed = await self.budget_service.set_provider_state(provider, state, reason)
+        if changed and self.embed_logger:
+            with suppress(Exception):
+                await self.embed_logger.log_custom(
+                    service="AI Service",
+                    title="AI provider status changed",
+                    description=f"{provider}: {state}",
+                    level=LogLevel.INFO if state == "closed" else LogLevel.WARNING,
+                    fields={"Provider": provider, "State": state, "Reason": reason},
+                )
+
+    async def reset_provider_breaker(self, provider: str = "anthropic") -> None:
+        """Trusted admin recovery after credit/configuration has been corrected.
+
+        Calendar rollover never calls this method. Next request still reserves
+        budget and validates the account model allowlist before inference.
+        """
+        if provider not in ("anthropic", "groq"):
+            raise ValueError("Unknown provider")
+        await self._provider_transition(provider, "closed", "admin_verified_recovery")
+
+    def _local_response(self, reason: str) -> dict[str, Any]:
+        self.active_provider, self.last_model, self.fallback_reason = "local", None, reason
+        return {
+            "content": "AI je teď dočasně nedostupná nebo má vyčerpaný limit. Zkus to prosím později.",
+            "provider": "local",
+            "model": None,
+            "usage": {},
+            "finish_reason": "unavailable",
+            "response_time": 0.0,
+            "fallback_reason": reason,
+        }
 
     async def generate_response(
         self,
         messages: list[dict[str, str]],
         model: str | None = None,
-        max_tokens: int = 1000,
+        max_tokens: int | None = None,
         temperature: float = 0.7,
         system_prompt: str | None = None,
         *,
         respect_input_language: bool = True,
         purpose: str = "chat",
+        user_id: str | None = None,
+        authorized_complex: bool = False,
+        admin_override: bool = False,
     ) -> dict[str, Any]:
-        """Generate AI response using Groq API"""
-        if not self.groq_api_key:
-            error = Exception("Groq API key not configured")
-            if self.embed_logger:
-                await self.embed_logger.log_error(
-                    service="AI Service", error=error, context="Generate response - API key missing"
-                )
-            raise error
-
-        # ---- Hard budget cut-off (cost governance) ----
-        # NEVER silently fail: raise a user-visible BudgetExceededError instead of
-        # calling Groq when we are over the monthly budget.
-        if self.usage_service is not None:
+        """Reserve -> one bounded attempt -> settle; Claude primary, Groq fallback."""
+        deadline = time.monotonic() + getattr(self.config, "ai_request_deadline_seconds", 45)
+        # Legacy injected guards remain respected for Groq-only callers. Modern
+        # provider accounting below always runs and never fails open.
+        if (
+            not self.anthropic_api_key
+            and self.usage_service is not None
+            and hasattr(self.usage_service, "is_over_budget")
+        ):
             try:
-                over = await self.usage_service.is_over_budget()
-            except Exception:
-                over = False  # never block on a governance failure
-            if over:
-                if self.embed_logger:
-                    await self.embed_logger.log_warning(
-                        title="AI Budget Exhausted",
-                        description="Groq monthly budget reached — request blocked before API call.",
-                        fields={
-                            "Purpose": purpose,
-                            "Budget": f"${getattr(self.usage_service, 'monthly_budget_usd', 0):.2f}",
-                            "Action": "Request blocked",
-                        },
+                if await self.usage_service.is_over_budget():
+                    raise BudgetExceededError(
+                        "Tento měsíc mám vyčerpaný AI rozpočet, zkus to prosím později."
                     )
-                raise BudgetExceededError(
-                    "Tento měsíc mám vyčerpaný AI rozpočet, zkus to prosím později."
-                )
-
-        # Rate limiting check
+            except BudgetExceededError:
+                raise
+            except Exception:
+                return self._local_response("ledger_unavailable")
         if not await self._check_rate_limit():
-            if self.embed_logger:
-                await self.embed_logger.log_warning(
-                    title="AI Rate Limit Hit",
-                    description="Request blocked due to rate limiting",
-                    fields={
-                        "Rate Limit": f"{self.requests_per_minute} req/min",
-                        "Recent Requests": str(len(self.requests_made)),
-                        "Action": "Request blocked",
-                    },
-                )
             raise RateLimitError("Mám teď moc požadavků najednou, zkus to prosím za chvilku.")
-
-        # Build messages
-        api_messages: list[dict[str, str]] = []
+        if not self.anthropic_api_key and not self.groq_api_key:
+            return self._local_response("missing_keys")
+        api_messages = []
         if system_prompt:
             api_messages.append({"role": "system", "content": system_prompt})
         if respect_input_language:
             api_messages.append({"role": "system", "content": self._preserve_language_directive})
         api_messages.extend(messages)
-
-        # Resolve the request to a model this account can actually call.
-        # pick_supported_model() walks FALLBACK_CHAIN when the requested model
-        # is not served, so a decommissioned model degrades instead of 404-ing.
-        requested_key = model or self.default_model
-        requested_api = self.MODEL_REGISTRY[self.resolve_model_key(requested_key)]["api_name"]
-        model_key, api_model = self.pick_supported_model(requested_key)
-
-        if api_model != requested_api:
-            logger.warning(
-                "[AI] Requested model %r (%s) unavailable; using %r (%s).",
-                requested_key,
-                requested_api,
-                model_key,
-                api_model,
+        if max_tokens is not None:
+            api_messages.insert(
+                0,
+                {
+                    "role": "system",
+                    "content": f"Keep the visible answer concise, targeting at most {max(1, max_tokens)} tokens. "
+                    "This brevity target applies to the visible answer, not private reasoning.",
+                },
             )
-            if self.embed_logger:
-                await self.embed_logger.log_custom(
-                    service="AI Service",
-                    title="Model Not Available - Falling Back",
-                    description="Requested model is not served by this Groq account, using a live alternative.",
-                    level=LogLevel.WARNING,
-                    fields={
-                        "Requested": f"{requested_key} → `{requested_api}`",
-                        "Fallback": f"{model_key} → `{api_model}`",
-                    },
-                )
-
-        request_data = {
-            "model": api_model,
-            "messages": api_messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": False,
-        }
-
-        start_time = datetime.now(UTC)
-
+        if (
+            not api_messages
+            or len(api_messages) > 64
+            or any(not isinstance(m.get("content"), str) for m in api_messages)
+        ):
+            return self._local_response("invalid_input")
+        # Bounded text only: one token per UTF-8 byte, plus 128 per turn and
+        # 512 request framing tokens is a conservative upper bound. We do not
+        # assume English chars/token, cache hits, or exclude system/history.
+        upper_input = 512 + sum(len(m["content"].encode("utf-8")) + 128 for m in api_messages)
         try:
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=GROQ_TIMEOUT_S)
-            ) as session:
-                headers = {
-                    "Authorization": f"Bearer {self.groq_api_key}",
-                    "Content-Type": "application/json",
-                }
-                async with session.post(
-                    f"{self.groq_base_url}/chat/completions",
-                    headers=headers,
-                    json=request_data,
-                ) as response:
-                    if response.status != 200:
-                        error_text = await response.text()
-                        logger.error(f"Groq API error {response.status}: {error_text}")
-                        error = Exception(f"Groq API error: {response.status}")
-                        if self.embed_logger:
-                            await self.embed_logger.log_error(
-                                service="AI Service",
-                                error=error,
-                                context=f"API request failed - Status: {response.status}, Model: {api_model}",
-                            )
-                        raise error
-
-                    result = await response.json()
-                    self.requests_made.append(datetime.now(UTC))
-
-                    if "choices" not in result or not result["choices"]:
-                        error = Exception("No response from Groq API")
-                        if self.embed_logger:
-                            await self.embed_logger.log_error(
-                                service="AI Service",
-                                error=error,
-                                context=f"Empty response from API - Model: {api_model}",
-                            )
-                        raise error
-
-                    content = result["choices"][0]["message"]["content"] or ""
-
-                    # Nic, co model vygeneruje, nesmí označit člověka ani roli.
-                    #
-                    # Sedí to tady, na jediném místě, kudy prochází každá
-                    # odpověď od modelu, a ne u odesílání: volajících je přes
-                    # šedesát a stačí, aby si jeden nevzpomněl. Zákaz je
-                    # bezvýjimečný schválně — žádná funkce bota nepotřebuje,
-                    # aby zmínku vyrobil model. Kde je zmínka potřeba (výherci
-                    # soutěží, upozornění adminů), skládá ji kód z ID, které
-                    # sám zná.
-                    #
-                    # Důvod je z 2026-08-03: lidi modelu nadiktovali, ať nahrazuje
-                    # podstatná jména za `<@…>`, a bot začal označovat cizí lidi.
-                    # Modelu se dá napsat, že to dělat nemá; poslechne, dokud mu
-                    # někdo nenapíše opak. Tahle vrstva na přemlouvání neslyší.
-                    if content and contains_mention(content):
-                        logger.warning(
-                            "[AI] model vygeneroval zmínku (purpose=%s) — neutralizováno",
-                            purpose,
-                        )
-                        content = neutralize_mentions(content)
-
-                    end_time = datetime.now(UTC)
-                    response_time = (end_time - start_time).total_seconds()
-
-                    usage = result.get("usage", {})
-                    total_tokens = usage.get("total_tokens", 0)
-
-                    # ---- Cost governance: record usage (graceful, never fatal) ----
-                    if self.usage_service is not None:
-                        try:
-                            await self.usage_service.record_usage(
-                                model=result.get("model") or api_model,
-                                usage=usage,
-                                purpose=purpose,
-                            )
-                        except Exception as rec_err:
-                            logger.debug("record_usage failed (non-fatal): %s", rec_err)
-
-                    # Aggregate per-request activity into in-memory counters
-                    # instead of emitting one embed per request. A registered
-                    # flush job (see setup) periodically rolls these up into a
-                    # single self-updating "AI aktivita (dnes)" embed.
-                    # Graceful: skip entirely on loggers without bump().
-                    if self.embed_logger is not None and hasattr(self.embed_logger, "bump"):
-                        try:
-                            self.embed_logger.bump(LogCategory.AI, "requests")
-                            if total_tokens:
-                                self.embed_logger.bump(LogCategory.AI, "tokens", total_tokens)
-                        except Exception as agg_err:
-                            logger.debug("AI activity bump failed (non-fatal): %s", agg_err)
-
-                    return {
-                        "content": content,
-                        "usage": usage,
-                        "model": result.get("model"),
-                        "finish_reason": result["choices"][0].get("finish_reason"),
-                        "response_time": response_time,
+            spend = await self.budget_service.policy_spend()
+            explicit = model or self._model_override
+            if explicit and not explicit.startswith("claude-"):
+                explicit = self.resolve_model_name(explicit)
+            primary = select_route(
+                purpose,
+                authorized_complex=authorized_complex and bool(user_id),
+                admin_override=admin_override,
+                spend_micro=spend,
+                explicit_model=explicit,
+            )
+            routes = [primary]
+            if primary.provider == "anthropic":
+                routes.append(select_route(purpose, fallback=True))
+            request_id = uuid.uuid4().hex
+            fallback_reason = ""
+            for route in routes:
+                if route.provider == "anthropic":
+                    configured = {
+                        "claude-sonnet-5-5": "anthropic_sonnet_model",
+                        "claude-opus-5-5": "anthropic_opus_model",
+                        "claude-haiku-5-5": "anthropic_haiku_model",
                     }
+                    route = with_model(
+                        route, getattr(self.config, configured[route.model], route.model)
+                    )
+                    if (
+                        not self.anthropic_api_key
+                        or route.model not in self.supported_anthropic_models
+                    ):
+                        fallback_reason = "claude_key_or_model_unavailable"
+                        continue
+                else:
+                    if not self.groq_api_key:
+                        continue
+                    # Only models both priced and validated by this account can
+                    # receive fallback traffic; no retired Llama price guesses.
+                    candidates = [route.model] + [m for m in GROQ_MODELS if m != route.model]
+                    available = [
+                        m for m in candidates if m in GROQ_MODELS and m in self.supported_api_models
+                    ]
+                    if not available:
+                        fallback_reason = "no_validated_groq_model"
+                        continue
+                    chosen = available[0]
+                    small = chosen == GROQ_MODELS[1]
+                    from dataclasses import replace
 
-        except Exception as e:
-            logger.error(f"AI request failed: {e}")
-            if self.embed_logger:
-                await self.embed_logger.log_error(
-                    service="AI Service",
-                    error=e,
-                    context=f"Failed to generate response - Model: {api_model}, Temperature: {temperature}",
+                    route = replace(
+                        route,
+                        model=chosen,
+                        input_limit=min(route.input_limit, 6000 if small else 12000),
+                        max_tokens=min(route.max_tokens, 2048 if small else 4096),
+                    )
+                route_messages, upper_input = bound_history(api_messages, route.input_limit)
+                if upper_input > route.input_limit:
+                    fallback_reason = "input_limit"
+                    continue
+                if not await self.budget_service.claim_provider(route.provider):
+                    fallback_reason = f"{route.provider}_breaker"
+                    continue
+                output_limit = (
+                    route.max_tokens
+                    if route.provider == "anthropic"
+                    else min(route.max_tokens, max(1, max_tokens or route.max_tokens))
                 )
-            raise
+                # At most one retry for Claude operational errors, with a new
+                # reservation each time; Groq has no recursive fallback loop.
+                for attempt in range(2 if route.provider == "anthropic" else 1):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return self._local_response("deadline")
+                    try:
+                        reservation = await self.budget_service.reserve(
+                            provider=route.provider,
+                            model=route.model,
+                            purpose=purpose,
+                            user_id=str(user_id) if user_id is not None else None,
+                            request_id=request_id,
+                            attempt=attempt,
+                            input_tokens=upper_input,
+                            max_tokens=output_limit,
+                        )
+                    except (LimitReached, UnknownPrice):
+                        fallback_reason = f"{route.provider}_limit_or_price"
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        # The DB may have been slow. No provider request has
+                        # been sent, so this reservation is definitely unbilled.
+                        await self.budget_service.finish(reservation, "released")
+                        return self._local_response("deadline")
+                    self.requests_made.append(datetime.now(UTC))
+                    try:
+                        if route.provider == "anthropic":
+                            result = await self._generate_anthropic(
+                                messages=route_messages,
+                                model=route.model,
+                                effort=route.effort,
+                                max_tokens=output_limit,
+                                timeout=min(
+                                    remaining, getattr(self.config, "anthropic_timeout_seconds", 20)
+                                ),
+                            )
+                        else:
+                            result = await self._generate_groq(
+                                messages=route_messages,
+                                model=route.model,
+                                max_tokens=output_limit,
+                                temperature=temperature,
+                                timeout=min(remaining, GROQ_TIMEOUT_S),
+                            )
+                    except asyncio.CancelledError:
+                        # A cancelled/outer-timeout task may already be billed.
+                        with suppress(Exception):
+                            await asyncio.shield(
+                                self.budget_service.finish(reservation, "uncertain")
+                            )
+                        # On cleanup failure the durable reservation remains charged.
+                        raise
+                    except ProviderError as error:
+                        await self.budget_service.finish(
+                            reservation, "uncertain" if error.uncertain else "released"
+                        )
+                        fallback_reason = f"{route.provider}_{error.kind}"
+                        if (
+                            error.kind == "transient"
+                            and attempt == 0
+                            and route.provider == "anthropic"
+                            and deadline - time.monotonic() > 1
+                        ):
+                            continue
+                        await self._provider_transition(
+                            route.provider,
+                            (
+                                error.kind
+                                if error.kind in ("credit", "auth", "request")
+                                else "transient"
+                            ),
+                            error.kind,
+                        )
+                        break
+                    except Exception:
+                        await self.budget_service.finish(reservation, "uncertain")
+                        await self._provider_transition(route.provider, "transient", "transport")
+                        fallback_reason = f"{route.provider}_transport"
+                        break
+                    actual_model = result.get("model") or route.model
+                    # A provider may return a versioned/unpriced alias. Its
+                    # reservation stays uncertain instead of being priced at 0.
+                    await self.budget_service.settle(
+                        reservation, route.provider, actual_model, result.get("usage")
+                    )
+                    await self._provider_transition(route.provider, "closed")
+                    result["provider"] = route.provider
+                    result["model"] = actual_model
+                    result["fallback_reason"] = fallback_reason
+                    content = result.get("content") or ""
+                    if contains_mention(content):
+                        content = neutralize_mentions(content)
+                    result["content"] = content
+                    self.active_provider, self.last_model = route.provider, actual_model
+                    self.fallback_reason = fallback_reason
+                    await self._provider_transition("routing", route.provider, fallback_reason)
+                    if self.embed_logger is not None and hasattr(self.embed_logger, "bump"):
+                        with suppress(Exception):
+                            self.embed_logger.bump(LogCategory.AI, "requests")
+                        usage = result.get("usage") or {}
+                        tokens = usage.get("total_tokens") or sum(
+                            usage.get(k, 0)
+                            for k in (
+                                "input_tokens",
+                                "output_tokens",
+                                "cache_creation_input_tokens",
+                                "cache_read_input_tokens",
+                            )
+                        )
+                        if tokens:
+                            with suppress(Exception):
+                                self.embed_logger.bump(LogCategory.AI, "tokens", tokens)
+                    return result
+            await self._provider_transition(
+                "routing", "local", fallback_reason or "providers_unavailable"
+            )
+            return self._local_response(fallback_reason or "providers_unavailable")
+        except BudgetUnavailable:
+            return self._local_response("ledger_unavailable")
 
     async def quick_prompt(
         self,
@@ -1848,6 +1901,9 @@ class AIService:
         model: str | None = None,
         purpose: str = "chat",
         use_cache: bool | None = None,
+        user_id: str | None = None,
+        authorized_complex: bool = False,
+        admin_override: bool = False,
     ) -> str:
         """
         Quick single prompt to AI.
@@ -1860,11 +1916,18 @@ class AIService:
         prompt = (prompt or "")[: self.max_input_chars]
 
         cacheable = (
-            use_cache if use_cache is not None else (temperature <= 0.3)
-        ) and purpose != "moderation"
+            (use_cache if use_cache is not None else (temperature <= 0.3))
+            and purpose not in SHORT_PURPOSES
+            and purpose != "memory"
+            and not authorized_complex
+        )
         ckey = None
         if cacheable:
-            ckey = self._cache_key(model=model, system_prompt=system_prompt, user_text=prompt)
+            ckey = self._cache_key(
+                model=model,
+                system_prompt=f"{purpose}:{max_tokens}:{system_prompt or ''}",
+                user_text=prompt,
+            )
             cached = self._cache_get(ckey)
             if cached is not None:
                 return cached
@@ -1878,9 +1941,23 @@ class AIService:
             respect_input_language=respect_input_language,
             model=model,
             purpose=purpose,
+            user_id=user_id,
+            authorized_complex=authorized_complex,
+            admin_override=admin_override,
         )
+        if result.get("finish_reason") in ("max_tokens", "length") and (
+            purpose in SHORT_PURPOSES or purpose == "memory"
+        ):
+            raise ValueError("Structured AI output was truncated")
+        if result.get("provider") == "local" and purpose in ("deal_line", "price_intro", "welcome"):
+            raise RuntimeError("AI helper unavailable; use the deterministic local text")
         content = result["content"]
-        if cacheable and ckey is not None:
+        if (
+            cacheable
+            and ckey is not None
+            and result.get("provider") != "local"
+            and result.get("finish_reason") != "refusal"
+        ):
             self._cache_put(ckey, content)
         return content
 
@@ -2007,7 +2084,7 @@ Rules:
                 max_tokens=300,
                 temperature=0.0,
                 respect_input_language=True,
-                model="llama-3-1-8b-128k",
+                model=None,
                 purpose="moderation",
             )
             try:
@@ -2052,7 +2129,9 @@ Rules:
                 )
             return self._safe_moderation_result("Moderation service unavailable")
 
-    async def translate_text(self, text: str, target_language: str = "english") -> str:
+    async def translate_text(
+        self, text: str, target_language: str = "english", *, user_id: str | None = None
+    ) -> str:
         """Translate text to target language"""
         system_prompt = f"""You are a translator. Translate the given text to {target_language}. 
 Only respond with the translation, no explanations."""
@@ -2064,6 +2143,8 @@ Only respond with the translation, no explanations."""
                 max_tokens=max(200, len(text) * 2),  # rough estimate with a floor
                 temperature=0.3,
                 respect_input_language=False,  # translating should not mirror original language
+                purpose="translation",
+                user_id=user_id,
             )
 
             if self.embed_logger:
@@ -2089,7 +2170,9 @@ Only respond with the translation, no explanations."""
                 )
             raise
 
-    async def explain_text(self, text: str, context: str = "general") -> str:
+    async def explain_text(
+        self, text: str, context: str = "general", *, user_id: str | None = None
+    ) -> str:
         """Explain or summarize text"""
         system_prompt = f"""You are a helpful assistant. Explain the given text in simple terms.
 Context: {context}
@@ -2100,6 +2183,8 @@ Be concise but informative."""
             max_tokens=300,
             temperature=0.5,
             respect_input_language=True,
+            purpose="explanation",
+            user_id=user_id,
         )
 
     async def generate_suggestion(self, topic: str, context: str = "") -> str:
@@ -2186,18 +2271,6 @@ Provide 3-5 actionable suggestions."""
             msgs.extend(self.get_chat_history(str(user_id), channel_id))
         msgs.append({"role": "user", "content": user_message})
 
-        # Model podle zbývajícího rozpočtu, pokud si volající neurčil vlastní.
-        # Dokud je rozpočet volný, jede se na dražším modelu s lepší češtinou;
-        # po překročení prahu se přepne na levnější, aby konec měsíce nezůstal
-        # úplně bez AI. Selhání téhle úvahy nesmí shodit odpověď — při jakékoli
-        # potíži se prostě nechá `model=None` a použije se výchozí.
-        if model is None:
-            try:
-                frac = await self.usage_service.usage_fraction() if self.usage_service else 0.0
-                model = pick_chat_model(frac)
-            except Exception as e:
-                logger.debug("Volba modelu podle rozpočtu selhala: %s", e)
-
         # respect_input_language=False because the unified prompt already encodes
         # the language directive (no separate/duplicate language message).
         result = await self.generate_response(
@@ -2208,6 +2281,7 @@ Provide 3-5 actionable suggestions."""
             model=model,
             respect_input_language=False,
             purpose="chat",
+            user_id=user_id,
         )
         reply = result["content"]
 
@@ -2268,6 +2342,7 @@ Provide 3-5 actionable suggestions."""
             model=model,
             respect_input_language=False,
             purpose="chat",
+            user_id=user_id,
         )
         return result["content"]
 
@@ -2351,7 +2426,7 @@ Provide 3-5 actionable suggestions."""
                 max_tokens=60,
                 temperature=0.0,
                 respect_input_language=False,
-                model="llama-3-1-8b-128k",
+                model=None,
                 purpose="intent",
                 use_cache=True,
             )
@@ -2379,6 +2454,7 @@ Provide 3-5 actionable suggestions."""
 
         # Set the new model
         self.default_model = model_key
+        self._model_override = None if model_key == "auto" else model_key
 
         if self.embed_logger:
             await self.embed_logger.log_custom(
@@ -2416,5 +2492,8 @@ Provide 3-5 actionable suggestions."""
             "requests_last_hour": recent_requests,
             "rate_limit": self.requests_per_minute,
             "available_models": len(self.get_available_models()),
-            "service_status": "active" if self.groq_api_key else "inactive",
+            "service_status": (
+                "active" if self.groq_api_key or self.anthropic_api_key else "inactive"
+            ),
+            **self.provider_snapshot(),
         }

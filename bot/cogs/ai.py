@@ -1,6 +1,7 @@
 # bot/cogs/ai.py
 import logging
 import random
+from typing import Any
 
 import discord
 from discord import Interaction, app_commands
@@ -25,6 +26,20 @@ from bot.utils.channel_guard import refuse_and_log
 from ..services.logging_service import LogLevel
 
 logger = logging.getLogger(__name__)
+
+
+def _can_use_opus(member: Any, config: Any) -> bool:
+    """Use live member roles at each invocation; role IDs of zero grant nothing."""
+    permissions = getattr(member, "guild_permissions", None)
+    if permissions and (permissions.administrator or permissions.manage_guild):
+        return True
+    allowed = {
+        int(getattr(config, name, 0) or 0)
+        for name in ("vip_role_id", "admin_role_id", "developer_role_id")
+    }
+    allowed.discard(0)
+    return bool(allowed & {int(role.id) for role in getattr(member, "roles", [])})
+
 
 # Keywords that mark a message as "serious"/informational (no goofy persona).
 _SERIOUS_KEYWORDS = (
@@ -665,6 +680,7 @@ class AICog(commands.Cog):
                 user_message=message.content,
                 conversation_context=convo,
                 bot_personality="helpful moderator bot",
+                user_id=str(interaction.user.id),
             )
 
             if self.embed_logger:
@@ -802,8 +818,24 @@ class AICog(commands.Cog):
         prompt="What do you want to ask?",
         public="Post the answer publicly in the channel (default: off/ephemeral).",
     )
-    async def ai_ask(self, interaction: Interaction, prompt: str, public: bool | None = False):
+    async def ai_ask(
+        self,
+        interaction: Interaction,
+        prompt: str,
+        public: bool | None = False,
+        narocne: bool = False,
+        vyjimka: bool = False,
+    ):
         await interaction.response.defer(ephemeral=not public)
+
+        is_admin = self._is_ai_admin(interaction.user)
+        if (narocne and not _can_use_opus(interaction.user, self.bot.config)) or (
+            vyjimka and not is_admin
+        ):
+            return await interaction.followup.send(
+                "Náročná analýza je pro VIP a správce; rozpočtovou výjimku může zadat jen správce.",
+                ephemeral=True,
+            )
 
         # --- USAGE LIMIT GUARD ---
         ai_service = get_ai_service()
@@ -829,13 +861,25 @@ class AICog(commands.Cog):
 
         try:
             answer = await ask_ai(
-                prompt=prompt, system_context="You are a helpful Discord assistant.", max_length=350
+                prompt=prompt,
+                system_context="You are a helpful Discord assistant.",
+                max_length=8192 if narocne else 4096,
+                purpose="analysis" if narocne else "chat",
+                user_id=str(interaction.user.id),
+                authorized_complex=narocne,
+                admin_override=vyjimka and is_admin,
             )
 
             # Per-command success embed removed: the user receives the answer
             # directly, and AI activity is aggregated centrally in AIService
             # (bump + periodic flush_summary). Errors are still logged below.
-            await interaction.followup.send(answer[:1900], ephemeral=not public)
+            answer = answer or "Odpověď se nepodařilo dokončit. Zkus to prosím znovu."
+            for offset in range(0, len(answer), 1900):
+                await interaction.followup.send(
+                    answer[offset : offset + 1900],
+                    ephemeral=not public,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
         except Exception as e:
             ai_service.rollback_user_count(str(interaction.user.id))
             logger.exception("ai_ask failed")
@@ -881,7 +925,7 @@ class AICog(commands.Cog):
             )
 
         try:
-            result = await translate_message(text, to_language)
+            result = await translate_message(text, to_language, user_id=str(interaction.user.id))
 
             if self.embed_logger:
                 await self.embed_logger.log_custom(
@@ -950,7 +994,9 @@ class AICog(commands.Cog):
             )
 
         try:
-            result = await explain_concept(concept, context=context or "Discord server")
+            result = await explain_concept(
+                concept, context=context or "Discord server", user_id=str(interaction.user.id)
+            )
 
             if self.embed_logger:
                 await self.embed_logger.log_custom(
@@ -1020,7 +1066,9 @@ class AICog(commands.Cog):
 
         try:
             result = await improve_text(
-                text, instruction=instruction or "make it clearer and more professional"
+                text,
+                instruction=instruction or "make it clearer and more professional",
+                user_id=str(interaction.user.id),
             )
 
             if self.embed_logger:
@@ -1341,6 +1389,7 @@ class AICog(commands.Cog):
                 user_message=message.content,
                 conversation_context=convo,
                 bot_personality="helpful moderator bot",
+                user_id=str(interaction.user.id),
             )
 
             if self.embed_logger:
@@ -1438,6 +1487,8 @@ class AICog(commands.Cog):
                 system_context="You are a concise summarizer.",
                 max_length=160,
                 creativity=0.2,
+                purpose="summary",
+                user_id=str(interaction.user.id),
             )
 
             if self.embed_logger:
@@ -1834,9 +1885,13 @@ class AICog(commands.Cog):
     # ---- AI cost / usage reporting ----
 
     def _get_usage_service(self):
-        """Resolve the GroqUsageService attached to the AI service (if any)."""
+        """Resolve the shared provider ledger used by the real inference path."""
         ai = get_ai_service()
-        return getattr(ai, "usage_service", None) if ai else None
+        return (
+            (getattr(ai, "budget_service", None) or getattr(ai, "usage_service", None))
+            if ai
+            else None
+        )
 
     def _is_ai_admin(self, user: discord.abc.User, member: discord.Member | None = None) -> bool:
         """Allow admins / Manage Server, or configured TESTER_IDS."""
@@ -1853,8 +1908,9 @@ class AICog(commands.Cog):
         data = await usage_service.month_breakdown()
         spend = data["total_usd"]
         budget = getattr(usage_service, "monthly_budget_usd", 0.0)
-        remaining = budget - spend
-        pct = (spend / budget * 100.0) if budget > 0 else 100.0
+        reserved = data.get("reserved_usd", 0)
+        remaining = max(0, budget - spend - reserved)
+        pct = ((spend + reserved) / budget * 100.0) if budget > 0 else 100.0
 
         color = discord.Color.green()
         if pct >= 100:
@@ -1866,6 +1922,51 @@ class AICog(commands.Cog):
         em.add_field(name="Útrata (odhad)", value=f"${spend:.4f}", inline=True)
         em.add_field(name="Rozpočet", value=f"${budget:.2f}", inline=True)
         em.add_field(name="Zbývá", value=f"${remaining:.4f}", inline=True)
+        em.add_field(
+            name="Rezervace včetně nejistých pokusů", value=f"${reserved:.4f}", inline=False
+        )
+        if "today_usd" in data:
+            em.add_field(
+                name="Dnešní potvrzená spotřeba", value=f"${data['today_usd']:.4f}", inline=True
+            )
+        if data.get("projection_usd") is not None:
+            em.add_field(
+                name="Prognóza období", value=f"${data['projection_usd']:.2f}", inline=True
+            )
+        if data.get("provider_states"):
+            em.add_field(
+                name="Stav providerů",
+                value="\n".join(
+                    f"{provider}: {state['state']} ({state['reason'] or '—'})"
+                    for provider, state in data["provider_states"].items()
+                ),
+                inline=False,
+            )
+        ai = get_ai_service()
+        if ai and hasattr(ai, "provider_snapshot"):
+            state = ai.provider_snapshot()
+            em.add_field(
+                name="Skutečný provider / poslední model",
+                value=f"{state['provider']} / {state['model'] or '—'}",
+                inline=False,
+            )
+            if state.get("fallback_reason"):
+                em.add_field(name="Důvod fallbacku", value=state["fallback_reason"], inline=False)
+        if data.get("by_provider"):
+            em.add_field(
+                name="Obálky providerů",
+                value="\n".join(
+                    f"{provider}: ${(values['actual'] + values['reserved']) / 1000000:.4f} / ${190 if provider == 'anthropic' else 10}"
+                    for provider, values in data["by_provider"].items()
+                ),
+                inline=False,
+            )
+        if data.get("period_start"):
+            em.add_field(
+                name="Účetní období",
+                value=f"{data['period_start']} → {data['period_end']}",
+                inline=False,
+            )
 
         # Visual budget bar (10 segments).
         filled = max(0, min(10, int(round(pct / 10.0))))
@@ -1980,6 +2081,34 @@ class AICog(commands.Cog):
         except Exception:
             pass
 
+    @ai.command(
+        name="obnovit", description="Potvrdit obnovený kredit/oprávnění a odblokovat AI providera"
+    )
+    @app_commands.checks.has_permissions(administrator=True)
+    async def ai_recover(self, interaction: Interaction) -> Any:
+        await interaction.response.defer(ephemeral=True)
+        service = get_ai_service()
+        if service is None:
+            return await interaction.followup.send("AI služba není připravená.", ephemeral=True)
+        try:
+            # This is an explicit admin confirmation, never a calendar-triggered
+            # reset. It lists models but performs no inference call.
+            if service.anthropic_api_key:
+                service.supported_anthropic_models = await service._anthropic_client().models()
+            if service.groq_api_key:
+                await service.refresh_supported_models()
+            await service.reset_provider_breaker("anthropic")
+            await service.reset_provider_breaker("groq")
+            await interaction.followup.send(
+                "Blokace providerů uvolněna po potvrzení správce. Další požadavek stále ověří model, kvóty a rozpočet.",
+                ephemeral=True,
+            )
+        except Exception:
+            await interaction.followup.send(
+                "Stav providerů nebo účetní evidence nelze ověřit; placené volání zůstává omezené.",
+                ephemeral=True,
+            )
+
     # Admin: config viewer
     @ai.command(name="config", description="Show AI service configuration and models")
     @app_commands.checks.has_permissions(administrator=True)
@@ -2020,7 +2149,21 @@ class AICog(commands.Cog):
             value=f"{cfg['default_model_display']}\n`{cfg['default_model_api']}`",
             inline=False,
         )
-        header.add_field(name="Moderation Model", value="llama-3-1-8b-128k (forced)", inline=False)
+        header.add_field(
+            name="Pomocné úlohy",
+            value="claude-haiku-5-5 / high (nebo ověřený Groq fallback)",
+            inline=False,
+        )
+        header.add_field(
+            name="Konfigurovaný provider",
+            value=cfg.get("configured_provider", "unknown"),
+            inline=True,
+        )
+        header.add_field(
+            name="Poslední skutečný model", value=cfg.get("model") or "zatím nevoláno", inline=False
+        )
+        if cfg.get("fallback_reason"):
+            header.add_field(name="Fallback", value=cfg["fallback_reason"], inline=False)
         header.add_field(name="Rate Limit", value=f"{cfg['rate_limit_rpm']} req/min", inline=True)
         header.add_field(name="Base URL", value=f"`{cfg['base_url']}`", inline=False)
 

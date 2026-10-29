@@ -61,7 +61,7 @@ SELFTEST_COMPONENTS: list[str] = [
 # České popisky komponent pro embed.
 COMPONENT_LABELS: dict[str, str] = {
     "database": "Databáze (pool SELECT 1)",
-    "ai_service": "AI služba (Groq)",
+    "ai_service": "AI služba (Claude / Groq)",
     "moderation": "Moderace",
     "webserver": "Webserver /health",
     "cogs": "Načtené cogy",
@@ -205,13 +205,13 @@ def summarize_moderation(
 FUNCTEST_CHECKS: list[tuple[str, str]] = [
     ("db_roundtrip", "DB roundtrip (XP zápis/čtení)"),
     ("moderation", "Moderace – klasifikace (PII bezpečnost)"),
-    ("ai_chat", "AI chat (Groq odpověď)"),
+    ("ai_chat", "AI chat (skutečný provider)"),
     ("economy_transfer", "Economy transfer (atomicita)"),
     ("crud", "CRUD (poll / tag)"),
     ("self_role_panel", "Reaction/self-role panel"),
     ("temprole", "Temprole expirace (reaper)"),
     ("webserver", "Webserver /health"),
-    ("groq_budget", "Groq usage / budget"),
+    ("groq_budget", "AI usage / budget"),
     ("cogs_commands", "Cogy & app-commandy"),
 ]
 
@@ -387,11 +387,14 @@ class DiagnosticsCog(commands.Cog):
             if svc is None:
                 results["ai_service"] = (None, "služba neinicializována")
             else:
-                has_key = bool(getattr(svc, "groq_api_key", ""))
-                model = getattr(svc, "default_model", "?")
+                has_key = bool(
+                    getattr(svc, "groq_api_key", "") or getattr(svc, "anthropic_api_key", "")
+                )
+                model = getattr(svc, "last_model", None) or "zatím nevoláno"
+                provider = getattr(svc, "active_provider", "local")
                 results["ai_service"] = (
                     has_key,
-                    f"model `{model}`" + ("" if has_key else " (chybí API klíč)"),
+                    f"{provider}, model `{model}`" + ("" if has_key else " (chybí API klíč)"),
                 )
         except Exception as e:
             results["ai_service"] = (False, f"chyba: {e}")
@@ -611,11 +614,13 @@ class DiagnosticsCog(commands.Cog):
             if svc is None:
                 run.add("ai_chat", None, "AI služba neinicializována (skip)")
                 return
-            if not getattr(svc, "groq_api_key", ""):
-                run.add("ai_chat", None, "chybí Groq API klíč (skip)")
+            if not (getattr(svc, "groq_api_key", "") or getattr(svc, "anthropic_api_key", "")):
+                run.add("ai_chat", None, "chybí AI API klíč (skip)")
                 return
-            usage_svc = getattr(svc, "usage_service", None) or getattr(
-                self.bot, "groq_usage_service", None
+            usage_svc = (
+                getattr(svc, "budget_service", None)
+                or getattr(svc, "usage_service", None)
+                or getattr(self.bot, "groq_usage_service", None)
             )
             if usage_svc is not None:
                 try:
@@ -848,7 +853,9 @@ class DiagnosticsCog(commands.Cog):
 
     # ---- 9) Groq usage / budget read ------------------------------------------ #
     async def _check_groq_budget(self, run: FunctestRun) -> None:
-        usage_svc = getattr(self.bot, "groq_usage_service", None)
+        usage_svc = getattr(self.bot, "ai_budget_service", None) or getattr(
+            self.bot, "groq_usage_service", None
+        )
         if usage_svc is None:
             run.add("groq_budget", None, "groq_usage_service nedostupný (skip)")
             return
@@ -1063,7 +1070,7 @@ class DiagnosticsCog(commands.Cog):
                 messages=[{"role": "user", "content": dotaz}],
                 max_tokens=getattr(svc, "CHAT_MAX_TOKENS", 400),
                 temperature=0.7,
-                purpose="chat",
+                purpose="diagnostics",
             )
             content = result.get("content", "") if isinstance(result, dict) else str(result)
             usage = result.get("usage", {}) if isinstance(result, dict) else {}
@@ -1082,11 +1089,14 @@ class DiagnosticsCog(commands.Cog):
                 ),
                 inline=True,
             )
+            embed.add_field(name="Provider", value=result.get("provider", "unknown"), inline=True)
             if model:
                 embed.add_field(name="Model", value=f"`{model}`", inline=True)
 
             # Měsíční spotřeba (pokud je usage service).
-            usage_svc = getattr(self.bot, "groq_usage_service", None)
+            usage_svc = getattr(self.bot, "ai_budget_service", None) or getattr(
+                self.bot, "groq_usage_service", None
+            )
             if usage_svc is not None:
                 try:
                     spend = await usage_svc.month_spend_usd()

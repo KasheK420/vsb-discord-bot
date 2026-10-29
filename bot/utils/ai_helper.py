@@ -31,7 +31,11 @@ async def init_ai_service(embed_logger=None) -> AIService:
                 title="AI Service Initialized",
                 description="AI helper functions are now available",
                 level=LogLevel.SUCCESS,
-                fields={"Service": "AI Helper", "Provider": "Groq", "Status": "✅ Ready"},
+                fields={
+                    "Service": "AI Helper",
+                    "Provider": svc.provider_snapshot()["configured_provider"],
+                    "Status": "✅ Ready",
+                },
             )
     return _ai_service_instance
 
@@ -65,6 +69,7 @@ def set_ai_default_model(model_key: str) -> str:
     else:
         # allow raw api name as an escape hatch
         svc.default_model = model_key
+    svc._model_override = None if model_key == "auto" else model_key
     return svc.default_model
 
 
@@ -77,7 +82,9 @@ def get_ai_config() -> dict[str, Any]:
         return {"service_status": "inactive"}
 
     reg = svc.get_model_registry()
-    current_key = svc.default_model
+    current_key = svc._model_override or (
+        svc.config.anthropic_sonnet_model if svc.anthropic_api_key else svc.default_model
+    )
     info = reg.get(
         current_key,
         {
@@ -90,13 +97,15 @@ def get_ai_config() -> dict[str, Any]:
         },
     )
     return {
-        "provider": "Groq",
-        "service_status": "active" if svc.groq_api_key else "inactive",
+        **svc.provider_snapshot(),
+        "service_status": "active" if svc.groq_api_key or svc.anthropic_api_key else "inactive",
         "default_model_key": current_key,
         "default_model_display": info.get("display", current_key),
         "default_model_api": info.get("api_name", svc.resolve_model_name(current_key)),
         "rate_limit_rpm": svc.requests_per_minute,
-        "base_url": svc.groq_base_url,
+        "base_url": "https://api.anthropic.com/v1" if svc.anthropic_api_key else svc.groq_base_url,
+        "anthropic_models_validated": sorted(svc.supported_anthropic_models),
+        "groq_models_validated": sorted(svc.supported_api_models),
         "available_models": [
             {
                 "key": k,
@@ -120,6 +129,11 @@ async def ask_ai(
     system_context: str | None = None,
     max_length: int = 500,
     creativity: float = 0.7,
+    *,
+    purpose: str = "chat",
+    user_id: str | None = None,
+    authorized_complex: bool = False,
+    admin_override: bool = False,
 ) -> str:
     """
     Quick AI prompt - most common use case
@@ -144,6 +158,10 @@ async def ask_ai(
             system_prompt=system_context,
             max_tokens=max_length,
             temperature=creativity,
+            purpose=purpose,
+            user_id=user_id,
+            authorized_complex=authorized_complex,
+            admin_override=admin_override,
         )
 
         # NOTE: success is no longer logged here. Per-request AI activity is
@@ -212,7 +230,9 @@ async def moderate_message(content: str) -> dict[str, Any]:
         }
 
 
-async def translate_message(text: str, to_language: str = "english") -> str:
+async def translate_message(
+    text: str, to_language: str = "english", *, user_id: str | None = None
+) -> str:
     """
     Translate text to specified language
 
@@ -229,7 +249,9 @@ async def translate_message(text: str, to_language: str = "english") -> str:
         return text  # Return original if service unavailable
 
     try:
-        result = await service.translate_text(text, to_language)
+        result = await service.translate_text(
+            text, to_language, **({"user_id": user_id} if user_id else {})
+        )
 
         # Log translation request
         if service.embed_logger:
@@ -259,7 +281,9 @@ async def translate_message(text: str, to_language: str = "english") -> str:
         return text  # Return original on error
 
 
-async def explain_concept(text: str, context: str = "Discord server") -> str:
+async def explain_concept(
+    text: str, context: str = "Discord server", *, user_id: str | None = None
+) -> str:
     """
     Get AI explanation of a concept
 
@@ -276,7 +300,9 @@ async def explain_concept(text: str, context: str = "Discord server") -> str:
         return "AI explanation service unavailable"
 
     try:
-        result = await service.explain_text(text, context)
+        result = await service.explain_text(
+            text, context, **({"user_id": user_id} if user_id else {})
+        )
 
         # Log explanation request
         if service.embed_logger:
@@ -357,8 +383,10 @@ async def get_suggestions(topic: str, context: str = "") -> str:
 
 async def smart_reply(
     user_message: str,
-    conversation_context: list[str] = None,
+    conversation_context: list[str] | None = None,
     bot_personality: str = "helpful Discord bot",
+    *,
+    user_id: str | None = None,
 ) -> str:
     """
     Generate contextual reply to user message
@@ -384,6 +412,7 @@ async def smart_reply(
             user_message=user_message,
             conversation_context=conversation_context,
             temperature=0.6,
+            user_id=user_id,
         )
 
         # Log smart reply request
@@ -445,6 +474,7 @@ async def analyze_sentiment(text: str) -> dict[str, Any]:
             system_prompt=system_prompt,
             max_tokens=150,
             temperature=0.3,
+            purpose="sentiment",
         )
 
         import json
@@ -509,6 +539,7 @@ async def generate_welcome_message(
             system_prompt=system_prompt,
             max_tokens=100,
             temperature=0.8,
+            purpose="welcome",
         )
 
         # Log welcome message generation
@@ -540,7 +571,10 @@ async def generate_welcome_message(
 
 
 async def improve_text(
-    text: str, instruction: str = "make it clearer and more professional"
+    text: str,
+    instruction: str = "make it clearer and more professional",
+    *,
+    user_id: str | None = None,
 ) -> str:
     """
     Improve text based on instructions
@@ -565,6 +599,8 @@ async def improve_text(
             system_prompt=system_prompt,
             max_tokens=min(len(text) * 2, 1500),  # capped: pasted walls of text can't blow tokens
             temperature=0.5,
+            purpose="improvement",
+            user_id=user_id,
         )
 
         # Log text improvement

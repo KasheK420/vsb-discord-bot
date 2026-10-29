@@ -160,7 +160,8 @@ class HelpCenterCog(commands.Cog):
                 system_prompt=system_prompt,
                 max_tokens=400,
                 temperature=0.4,
-                model=None,  # use default chat model (your llama4-scout)
+                purpose="grounded_answer",
+                user_id=str(thread.owner_id) if thread.owner_id else None,
             )
             text = reply["content"]
         except Exception as e:

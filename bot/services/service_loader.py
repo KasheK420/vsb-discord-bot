@@ -312,6 +312,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         from bot.cogs.ip_ban_cog import IPBanCog
         from bot.cogs.leveling_cog import LevelingCog
         from bot.cogs.onboarding_extras_cog import OnboardingExtrasCog
+        from bot.cogs.price_watch_cog import PriceWatchCog
         from bot.cogs.reaction_roles_cog import ReactionRolesCog
         from bot.cogs.self_roles_cog import SelfRolesCog
         from bot.cogs.server_log_cog import ServerLogCog
@@ -334,6 +335,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         await _try_add("SelfRolesCog", lambda: SelfRolesCog(bot))
         await _try_add("TempVoiceCog", lambda: TempVoiceCog(bot))
         await _try_add("EventsCog", lambda: EventsCog(bot))
+        await _try_add("PriceWatchCog", lambda: PriceWatchCog(bot))
         await _try_add("HoneypotCog", lambda: HoneypotCog(bot))
         await _try_add("Daily18Cog", lambda: Daily18Cog(bot))
         await _try_add("VSBPanelsCog", lambda: VSBPanelsCog(bot))
@@ -400,7 +402,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
                 )
 
                 ai_srv = get_ai_service()
-                ai_ok = bool(ai_srv and ai_srv.groq_api_key)
+                ai_ok = bool(ai_srv and (ai_srv.groq_api_key or ai_srv.anthropic_api_key))
                 mod = get_moderation()
                 mod_ok = bool(mod and mod.config.get("enabled"))
                 health.register_service(
@@ -460,11 +462,11 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
             await _usage.setup(embed_logger)
             _ai = get_ai_service()
             if _ai:
-                _ai.attach_usage_service(_usage)
                 _ai.serious_channel_ids = set(_cfg.serious_channel_ids or [])
+                bot.ai_budget_service = _ai.budget_service
             bot.groq_usage_service = _usage
             logger.info(
-                "Groq cost governance wired (budget $%.2f/mo, %d serious channels)",
+                "AI shared ledger wired (Groq envelope $%.2f/mo, %d serious channels)",
                 _cfg.groq_monthly_budget_usd,
                 len(_cfg.serious_channel_ids or []),
             )
@@ -548,7 +550,11 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
         from bot.utils.ai_helper import get_ai_service
 
         ai_service = get_ai_service()
-        ai_status = "✅ Ready" if ai_service and ai_service.groq_api_key else "⚠️ No API key"
+        ai_status = (
+            "✅ Ready"
+            if ai_service and (ai_service.groq_api_key or ai_service.anthropic_api_key)
+            else "⚠️ No API key"
+        )
         mod_status = (
             "✅ Ready" if _moderation and _moderation.config.get("enabled") else "⚠️ Disabled"
         )
@@ -625,6 +631,9 @@ async def get_service_status() -> dict:
                 "status": usage_stats.get("service_status", "unknown"),
                 "requests_last_hour": usage_stats.get("requests_last_hour", 0),
                 "available_models": usage_stats.get("available_models", 0),
+                "provider": usage_stats.get("provider", "local"),
+                "model": usage_stats.get("model"),
+                "fallback_reason": usage_stats.get("fallback_reason", ""),
             }
     except Exception as e:
         status["ai_service"] = {"status": "error", "error": str(e)}
