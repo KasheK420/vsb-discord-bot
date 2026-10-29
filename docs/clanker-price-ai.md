@@ -47,6 +47,22 @@ The public digest is at most one message per refresh with up to8 offers and
 bounded total embed size; omitted offers remain eligible next time. All price
 messages explicitly disable mentions and preserve the existing channel guard.
 
+### Approved GIF thumbnails
+
+Each public/DM digest may contain one random GIF thumbnail in its top-right
+corner. Only the reviewed Monster monkey/Pusheen/Stewie and Kofola bottle/retro
+collage pools are eligible. A mixed digest chooses one of the brands actually
+included in the successfully claimed offers; omitted or already-delivered
+offers cannot influence the GIF. Custom unrelated products have no drink GIF.
+
+The existing GifClient and `klipy_*` configuration are reused. No new search
+is performed for each notification: the user-approved CDN URLs are the pool.
+The client checks the chosen public GIF with a bounded HEAD request (no API
+key, downloads or redirects). Missing configuration, unavailable/non-GIF media,
+errors and timeout all send the original message without a thumbnail. The
+client has a 2.5s limit and the caller a 3s outer deadline; price fields, cw
+recovery markers, mention policy and delivery state are unchanged.
+
 `price_deliveries` persists campaign minimum and per-recipient delivery state.
 A26→27→26→25 price sequence only announces26 and25 within the same campaign.
 Unknown transport outcomes are retained as uncertain rather than resent.

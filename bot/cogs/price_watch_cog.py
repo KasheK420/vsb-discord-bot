@@ -16,6 +16,7 @@ from bot.database.database_service import database_service
 from bot.database.queries.price_watch_queries import PriceWatchQueries as Q
 from bot.database.queries.price_watch_queries import Row
 from bot.services.bot_config_service import get_config_service
+from bot.services.gif_service import GifClient
 from bot.services.price_source import validate_product_url
 from bot.services.price_watch_service import (
     DEFAULTS,
@@ -30,6 +31,7 @@ from bot.services.price_watch_service import (
 )
 from bot.utils.channel_guard import may_send_to
 from bot.utils.mention_guard import neutralize_mentions
+from bot.utils.price_gifs import add_price_gif
 
 logger = logging.getLogger(__name__)
 FALLBACK_LINE = "Dneska má kofein studentskou slevu. Peněženka souhlasí."
@@ -71,6 +73,11 @@ class PriceWatchCog(commands.Cog):
         self.bot = bot
         self._service: PriceWatchService | None = None
         self.last_check: float | None = None
+        self.gifs = GifClient(
+            getattr(bot.config, "klipy_api_key", "") or "",
+            locale=getattr(bot.config, "klipy_locale", "cs_CZ") or "cs_CZ",
+            content_filter=getattr(bot.config, "klipy_content_filter", "medium") or "medium",
+        )
 
     @property
     def service(self) -> PriceWatchService:
@@ -455,6 +462,7 @@ class PriceWatchCog(commands.Cog):
                 continue
             embed, _ = build_digest([n for n, _ in claimed])
             embed.set_footer(text=" ".join(f"cw:{r['id']}" for _, r in claimed))
+            await add_price_gif(embed, [n for n, _ in claimed], self.gifs)
             try:
                 line = (
                     await self._quip()
