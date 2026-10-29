@@ -1,0 +1,103 @@
+# Clanker: price watches, direct Claude and reply styles
+
+Local implementation, not a deployment. No production credentials are included.
+
+## Price watches
+
+The bot seeds Monster (`/sleva/energeticky-napoj-monster-energy`) and Kofola
+(`/sleva/kofola`). The guild-scoped `price_watch` configuration is registered
+with BotConfigService and mirrored as `effective.price_watch` for the existing
+web control contract. Defaults: Ostrava (`9413950`), six-hour checks, general
+channel `631134273662877696`, Monster 0.5 l up to CZK27 or Kofola up to CZK12/l,
+OR a documented source discount of at least30%, OR a20% drop against observed
+history. The two percentages and both prices are configurable independently.
+
+Advertised percentages without an actual reference price remain visible but
+do not independently trigger automatic alerts. History requires seven distinct
+prior days in the previous30days; only fresh, currently valid observations
+count. Missing days are not backfilled, and this is observed promotional-price
+history, not a claim about all retail prices. Different variants, membership
+conditions, shops and packages are not conflated. Known assorted-flavour offers
+are labelled as such; genuinely unknown variants/conditions block auto alerts.
+
+The upstream `kupiapi` dependency is pinned to an immutable commit archive.
+The adapter normalizes current HTML for its parser and bounds downloads and
+the parser subprocess separately. A source failure is unavailable/stale data,
+not a successful empty list. Persistent snapshots retain their last success
+time; inferred campaign starts are displayed as "valid until" only.
+
+### Commands
+
+- `/slevy prehled [produkt] [stranka]`: paginated private view of every visible
+  product/offer, including locality, membership conditions and data freshness.
+- `/slevy hlidat produkt [limit] [jednotka] [pokles_procent] [reference]`:
+  personal DM watch; price OR percentage. Reference is `kupi`, `historie` or
+  `oboji` and mandatory when specifying a percentage. At most five watches.
+- `/slevy moje`, `/slevy zrusit id`: manage only your own subscriptions.
+- `/slevy pridat url`: VIP/allowed roles can add an exact Kupi product URL
+  privately. It does not grant public-posting rights; subscribe separately.
+- `/slevy nastaveni`: admin config; specifying a role toggles that role in
+  the allowlist. A VIP role ID of0 grants nobody access.
+- `/slevy sdilet`: admin promotion of a custom product with public rules.
+- `/slevy doruceni`: admin visibility into uncertain sends requiring review.
+
+No private subscription is exposed through autocomplete/listing or redirected
+to a public channel when DMs fail. Delivery checks current guild membership.
+The public digest is at most one message per refresh with up to8 offers and
+bounded total embed size; omitted offers remain eligible next time. All price
+messages explicitly disable mentions and preserve the existing channel guard.
+
+`price_deliveries` persists campaign minimum and per-recipient delivery state.
+A26→27→26→25 price sequence only announces26 and25 within the same campaign.
+Unknown transport outcomes are retained as uncertain rather than resent.
+Expired claims are checked against a bounded recent Discord history using
+bot-authored delivery markers. Unverified sends remain in admin review; a
+rotating review timestamp prevents the oldest50 from starving newer records.
+
+## Claude and cost control
+
+See `.env.example` for environment names. Sonnet5.5/high is normal chat;
+Opus5.5/medium is an explicitly authorized complex request; Haiku5.5/high
+handles intent, short extraction, moderation assistance, memory, welcome and
+deal lines. Direct Anthropic Messages API; no third-party proxy.
+
+Shared cost envelope200USD: Claude190 and Groq10. Persistent atomic
+reservations include pending/uncertain attempts, token limits and cache costs.
+Provider errors never print credentials or full provider error bodies.
+Groq fallback uses the priced and account-validated GPT-OSS120B/20B allowlist.
+Never purchase/auto-reload credits. When the shared budget is unavailable or
+exhausted, paid inference stops; deterministic price watching continues.
+
+Use the existing AI administration commands to inspect actual provider,
+fallback and cost status. Do not mistake a configured model name or mock
+provider test for actual account access. Verify workspace scope, model access
+and credit renewal date separately before activation. A token pasted into
+chat must be replaced and placed in the server secret store.
+
+## Styles and Hall of Fame
+
+Hall of Fame publishing is disabled by default (`HALL_OF_FAME_ENABLED=false`)
+at listener, qualification and direct-post boundaries. The history and
+read-only `/hof top` remain. No historical messages or database rows are deleted.
+
+`/ai styl` chooses natural classmate, dry humour, concise, technical debugger,
+explicit light self-roast or off. Preference is scoped to guild/user for the
+current bot session. Retired roleplay falls back to classmate. Serious and
+sensitive subjects override humour; style off suppresses random GIFs too.
+
+## Validation and rollout
+
+Unit tests use public HTML fixtures and synthetic provider responses. Separate
+PostgreSQL integration tests exercise real schema, concurrency, delivery claims
+and budget reservations. A local real-HTTP synthetic AI test covers Claude
+credit failure→Groq model validation→reservation→answer→settlement.
+Actual Kupi read-only smoke is separate from fixture tests. Real Anthropic
+account access, Discord delivery and Contabo activation must be verified in
+the deployment stage; this change does not deploy or publish messages.
+
+Before activation: record the running image digest/source revision, back up
+the relevant DB/config, install only this bot's candidate image, configure the
+new secret and verified credit cycle, inspect pending first price digests,
+then verify routes/commands/delivery/provider readback. Keep the previous image
+for rollback; schema additions are additive. No other Contabo service needs
+to be recreated or restarted.
