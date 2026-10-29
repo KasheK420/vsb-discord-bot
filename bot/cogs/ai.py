@@ -69,6 +69,48 @@ _SERIOUS_KEYWORDS = (
     "exam",
     "thesis",
     "enrollment",
+    # Sensitive questions always get a plain, helpful answer, including when
+    # the author explicitly selected a humorous style earlier.
+    "zdrav",
+    "úzkost",
+    "uzkost",
+    "depres",
+    "sebepoško",
+    "sebeposko",
+    "ublíži",
+    "ublizi",
+    "sebevra",
+    "suicid",
+    "overdose",
+    "předávkov",
+    "predavkov",
+    "závislos",
+    "zavislos",
+    "panick",
+    "panic attack",
+    "šikan",
+    "sikan",
+    "znásil",
+    "znasil",
+    "sexuální násilí",
+    "sexualni nasili",
+    "úmrt",
+    "umrt",
+    "umřel",
+    "umrel",
+    "zemř",
+    "zemr",
+    "rakovin",
+    "nemoc",
+    "lékař",
+    "lekar",
+    "drog",
+    "pervitin",
+    "heroin",
+    "kokain",
+    "piko",
+    "mdma",
+    "joint",
 )
 
 # Cheap heuristic gate: only run the (paid) intent classifier when the message
@@ -224,6 +266,9 @@ class AICog(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        # Per guild/user, deliberately session-only. A restart clears consent
+        # for roast instead of silently enabling it for someone indefinitely.
+        self._reply_styles: dict[tuple[int, int], str] = {}
         # just define them here; don't add to tree yet
         self.ctx_reply = app_commands.ContextMenu(name="AI: Reply", callback=self._ctx_ai_reply)
         self.ctx_reply_post = app_commands.ContextMenu(
@@ -239,6 +284,50 @@ class AICog(commands.Cog):
         return getattr(self.bot, "embed_logger", None)
 
     # ---- serious / persona gating helpers ----
+
+    def _reply_persona(self, service, guild_id: int | None, user_id: int):
+        """Resolve only this author's explicit style; auto leaves safe rotation."""
+        key = self._reply_styles.get((int(guild_id or 0), int(user_id)))
+        return service.choose_persona(key) if key and key != "off" else None
+
+    @ai.command(name="styl", description="Vyber styl odpovědí na své zmínky bota.")
+    @app_commands.describe(style="Platí pro tebe na tomto serveru do restartu bota.")
+    @app_commands.choices(
+        style=[
+            app_commands.Choice(name="Automaticky (přirozeně, občas suchý humor)", value="auto"),
+            app_commands.Choice(name="Spolužák", value="classmate"),
+            app_commands.Choice(name="Suchý humor", value="dry"),
+            app_commands.Choice(name="Bez omáčky", value="concise"),
+            app_commands.Choice(name="Debug parťák", value="debugger"),
+            app_commands.Choice(name="Lehký roast na můj účet", value="roast"),
+            app_commands.Choice(name="Věcně, bez vtipkování", value="off"),
+        ]
+    )
+    async def ai_style(self, interaction: Interaction, style: str = "auto"):
+        labels = {
+            "auto": "Automaticky",
+            "classmate": "Spolužák",
+            "dry": "Suchý humor",
+            "concise": "Bez omáčky",
+            "debugger": "Debug parťák",
+            "roast": "Lehký roast na tvůj účet",
+            "off": "Věcně, bez vtipkování",
+        }
+        if style not in labels:
+            return await interaction.response.send_message(
+                "Tenhle styl neznám. Vyber jednu z možností v `/ai styl`.", ephemeral=True
+            )
+        key = (int(interaction.guild_id or 0), int(interaction.user.id))
+        self._reply_styles.pop(key, None)
+        if style != "auto":
+            if len(self._reply_styles) >= 4096:
+                self._reply_styles.pop(next(iter(self._reply_styles)))
+            self._reply_styles[key] = style
+        await interaction.response.send_message(
+            f"Styl: **{labels[style]}**. Platí pro tvoje zmínky na tomto serveru do restartu bota. "
+            "Vážné dotazy a informační kanály zůstávají věcné. Zpět: `/ai styl auto`.",
+            ephemeral=True,
+        )
 
     @staticmethod
     def _looks_serious(raw: str) -> bool:
@@ -1383,8 +1472,7 @@ class AICog(commands.Cog):
     async def on_message(self, message: discord.Message):
         """
         Publicly reply when the bot is mentioned in a message.
-        Uses funny personas by default, falls back to serious style if the message
-        looks technical (code blocks, stack traces).
+        Uses natural reply styles; serious topics/channels always stay factual.
         """
         try:
             # Ignore DMs and bot messages
@@ -1538,11 +1626,18 @@ class AICog(commands.Cog):
                     return
                 # action == "chat" (or empty query): fall through to chat reply.
 
-            # Detect "serious"/informational messages (avoid goofy persona).
+            # Detect serious/informational messages before style selection.
             is_serious = self._looks_serious(effective_query)
 
             # Channel-level serious gating (informational/serious channels).
             channel_is_serious = self._channel_is_serious(message.channel)
+            style_key = self._reply_styles.get((int(message.guild.id), int(message.author.id)))
+            use_persona = (
+                personas_enabled
+                and style_key != "off"
+                and not is_serious
+                and not channel_is_serious
+            )
 
             # --- RANDOM GIF EASTER EGG -----------------------------------
             # On normal (non-serious) chat, occasionally reply with a random
@@ -1552,12 +1647,11 @@ class AICog(commands.Cog):
             # empty pool / DB down / failed roll → fall through to the normal
             # AI reply below.
             if (
-                not is_serious
-                and not channel_is_serious
+                use_persona
                 and not _looks_like_question(effective_query)
+                and await self._maybe_random_gif(message)
             ):
-                if await self._maybe_random_gif(message):
-                    return
+                return
 
             # Build small recent human-only context
             history_lines: list[str] = []
@@ -1595,10 +1689,7 @@ class AICog(commands.Cog):
             except Exception:
                 pass
 
-            # Personas only when enabled AND neither message nor channel is serious.
-            use_persona = personas_enabled and not is_serious and not channel_is_serious
-
-            # Generate reply (funny personas by default, but off for serious).
+            # A personal style never overrides the serious-topic/channel gates.
             # Show a typing indicator so users see the bot "thinking".
             try:
                 async with message.channel.typing():
@@ -1610,9 +1701,11 @@ class AICog(commands.Cog):
                         temperature=0.65 if use_persona else 0.45,
                         model=None,  # use current default chat model
                         funny=use_persona,
-                        # Topic match (e.g. drug talk -> Smažka) wins; otherwise
-                        # None lets the AI service pick a random fun persona.
-                        persona=ai_service.match_topic_persona(effective_query),
+                        persona=(
+                            self._reply_persona(ai_service, message.guild.id, message.author.id)
+                            if use_persona
+                            else None
+                        ),
                         kb_facts=kb_facts,
                     )
             except BudgetExceededError as e:

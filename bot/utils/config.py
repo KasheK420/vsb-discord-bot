@@ -150,6 +150,8 @@ class Config:
     smtp_pass: str = os.getenv("SMTP_PASS", "")
 
     # Hall of Fame / Shame
+    # Posting is off even when an old HALL_OF_FAME_CHANNEL_ID remains configured.
+    hall_of_fame_enabled: bool = _env_bool("HALL_OF_FAME_ENABLED", False)
     hall_of_fame_channel_id: int = int(os.getenv("HALL_OF_FAME_CHANNEL_ID", "0") or "0")
     fame_reaction_threshold: int = int(os.getenv("FAME_REACTION_THRESHOLD", "20") or "20")
     hall_of_shame_channel_id: int = int(os.getenv("HALL_OF_SHAME_CHANNEL_ID", "0") or "0")
