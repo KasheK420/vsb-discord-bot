@@ -121,6 +121,120 @@ class PriceWatchQueries:
         return [cast(Row, _row(r)) for r in rows]
 
     @staticmethod
+    async def create_watch(
+        pool: asyncpg.Pool,
+        guild_id: int,
+        user_id: int,
+        title: str,
+        url: str,
+        rule: Row,
+        offers: list[Row],
+        *,
+        public: bool = False,
+    ) -> tuple[Row, Row | None]:
+        """Persist a validated watch and its first successful source snapshot together."""
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", f"price-products:{guild_id}"
+            )
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+                f"price-watch:{guild_id}:{user_id}",
+            )
+            product = _row(
+                await conn.fetchrow(
+                    """SELECT * FROM price_products WHERE guild_id=$1 AND url=$2
+                    AND public AND enabled ORDER BY id LIMIT 1""",
+                    guild_id,
+                    url,
+                )
+            )
+            if public and product is not None and product["owner_id"] == 0:
+                raise ValueError("Vestavěný produkt nastav přes /slevy nastaveni.")
+            if product is None:
+                product = _row(
+                    await conn.fetchrow(
+                        "SELECT * FROM price_products WHERE guild_id=$1 AND owner_id=$2 AND url=$3",
+                        guild_id,
+                        user_id,
+                        url,
+                    )
+                )
+            if product is None or not product["enabled"]:
+                count = await conn.fetchval(
+                    "SELECT count(*) FROM price_products WHERE guild_id=$1 AND owner_id=$2 AND enabled",
+                    guild_id,
+                    user_id,
+                )
+                if user_id and count >= 5:
+                    raise ValueError("Nejvýše 5 vlastních produktů na osobu.")
+                count = await conn.fetchval(
+                    "SELECT count(*) FROM price_products WHERE guild_id=$1 AND enabled", guild_id
+                )
+                if count >= 50:
+                    raise ValueError("Na serveru je už 50 sledovaných produktů.")
+                product = _row(
+                    await conn.fetchrow(
+                        """INSERT INTO price_products(guild_id,owner_id,title,url,public,rule)
+                        VALUES($1,$2,$3,$4,$5,$6::jsonb)
+                        ON CONFLICT(guild_id,owner_id,url) DO UPDATE SET enabled=true,public=$5
+                        RETURNING *""",
+                        guild_id,
+                        user_id,
+                        title[:120],
+                        url,
+                        public,
+                        json.dumps(rule if public else {}),
+                    )
+                )
+            assert product is not None
+            subscription = None
+            if public:
+                product = cast(
+                    Row,
+                    _row(
+                        await conn.fetchrow(
+                            "UPDATE price_products SET public=true,rule=$2::jsonb WHERE id=$1 RETURNING *",
+                            product["id"],
+                            json.dumps(rule),
+                        )
+                    ),
+                )
+            else:
+                exists = await conn.fetchval(
+                    "SELECT id FROM price_subscriptions WHERE guild_id=$1 AND user_id=$2 AND product_id=$3 AND enabled",
+                    guild_id,
+                    user_id,
+                    product["id"],
+                )
+                count = await conn.fetchval(
+                    "SELECT count(*) FROM price_subscriptions WHERE guild_id=$1 AND user_id=$2 AND enabled",
+                    guild_id,
+                    user_id,
+                )
+                if not exists and count >= 5:
+                    raise ValueError("Nejvýše 5 osobních hlídačů.")
+                subscription = _row(
+                    await conn.fetchrow(
+                        """INSERT INTO price_subscriptions(guild_id,user_id,product_id,rule)
+                        VALUES($1,$2,$3,$4::jsonb) ON CONFLICT(guild_id,user_id,product_id)
+                        DO UPDATE SET rule=EXCLUDED.rule,enabled=true,last_error=NULL RETURNING *""",
+                        guild_id,
+                        user_id,
+                        product["id"],
+                        json.dumps(rule),
+                    )
+                )
+            await conn.execute(
+                """INSERT INTO price_snapshots(product_id,offers,checked_at)
+                VALUES($1,$2::jsonb,now()) ON CONFLICT(product_id) DO UPDATE
+                SET offers=EXCLUDED.offers,checked_at=EXCLUDED.checked_at,error=NULL""",
+                product["id"],
+                json.dumps(offers),
+            )
+            return product, subscription
+
+    @staticmethod
     async def product(
         pool: asyncpg.Pool, guild_id: int, user_id: int, product_id: int
     ) -> Row | None:
@@ -138,16 +252,35 @@ class PriceWatchQueries:
     async def promote(
         pool: asyncpg.Pool, guild_id: int, product_id: int, public: bool, rule: Row
     ) -> Row | None:
-        return _row(
-            await pool.fetchrow(
-                """UPDATE price_products SET public=$3,rule=$4::jsonb
-            WHERE id=$1 AND guild_id=$2 RETURNING *""",
-                product_id,
-                guild_id,
-                public,
-                json.dumps(rule),
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", f"price-products:{guild_id}"
             )
-        )
+            product = await conn.fetchrow(
+                "SELECT * FROM price_products WHERE id=$1 AND guild_id=$2", product_id, guild_id
+            )
+            if product is None:
+                return None
+            if public:
+                duplicate = await conn.fetchval(
+                    """SELECT id FROM price_products WHERE guild_id=$1 AND url=$2
+                    AND public AND enabled AND id<>$3 LIMIT 1""",
+                    guild_id,
+                    product["url"],
+                    product_id,
+                )
+                if duplicate is not None:
+                    raise ValueError("Tato URL už má veřejné sledování; použij existující produkt.")
+            return _row(
+                await conn.fetchrow(
+                    """UPDATE price_products SET public=$3,rule=$4::jsonb
+                    WHERE id=$1 AND guild_id=$2 RETURNING *""",
+                    product_id,
+                    guild_id,
+                    public,
+                    json.dumps(rule),
+                )
+            )
 
     @staticmethod
     async def subscribe(
