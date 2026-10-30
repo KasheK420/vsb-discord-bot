@@ -65,12 +65,36 @@ def build_digest(notes: Iterable[Notification]) -> tuple[discord.Embed, list[Not
 
 
 def paginate_parts(parts: Iterable[str]) -> list[str]:
+    """Fit message content, reserving 200 units for the navigation footer.
+
+    Count UTF-16 units conservatively so emoji also fit. Neutralise mentions
+    before measuring, because their safe replacements may be longer.
+    """
+    limit = 1800
     pages, current = [], ""
+    current_size = 0
     for part in parts:
-        if current and len(current) + len(part) + 2 > 3500:
+        part = neutralize_mentions(part)
+        size = len(part.encode("utf-16-le")) // 2
+        if size > limit:
+            if current:
+                pages.append(current)
+                current, current_size = "", 0
+            for char in part:
+                units = 2 if ord(char) > 0xFFFF else 1
+                if current_size + units > limit:
+                    pages.append(current)
+                    current, current_size = "", 0
+                current += char
+                current_size += units
+            continue
+        separator_size = 2 if current else 0
+        if current and current_size + size + separator_size > limit:
             pages.append(current)
-            current = ""
+            current, current_size = "", 0
+            separator_size = 0
         current += ("\n\n" if current else "") + part
+        current_size += separator_size + size
     if current:
         pages.append(current)
     return pages or ["Žádný dostupný produkt."]
@@ -266,7 +290,13 @@ class PriceWatchCog(commands.Cog):
             if isinstance(cause, ValueError)
             else "Hlídače teď nejsou dostupné. Zkus to za chvíli."
         )
-        logger.warning("Price command failed: %s", type(cause).__name__)
+        logger.warning(
+            "Price command failed: %s (command=%s, status=%s, code=%s)",
+            type(cause).__name__,
+            getattr(getattr(interaction, "command", None), "qualified_name", "unknown"),
+            getattr(cause, "status", None),
+            getattr(cause, "code", None),
+        )
         if interaction.response.is_done():
             await interaction.followup.send(neutralize_mentions(text), ephemeral=True)
         else:

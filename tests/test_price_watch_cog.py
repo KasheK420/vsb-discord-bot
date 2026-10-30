@@ -36,7 +36,7 @@ def test_digest_limits_do_not_mark_omitted_offers_delivered():
 def test_overview_pagination_keeps_every_offer_reachable():
     parts = [f"offer-{i}: " + ("x" * 900) for i in range(30)]
     pages = paginate_parts(parts)
-    assert len(pages) > 1 and all(len(p) <= 3500 for p in pages)
+    assert len(pages) > 1 and all(len(p) <= 1800 for p in pages)
     for part in parts:
         assert sum(part in page for page in pages) == 1
 
