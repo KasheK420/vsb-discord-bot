@@ -2,6 +2,7 @@
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 def _split_csv(name: str, default: str = "") -> list[str]:
@@ -132,6 +133,11 @@ class Config:
     # NEW: AI mention reply + personas toggles
     ai_reply_on_mention: bool = _env_bool("AI_REPLY_ON_MENTION", True)
     ai_personas_enabled: bool = _env_bool("AI_PERSONAS_ENABLED", True)
+    # Separate opt-in for the one closed room; never a globally selectable style.
+    degeneral_persona_enabled: bool = _env_bool("DEGENERAL_PERSONA_ENABLED", False)
+    degeneral_lexicon_path: str = os.getenv("DEGENERAL_LEXICON_PATH", "") or str(
+        Path(__file__).resolve().parents[1] / "config" / "degeneral_lexicon.json"
+    )
     WELCOME_POEM_MODEL: str = os.getenv("WELCOME_POEM_MODEL", "")
 
     # AI cost governance (Groq) — monthly hard budget in USD (default ~$12).

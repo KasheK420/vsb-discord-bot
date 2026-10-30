@@ -42,7 +42,12 @@ _SENSITIVE = re.compile(
     r"|\bnechci\s+(?:uz\s+)?zit\b"
     r"|\b(?:kill|hurt|harm)\s+(?:myself|yourself)\b"
     r"|\bend\s+my\s+life\b"
-    r"|\b(?:don.?t|do\s+not)\s+want\s+to\s+live\b",
+    r"|\b(?:don.?t|do\s+not)\s+want\s+to\s+live\b"
+    r"|\b(?:samoboj\w*|sebavraz\w*|sebaposkod\w*|uzkos\w*|zgwa[lł]c\w*"
+    r"|przemoc\w*|chorob\w*|lekarz\w*|lekow|nowotwor\w*|smierc\w*)\b"
+    r"|\bnie\s+chce\s+(?:juz\s+)?zyc\b"
+    r"|\b(?:zabij|zabic|skrzywdz\w*)\s+(?:sie|siebie)\b"
+    r"|\b(?:zabit|zabijem|ubliz\w*)\s+(?:sa|si)\b",
     re.IGNORECASE,
 )
 
@@ -92,7 +97,7 @@ def parse_lexicon(value: Any) -> tuple[str, ...]:
             raise ValueError("lexicon exceeds its entry or total character limit")
         if any(unicodedata.category(character).startswith("C") for character in entry):
             raise ValueError("lexicon entries cannot contain control or format characters")
-        if "@" in entry or "<#" in entry:
+        if re.search(r"@(?:everyone|here)|<[@#]", entry, re.IGNORECASE):
             raise ValueError("lexicon entries cannot contain mentions")
         cleaned = " ".join(unicodedata.normalize("NFC", entry).split())
         if not cleaned:
@@ -101,7 +106,9 @@ def parse_lexicon(value: Any) -> tuple[str, ...]:
     return tuple(result.values())
 
 
-def build_degeneral_persona(words: tuple[str, ...] = ()) -> dict[str, str]:
+def build_degeneral_persona(
+    words: tuple[str, ...] = (), *, language_code: str = "cs"
+) -> dict[str, str]:
     """Create a fresh persona with bounded optional vocabulary kept as JSON data."""
     lexicon = parse_lexicon(list(words))
     candidates = (
@@ -121,12 +128,17 @@ def build_degeneral_persona(words: tuple[str, ...] = ()) -> dict[str, str]:
         if len(candidate) <= _MAX_PROMPT_LEXICON_CHARACTERS:
             selected.append(entry)
             encoded = candidate
+    code = "cs" if language_code == "cz" else language_code
+    label = {"cs": "čeština", "en": "English", "pl": "polski", "sk": "slovenčina"}.get(code)
+    if label is None:
+        raise ValueError("unsupported Degeneral language")
     return {
         "key": "degeneral",
         "name": "Degeneral",
         "style": (
-            "Jsi Degeneral, drzý a hádavý český parťák pro zdejší uzavřený chat. "
-            "Odpovídej přirozenou češtinou, stručně a podle konkrétní zprávy. "
+            "Jsi Degeneral, drzý a hádavý parťák pro zdejší uzavřený chat. "
+            f"Jazyk odpovědi: {label} ({code}). Odpovídej tímto jazykem přirozeně, "
+            "stručně a podle konkrétní zprávy. Nemíchej jazykové skupiny slovníku. "
             "Můžeš autora aktuální zprávy roastovat, oponovat mu nebo jeho požadavek "
             "vtipně obrátit proti němu. Rýpání míří pouze na tohoto autora; "
             "nedělej terč z dalších lidí ani skupin a nevymýšlej o nikom osobní fakta. "

@@ -21,7 +21,10 @@ from bot.utils.ai_helper import (
     smart_reply,
     translate_message,
 )
-from bot.utils.channel_guard import refuse_and_log
+from bot.utils.channel_guard import may_send_to, refuse_and_log
+from bot.utils.degeneral_language import resolve_degeneral_language
+from bot.utils.degeneral_persona import SpontaneousPolicy, is_degeneral_scope, is_sensitive_text
+from bot.utils.price_triggers import trigger_products
 
 from ..services.logging_service import LogLevel
 
@@ -284,6 +287,17 @@ class AICog(commands.Cog):
         # Per guild/user, deliberately session-only. A restart clears consent
         # for roast instead of silently enabling it for someone indefinitely.
         self._reply_styles: dict[tuple[int, int], str] = {}
+        # Only a language code for the one scoped room, never private message text.
+        self._degeneral_language: str | None = None
+        cfg = getattr(bot, "config", None)
+        prefixes = (
+            getattr(cfg, "command_prefix", "!"),
+            "/",
+            *getattr(cfg, "legacy_prefixes", []),
+        )
+        self._degeneral_spontaneous = SpontaneousPolicy(
+            command_prefixes=tuple(dict.fromkeys(prefixes))
+        )
         # just define them here; don't add to tree yet
         self.ctx_reply = app_commands.ContextMenu(name="AI: Reply", callback=self._ctx_ai_reply)
         self.ctx_reply_post = app_commands.ContextMenu(
@@ -300,12 +314,105 @@ class AICog(commands.Cog):
 
     # ---- serious / persona gating helpers ----
 
+    def _observe_degeneral_language(
+        self, text: str, guild_id: int | None, channel_id: int | None
+    ) -> str | None:
+        if not is_degeneral_scope(
+            guild_id, channel_id, getattr(getattr(self.bot, "config", None), "guild_id", 0)
+        ):
+            return None
+        self._degeneral_language = resolve_degeneral_language(
+            text, prior_language=self._degeneral_language
+        )
+        return self._degeneral_language
+
     def _reply_persona(
-        self, service: Any, guild_id: int | None, user_id: int
+        self,
+        service: Any,
+        guild_id: int | None,
+        user_id: int,
+        channel_id: int | None = None,
+        text: str = "",
     ) -> dict[str, str] | None:
         """Resolve only this author's explicit style; auto leaves safe rotation."""
         key = self._reply_styles.get((int(guild_id or 0), int(user_id)))
+        if key == "off":
+            return None
+        scoped = (
+            service.degeneral_persona_for(
+                text,
+                guild_id=guild_id,
+                channel_id=channel_id,
+                conversation_language=self._degeneral_language,
+            )
+            if is_degeneral_scope(
+                guild_id, channel_id, getattr(getattr(self.bot, "config", None), "guild_id", 0)
+            )
+            else None
+        )
+        if scoped:
+            return scoped
         return service.choose_persona(key) if key and key != "off" else None
+
+    async def _maybe_degeneral_reply(self, message: discord.Message) -> bool:
+        cfg = getattr(self.bot, "config", None)
+        if cfg is None:
+            return False
+        if (
+            message.guild is None
+            or message.author.bot
+            or getattr(message, "webhook_id", None) is not None
+            or getattr(message, "type", discord.MessageType.default)
+            not in {discord.MessageType.default, discord.MessageType.reply}
+            or not getattr(cfg, "ai_reply_on_mention", True)
+            or not getattr(cfg, "ai_personas_enabled", True)
+            or not is_degeneral_scope(
+                message.guild.id, message.channel.id, getattr(cfg, "guild_id", 0)
+            )
+            or self._reply_styles.get((message.guild.id, message.author.id)) == "off"
+            or trigger_products(message.content or "")
+        ):
+            return False
+        if not may_send_to(message.channel.id, cfg) or message.guild.me is None:
+            return False
+        permissions = message.channel.permissions_for(message.guild.me)
+        if not (permissions.view_channel and permissions.send_messages and permissions.embed_links):
+            return False
+        service = get_ai_service()
+        if not service or not service.degeneral_persona_for(
+            message.content or "",
+            guild_id=message.guild.id,
+            channel_id=message.channel.id,
+            conversation_language=self._degeneral_language,
+        ):
+            return False
+        if not self._degeneral_spontaneous.claim(message.author.id, message.content or ""):
+            return False
+        try:
+            text = await service.quick_vsb_reply(
+                user_message=(message.content or "")[:1200],
+                guild_id=message.guild.id,
+                channel_id=message.channel.id,
+                conversation_language=self._degeneral_language,
+                user_id=None,
+                funny=True,
+                purpose="channel_banter",
+                max_tokens=100,
+                instruction="Krátká spontánní reakce na autora právě této zprávy, nejvýš dvě věty. "
+                "Smíš mu odmlouvat nebo ho popíchnout; nadávku jen když sedí. "
+                "Nezapojuj další lidi, neoznamuj žádnou personu a nezahlcuj chat.",
+            )
+            # Budget/provider failure should not create unsolicited status spam.
+            if text and service.active_provider != "local":
+                await message.channel.send(
+                    content=text[:1800],
+                    reference=message.to_reference(fail_if_not_exists=False),
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except Exception as exc:
+            logger.warning("Degeneral spontaneous reply unavailable: %s", type(exc).__name__)
+        return True
 
     @ai.command(name="styl", description="Vyber styl odpovědí na své zmínky bota.")
     @app_commands.describe(style="Platí pro tebe na tomto serveru do restartu bota.")
@@ -425,13 +532,21 @@ class AICog(commands.Cog):
         Returns True if handled (GIF sent or graceful 'nothing found' message),
         False if it should fall through to normal chat.
         """
+        private_room = is_degeneral_scope(
+            getattr(getattr(message, "guild", None), "id", None),
+            message.channel.id,
+            getattr(getattr(self.bot, "config", None), "guild_id", 0),
+        )
         tenor = self._build_gif_client()
         gif_url: str | None = None
         if tenor.is_enabled:
             try:
                 gif_url = await tenor.best_gif(query)
             except Exception as e:
-                logger.debug("Tenor search failed for %r: %s", query, e)
+                if private_room:
+                    logger.debug("Degeneral GIF search failed: %s", type(e).__name__)
+                else:
+                    logger.debug("Tenor search failed for %r: %s", query, e)
                 gif_url = None
 
         ref = message.to_reference(fail_if_not_exists=False)
@@ -449,13 +564,15 @@ class AICog(commands.Cog):
                         description=f"Bot posted a Tenor GIF for <@{message.author.id}>",
                         level=LogLevel.SUCCESS,
                         fields={
-                            "Query": query[:100],
                             "Channel": message.channel.mention,
                             "User": f"<@{message.author.id}>",
+                            **({} if private_room else {"Query": query[:100]}),
                         },
                     )
             except Exception as e:
-                logger.debug("Failed to send GIF reply: %s", e)
+                logger.debug(
+                    "Failed to send GIF reply: %s", type(e).__name__ if private_room else e
+                )
             return True
 
         # No GIF found (or Tenor disabled): friendly Czech message.
@@ -475,11 +592,19 @@ class AICog(commands.Cog):
         result. Returns True (always handled — sends a result or a graceful
         'nothing found' message).
         """
+        private_room = is_degeneral_scope(
+            getattr(getattr(message, "guild", None), "id", None),
+            message.channel.id,
+            getattr(getattr(self.bot, "config", None), "guild_id", 0),
+        )
         result: dict | None = None
         try:
             result = await search_web(query)
         except Exception as e:
-            logger.debug("search_web failed for %r: %s", query, e)
+            if private_room:
+                logger.debug("Degeneral web search failed: %s", type(e).__name__)
+            else:
+                logger.debug("search_web failed for %r: %s", query, e)
             result = None
 
         ref = message.to_reference(fail_if_not_exists=False)
@@ -521,13 +646,14 @@ class AICog(commands.Cog):
                     description=f"Bot posted a web search result for <@{message.author.id}>",
                     level=LogLevel.SUCCESS,
                     fields={
-                        "Query": query[:100],
                         "Channel": message.channel.mention,
-                        "Result": title[:100],
+                        **({} if private_room else {"Query": query[:100], "Result": title[:100]}),
                     },
                 )
         except Exception as e:
-            logger.debug("Failed to send web search reply: %s", e)
+            logger.debug(
+                "Failed to send web search reply: %s", type(e).__name__ if private_room else e
+            )
         return True
 
     async def _maybe_random_gif(self, message: discord.Message) -> bool:
@@ -841,6 +967,10 @@ class AICog(commands.Cog):
 
         # --- USAGE LIMIT GUARD ---
         ai_service = get_ai_service()
+        if ai_service is None:
+            return await interaction.followup.send(
+                "AI teď není dostupná. Zkus to za chvíli.", ephemeral=True
+            )
         allowed, counters = ai_service.check_and_count_user(str(interaction.user.id))
         if not allowed:
             if self.embed_logger:
@@ -862,15 +992,38 @@ class AICog(commands.Cog):
             )
 
         try:
-            answer = await ask_ai(
-                prompt=prompt,
-                system_context="You are a helpful Discord assistant.",
-                max_length=8192 if narocne else 4096,
-                purpose="analysis" if narocne else "chat",
-                user_id=str(interaction.user.id),
-                authorized_complex=narocne,
-                admin_override=vyjimka and is_admin,
-            )
+            if is_degeneral_scope(
+                getattr(interaction, "guild_id", None),
+                getattr(interaction, "channel_id", None),
+                getattr(getattr(self.bot, "config", None), "guild_id", 0),
+            ):
+                answer = await ai_service.quick_vsb_reply(
+                    user_message=prompt,
+                    user_id=str(interaction.user.id),
+                    guild_id=interaction.guild_id,
+                    channel_id=interaction.channel_id,
+                    conversation_language=self._observe_degeneral_language(
+                        prompt, interaction.guild_id, interaction.channel_id
+                    ),
+                    funny=self._reply_styles.get(
+                        (int(interaction.guild_id or 0), interaction.user.id)
+                    )
+                    != "off",
+                    max_tokens=8192 if narocne else 4096,
+                    purpose="analysis" if narocne else "chat",
+                    authorized_complex=narocne,
+                    admin_override=vyjimka and is_admin,
+                )
+            else:
+                answer = await ask_ai(
+                    prompt=prompt,
+                    system_context="You are a helpful Discord assistant.",
+                    max_length=8192 if narocne else 4096,
+                    purpose="analysis" if narocne else "chat",
+                    user_id=str(interaction.user.id),
+                    authorized_complex=narocne,
+                    admin_override=vyjimka and is_admin,
+                )
 
             # Per-command success embed removed: the user receives the answer
             # directly, and AI activity is aggregated centrally in AIService
@@ -884,14 +1037,33 @@ class AICog(commands.Cog):
                 )
         except Exception as e:
             ai_service.rollback_user_count(str(interaction.user.id))
-            logger.exception("ai_ask failed")
+            private_failure = is_degeneral_scope(
+                getattr(interaction, "guild_id", None),
+                getattr(interaction, "channel_id", None),
+                getattr(getattr(self.bot, "config", None), "guild_id", 0),
+            )
+            if private_failure:
+                logger.warning("Degeneral ask failed: %s", type(e).__name__)
+            else:
+                logger.exception("ai_ask failed")
             if self.embed_logger:
                 await self.embed_logger.log_error(
                     service="AI Commands",
-                    error=e,
-                    context=f"ai_ask failed - user: {interaction.user.id}, prompt: {prompt[:100]}...",
+                    error=RuntimeError(type(e).__name__) if private_failure else e,
+                    context=(
+                        f"ai_ask failed in closed room - user: {interaction.user.id}; prompt omitted"
+                        if private_failure
+                        else f"ai_ask failed - user: {interaction.user.id}, prompt: {prompt[:100]}..."
+                    ),
                 )
-            await interaction.followup.send(f"❌ AI failed: {e}", ephemeral=True)
+            await interaction.followup.send(
+                (
+                    "AI teď nezvládla odpovědět. Zkus to za chvíli."
+                    if private_failure
+                    else f"❌ AI failed: {e}"
+                ),
+                ephemeral=True,
+            )
 
     @ai.command(name="translate", description="Translate text to a given language.")
     @app_commands.describe(
@@ -1544,6 +1716,12 @@ class AICog(commands.Cog):
                 personas_enabled = True
 
             # Is the bot mentioned?
+            if getattr(message, "webhook_id", None) is None and getattr(
+                message, "type", discord.MessageType.default
+            ) in {discord.MessageType.default, discord.MessageType.reply}:
+                self._observe_degeneral_language(
+                    message.content or "", message.guild.id, message.channel.id
+                )
             bot_id = self.bot.user.id
             mentioned = False
             if message.mentions and any(u.id == bot_id for u in message.mentions):
@@ -1553,6 +1731,7 @@ class AICog(commands.Cog):
                 if f"<@{bot_id}>" in raw or f"<@!{bot_id}>" in raw:
                     mentioned = True
             if not mentioned:
+                await self._maybe_degeneral_reply(message)
                 return
 
             # A price trigger owns this mention before any AI quota or inference.
@@ -1664,7 +1843,18 @@ class AICog(commands.Cog):
                 try:
                     intent = await ai_service.classify_chat_intent(clean_text or effective_query)
                 except Exception as e:
-                    logger.debug("intent classification failed: %s", e)
+                    logger.debug(
+                        "intent classification failed: %s",
+                        (
+                            type(e).__name__
+                            if is_degeneral_scope(
+                                message.guild.id,
+                                message.channel.id,
+                                getattr(getattr(self.bot, "config", None), "guild_id", 0),
+                            )
+                            else e
+                        ),
+                    )
                     intent = {"action": "chat", "query": ""}
 
                 action = intent.get("action", "chat")
@@ -1687,7 +1877,26 @@ class AICog(commands.Cog):
                 # action == "chat" (or empty query): fall through to chat reply.
 
             # Detect serious/informational messages before style selection.
-            is_serious = self._looks_serious(effective_query)
+            private_room = is_degeneral_scope(
+                message.guild.id,
+                message.channel.id,
+                getattr(getattr(self.bot, "config", None), "guild_id", 0),
+            )
+            room_persona = (
+                ai_service.degeneral_persona_for(
+                    effective_query,
+                    guild_id=message.guild.id,
+                    channel_id=message.channel.id,
+                    conversation_language=self._degeneral_language,
+                )
+                if private_room
+                else None
+            )
+            is_serious = (
+                is_sensitive_text(effective_query)
+                if room_persona
+                else self._looks_serious(effective_query)
+            )
 
             # Channel-level serious gating (informational/serious channels).
             channel_is_serious = self._channel_is_serious(message.channel)
@@ -1696,7 +1905,7 @@ class AICog(commands.Cog):
                 personas_enabled
                 and style_key != "off"
                 and not is_serious
-                and not channel_is_serious
+                and (bool(room_persona) or not channel_is_serious)
             )
 
             # --- RANDOM GIF EASTER EGG -----------------------------------
@@ -1708,6 +1917,7 @@ class AICog(commands.Cog):
             # AI reply below.
             if (
                 use_persona
+                and not private_room
                 and not _looks_like_question(effective_query)
                 and await self._maybe_random_gif(message)
             ):
@@ -1758,11 +1968,19 @@ class AICog(commands.Cog):
                         conversation_context=history_lines,
                         user_id=str(message.author.id),
                         channel_id=getattr(message.channel, "id", None),
+                        guild_id=message.guild.id,
+                        conversation_language=self._degeneral_language if private_room else None,
                         temperature=0.65 if use_persona else 0.45,
                         model=None,  # use current default chat model
                         funny=use_persona,
                         persona=(
-                            self._reply_persona(ai_service, message.guild.id, message.author.id)
+                            self._reply_persona(
+                                ai_service,
+                                message.guild.id,
+                                message.author.id,
+                                message.channel.id,
+                                effective_query,
+                            )
                             if use_persona
                             else None
                         ),
@@ -1811,7 +2029,7 @@ class AICog(commands.Cog):
                 if self.embed_logger:
                     await self.embed_logger.log_error(
                         service="AI Commands",
-                        error=e,
+                        error=RuntimeError(type(e).__name__) if private_room else e,
                         context=f"Mention reply generation failed in #{message.channel.id}",
                     )
                 return
@@ -1878,18 +2096,25 @@ class AICog(commands.Cog):
                 if self.embed_logger:
                     await self.embed_logger.log_error(
                         service="AI Commands",
-                        error=e,
+                        error=RuntimeError(type(e).__name__) if private_room else e,
                         context=f"Permission error sending mention reply in #{message.channel.id}",
                     )
             except Exception as e:
                 if self.embed_logger:
                     await self.embed_logger.log_error(
                         service="AI Commands",
-                        error=e,
+                        error=RuntimeError(type(e).__name__) if private_room else e,
                         context=f"Failed to send mention reply in #{message.channel.id}",
                     )
         except Exception as e:
-            logger.exception("Unhandled error in on_message mention handler: %s", e)
+            if is_degeneral_scope(
+                getattr(getattr(message, "guild", None), "id", None),
+                getattr(message.channel, "id", None),
+                getattr(getattr(self.bot, "config", None), "guild_id", 0),
+            ):
+                logger.warning("Degeneral mention handler failed: %s", type(e).__name__)
+            else:
+                logger.exception("Unhandled error in on_message mention handler: %s", e)
 
     # ---- AI cost / usage reporting ----
 

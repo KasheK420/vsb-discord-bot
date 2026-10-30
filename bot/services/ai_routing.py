@@ -20,6 +20,7 @@ HELPER_PURPOSES = SHORT_PURPOSES | {
     "welcome",
     "price_intro",
     "deal_line",
+    "channel_banter",
     "diag_functest",
     "diagnostics",
 }
