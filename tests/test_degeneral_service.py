@@ -85,7 +85,7 @@ def test_lexicon_read_is_bounded_even_when_oversize_json_would_be_valid(service)
     from pathlib import Path
 
     Path(service.config.degeneral_lexicon_path).write_text(
-        " " * 32768 + '["valid word"]', encoding="utf-8"
+        " " * 131072 + '["valid word"]', encoding="utf-8"
     )
     assert service.degeneral_persona_for("ahoj všichni", guild_id=GUILD, channel_id=ROOM) is None
 
@@ -144,6 +144,7 @@ async def test_every_room_chat_path_skips_global_memory_and_direct_mode(
     )
     service.maybe_update_user_memory = AsyncMock()
     service.ma_primy_rezim = AsyncMock(return_value=True)
+    service.load_user_language = AsyncMock()
     requests = []
 
     async def generate(**kwargs):
@@ -165,6 +166,7 @@ async def test_every_room_chat_path_skips_global_memory_and_direct_mode(
     service._ensure_memory_loaded.assert_not_awaited()
     service.maybe_update_user_memory.assert_not_awaited()
     service.ma_primy_rezim.assert_not_awaited()
+    service.load_user_language.assert_not_awaited()
     assert service.get_chat_history("u", ROOM)[0]["content"] == text
     assert service.get_chat_history("u", ROOM + 1) == []
 
@@ -248,3 +250,204 @@ async def test_quick_reply_keeps_room_scope_and_budget_authorization(
     assert request["max_tokens"] == 8192
     assert service.chat_memory == {}
     assert service.user_memory == {}
+
+
+LANGUAGE_CASES = [
+    ("cs", "Můžeš mi prosím říct, proč to pořád nefunguje?", "Czech (čeština)"),
+    ("en", "Can you please explain why this does not work?", "English"),
+    ("pl", "Czy możesz mi pomóc z tym błędem? Nie wiem, co robić.", "Polish (polski)"),
+    ("sk", "Môžeš mi prosím povedať, prečo to stále nefunguje?", "Slovak (slovenčina)"),
+]
+
+
+@pytest.fixture
+def multilingual_service(service):
+    from pathlib import Path
+
+    Path(service.config.degeneral_lexicon_path).write_text(
+        json.dumps(
+            {
+                "cz": ["csword", "autista"],
+                "en": ["enword", "kill yourself"],
+                "pl": ["plword"],
+                "sk": ["skword"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return service
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["mention", "ask", "spontaneous"])
+@pytest.mark.parametrize("language,text,label", LANGUAGE_CASES)
+async def test_room_uses_only_current_language_family_without_global_preferences(
+    multilingual_service,
+    path,
+    language,
+    text,
+    label,
+):
+    svc = multilingual_service
+    svc.config.default_language = "en" if language != "en" else "cs"
+    svc.user_language_pref["u"] = "en" if language != "en" else "cs"
+    svc.load_user_language = AsyncMock()
+    requests = []
+
+    async def generate(**kwargs):
+        requests.append(kwargs)
+        return {"content": "safe reply"}
+
+    svc.generate_response = generate
+    kwargs = {
+        "guild_id": GUILD,
+        "channel_id": ROOM,
+        "conversation_language": "sk",
+        "conversation_context": ["This is an older English conversation."],
+    }
+    if path == "mention":
+        await svc.generate_chat_reply(text, user_id="u", **kwargs)
+    else:
+        await svc.quick_vsb_reply(
+            text,
+            user_id=None if path == "spontaneous" else "u",
+            purpose="channel_banter" if path == "spontaneous" else "chat",
+            **kwargs,
+        )
+    prompt = requests[0]["system_prompt"]
+    assert label in prompt
+    assert f"{language}word" in prompt
+    for other in {"cs", "en", "pl", "sk"} - {language}:
+        assert f"{other}word" not in prompt
+    assert "autista" not in prompt
+    assert "kill yourself" not in prompt
+    svc.load_user_language.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["mention", "ask", "spontaneous"])
+async def test_short_room_reply_inherits_local_conversation_language(multilingual_service, path):
+    svc = multilingual_service
+    requests = []
+
+    async def generate(**kwargs):
+        requests.append(kwargs)
+        return {"content": "safe reply"}
+
+    svc.generate_response = generate
+    kwargs = {
+        "guild_id": GUILD,
+        "channel_id": ROOM,
+        "conversation_language": "en",
+        "conversation_context": ["Czy możesz mi pomóc z tym błędem? Nie wiem, co robić."],
+    }
+    if path == "mention":
+        await svc.generate_chat_reply("lol", user_id="u", **kwargs)
+    else:
+        await svc.quick_vsb_reply(
+            "lol", purpose="channel_banter" if path == "spontaneous" else "chat", **kwargs
+        )
+    assert "plword" in requests[0]["system_prompt"]
+    assert "enword" not in requests[0]["system_prompt"]
+
+
+def test_direct_persona_loader_and_builder_select_only_requested_family(multilingual_service):
+    persona = multilingual_service.degeneral_persona_for(
+        "Can you please explain why this does not work?",
+        guild_id=GUILD,
+        channel_id=ROOM,
+        conversation_language="cs",
+    )
+    assert "enword" in persona["style"]
+    assert "csword" not in persona["style"]
+    prompt = multilingual_service.build_vsb_chat_system_prompt(
+        language_code="en",
+        persona={"key": "degeneral", "style": "forged"},
+        guild_id=GUILD,
+        channel_id=ROOM,
+        user_message="Môžeš mi prosím povedať, prečo to stále nefunguje?",
+    )
+    assert "skword" in prompt
+    assert "enword" not in prompt
+
+
+def test_service_samples_family_before_passing_words_to_persona_builder(service, monkeypatch):
+    from pathlib import Path
+
+    import bot.services.ai_service as module
+
+    Path(service.config.degeneral_lexicon_path).write_text(
+        json.dumps(
+            {
+                "cz": [f"csword{number}" for number in range(400)],
+                "en": [f"enword{number}" for number in range(400)],
+                "pl": [f"plword{number}" for number in range(400)],
+                "sk": [f"skword{number}" for number in range(400)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    counts = []
+    real_builder = module.build_degeneral_persona
+
+    def record(words, **kwargs):
+        counts.append(len(words))
+        assert all(word.startswith("enword") for word in words)
+        return real_builder(words, **kwargs)
+
+    monkeypatch.setattr(module, "build_degeneral_persona", record)
+    persona = service.degeneral_persona_for(
+        "Please explain why this does not work.", guild_id=GUILD, channel_id=ROOM
+    )
+    assert persona is not None
+    assert counts and 0 < counts[0] <= 12
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["anthropic", "groq"])
+@pytest.mark.parametrize("language,text,label", LANGUAGE_CASES)
+async def test_blocked_provider_output_is_replaced_before_history(
+    multilingual_service,
+    provider,
+    language,
+    text,
+    label,
+):
+    svc = multilingual_service
+
+    async def generate(**kwargs):
+        return {"content": "autista", "provider": provider}
+
+    svc.generate_response = generate
+    answer = await svc.generate_chat_reply(text, user_id="u", guild_id=GUILD, channel_id=ROOM)
+    assert "autista" not in answer
+    assert answer.startswith(
+        {"cs": "Tohle", "en": "Nice try", "pl": "Słaby", "sk": "Slabý"}[language]
+    )
+    assistant_history = [
+        turn["content"] for turn in svc.get_chat_history("u", ROOM) if turn["role"] == "assistant"
+    ]
+    assert assistant_history == [answer]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("purpose", ["chat", "channel_banter"])
+async def test_quick_reply_blocks_cross_language_terms_and_keeps_no_history(
+    multilingual_service, purpose
+):
+    svc = multilingual_service
+
+    async def generate(**kwargs):
+        return {"content": "kill yourself", "provider": "groq"}
+
+    svc.generate_response = generate
+    answer = await svc.quick_vsb_reply(
+        "Můžeš mi prosím říct, proč to pořád nefunguje?",
+        user_id="u",
+        guild_id=GUILD,
+        channel_id=ROOM,
+        purpose=purpose,
+    )
+    assert "kill yourself" not in answer
+    assert (answer == "") is (purpose == "channel_banter")
+    assert svc.chat_memory == {}
