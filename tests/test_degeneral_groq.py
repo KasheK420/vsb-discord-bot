@@ -26,6 +26,9 @@ class Ledger:
         return self.states.get(provider, "closed") == "closed"
 
     async def reserve(self, **kwargs: Any) -> str:
+        identity = (kwargs["request_id"], kwargs["provider"], kwargs["attempt"])
+        if any((r["request_id"], r["provider"], r["attempt"]) == identity for r in self.reserved):
+            raise ValueError("duplicate durable attempt identity")
         self.reserved.append(kwargs)
         return str(len(self.reserved))
 

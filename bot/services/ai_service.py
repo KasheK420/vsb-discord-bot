@@ -1884,7 +1884,9 @@ class AIService:
                             purpose=purpose,
                             user_id=str(user_id) if user_id is not None else None,
                             request_id=request_id,
-                            attempt=attempt,
+                            # Durable IDs contain provider+attempt, not model.
+                            # Same-provider backups must use distinct attempts.
+                            attempt=route_index if groq_persona else attempt,
                             input_tokens=upper_input,
                             max_tokens=output_limit,
                         )
