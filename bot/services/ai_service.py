@@ -15,6 +15,7 @@ import uuid
 from collections import defaultdict, deque  # <-- added
 from contextlib import suppress
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -34,6 +35,12 @@ from bot.services.ai_routing import (
 )
 from bot.services.anthropic_client import AnthropicClient, ProviderError, classify_error
 from bot.services.logging_service import EmbedLogger, LogCategory, LogLevel
+from bot.utils.degeneral_persona import (
+    build_degeneral_persona,
+    is_degeneral_scope,
+    is_sensitive_text,
+    parse_lexicon,
+)
 from bot.utils.mention_guard import contains_mention, neutralize_mentions
 
 from ..utils.config import Config
@@ -949,6 +956,36 @@ class AIService:
         except Exception as e:
             logger.warning("[AI] přímý režim se nepovedlo uložit: %s", e)
 
+    def is_degeneral_room(self, guild_id: int | None, channel_id: int | None) -> bool:
+        """Privacy follows the exact room even while its persona is disabled."""
+        config = getattr(self, "config", None)
+        return is_degeneral_scope(guild_id, channel_id, getattr(config, "guild_id", 0))
+
+    def degeneral_persona_for(
+        self, text: str, *, guild_id: int | None, channel_id: int | None
+    ) -> dict[str, str] | None:
+        """Load bounded lexical data only for an enabled, non-sensitive room reply."""
+        config = getattr(self, "config", None)
+        if (
+            not getattr(config, "degeneral_persona_enabled", False)
+            or not self.is_degeneral_room(guild_id, channel_id)
+            or is_sensitive_text(text or "")
+        ):
+            return None
+        try:
+            # A bounded read also covers a file changed between stat() and open().
+            # Never cache this globally: lexical data belongs only to this room.
+            with Path(getattr(config, "degeneral_lexicon_path", "")).open("rb") as source:
+                raw = source.read(32769)
+            if len(raw) > 32768:
+                raise ValueError("lexicon exceeds byte limit")
+            words = parse_lexicon(json.loads(raw))
+            return build_degeneral_persona(words)
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            # Paths, lexical values and parser diagnostics can contain private data.
+            logger.warning("[AI] Degeneral lexicon unavailable (%s)", type(exc).__name__)
+            return None
+
     def build_vsb_chat_system_prompt(
         self,
         *,
@@ -957,6 +994,9 @@ class AIService:
         kb_facts: str | None = None,
         user_profile: str | None = None,
         primy_rezim: bool = False,
+        guild_id: int | None = None,
+        channel_id: int | None = None,
+        user_message: str = "",
     ) -> str:
         """
         Build ONE unified VSB system prompt for chat replies.
@@ -968,6 +1008,18 @@ class AIService:
         Nepřidává se navrch — dva protichůdné pokyny v jednom promptu si model
         vyloží, jak se mu zlíbí, a výsledek je horší než kterákoli z variant.
         """
+        private_room = self.is_degeneral_room(guild_id, channel_id)
+        if private_room:
+            # Even direct builders cannot mix global memory/mode with private chat.
+            user_profile, primy_rezim = None, False
+            persona = (
+                self.degeneral_persona_for(user_message, guild_id=guild_id, channel_id=channel_id)
+                if persona
+                else None
+            )
+        elif persona and persona.get("key") == "degeneral":
+            persona = None
+
         lang_label = self._language_label(language_code)
         parts = [
             "Jsi AI asistent studentské komunity VŠB-TUO "
@@ -997,9 +1049,17 @@ class AIService:
                 "Nedělej obsah, který porušuje pravidla serveru."
             )
         if persona and persona.get("style"):
+            if private_room:
+                parts.append("STYL TÉTO UZAVŘENÉ MÍSTNOSTI: " + persona["style"])
+            else:
+                parts.append(
+                    "STYL ODPOVĚDI (persona — drž ji jen lehce, neuváděj její jméno a nikdy "
+                    "neobětuj správnost a srozumitelnost kvůli stylu): " + persona["style"]
+                )
+        elif private_room:
             parts.append(
-                "STYL ODPOVĚDI (persona — drž ji jen lehce, neuváděj její jméno a nikdy "
-                "neobětuj správnost a srozumitelnost kvůli stylu): " + persona["style"]
+                "V této odpovědi použij klidný věcný tón bez roastu, nadávek a humoru. "
+                "U osobní krize odpověz citlivě a podpůrně."
             )
         if kb_facts:
             parts.append(
@@ -2205,6 +2265,7 @@ Provide 3-5 actionable suggestions."""
         *,
         user_id: str | None = None,
         channel_id: int | None = None,
+        guild_id: int | None = None,
         temperature: float = 0.6,
         max_tokens: int | None = None,
         model: str | None = None,  # use current default chat model unless overridden
@@ -2217,8 +2278,9 @@ Provide 3-5 actionable suggestions."""
 
         - ONE unified Czech VSB system prompt; language chosen from
           config.default_language (default 'cs', 'auto' detects the input).
-        - Per-user conversational memory (in-memory, TTL) is injected as message
-          history when `user_id` is provided.
+        - Per-user/per-channel conversational memory (in-memory, TTL) is injected
+          when `user_id` is provided. The private room never reads or updates the
+          global user profile, including plain/crisis replies with persona off.
         - Personas only when `funny=True` AND the channel is not serious.
         - Optional KB grounding via `kb_facts`.
         - No persona name/label is shown in the final message.
@@ -2231,13 +2293,19 @@ Provide 3-5 actionable suggestions."""
             await self.load_user_language(str(user_id))
         language_code = self._resolve_reply_language(user_message, user_id=user_id)
 
+        private_room = self.is_degeneral_room(guild_id, channel_id)
         # Personas off in serious channels (and respect the funny flag).
         use_persona = bool(funny) and not self._channel_is_serious(channel_id)
-        chosen_persona = (persona or self.choose_persona()) if use_persona else None
+        if private_room:
+            # The builder resolves this marker from the scoped file, never a
+            # caller's prompt body or the ordinary server-wide rotation.
+            chosen_persona = {"key": "degeneral"} if use_persona else None
+        else:
+            chosen_persona = (persona or self.choose_persona()) if use_persona else None
 
         # Dlouhodobá paměť: pár set znaků instrukcí a témat z dřívějška.
         user_profile: str | None = None
-        if user_id:
+        if user_id and not private_room:
             memory_state = await self._ensure_memory_loaded(str(user_id))
             user_profile = self.format_user_memory(memory_state)
 
@@ -2246,7 +2314,12 @@ Provide 3-5 actionable suggestions."""
             persona=chosen_persona,
             kb_facts=kb_facts,
             user_profile=user_profile,
-            primy_rezim=await self.ma_primy_rezim(user_id) if user_id else False,
+            primy_rezim=(
+                await self.ma_primy_rezim(user_id) if user_id and not private_room else False
+            ),
+            guild_id=guild_id,
+            channel_id=channel_id,
+            user_message=user_message,
         )
 
         # Build message list: ad-hoc channel context FIRST (right after the main
@@ -2279,12 +2352,13 @@ Provide 3-5 actionable suggestions."""
             self.remember_turn(str(user_id), "user", user_message, channel_id)
             self.remember_turn(str(user_id), "assistant", reply, channel_id)
             # Dlouhodobá paměť se aktualizuje na pozadí — odpověď na ni nečeká.
-            try:
-                asyncio.create_task(
-                    self.maybe_update_user_memory(str(user_id), user_message, reply)
-                )
-            except RuntimeError:  # pragma: no cover - žádný běžící loop (testy)
-                pass
+            if not private_room:
+                try:
+                    asyncio.create_task(
+                        self.maybe_update_user_memory(str(user_id), user_message, reply)
+                    )
+                except RuntimeError:  # pragma: no cover - žádný běžící loop (testy)
+                    pass
 
         # IMPORTANT: no persona label or prefix added here
         return reply
@@ -2295,25 +2369,46 @@ Provide 3-5 actionable suggestions."""
         *,
         conversation_context: list[str] | None = None,
         user_id: str | None = None,
+        guild_id: int | None = None,
+        channel_id: int | None = None,
+        persona: dict[str, str] | None = None,
+        funny: bool = True,
         instruction: str | None = None,
         max_tokens: int | None = None,
         temperature: float = 0.5,
         model: str | None = None,
+        purpose: str = "chat",
+        authorized_complex: bool = False,
+        admin_override: bool = False,
     ) -> str:
         """
-        Stateless VSB-grade single answer (no persona, no memory writes).
+        Stateless VSB-grade single answer, with no user-memory reads or writes.
 
         Used by slash commands / context menus so they get the SAME high-quality
         Czech VSB system prompt as mention replies, instead of a generic English
         'helpful assistant' prompt. Honors per-user language preference but does
         NOT mutate per-user chat memory (these are one-off tool invocations).
+        Only the exact closed room can select its file-backed persona; callers
+        can request a plain reply with ``funny=False``.
         """
         max_tokens = max_tokens or self.CHAT_MAX_TOKENS
         user_message = (user_message or "")[: self.max_input_chars]
         if user_id:
             await self.load_user_language(str(user_id))
         language_code = self._resolve_reply_language(user_message, user_id=user_id)
-        system_prompt = self.build_vsb_chat_system_prompt(language_code=language_code)
+        private_room = self.is_degeneral_room(guild_id, channel_id)
+        selected_persona = persona if funny else None
+        if private_room:
+            selected_persona = (
+                {"key": "degeneral"} if funny and not self._channel_is_serious(channel_id) else None
+            )
+        system_prompt = self.build_vsb_chat_system_prompt(
+            language_code=language_code,
+            persona=selected_persona,
+            guild_id=guild_id,
+            channel_id=channel_id,
+            user_message=user_message,
+        )
         if instruction:
             system_prompt += "\nÚKOL: " + instruction
 
@@ -2330,8 +2425,10 @@ Provide 3-5 actionable suggestions."""
             temperature=temperature,
             model=model,
             respect_input_language=False,
-            purpose="chat",
+            purpose=purpose,
             user_id=user_id,
+            authorized_complex=authorized_complex,
+            admin_override=admin_override,
         )
         return result["content"]
 
