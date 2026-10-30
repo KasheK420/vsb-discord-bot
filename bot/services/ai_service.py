@@ -27,8 +27,10 @@ from bot.services.ai_budget_service import (
 )
 from bot.services.ai_routing import (
     GROQ_MODELS,
+    GROQ_PERSONA_MODELS,
     SHORT_PURPOSES,
     bound_history,
+    groq_persona_routes,
     select_route,
     with_model,
 )
@@ -1648,6 +1650,10 @@ class AIService:
             "temperature": temperature,
             "stream": False,
         }
+        if model == "qwen/qwen3.8-27b":
+            # Instruct mode for short banter; never publish private reasoning.
+            body["reasoning_effort"] = "none"
+            body["reasoning_format"] = "hidden"
         try:
             async with (
                 aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session,
@@ -1738,6 +1744,7 @@ class AIService:
         user_id: str | None = None,
         authorized_complex: bool = False,
         admin_override: bool = False,
+        groq_persona: bool = False,
     ) -> dict[str, Any]:
         """Reserve -> one bounded attempt -> settle; Claude primary, Groq fallback."""
         deadline = time.monotonic() + getattr(self.config, "ai_request_deadline_seconds", 45)
@@ -1788,22 +1795,25 @@ class AIService:
         upper_input = 512 + sum(len(m["content"].encode("utf-8")) + 128 for m in api_messages)
         try:
             spend = await self.budget_service.policy_spend()
-            explicit = model or self._model_override
-            if explicit and not explicit.startswith("claude-"):
-                explicit = self.resolve_model_name(explicit)
-            primary = select_route(
-                purpose,
-                authorized_complex=authorized_complex and bool(user_id),
-                admin_override=admin_override,
-                spend_micro=spend,
-                explicit_model=explicit,
-            )
-            routes = [primary]
-            if primary.provider == "anthropic":
-                routes.append(select_route(purpose, fallback=True))
+            if groq_persona:
+                routes = groq_persona_routes(getattr(self.config, "degeneral_groq_model", ""))
+            else:
+                explicit = model or self._model_override
+                if explicit and not explicit.startswith("claude-"):
+                    explicit = self.resolve_model_name(explicit)
+                primary = select_route(
+                    purpose,
+                    authorized_complex=authorized_complex and bool(user_id),
+                    admin_override=admin_override,
+                    spend_micro=spend,
+                    explicit_model=explicit,
+                )
+                routes = [primary]
+                if primary.provider == "anthropic":
+                    routes.append(select_route(purpose, fallback=True))
             request_id = uuid.uuid4().hex
             fallback_reason = ""
-            for route in routes:
+            for route_index, route in enumerate(routes):
                 if route.provider == "anthropic":
                     configured = {
                         "claude-sonnet-5-5": "anthropic_sonnet_model",
@@ -1824,9 +1834,14 @@ class AIService:
                         continue
                     # Only models both priced and validated by this account can
                     # receive fallback traffic; no retired Llama price guesses.
-                    candidates = [route.model] + [m for m in GROQ_MODELS if m != route.model]
+                    eligible = GROQ_PERSONA_MODELS if groq_persona else GROQ_MODELS
+                    candidates = (
+                        [route.model]
+                        if groq_persona
+                        else [route.model] + [m for m in GROQ_MODELS if m != route.model]
+                    )
                     available = [
-                        m for m in candidates if m in GROQ_MODELS and m in self.supported_api_models
+                        m for m in candidates if m in eligible and m in self.supported_api_models
                     ]
                     if not available:
                         fallback_reason = "no_validated_groq_model"
@@ -1851,7 +1866,10 @@ class AIService:
                 output_limit = (
                     route.max_tokens
                     if route.provider == "anthropic"
-                    else min(route.max_tokens, max(1, max_tokens or route.max_tokens))
+                    else min(
+                        route.max_tokens,
+                        max(1024 if groq_persona else 1, max_tokens or route.max_tokens),
+                    )
                 )
                 # At most one retry for Claude operational errors, with a new
                 # reservation each time; Groq has no recursive fallback loop.
@@ -1919,19 +1937,27 @@ class AIService:
                             and deadline - time.monotonic() > 1
                         ):
                             continue
-                        await self._provider_transition(
-                            route.provider,
-                            (
-                                error.kind
-                                if error.kind in ("credit", "auth", "request")
-                                else "transient"
-                            ),
-                            error.kind,
-                        )
+                        if not (
+                            groq_persona
+                            and error.kind in ("request", "transient")
+                            and route_index + 1 < len(routes)
+                        ):
+                            await self._provider_transition(
+                                route.provider,
+                                (
+                                    error.kind
+                                    if error.kind in ("credit", "auth", "request")
+                                    else "transient"
+                                ),
+                                error.kind,
+                            )
                         break
                     except Exception:
                         await self.budget_service.finish(reservation, "uncertain")
-                        await self._provider_transition(route.provider, "transient", "transport")
+                        if not (groq_persona and route_index + 1 < len(routes)):
+                            await self._provider_transition(
+                                route.provider, "transient", "transport"
+                            )
                         fallback_reason = f"{route.provider}_transport"
                         break
                     actual_model = result.get("model") or route.model
@@ -2395,6 +2421,7 @@ Provide 3-5 actionable suggestions."""
             respect_input_language=False,
             purpose="chat",
             user_id=user_id,
+            groq_persona=bool(private_room and chosen_persona),
         )
         reply = result["content"]
         if private_room and chosen_persona:
@@ -2497,6 +2524,7 @@ Provide 3-5 actionable suggestions."""
             user_id=user_id,
             authorized_complex=authorized_complex,
             admin_override=admin_override,
+            groq_persona=bool(private_room and selected_persona),
         )
         reply = result["content"]
         if private_room and selected_persona:

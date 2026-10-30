@@ -20,7 +20,17 @@ retain all their existing serious-topic rules.
 
 Explicit bot mentions and `/ai ask` use the scoped style while preserving
 standard quotas, public/ephemeral settings and authorized Opus behavior.
-Spontaneous replies use Haiku/high through trusted purpose `channel_banter`.
+Active Degeneral persona replies use Groq with configured `DEGENERAL_GROQ_MODEL`
+(default `qwen/qwen3.8-27b`), with stable GPT-OSS 120B then 20B backups.
+This applies to mentions, `/ai ask` and spontaneous `channel_banter`. Plain,
+disabled and sensitive-topic replies keep the ordinary Claude policy. Global
+model choices cannot override the scoped persona route. The Qwen model is a
+preview; account catalogue validation plus technical-error fallback handles
+its disappearance. Model refusals are returned without trying other models.
+Authentication, credit and budget failures do not dispatch another provider.
+The Groq output cap reserves at least 1024 completion tokens for reasoning
+models while the existing visible-length instruction still keeps banter short.
+Qwen runs in instruct mode with reasoning hidden.
 They use only the current message, no global user profile, and do not consume
 the author's personal request quota. Rates are process-local:
 
@@ -76,5 +86,9 @@ a short localized fallback; unsolicited replies remain silent. Sensitive-topic
 plain replies bypass roast vocabulary entirely. This is a deterministic guard
 for the reviewed dictionary and common variants, not a universal semantic classifier.
 
-Activation changes only the bot image and the two Degeneral environment keys.
+Verified pricing: https://console.groq.com/docs/model/qwen/qwen3.8-27b
+($0.80 input / $4.00 output per million tokens, 2026-10-30). Qwen is isolated
+from ordinary server-wide Groq fallback; the 200/190/10 USD budgets are unchanged.
+
+Activation changes only the bot image and scoped Degeneral environment keys.
 Channel permissions, existing moderation and other services are unchanged.

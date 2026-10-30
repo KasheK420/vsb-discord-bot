@@ -13,6 +13,25 @@ class Route:
 
 
 GROQ_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+GROQ_PERSONA_MODELS = ("qwen/qwen3.8-27b", *GROQ_MODELS)
+
+
+def groq_persona_routes(primary: str) -> list[Route]:
+    """Closed-room policy: a configured priced model, then stable Groq backups."""
+    chosen = primary if primary in GROQ_PERSONA_MODELS else GROQ_MODELS[0]
+    models = dict.fromkeys((chosen, *GROQ_MODELS))
+    return [
+        Route(
+            "groq",
+            model,
+            None,
+            2048 if model == GROQ_MODELS[1] else 4096,
+            6000 if model == GROQ_MODELS[1] else 12000,
+        )
+        for model in models
+    ]
+
+
 SHORT_PURPOSES = frozenset({"intent", "moderation", "sentiment", "extraction", "classification"})
 HELPER_PURPOSES = SHORT_PURPOSES | {
     "memory",

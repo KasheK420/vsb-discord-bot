@@ -31,6 +31,8 @@ PRICES = {
     ("anthropic", "claude-haiku-5-5"): ("0.1", "0.5", "0.125", "0.20", "0.01"),
     ("groq", "openai/gpt-oss-120b"): ("0.15", "0.60", "0", "0", "0"),
     ("groq", "openai/gpt-oss-20b"): ("0.075", "0.30", "0", "0", "0"),
+    # Groq official model pricing verified 2026-10-30; preview, with stable backups.
+    ("groq", "qwen/qwen3.8-27b"): ("0.80", "4.00", "0", "0", "0"),
 }
 
 
