@@ -19,7 +19,7 @@ A comprehensive Discord moderation and community management bot for the VSB Disc
 
 ### Core Services
 - **🔐 Authentication Service** - OAuth2 integration with secure token management
-- **📊 Database Service** - PostgreSQL with Alembic migrations and connection pooling
+- **📊 Database Service** - PostgreSQL connection pooling; schema via per-service `ensure_schema()`
 - **📝 Logging Service** - Comprehensive embed logging with Discord integration
 - **🌐 Web Server** - OAuth callback handling and health checks
 
@@ -44,22 +44,14 @@ A comprehensive Discord moderation and community management bot for the VSB Disc
 - **🔄 Slowmode Control** - Dynamic channel management
 - **🎤 Temporary Voice** - Auto-created voice channels with permissions
 
-## 🚨 Issues Found
+## 🛠️ Operations
 
-### Critical
-1. **Missing Primary Key** - `bot/database/migrations/env.py` imports SQLAlchemy models but some tables may lack proper primary keys
-2. **Encoding Issues** - Multiple files contain mixed encoding (UTF-8 with special characters that may cause issues)
-3. **Incomplete Migration** - Database migration system is partially bypassed in `database_service.py` (line 138-147)
-
-### Warnings
-1. **Hardcoded Ports** - Docker development config has hardcoded ports that may conflict
-2. **Missing Error Handling** - Several async functions lack proper exception handling
-3. **Deprecated Patterns** - Some Discord.py patterns may be outdated for v2.3.0+
-
-### Minor
-1. **Inconsistent Naming** - Mix of snake_case and CamelCase in service files
-2. **Unused Imports** - Several files have unused imports that should be cleaned
-3. **Missing Type Hints** - Many functions lack proper type annotations
+How the bot actually runs in production (deploy with pinned image tags,
+graceful shutdown, database backups, dependency lockfile, non-root image,
+secrets) is documented in **[docs/provoz.md](docs/provoz.md)** (Czech). Parts
+of this README and `TECHNICAL_GUIDE.md` / `DB_SETUP.md` that mention Alembic
+migrations, Kubernetes or `make prod-*` are historical: the schema is managed
+by each service's idempotent `ensure_schema()`.
 
 ## 📖 Documentation
 
@@ -96,16 +88,9 @@ make dev-attach
 
 #### Production Deployment
 
-```bash
-# Build and start production
-docker compose up -d --build
-
-# Run database migrations
-docker compose exec bot python scripts/create_initial_migration.py
-
-# Check health status
-curl http://localhost:80/health
-```
+See [docs/provoz.md](docs/provoz.md#nasazení): CI builds
+`kashek420/vsb_bot:<sha7>`, the server's compose override pins that tag,
+then `docker compose pull bot && docker compose up -d --force-recreate bot`.
 
 ### Configuration
 
@@ -251,20 +236,9 @@ docker compose exec bot ruff check bot/
 
 ### Deployment
 
-The bot supports multiple deployment methods:
-
-#### Docker Compose (Recommended)
-```bash
-docker compose -f docker-compose.yml up -d
-```
-
-#### GitHub Actions CI/CD
-Push to main branch triggers automatic deployment via self-hosted runner.
-
-#### Manual Deployment
-```bash
-python -m bot.main
-```
+Push to `main` builds and pushes the image; deployment to the server is a
+manual tag bump (no Watchtower). Full procedure and rollback:
+[docs/provoz.md](docs/provoz.md).
 
 ### Monitoring
 

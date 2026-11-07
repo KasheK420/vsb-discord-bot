@@ -6,7 +6,7 @@ alembic>=1.13.0
 sqlalchemy>=2.0.0
 sqlalchemy[asyncio]>=2.0.0
 psycopg2-binary>=2.9.0
-Pillow>=12.3  # GHSA: 13 CVE (10 high) opraveno ve 12.3.0 - Dependabot 2026-07-29
+Pillow>=13.0  # GHSA (critical/high) opraveno ve 13.0.0 - Dependabot 2026-11-07
 tzdata>=2024.1
 # Statický ffmpeg pro převod videa na GIF (denní 18+ příspěvky).
 # Přes pip, ne přes apt: vývoj běží na Windows a produkce na Debianu, a tenhle

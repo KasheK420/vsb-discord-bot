@@ -1,5 +1,9 @@
 # Database Setup Guide
 
+> **Historical.** Alembic is not run by the bot; every service creates and
+> evolves its tables in its own idempotent `ensure_schema()` at startup.
+> Production database, backups and restore: [docs/provoz.md](docs/provoz.md).
+
 This bot uses PostgreSQL with automatic Alembic migrations for database management.
 
 ## Quick Start

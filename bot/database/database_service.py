@@ -6,12 +6,8 @@ Database initialization and migration service with comprehensive logging
 import asyncio
 import logging
 from datetime import datetime
-from pathlib import Path
 
 import asyncpg
-from alembic import command
-from alembic.config import Config as AlembicConfig
-from alembic.script import ScriptDirectory
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -205,153 +201,15 @@ class DatabaseService:
                     raise
 
     async def _run_migrations(self):
-        """Run Alembic migrations"""
-        logger.info("Checking for database migrations...")
+        """Schema is owned by the services, not Alembic.
 
-        if self.embed_logger:
-            await self.embed_logger.log_custom(
-                service="Database Service",
-                title="Migration Check",
-                description="Checking for database schema migrations",
-                level=LogLevel.INFO,
-                fields={"Migration System": "Alembic", "Status": "🔍 Checking for migrations..."},
-            )
-
-        # TEMPORARILY BYPASS MIGRATIONS TO GET BOT WORKING
-        logger.warning("TEMPORARILY SKIPPING MIGRATIONS - BYPASS MODE")
-        if self.embed_logger:
-            await self.embed_logger.log_custom(
-                service="Database Service",
-                title="Migrations Bypassed",
-                description="Migrations temporarily disabled for debugging",
-                level=LogLevel.WARNING,
-                fields={"Status": "⚠️ Bypassed - bot will start without schema checks"},
-            )
-        return
-
-        # Original migration code follows (commented out temporarily)
+        Every service creates and evolves its own tables idempotently in
+        ``ensure_schema()`` (CREATE ... IF NOT EXISTS / ADD COLUMN IF NOT
+        EXISTS) when it starts; the web side follows
+        docs/2026-07-28-db-kontrakt-web.md. Alembic autogenerate at runtime
+        was disabled long ago and has been removed.
         """
-            try:
-                # Set environment variables for alembic
-                os.environ.update({
-                    'DB_HOST': self.db_host,
-                    'DB_PORT': str(self.db_port),
-                    'DB_NAME': self.db_name,
-                    'DB_USER': self.db_user,
-                    'DB_PASSWORD': self.db_password,
-                })
-                
-                # Get alembic config path
-                alembic_ini_path = Path(__file__).parent.parent.parent / "alembic.ini"
-                
-                if not alembic_ini_path.exists():
-                    logger.warning("alembic.ini not found, skipping migrations")
-                    if self.embed_logger:
-                        await self.embed_logger.log_custom(
-                            service="Database Service",
-                            title="Migrations Skipped",
-                            description="No alembic.ini found - skipping migration system",
-                            level=LogLevel.WARNING,
-                            fields={
-                                "Expected Path": str(alembic_ini_path),
-                                "Status": "⚠️ Skipped - no config file"
-                            }
-                        )
-                    return
-                
-                # Create alembic config
-                alembic_cfg = AlembicConfig(str(alembic_ini_path))
-                
-                # Check if migrations directory exists
-                script_location = alembic_cfg.get_main_option("script_location")
-                if not Path(script_location).exists():
-                    logger.info("Creating migrations directory and initial migration...")
-                    if self.embed_logger:
-                        await self.embed_logger.log_custom(
-                            service="Database Service",
-                            title="Creating Migration Structure",
-                            description="Initializing Alembic migration directory",
-                            level=LogLevel.INFO,
-                            fields={
-                                "Script Location": script_location,
-                                "Action": "Creating initial migration"
-                            }
-                        )
-                    await self._create_initial_migration(alembic_cfg)
-                
-                # Run migrations to head
-                logger.info("Applying migrations...")
-                command.upgrade(alembic_cfg, "head")
-                
-                logger.info("Migrations completed successfully")
-                if self.embed_logger:
-                    await self.embed_logger.log_custom(
-                        service="Database Service",
-                        title="Migrations Applied",
-                        description="Database schema migrations applied successfully",
-                        level=LogLevel.SUCCESS,
-                        fields={
-                            "Migration System": "Alembic",
-                            "Target": "head",
-                            "Status": "✅ Up to date"
-                        }
-                    )
-                    
-            except Exception as e:
-                logger.error(f"Migration failed: {e}")
-                if self.embed_logger:
-                    await self.embed_logger.log_error(
-                        service="Database Service",
-                        error=e,
-                        context="Database migration process failed"
-                    )
-                # Don't raise here - try to continue with basic connection
-                logger.warning("Continuing without migrations...")
-            """
-
-    async def _create_initial_migration(self, alembic_cfg: AlembicConfig):
-        """Create initial migration if migrations directory doesn't exist"""
-        try:
-            # Initialize alembic in the migrations directory
-            script_location = alembic_cfg.get_main_option("script_location")
-            migrations_dir = Path(script_location)
-
-            if not migrations_dir.exists():
-                migrations_dir.mkdir(parents=True, exist_ok=True)
-
-                # Create versions directory
-                versions_dir = migrations_dir / "versions"
-                versions_dir.mkdir(exist_ok=True)
-
-                # Initialize script directory
-                script_dir = ScriptDirectory.from_config(alembic_cfg)
-
-                # Create initial migration
-                logger.info("Generating initial migration...")
-                command.revision(alembic_cfg, message="Initial migration", autogenerate=True)
-
-                if self.embed_logger:
-                    await self.embed_logger.log_custom(
-                        service="Database Service",
-                        title="Initial Migration Created",
-                        description="Generated first database migration",
-                        level=LogLevel.SUCCESS,
-                        fields={
-                            "Migration Directory": str(migrations_dir),
-                            "Type": "Autogenerated",
-                            "Message": "Initial migration",
-                        },
-                    )
-
-        except Exception as e:
-            logger.error(f"Failed to create initial migration: {e}")
-            if self.embed_logger:
-                await self.embed_logger.log_error(
-                    service="Database Service",
-                    error=e,
-                    context="Failed to create initial Alembic migration",
-                )
-            raise
+        logger.info("Schema managed by per-service ensure_schema(); Alembic not used at runtime")
 
     async def _create_connection_pool(self) -> asyncpg.Pool:
         """Create asyncpg connection pool"""
