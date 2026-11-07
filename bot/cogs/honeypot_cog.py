@@ -668,6 +668,19 @@ class HoneypotCog(commands.Cog):
         except Exception as e:  # never let reporting undo moderation
             logger.debug("[Honeypot] shame report failed: %s", e)
 
+    async def _record(self, message: discord.Message, kind: str, reason: str) -> None:
+        """Store the action for statistics; the channel post is _report_to_shame."""
+        from bot.services.shame_service import record_action
+
+        await record_action(
+            self.bot,
+            user=message.author,
+            kind=kind,
+            reason=reason,
+            channel_id=getattr(message.channel, "id", None),
+            report=False,
+        )
+
     # ---------------- stages ----------------
 
     async def _first_offence(
@@ -683,6 +696,7 @@ class HoneypotCog(commands.Cog):
                     reason="Honeypot: první zpráva v nástražné místnosti",
                 )
                 muted = True
+                await self._record(message, "timeout", "Honeypot: 1. zpráva v pasti")
             except discord.HTTPException as e:
                 logger.warning("[Honeypot] timeout failed for %s: %s", member, e)
 
@@ -712,6 +726,7 @@ class HoneypotCog(commands.Cog):
             try:
                 await member.kick(reason=f"Honeypot: {count}. zpráva v nástražné místnosti")
                 ok = True
+                await self._record(message, "kick", f"Honeypot: {count}. zpráva v pasti")
             except discord.HTTPException as e:
                 logger.warning("[Honeypot] kick failed for %s: %s", member, e)
 
@@ -742,6 +757,7 @@ class HoneypotCog(commands.Cog):
                 delete_message_seconds=BAN_DELETE_SECONDS,
             )
             ok = True
+            await self._record(message, "ban", f"Honeypot: {count}. zpráva v pasti")
         except discord.HTTPException as e:
             logger.warning("[Honeypot] ban failed for %s: %s", message.author, e)
 

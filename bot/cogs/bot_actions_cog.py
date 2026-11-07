@@ -340,18 +340,16 @@ class BotActionsCog(commands.Cog):
         Best effort: the punishment already happened, so a failed audit write
         must not turn a successful action into a failed row.
         """
-        try:
-            from bot.database.queries.shame_queries import ShameQueries
+        from bot.services.shame_service import record_action
 
-            await ShameQueries.add_event(
-                database_service.pool,
-                user_id=int(user_id),
-                kind=kind,
-                reason=reason[:500],
-                moderator_id=int(moderator_id) or None,
-            )
-        except Exception as e:
-            logger.debug("[BotActions] shame audit write failed: %s", e)
+        await record_action(
+            self.bot,
+            user=int(user_id),
+            kind=kind,
+            reason=reason or "",
+            moderator=int(moderator_id) or None,
+            rule=f"Zásah z webové administrace: {reason}" if reason else "Zásah z webu",
+        )
 
     async def announce(self, row: dict[str, Any], outcome: ActionOutcome) -> None:
         """

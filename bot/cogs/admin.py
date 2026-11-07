@@ -438,24 +438,19 @@ class AdminCog(commands.Cog):
     async def _record_event(
         self, *, user_id: int, kind: str, reason: str, moderator_id: int
     ) -> bool:
-        """Persist a manual action into the shame_* audit tables. Never raises."""
-        pool = self._db_pool()
-        if pool is None:
+        """Persist a manual action and post it to the Hall of Shame. Never raises."""
+        if self._db_pool() is None:
             return False
-        try:
-            from bot.database.queries.shame_queries import ShameQueries
+        from bot.services.shame_service import record_action
 
-            await ShameQueries.add_event(
-                pool,
-                user_id=int(user_id),
-                kind=kind,
-                reason=(reason or "")[:500],
-                moderator_id=int(moderator_id),
-            )
-            return True
-        except Exception as e:
-            logger.warning("Failed to persist manual mod event: %s", e)
-            return False
+        return await record_action(
+            self.bot,
+            user=int(user_id),
+            kind=kind,
+            reason=reason or "",
+            moderator=int(moderator_id),
+            rule=f"Ruční zásah moderátora: {reason}" if reason else "Ruční zásah moderátora",
+        )
 
     # ----------------------------------------------------------------- #
     # Manual moderator commands (slash, ephemeral, audited)

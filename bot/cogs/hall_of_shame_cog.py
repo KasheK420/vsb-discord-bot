@@ -29,6 +29,23 @@ _KIND_LABELS = {
 }
 
 
+def audit_entry_kind(entry: discord.AuditLogEntry) -> str | None:
+    """Which shame kind an audit log entry represents, if any. Pure."""
+    action = entry.action
+    if action == discord.AuditLogAction.ban:
+        return "ban"
+    if action == discord.AuditLogAction.kick:
+        return "kick"
+    if action == discord.AuditLogAction.automod_timeout_member:
+        return "timeout"
+    if action == discord.AuditLogAction.member_update:
+        after = getattr(entry, "after", None)
+        until = getattr(after, "timed_out_until", None)
+        if until is not None and until > discord.utils.utcnow():
+            return "timeout"
+    return None
+
+
 class HallOfShameCog(commands.Cog):
     """Tracks moderation events and shows leaderboards (Hall of Shame)."""
 
@@ -47,69 +64,44 @@ class HallOfShameCog(commands.Cog):
         except Exception as e:
             logger.warning(f"Shame group sync: {e}")
 
-    # Helper for moderation services to call:
-    async def record_warning(self, user_id: int, moderator_id: int | None, reason: str | None):
-        await ShameQueries.add_event(
-            database_service.pool,
-            user_id=user_id,
-            kind="warn",
+    # --- Actions done outside the bot ---
+    #
+    # The bot records what it does itself (shame_service.record_action, called
+    # by /mod, automod, honeypot and the web actions). The audit log adds what
+    # people do directly in Discord and what other bots (Discord AutoMod) do.
+    # Entries made by this bot are skipped, otherwise everything would be
+    # counted twice again, which is what the old on_member_ban /
+    # on_member_update listeners did.
+
+    @commands.Cog.listener()
+    async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry) -> None:
+        if database_service.pool is None:
+            return
+        me = getattr(self.bot, "user", None)
+        if me is not None and entry.user_id == me.id:
+            return
+        kind = audit_entry_kind(entry)
+        if kind is None:
+            return
+        from bot.services.shame_service import record_action
+
+        target = entry.target
+        reason = entry.reason or ""
+        # Discord AutoMod already posts its own alert into the shame channel;
+        # count it, but do not post a second copy.
+        automod = entry.action == discord.AuditLogAction.automod_timeout_member
+        if automod:
+            rule = getattr(getattr(entry, "extra", None), "automod_rule_name", None)
+            reason = reason or (f"Discord AutoMod: {rule}" if rule else "Discord AutoMod")
+        await record_action(
+            self.bot,
+            user=target if target is not None else 0,
+            kind=kind,
             reason=reason,
-            moderator_id=moderator_id,
+            moderator=entry.user or entry.user_id,
+            rule=f"Ruční zásah v Discordu: {reason}" if reason else "Ruční zásah v Discordu",
+            report=not automod,
         )
-
-    # --- Event hooks we can infer without changing your mod service much ---
-
-    @commands.Cog.listener()
-    async def on_member_ban(self, guild: discord.Guild, user: discord.User):
-        if database_service.pool is None:
-            return
-        try:
-            await ShameQueries.add_event(
-                database_service.pool, user_id=user.id, kind="ban", reason=None, moderator_id=None
-            )
-        except Exception as e:
-            logger.warning("HallOfShame on_member_ban failed: %s", e)
-
-    @commands.Cog.listener()
-    async def on_member_update(self, before: discord.Member, after: discord.Member):
-        # timeout detection (discord timed out) — only count the transition into a timeout
-        if database_service.pool is None:
-            return
-        if before.timed_out_until != after.timed_out_until and after.timed_out_until is not None:
-            try:
-                await ShameQueries.add_event(
-                    database_service.pool,
-                    user_id=after.id,
-                    kind="timeout",
-                    reason="Timed out",
-                    moderator_id=None,
-                )
-            except Exception as e:
-                logger.warning("HallOfShame on_member_update failed: %s", e)
-
-    @commands.Cog.listener()
-    async def on_member_remove(self, member: discord.Member):
-        # try detect kick via audit log
-        if database_service.pool is None:
-            return
-        try:
-            entries = await member.guild.audit_logs(
-                limit=1, action=discord.AuditLogAction.kick
-            ).flatten()
-            if entries and entries[0].target and entries[0].target.id == member.id:
-                entry = entries[0]
-                await ShameQueries.add_event(
-                    database_service.pool,
-                    user_id=member.id,
-                    kind="kick",
-                    reason=entry.reason,
-                    moderator_id=entry.user.id if entry.user else None,
-                )
-        except discord.Forbidden:
-            # Bot lacks View Audit Log — cannot reliably distinguish a kick from a leave.
-            logger.debug("HallOfShame: no audit-log permission, skipping kick detection")
-        except Exception:
-            logger.debug("HallOfShame on_member_remove: kick detection failed", exc_info=True)
 
     # --- Slash commands ---
 
@@ -124,7 +116,11 @@ class HallOfShameCog(commands.Cog):
     )
 
     @group.command(name="top", description="Show the offence leaderboard")
-    @app_commands.describe(metric="What to sort by", limit="Number of results (1–20)")
+    @app_commands.describe(
+        metric="What to sort by",
+        period="Time window (default: last 90 days)",
+        limit="Number of results (1–20)",
+    )
     @app_commands.choices(
         metric=[
             app_commands.Choice(name="Total (all)", value="total"),
@@ -132,12 +128,18 @@ class HallOfShameCog(commands.Cog):
             app_commands.Choice(name="Kicks", value="kicks"),
             app_commands.Choice(name="Bans", value="bans"),
             app_commands.Choice(name="Timeouts", value="timeouts"),
-        ]
+        ],
+        period=[
+            app_commands.Choice(name="Last 30 days", value=30),
+            app_commands.Choice(name="Last 90 days", value=90),
+            app_commands.Choice(name="All time", value=0),
+        ],
     )
     async def shame_top(
         self,
         itx: Interaction,
         metric: app_commands.Choice[str] | None = None,
+        period: app_commands.Choice[int] | None = None,
         limit: int = 10,
     ):
         await itx.response.defer(ephemeral=True)
@@ -145,12 +147,20 @@ class HallOfShameCog(commands.Cog):
             return await itx.followup.send(
                 "⚠️ Databáze je teď nedostupná, zkus to prosím za chvíli.", ephemeral=True
             )
-        metric_value = metric.value if metric else "warnings"
+        metric_value = metric.value if metric else "total"
+        days = period.value if period else 90
         limit = clamp_limit(limit)
-        rows = await ShameQueries.leaderboard(database_service.pool, by=metric_value, limit=limit)
+        rows = await ShameQueries.leaderboard_since(
+            database_service.pool, days=days or None, by=metric_value, limit=200
+        )
+        # Only people who are still here: banned accounts used to fill the top.
+        guild = itx.guild
+        if guild is not None:
+            rows = [r for r in rows if guild.get_member(int(r["user_id"])) is not None]
+        rows = rows[:limit]
         if not rows:
             return await itx.followup.send(
-                "Zatím tu nikdo nemá žádný přestupek. 😇", ephemeral=True
+                "Za tohle období tu nikdo nemá žádný přestupek. 😇", ephemeral=True
             )
 
         medals = {1: "🥇", 2: "🥈", 3: "🥉"}
@@ -167,7 +177,10 @@ class HallOfShameCog(commands.Cog):
             description="\n".join(lines),
             color=discord.Color.dark_red(),
         )
-        emb.set_footer(text=f"Řazeno podle: {_METRIC_LABELS.get(metric_value, metric_value)}")
+        window = f"posledních {days} dní" if days else "celá historie"
+        emb.set_footer(
+            text=f"Řazeno podle: {_METRIC_LABELS.get(metric_value, metric_value)} · {window}"
+        )
         # Never ping the listed offenders.
         await itx.followup.send(
             embed=emb, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
