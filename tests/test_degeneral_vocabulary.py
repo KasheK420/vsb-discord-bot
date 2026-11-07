@@ -292,6 +292,9 @@ def test_file_loader_accepts_utf8_bom_and_preserves_language_families(tmp_path: 
 @pytest.mark.parametrize(
     "raw",
     [b" " * (128 * 1024 + 1), b'{"en": [], "en": ["fuck"]}', b"not json", b"\xff"],
+    # Explicit ids: pytest puts the id into PYTEST_CURRENT_TEST, and a 128 KiB
+    # id breaks Windows' 32 767-character environment variable limit.
+    ids=["oversize", "duplicate-keys", "invalid-json", "invalid-encoding"],
 )
 def test_file_loader_rejects_oversize_duplicate_keys_invalid_json_and_encoding(
     tmp_path: Path, raw: bytes

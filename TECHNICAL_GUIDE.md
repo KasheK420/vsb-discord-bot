@@ -1,5 +1,9 @@
 # Technical Architecture Guide
 
+> **Partly historical.** Sections on Alembic, Kubernetes, multi-stage Docker
+> and Prometheus describe intent, not the running system. Current operations
+> (deploy, shutdown, backups, lockfile, background tasks): [docs/provoz.md](docs/provoz.md).
+
 ## Table of Contents
 
 1. [System Architecture](#system-architecture)

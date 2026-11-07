@@ -21,7 +21,7 @@ python-dotenv = "^1.0.0"
 alembic = "^1.13.0"
 sqlalchemy = { version = "^2.0.0", extras = ["asyncio"] }
 psycopg2-binary = "^2.9.0"
-pillow = "^12.3"
+pillow = "^13.0"
 kupiapi = { url = "https://github.com/vorava/kupiapi/archive/316503712b79daa1fbc9485a28ef4cbd6b01d080.zip" }
 
 [tool.poetry.group.dev.dependencies]
@@ -35,7 +35,6 @@ black = "^26.3.1"
 isort = "^5.13.2"
 mypy = "^1.11.0"
 ruff = "^0.6.5"
-pylint = "^2.17.0"
 
 ipython = "^8.14.0"
 ipdb = "^0.13.13"

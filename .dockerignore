@@ -32,6 +32,10 @@ data/
 docs/
 tests/
 
+# Local worktrees / previews
+.worktrees/
+_hof_previews/
+
 # Editor / OS
 .idea/
 .vscode/
