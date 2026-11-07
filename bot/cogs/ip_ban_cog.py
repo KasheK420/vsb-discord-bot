@@ -39,15 +39,16 @@ class IPBanCog(commands.Cog):
 
     ipban = app_commands.Group(
         name="ipban",
-        description="Banlist IP adres pro webserver",
+        description="IP address banlist for the web server",
         default_permissions=discord.Permissions(administrator=True),
     )
 
-    @ipban.command(name="add", description="Zablokovat IP adresu nebo rozsah")
+    @ipban.command(name="add", description="Block an IP address or range")
+    @app_commands.rename(duvod="reason", doba="duration")
     @app_commands.describe(
-        ip="IP adresa nebo CIDR rozsah (např. 1.2.3.4 nebo 1.2.3.0/24)",
-        duvod="Proč se banuje",
-        doba="30m / 12h / 7d / 2w, nebo prázdné pro trvalý ban",
+        ip="IP address or CIDR range (e.g. 1.2.3.4 or 1.2.3.0/24)",
+        duvod="Reason for the ban",
+        doba="30m / 12h / 7d / 2w, or empty for a permanent ban",
     )
     async def add(
         self,
@@ -65,14 +66,16 @@ class IPBanCog(commands.Cog):
         )
         await interaction.followup.send(("✅ " if ok else "⚠️ ") + msg, ephemeral=True)
 
-    @ipban.command(name="remove", description="Odblokovat IP adresu")
+    @ipban.command(name="remove", description="Unblock an IP address")
+    @app_commands.describe(ip="IP address or CIDR range to unblock")
     async def remove(self, interaction: Interaction, ip: str):
         await interaction.response.defer(ephemeral=True)
         ok, msg = await self.service.unban(ip)
         await interaction.followup.send(("✅ " if ok else "⚠️ ") + msg, ephemeral=True)
 
-    @ipban.command(name="list", description="Vypsat banlist")
-    @app_commands.describe(strana="Stránka výpisu (po 15)")
+    @ipban.command(name="list", description="Show the banlist")
+    @app_commands.rename(strana="page")
+    @app_commands.describe(strana="Page of the list (15 per page)")
     async def list_cmd(self, interaction: Interaction, strana: int = 1):
         await interaction.response.defer(ephemeral=True)
         page = max(1, strana)
@@ -93,7 +96,8 @@ class IPBanCog(commands.Cog):
         )
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @ipban.command(name="check", description="Zjistit stav konkrétní IP")
+    @ipban.command(name="check", description="Check the status of a specific IP")
+    @app_commands.describe(ip="IP address or CIDR range to check")
     async def check(self, interaction: Interaction, ip: str):
         await interaction.response.defer(ephemeral=True)
         row = await IPBanQueries.get(database_service.pool, ip)
@@ -101,7 +105,7 @@ class IPBanCog(commands.Cog):
             return await interaction.followup.send(f"`{ip}` na banlistu není.", ephemeral=True)
         await interaction.followup.send(format_ban_line(row), ephemeral=True)
 
-    @ipban.command(name="status", description="Stav ochrany a napojení na Cloudflare")
+    @ipban.command(name="status", description="Protection status and Cloudflare connection")
     async def status(self, interaction: Interaction):
         await interaction.response.defer(ephemeral=True)
         total = await IPBanQueries.count(database_service.pool)

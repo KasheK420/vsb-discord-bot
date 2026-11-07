@@ -32,8 +32,9 @@ from bot.utils.daily18_submissions import (
 
 KANAL = 878010659424583711
 HOLKA = Krmivo("holka", KANAL, "redgifs", "Holka dne")
-KLUCI_KANAL = KANAL + 1
-KLUK = Krmivo("kluk", KLUCI_KANAL, "redgifs", "Kluk dne")
+KOCKA_KANAL = KANAL + 1
+KOCKOHOLKA = Krmivo("anime", KOCKA_KANAL, "anime", "Kočkoholka dne")
+ZRUSENY_KLUK = Krmivo("kluk", KOCKA_KANAL, "redgifs", "Kluk dne")
 ANIME = Krmivo("anime", KANAL, "anime", "Anime")
 
 
@@ -379,16 +380,35 @@ async def test_dva_soubezne_posty_ruzneho_feedu_serializuje_globalni_lock(monkey
     tracker = ConcurrencyTracker()
     channels = {
         KANAL: _FakeKanal(nsfw=True, channel_id=KANAL, tracker=tracker),
-        KLUCI_KANAL: _FakeKanal(nsfw=True, channel_id=KLUCI_KANAL, tracker=tracker),
+        KOCKA_KANAL: _FakeKanal(nsfw=True, channel_id=KOCKA_KANAL, tracker=tracker),
     }
     cog = _cog(channels)
     monkeypatch.setattr(cog, "_priprav", _prepared_redgifs)
     monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+    monkeypatch.setattr(
+        Daily18Queries,
+        "nacti_learning_profile",
+        AsyncMock(return_value=LearningProfile.neutral("anime", frozen=True)),
+    )
     _db(monkeypatch)
 
-    await asyncio.gather(cog.posli(HOLKA), cog.posli(KLUK))
+    results = await asyncio.gather(cog.posli(HOLKA), cog.posli(KOCKOHOLKA))
 
+    assert results == ["odesláno", "odesláno"]
     assert tracker.max_active == 1
+
+
+@pytest.mark.asyncio
+async def test_zrusena_mistnost_se_nikdy_neposle(monkeypatch):
+    channel = _FakeKanal(nsfw=True, channel_id=KOCKA_KANAL)
+    cog = _cog(channel)
+    prepare = AsyncMock()
+    monkeypatch.setattr(cog, "_priprav", prepare)
+    _db(monkeypatch)
+
+    assert await cog.posli(ZRUSENY_KLUK) == "neznámé krmivo"
+    prepare.assert_not_awaited()
+    assert channel.poslano == []
 
 
 @pytest.mark.asyncio
@@ -705,7 +725,7 @@ async def test_anime_stale_pouziva_puvodni_booru_cestu():
     prepared = await cog._priprav(ANIME, set(), set())
 
     assert prepared.media_key == "danbooru:1"
-    cog.service.anime_obrazek.assert_awaited_once_with(set())
+    cog.service.anime_obrazek.assert_awaited_once_with(set(), profile=None, rng=cog._rng)
     cog.service.redgifs_video.assert_not_awaited()
 
 
@@ -837,7 +857,122 @@ def test_redgifs_feed_pouzivaji_pevne_politiky():
     assert {feed.klic for feed in modul._krmiva() if feed.druh == "redgifs"} == set(
         REDGIFS_POLICIES
     )
-    assert "Funny Porn" in {rule.query for rule in REDGIFS_POLICIES["sranda"].rules}
+    assert "Solo Female" in {rule.query for rule in REDGIFS_POLICIES["holka"].rules}
+
+
+def test_aktivni_jsou_jen_holka_a_kockoholka():
+    krmiva = {feed.klic: feed for feed in modul._krmiva()}
+
+    assert set(krmiva) == {"holka", "anime"}
+    assert set(modul.AKTIVNI_FEEDY) == {"holka", "anime"}
+    assert krmiva["anime"].nadpis == "🐱 Kočkoholka dne"
+    assert krmiva["holka"].nadpis == "💃 Holka dne"
+    cog = _cog(_FakeKanal(nsfw=True))
+    assert set(cog._feed_locks) == {"holka", "anime"}
+
+
+def _vsechny_prikazy():
+    cog_cls = modul.Daily18Cog
+    group = cog_cls.daily18
+    return group, {command.name: command for command in group.commands}
+
+
+def test_prikazy_nenabizeji_zrusene_mistnosti():
+    _group, commands = _vsechny_prikazy()
+    for command in (*commands.values(), modul.Daily18Cog.submit):
+        for parameter in command.parameters:
+            if parameter.name == "feed":
+                assert {choice.value for choice in parameter.choices} == {"holka", "anime"}
+                assert {choice.name for choice in parameter.choices} == {
+                    "Holka dne",
+                    "Kočkoholka dne",
+                }
+
+
+def test_staff_skupina_je_jen_pro_spravce_a_submit_je_samostatny():
+    group, commands = _vsechny_prikazy()
+
+    assert group.default_permissions is not None
+    assert group.default_permissions.manage_guild is True
+    assert group.guild_only is True
+    assert "submit" not in commands
+    assert set(commands) == {
+        "status",
+        "preview",
+        "queue",
+        "review",
+        "post_now",
+        "algorithm",
+        "pause",
+    }
+    submit = modul.Daily18Cog.submit
+    assert isinstance(submit, app_commands.Command)
+    assert submit.name == "nsfw-submit"
+    assert submit.parent is None
+    assert submit.guild_only is True
+    assert submit.default_permissions is None
+
+
+def test_vsechny_parametry_maji_anglicky_popis():
+    _group, commands = _vsechny_prikazy()
+    for command in (*commands.values(), modul.Daily18Cog.submit):
+        assert command.description and command.description.isascii(), command.name
+        for parameter in command.parameters:
+            assert parameter.description and parameter.description != "…", (
+                command.name,
+                parameter.name,
+            )
+            assert parameter.description.isascii(), (command.name, parameter.name)
+            assert parameter.name.isascii()
+
+
+def test_planovani_bezi_v_prazskem_case(monkeypatch):
+    assert str(modul.PLANOVACI_TZ) in {"Europe/Prague", "UTC"}
+    ted = modul._ted_praha()
+    assert ted.tzinfo is not None
+    assert ted.utcoffset() == datetime.now(modul.PLANOVACI_TZ).utcoffset()
+
+
+def test_prazsky_cas_rozhoduje_o_hodine():
+    from zoneinfo import ZoneInfo
+
+    try:
+        praha = ZoneInfo("Europe/Prague")
+    except Exception:  # pragma: no cover - holý Windows bez tzdata
+        pytest.skip("tzdata není k dispozici")
+    # 06:30 UTC v létě je 08:30 v Praze: s HODINA=8 se má poslat.
+    utc = datetime(2026, 8, 4, 6, 30, tzinfo=UTC)
+    assert modul.ma_se_poslat(ted=utc.astimezone(praha), hodina=8, posledni=None) is True
+    assert modul.ma_se_poslat(ted=utc, hodina=8, posledni=None) is False
+    # 23:30 UTC je už další den v Praze — datum posledního postu se bere pražské.
+    pozde = datetime(2026, 8, 4, 23, 30, tzinfo=UTC).astimezone(praha)
+    assert pozde.date() == date(2026, 8, 5)
+    assert modul.ma_se_poslat(ted=pozde, hodina=0, posledni=date(2026, 8, 4)) is True
+
+
+@pytest.mark.asyncio
+async def test_smycka_pouziva_prazsky_cas_a_jen_aktivni_mistnosti(monkeypatch):
+    cog = _cog(_FakeKanal(nsfw=True))
+    seen_ted = []
+    stav_feeds = []
+
+    def fake_ma_se_poslat(*, ted, hodina, posledni):
+        seen_ted.append(ted)
+        return False
+
+    async def fake_stav(_pool, feed):
+        stav_feeds.append(feed)
+        return None, False
+
+    monkeypatch.setattr(modul, "ma_se_poslat", fake_ma_se_poslat)
+    monkeypatch.setattr(Daily18Queries, "stav", staticmethod(fake_stav))
+    monkeypatch.setattr(Daily18Queries, "uklid", AsyncMock(return_value=0))
+    monkeypatch.setattr(modul.database_service, "pool", object())
+
+    await cog.smycka.coro(cog)
+
+    assert stav_feeds == ["holka", "anime"]
+    assert seen_ted and all(ted.tzinfo is modul.PLANOVACI_TZ for ted in seen_ted)
 
 
 @pytest.mark.asyncio
@@ -1369,18 +1504,106 @@ async def test_scheduled_queue_post_necte_learning_profile(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_anime_post_necte_learning_profile(monkeypatch):
+async def test_anime_post_cte_learning_profile_a_preda_ho_vyberu(monkeypatch):
     channel = _FakeKanal(nsfw=True)
     cog = _cog(channel)
     _db(monkeypatch)
-    monkeypatch.setattr(cog, "_priprav", _prepared_redgifs)
+    learned = LearningProfile("anime", tag_affinities=(("cat_ears", 0.5),))
+    prepare = AsyncMock(return_value=await _prepared_redgifs())
+    monkeypatch.setattr(cog, "_priprav", prepare)
     monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
-    profile = AsyncMock()
+    profile = AsyncMock(return_value=learned)
     monkeypatch.setattr(Daily18Queries, "nacti_learning_profile", profile)
 
     await cog.posli(ANIME)
 
-    profile.assert_not_awaited()
+    profile.assert_awaited_once()
+    assert profile.await_args.args[2] == "anime"
+    assert prepare.await_args.kwargs["profile"] is learned
+
+
+@pytest.mark.asyncio
+async def test_zmrazeny_anime_learning_vybira_bez_profilu(monkeypatch):
+    channel = _FakeKanal(nsfw=True)
+    cog = _cog(channel)
+    _db(monkeypatch)
+    prepare = AsyncMock(return_value=await _prepared_redgifs())
+    monkeypatch.setattr(cog, "_priprav", prepare)
+    monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+    monkeypatch.setattr(
+        Daily18Queries,
+        "nacti_learning_profile",
+        AsyncMock(return_value=LearningProfile.neutral("anime", frozen=True)),
+    )
+
+    await cog.posli(ANIME)
+
+    assert "profile" not in prepare.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_anime_learning_db_chyba_spadne_na_neutralni_vyber(monkeypatch):
+    channel = _FakeKanal(nsfw=True)
+    cog = _cog(channel)
+    _db(monkeypatch)
+    prepare = AsyncMock(return_value=await _prepared_redgifs())
+    monkeypatch.setattr(cog, "_priprav", prepare)
+    monkeypatch.setattr(cog, "_ozdob", AsyncMock(return_value={"embed": discord.Embed()}))
+    monkeypatch.setattr(
+        Daily18Queries, "nacti_learning_profile", AsyncMock(side_effect=RuntimeError("db"))
+    )
+
+    assert await cog.posli(ANIME) == "odesláno"
+    assert "profile" not in prepare.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_anime_priprava_preda_profil_sluzbe():
+    cog = _cog(_FakeKanal(nsfw=True))
+    learned = LearningProfile("anime", tag_affinities=(("maid", 0.5),))
+    cog.service.anime_obrazek = AsyncMock(
+        return_value={
+            "klic": "danbooru:1",
+            "soubor": "https://cdn.donmai.us/a.jpg",
+            "zdroj": "danbooru",
+            "id": 1,
+            "odkaz": "https://danbooru.donmai.us/posts/1",
+        }
+    )
+    cog.service.fakt = AsyncMock(return_value=None)
+
+    await cog._priprav(ANIME, set(), set(), profile=learned)
+
+    assert cog.service.anime_obrazek.await_args.kwargs["profile"] is learned
+
+
+@pytest.mark.asyncio
+async def test_algorithm_funguje_i_pro_kockoholku(monkeypatch):
+    feed = next(item for item in modul._krmiva() if item.klic == "anime")
+    cog = _cog(_FakeKanal(nsfw=True, channel_id=feed.kanal_id))
+    interaction = _FakeInteraction(channel_id=feed.kanal_id, user_id=99)
+    profile = LearningProfile(
+        "anime",
+        tag_affinities=(("cat_ears", 0.5), ("maid", -0.25)),
+        eligible_vote_count=4,
+    )
+    load = AsyncMock(return_value=profile)
+    freeze = AsyncMock()
+    _db(monkeypatch)
+    monkeypatch.setattr(Daily18Queries, "nacti_learning_profile", load)
+    monkeypatch.setattr(Daily18Queries, "nastav_learning_frozen", freeze)
+
+    await cog.algorithm.callback(
+        cog, interaction, app_commands.Choice(name="Kočkoholka dne", value="anime"), False
+    )
+
+    assert freeze.await_args.kwargs["feed"] == "anime"
+    assert load.await_args.args[2] == "anime"
+    fields = {field.name: field.value for field in interaction.last_embed.fields}
+    assert "Aktivní learning" in fields["Stav"]
+    tagy = fields[next(name for name in fields if name.startswith("Tagové"))]
+    assert "+ cat_ears" in tagy and "- maid" in tagy
+    assert "Výběr" in fields
 
 
 @pytest.mark.asyncio
@@ -1422,7 +1645,9 @@ async def test_algorithm_frozen_profile_keeps_aggregate_diagnostics_and_full_for
     assert "12" in fields["Stav"]
     assert "+ solo" in fields[next(name for name in fields if name.startswith("Tagové"))]
     assert "- female" in fields[next(name for name in fields if name.startswith("Tagové"))]
-    assert "1 + 0.60*signal" in interaction.last_embed.footer.text
+    assert "1 + 1.20*signal, 0.40, 2.00" in interaction.last_embed.footer.text
+    assert "min. 3 různí voliči" in interaction.last_embed.footer.text
+    assert "+8)" in interaction.last_embed.footer.text
     assert "0.75*signal" in interaction.last_embed.footer.text
 
 

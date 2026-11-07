@@ -303,6 +303,22 @@ async def test_cache_ttl_expiry(patched_svc):
     assert svc._calls["n"] == 2
 
 
+def test_zero_cache_ttl_expires_even_with_identical_clock_tick(svc, monkeypatch):
+    from datetime import UTC, datetime
+
+    import bot.services.ai_service as module
+
+    class FrozenClock:
+        @staticmethod
+        def now(_tz):
+            return datetime(2026, 10, 29, tzinfo=UTC)
+
+    monkeypatch.setattr(module, "datetime", FrozenClock)
+    svc.cache_ttl_seconds = 0
+    svc._cache_put("key", "value")
+    assert svc._cache_get("key") is None
+
+
 @pytest.mark.asyncio
 async def test_cache_can_be_disabled(patched_svc):
     svc = patched_svc
@@ -451,18 +467,35 @@ class _FakeSession:
         return False
 
 
+def _attach_transport_budget(svc):
+    """The HTTP logger tests inject accounting explicitly; production fails closed."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    ledger = SimpleNamespace(
+        policy_spend=AsyncMock(return_value=0),
+        claim_provider=AsyncMock(return_value=True),
+        reserve=AsyncMock(return_value="synthetic-attempt"),
+        settle=AsyncMock(),
+        set_provider_state=AsyncMock(return_value=False),
+    )
+    svc.attach_budget_service(ledger)
+    svc.supported_api_models = {"openai/gpt-oss-120b"}
+    return ledger
+
+
 @pytest.mark.asyncio
 async def test_generate_response_aggregates_instead_of_per_request_embed(svc, monkeypatch):
     """generate_response must bump AI counters and NOT emit a per-request embed."""
     logger_fake = _FakeAggLogger()
     svc.embed_logger = logger_fake
     # Pretend the requested model is supported (skip the fallback log path).
-    svc.supported_api_models = set()
+    ledger = _attach_transport_budget(svc)
 
     payload = {
         "choices": [{"message": {"content": "hello"}, "finish_reason": "stop"}],
         "usage": {"total_tokens": 42, "prompt_tokens": 30, "completion_tokens": 12},
-        "model": "llama-x",
+        "model": "openai/gpt-oss-120b",
     }
 
     import bot.services.ai_service as ai_mod
@@ -474,6 +507,8 @@ async def test_generate_response_aggregates_instead_of_per_request_embed(svc, mo
 
     out = await svc.generate_response(messages=[{"role": "user", "content": "hi"}])
     assert out["content"] == "hello"
+    ledger.reserve.assert_awaited_once()
+    ledger.settle.assert_awaited_once()
 
     # Aggregated: one request + 42 tokens bumped into the AI category.
     assert logger_fake.counters[(LogCategory.AI.name, "requests")] == 1
@@ -506,12 +541,12 @@ async def test_generate_response_graceful_without_bump(svc, monkeypatch):
             pass
 
     svc.embed_logger = _LegacyLogger()
-    svc.supported_api_models = set()
+    ledger = _attach_transport_budget(svc)
 
     payload = {
         "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
-        "usage": {"total_tokens": 5},
-        "model": "m",
+        "usage": {"total_tokens": 5, "prompt_tokens": 3, "completion_tokens": 2},
+        "model": "openai/gpt-oss-120b",
     }
     import bot.services.ai_service as ai_mod
 
@@ -522,6 +557,8 @@ async def test_generate_response_graceful_without_bump(svc, monkeypatch):
 
     out = await svc.generate_response(messages=[{"role": "user", "content": "hi"}])
     assert out["content"] == "ok"
+    ledger.reserve.assert_awaited_once()
+    ledger.settle.assert_awaited_once()
 
 
 # --------------------------------------------------------------------------- #

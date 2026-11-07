@@ -179,14 +179,14 @@ def test_default_limit_is_one():
 
 
 # --------------------------------------------------------------------------- #
-# Server-vs-user split. /ticket is a MIXED group: panel/list are staff, but
-# /ticket close may be used by the ticket's opener too. It therefore must NOT be
-# Discord default-permission gated; each staff path checks _member_is_staff
-# in-handler instead.
+# Server-vs-user split. /ticket close may be used by the ticket's opener, so
+# /ticket must NOT be Discord default-permission gated. Staff subcommands
+# (panel/reopen/list) live in the sibling /ticket-admin group, which is gated;
+# each staff path still checks _member_is_staff in-handler as well.
 # --------------------------------------------------------------------------- #
 
 
-def test_ticket_group_is_mixed_and_not_default_permission_gated():
+def test_ticket_group_is_user_facing_and_not_default_permission_gated():
     from discord import app_commands
 
     from bot.cogs.ticket_cog import TicketCog
@@ -194,3 +194,17 @@ def test_ticket_group_is_mixed_and_not_default_permission_gated():
     grp = TicketCog.group
     assert isinstance(grp, app_commands.Group)
     assert grp.default_permissions is None
+    assert [c.name for c in grp.commands] == ["close"]
+
+
+def test_ticket_admin_group_is_default_permission_gated():
+    from discord import app_commands
+
+    from bot.cogs.ticket_cog import TicketCog
+
+    grp = TicketCog.admin_group
+    assert isinstance(grp, app_commands.Group)
+    assert grp.name == "ticket-admin"
+    assert grp.default_permissions is not None
+    assert grp.default_permissions.manage_messages is True
+    assert {c.name for c in grp.commands} == {"panel", "reopen", "list"}

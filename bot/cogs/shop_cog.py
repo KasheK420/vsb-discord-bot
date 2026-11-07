@@ -33,13 +33,20 @@ class ShopCog(commands.Cog):
         try:
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             self.bot.tree.add_command(self.group, guild=guild_obj)
+            self.bot.tree.add_command(self.admin_group, guild=guild_obj)
             # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
         except Exception as e:
             logger.warning(f"Shop group sync: {e}")
 
-    group = app_commands.Group(name="shop", description="Obchod s předměty")
+    group = app_commands.Group(name="shop", description="Item shop")
+    admin_group = app_commands.Group(
+        name="shop-admin",
+        description="Item shop management (admin)",
+        default_permissions=discord.Permissions(administrator=True),
+        guild_only=True,
+    )
 
-    @group.command(name="list", description="Seznam položek v shopu")
+    @group.command(name="list", description="List items in the shop")
     async def shop_list(self, itx: Interaction):
         await itx.response.defer(ephemeral=True)
         items = await ShopQueries.list_items(database_service.pool)
@@ -52,8 +59,8 @@ class ShopCog(commands.Cog):
             )
         await itx.followup.send("\n\n".join(lines)[:1950], ephemeral=True)
 
-    @group.command(name="buy", description="Koupit položku")
-    @app_commands.describe(item_id="ID položky", qty="Množství (default 1)")
+    @group.command(name="buy", description="Buy an item")
+    @app_commands.describe(item_id="Item ID (see /shop list)", qty="Quantity (default 1)")
     async def shop_buy(self, itx: Interaction, item_id: int, qty: int = 1):
         await itx.response.defer(ephemeral=True)
         if qty <= 0:
@@ -128,9 +135,11 @@ class ShopCog(commands.Cog):
             )
 
     # --- Admin helper to add items ---
-    @group.command(name="add", description="(Admin) Přidat položku do shopu")
+    @admin_group.command(name="add", description="Add an item to the shop")
     @app_commands.checks.has_permissions(administrator=True)
-    @app_commands.describe(name="Název", price="Cena v bodech", stock="Sklad", description="Popis")
+    @app_commands.describe(
+        name="Item name", price="Price in points", stock="Stock quantity", description="Description"
+    )
     async def shop_add(
         self, itx: Interaction, name: str, price: int, stock: int, description: str = ""
     ):

@@ -51,7 +51,11 @@ ZAKAZANE_TAGY = frozenset(
         "age_regression",
         "aged_down",
         "young_child",
+        "young",
+        "toddler",
+        "kindergarten",
         "elementary_school",
+        "elementary_school_student",
         # --- zvěrstva ---
         "bestiality",
         "zoophilia",
@@ -156,6 +160,18 @@ def je_zakazany(tag_string: str) -> str | None:
     return None
 
 
+#: Tagy, ze kterých je poznat kočkoholka. „Kočkoholka dne" musí mít aspoň jeden
+#: z nich — booru dotaz (`cat_girl` / `nekomimi`) sám nestačí, protože tagování
+#: bývá nepřesné. Danbooru používá `cat_girl`, Konachan a yande.re `nekomimi`;
+#: ostatní jsou společné.
+KOCKOHOLKA_TAGY = frozenset({"cat_girl", "cat_ears", "nekomimi", "cat_tail", "animal_ear_fluff"})
+
+
+def je_kockoholka(tag_string: str) -> bool:
+    """Má příspěvek aspoň jeden tag, ze kterého je vidět kočičí uši/ocas?"""
+    return bool(KOCKOHOLKA_TAGY.intersection(_tokeny(tag_string)))
+
+
 def je_pouzitelny(
     *,
     tag_string: str,
@@ -163,12 +179,15 @@ def je_pouzitelny(
     file_url: str | None,
     banned: bool = False,
     deleted: bool = False,
+    vyzaduj_kockoholku: bool = False,
 ) -> str | None:
     """Celkové posouzení jednoho příspěvku. ``None`` = smí ven.
 
     Kromě tagů kontroluje i to, co booru zdroje hlásí samy: smazané a zabanované
     příspěvky se přes API pořád vracejí, jen bez použitelného souboru — a `banned`
     tam bývá právě u toho, co moderace shodila jako problémové.
+
+    Chybějící rating je **zamítnutý**: o příspěvku bez ratingu nic nevíme.
     """
     if banned:
         return "příspěvek je na zdroji zabanovaný"
@@ -178,9 +197,14 @@ def je_pouzitelny(
         return "chybí soubor"
     if not str(file_url).lower().startswith("https://"):
         return "soubor není přes https"
-    if rating is not None and str(rating).lower() not in {"e", "explicit", "q", "questionable"}:
+    if rating is None or str(rating).lower() not in {"e", "explicit", "q", "questionable"}:
         return f"nečekaný rating {rating!r}"
-    return je_zakazany(tag_string)
+    zakazany = je_zakazany(tag_string)
+    if zakazany is not None:
+        return zakazany
+    if vyzaduj_kockoholku and not je_kockoholka(tag_string):
+        return "chybí kočkoholčí tag"
+    return None
 
 
 # --------------------------------------------------------------------------- #

@@ -83,7 +83,7 @@ class GifPoolCog(commands.Cog):
     # NEřeší cog — centrální guild-only sync je v main.
     gifpool = app_commands.Group(
         name="gifpool",
-        description="Správa poolu vtipných GIFů (staff)",
+        description="Manage the pool of funny GIFs (staff)",
         guild_only=True,
         default_permissions=discord.Permissions(manage_guild=True),
     )
@@ -104,8 +104,8 @@ class GifPoolCog(commands.Cog):
 
     # ----------------------------------------------------------- commands #
 
-    @gifpool.command(name="add", description="Přidej GIF do poolu (odkaz na GIF).")
-    @app_commands.describe(url="Odkaz na GIF (tenor/giphy/discord nebo .gif)")
+    @gifpool.command(name="add", description="Add a GIF to the pool (GIF link)")
+    @app_commands.describe(url="GIF link (tenor/giphy/discord or .gif)")
     async def gifpool_add(self, interaction: Interaction, url: str) -> None:
         url = (url or "").strip()
         if not looks_like_gif_url(url):
@@ -156,8 +156,8 @@ class GifPoolCog(commands.Cog):
             f"✅ GIF přidán do poolu (ID **{gif_id}**).", ephemeral=True
         )
 
-    @gifpool.command(name="list", description="Vypiš GIFy v poolu.")
-    @app_commands.describe(page="Stránka (od 1)")
+    @gifpool.command(name="list", description="List GIFs in the pool")
+    @app_commands.describe(page="Page (from 1)")
     async def gifpool_list(self, interaction: Interaction, page: int | None = 1) -> None:
         try:
             rows = await GifPoolQueries.list(database_service.pool, interaction.guild_id)
@@ -186,8 +186,8 @@ class GifPoolCog(commands.Cog):
         embed.set_footer(text=f"Stránka {p}/{total_pages}")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @gifpool.command(name="remove", description="Odeber GIF z poolu podle ID.")
-    @app_commands.describe(gif_id="ID GIFu (viz /gifpool list)")
+    @gifpool.command(name="remove", description="Remove a GIF from the pool by ID")
+    @app_commands.describe(gif_id="GIF ID (see /gifpool list)")
     async def gifpool_remove(self, interaction: Interaction, gif_id: int) -> None:
         if database_service.pool is None:
             return await interaction.response.send_message(
@@ -220,7 +220,7 @@ class GifPoolCog(commands.Cog):
                 f"❓ Žádný GIF s ID **{gif_id}** v poolu není.", ephemeral=True
             )
 
-    @gifpool.command(name="count", description="Kolik GIFů je v poolu.")
+    @gifpool.command(name="count", description="How many GIFs are in the pool")
     async def gifpool_count(self, interaction: Interaction) -> None:
         try:
             n = await GifPoolQueries.count(database_service.pool, interaction.guild_id)

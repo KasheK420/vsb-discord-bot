@@ -151,7 +151,7 @@ class OnboardingExtrasCog(commands.Cog):
     # ho tiše obcházel. Rozdávání rolí při vstupu tenhle cog nedělá vůbec.
     autorole_group = app_commands.Group(
         name="autorole",
-        description="Automatické role pro nové členy (admin)",
+        description="Automatic roles for new members (admin)",
         guild_only=True,
         default_permissions=discord.Permissions(manage_roles=True),
     )
@@ -181,10 +181,11 @@ class OnboardingExtrasCog(commands.Cog):
         "Zkus to za chvíli, nebo uprav automatické role v administraci na webu."
     )
 
-    @autorole_group.command(name="add", description="Přidá roli do automatických rolí")
+    @autorole_group.command(name="add", description="Add a role to the automatic roles")
+    @app_commands.rename(pro_boty="for_bots")
     @app_commands.describe(
-        role="Role, kterou dostane každý nový člen po příchodu",
-        pro_boty="True = role pro nově příchozí boty místo lidí (výchozí: lidé)",
+        role="Role every new member gets on join",
+        pro_boty="True = role for newly joined bots instead of humans (default: humans)",
     )
     async def autorole_add(
         self, itx: Interaction, role: discord.Role, pro_boty: bool = False
@@ -255,10 +256,11 @@ class OnboardingExtrasCog(commands.Cog):
             ephemeral=True,
         )
 
-    @autorole_group.command(name="remove", description="Odebere roli z automatických rolí")
+    @autorole_group.command(name="remove", description="Remove a role from the automatic roles")
+    @app_commands.rename(pro_boty="for_bots")
     @app_commands.describe(
-        role="Role, kterou chceš odebrat ze seznamu",
-        pro_boty="True = odebrat ze seznamu pro boty (výchozí: lidé)",
+        role="Role to remove from the list",
+        pro_boty="True = remove from the bots list (default: humans)",
     )
     async def autorole_remove(
         self, itx: Interaction, role: discord.Role, pro_boty: bool = False
@@ -289,7 +291,7 @@ class OnboardingExtrasCog(commands.Cog):
             ephemeral=True,
         )
 
-    @autorole_group.command(name="list", description="Vypíše automatické role")
+    @autorole_group.command(name="list", description="List the automatic roles")
     async def autorole_list(self, itx: Interaction) -> None:
         if itx.guild is None:
             return await itx.response.send_message("Jen na serveru.", ephemeral=True)
@@ -334,12 +336,12 @@ class OnboardingExtrasCog(commands.Cog):
     # ================================================================== #
     welcomecard_group = app_commands.Group(
         name="welcomecard",
-        description="Uvítací obrázek pro nové členy (admin)",
+        description="Welcome image for new members (admin)",
         guild_only=True,
         default_permissions=discord.Permissions(manage_guild=True),
     )
 
-    @welcomecard_group.command(name="toggle", description="Zapne/vypne uvítací obrázek")
+    @welcomecard_group.command(name="toggle", description="Turn the welcome image on/off")
     async def welcomecard_toggle(self, itx: Interaction) -> None:
         if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):
             return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
@@ -365,7 +367,7 @@ class OnboardingExtrasCog(commands.Cog):
 
     @welcomecard_group.command(
         name="preview",
-        description="Zobrazí náhled uvítacího obrázku (jen tobě)",
+        description="Preview the welcome image (only for you)",
     )
     async def welcomecard_preview(self, itx: Interaction) -> None:
         if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):
@@ -515,16 +517,19 @@ class OnboardingExtrasCog(commands.Cog):
     # ================================================================== #
     temprole_group = app_commands.Group(
         name="temprole",
-        description="Dočasné role (admin)",
+        description="Temporary roles (admin)",
         guild_only=True,
         default_permissions=discord.Permissions(manage_roles=True),
     )
 
-    @temprole_group.command(name="assign", description="Přidělí roli dočasně (např. 1h / 1d / 7d)")
+    @temprole_group.command(
+        name="assign", description="Assign a role temporarily (e.g. 1h / 1d / 7d)"
+    )
+    @app_commands.rename(doba="duration")
     @app_commands.describe(
-        user="Komu roli přidělit",
-        role="Která role",
-        doba="Doba trvání, např. 30m / 1h / 1d / 7d",
+        user="User to give the role to",
+        role="Which role",
+        doba="Duration, e.g. 30m / 1h / 1d / 7d",
     )
     async def temprole_assign(
         self,
@@ -585,7 +590,7 @@ class OnboardingExtrasCog(commands.Cog):
             ephemeral=True,
         )
 
-    @temprole_group.command(name="list", description="Vypíše aktivní dočasné role")
+    @temprole_group.command(name="list", description="List active temporary roles")
     async def temprole_list(self, itx: Interaction) -> None:
         if itx.guild is None:
             return await itx.response.send_message("Jen na serveru.", ephemeral=True)
@@ -605,8 +610,8 @@ class OnboardingExtrasCog(commands.Cog):
             "**Dočasné role:**\n" + "\n".join(lines[:25]), ephemeral=True
         )
 
-    @temprole_group.command(name="cancel", description="Zruší dočasnou roli a hned ji odebere")
-    @app_commands.describe(user="Komu", role="Která role")
+    @temprole_group.command(name="cancel", description="Cancel a temporary role and remove it now")
+    @app_commands.describe(user="User who has the role", role="Which role")
     async def temprole_cancel(
         self, itx: Interaction, user: discord.Member, role: discord.Role
     ) -> None:

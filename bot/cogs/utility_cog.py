@@ -1,11 +1,11 @@
 # bot/cogs/utility_cog.py
 #
 # MEE6-style utility commands as a new cog:
-#   * Polls     — /poll, live vote counting via buttons (one vote/user, toggle),
-#                 persistent across restarts.
-#   * Reminders — /remindme, /reminders, /reminder_cancel; a tasks loop delivers
+#   * Polls     — /poll create|end, live vote counting via buttons (one vote/user,
+#                 toggle), persistent across restarts.
+#   * Reminders — /remind me|list|cancel; a tasks loop delivers
 #                 due reminders (DM with channel ping fallback).
-#   * Tags      — /tag_set (mod), /tag, /tag_list, /tag_delete (custom commands).
+#   * Tags      — /tag get|raw|list, /tag-admin set|delete (mod) (custom commands).
 #
 # Giveaways live in a sibling cog (giveaway_cog.py) for clarity.
 from __future__ import annotations
@@ -144,7 +144,12 @@ class UtilityCog(commands.Cog):
 
         try:
             guild_obj = discord.Object(id=self.bot.config.guild_id)
-            for grp in (self.poll_group, self.tag_group, self.reminder_group):
+            for grp in (
+                self.poll_group,
+                self.tag_group,
+                self.tag_admin_group,
+                self.reminder_group,
+            ):
                 self.bot.tree.add_command(grp, guild=guild_obj)
             # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
         except Exception as e:
@@ -161,12 +166,13 @@ class UtilityCog(commands.Cog):
         return any(r.id in wanted for r in getattr(member, "roles", []))
 
     # ----------------------------------------------------------------- Polls #
-    poll_group = app_commands.Group(name="poll", description="Ankety")
+    poll_group = app_commands.Group(name="poll", description="Polls")
 
-    @poll_group.command(name="create", description="Vytvoří anketu (2–10 možností).")
+    @poll_group.command(name="create", description="Create a poll (2–10 options)")
+    @app_commands.rename(otazka="question", moznosti="options")
     @app_commands.describe(
-        otazka="Otázka ankety",
-        moznosti="Možnosti oddělené středníkem ; (např. Ano; Ne; Možná)",
+        otazka="Poll question",
+        moznosti="Options separated by semicolons ; (e.g. Yes; No; Maybe)",
     )
     async def poll_create(self, itx: Interaction, otazka: str, moznosti: str) -> None:
         raw_opts = [p for p in moznosti.split(";")]
@@ -190,8 +196,8 @@ class UtilityCog(commands.Cog):
             options=options,
         )
 
-    @poll_group.command(name="end", description="Ukončí anketu (autor nebo mod).")
-    @app_commands.describe(message_id="ID zprávy ankety (klikni pravým → Kopírovat ID)")
+    @poll_group.command(name="end", description="End a poll (author or mod)")
+    @app_commands.describe(message_id="Poll message ID (right-click → Copy Message ID)")
     async def poll_end(self, itx: Interaction, message_id: str) -> None:
         pool = database_service.pool
         try:
@@ -285,10 +291,13 @@ class UtilityCog(commands.Cog):
         await self._handle_poll_vote(itx, option_idx)
 
     # ------------------------------------------------------------- Reminders #
-    reminder_group = app_commands.Group(name="remind", description="Připomínky")
+    reminder_group = app_commands.Group(name="remind", description="Reminders")
 
-    @reminder_group.command(name="me", description="Nastaví připomínku (např. 10m, 2h, 1d).")
-    @app_commands.describe(za="Za jak dlouho (10m / 2h / 1d / 30s)", text="Co připomenout")
+    @reminder_group.command(name="me", description="Set a reminder (e.g. 10m, 2h, 1d)")
+    @app_commands.rename(za="after")
+    @app_commands.describe(
+        za="How long from now (10m / 2h / 1d / 30s)", text="What to remind you of"
+    )
     async def remind_me(self, itx: Interaction, za: str, text: str) -> None:
         try:
             seconds = parse_duration(za)
@@ -329,7 +338,7 @@ class UtilityCog(commands.Cog):
             ephemeral=True,
         )
 
-    @reminder_group.command(name="list", description="Seznam tvých připomínek.")
+    @reminder_group.command(name="list", description="List your reminders")
     async def remind_list(self, itx: Interaction) -> None:
         rows = await ReminderQueries.list_for_user(database_service.pool, itx.user.id)
         if not rows:
@@ -353,8 +362,8 @@ class UtilityCog(commands.Cog):
         emb.set_footer(text="VŠB Discord • Připomínky")
         await itx.response.send_message(embed=emb, ephemeral=True, allowed_mentions=NO_MENTIONS)
 
-    @reminder_group.command(name="cancel", description="Zruší připomínku podle ID.")
-    @app_commands.describe(reminder_id="ID připomínky (viz /remind list)")
+    @reminder_group.command(name="cancel", description="Cancel a reminder by ID")
+    @app_commands.describe(reminder_id="Reminder ID (see /remind list)")
     async def remind_cancel(self, itx: Interaction, reminder_id: int) -> None:
         ok = await ReminderQueries.cancel(database_service.pool, reminder_id, itx.user.id)
         if ok:
@@ -423,12 +432,21 @@ class UtilityCog(commands.Cog):
         await self.bot.wait_until_ready()
 
     # ------------------------------------------------------------------ Tags #
-    tag_group = app_commands.Group(name="tag", description="Vlastní textové příkazy")
+    tag_group = app_commands.Group(name="tag", description="Custom text snippets")
+    # Discord honours default_permissions only on top-level groups, so the
+    # mod-only subcommands live in a sibling group (still checked in-handler).
+    tag_admin_group = app_commands.Group(
+        name="tag-admin",
+        description="Manage custom text snippets (mods)",
+        default_permissions=discord.Permissions(manage_messages=True),
+        guild_only=True,
+    )
 
     TAGS_PER_PAGE = 25
 
-    @tag_group.command(name="get", description="Zobrazí tag.")
-    @app_commands.describe(nazev="Název tagu")
+    @tag_group.command(name="get", description="Show a tag")
+    @app_commands.rename(nazev="name")
+    @app_commands.describe(nazev="Tag name")
     async def tag_get(self, itx: Interaction, nazev: str) -> None:
         try:
             name = normalize_tag_name(nazev)
@@ -443,8 +461,9 @@ class UtilityCog(commands.Cog):
             allowed_mentions=NO_MENTIONS,
         )
 
-    @tag_group.command(name="raw", description="Zobrazí surový obsah tagu (pro úpravu).")
-    @app_commands.describe(nazev="Název tagu")
+    @tag_group.command(name="raw", description="Show the raw tag content (for editing)")
+    @app_commands.rename(nazev="name")
+    @app_commands.describe(nazev="Tag name")
     async def tag_raw(self, itx: Interaction, nazev: str) -> None:
         try:
             name = normalize_tag_name(nazev)
@@ -453,15 +472,16 @@ class UtilityCog(commands.Cog):
         row = await TagQueries.get_tag(database_service.pool, itx.guild_id or 0, name)
         if not row:
             return await itx.response.send_message(f"Tag `{name}` neexistuje.", ephemeral=True)
-        # Wrap in a code block so it's safe to copy back into /tag set.
+        # Wrap in a code block so it's safe to copy back into /tag-admin set.
         raw = row["content"].replace("`", "ˋ")[:1900]
         await itx.response.send_message(
             f"Surový obsah `{name}` (použití: {row.get('uses', 0)}×):\n```\n{raw}\n```",
             ephemeral=True,
         )
 
-    @tag_group.command(name="set", description="Vytvoří/upraví tag (mod/admin).")
-    @app_commands.describe(nazev="Název tagu", obsah="Obsah, který se vypíše")
+    @tag_admin_group.command(name="set", description="Create or edit a tag")
+    @app_commands.rename(nazev="name", obsah="content")
+    @app_commands.describe(nazev="Tag name", obsah="Content the tag will print")
     async def tag_set(self, itx: Interaction, nazev: str, obsah: str) -> None:
         if not isinstance(itx.user, discord.Member) or not self._is_mod(itx.user):
             return await itx.response.send_message("⛔ Jen pro mody/adminy.", ephemeral=True)
@@ -494,8 +514,9 @@ class UtilityCog(commands.Cog):
         verb = "upraven" if existed else "uložen"
         await itx.response.send_message(f"✅ Tag `{name}` {verb}.", ephemeral=True)
 
-    @tag_group.command(name="delete", description="Smaže tag (mod/admin).")
-    @app_commands.describe(nazev="Název tagu")
+    @tag_admin_group.command(name="delete", description="Delete a tag")
+    @app_commands.rename(nazev="name")
+    @app_commands.describe(nazev="Tag name")
     async def tag_delete(self, itx: Interaction, nazev: str) -> None:
         if not isinstance(itx.user, discord.Member) or not self._is_mod(itx.user):
             return await itx.response.send_message("⛔ Jen pro mody/adminy.", ephemeral=True)
@@ -509,8 +530,9 @@ class UtilityCog(commands.Cog):
             ephemeral=True,
         )
 
-    @tag_group.command(name="list", description="Seznam tagů na serveru.")
-    @app_commands.describe(stranka="Číslo stránky (default 1)")
+    @tag_group.command(name="list", description="List tags on this server")
+    @app_commands.rename(stranka="page")
+    @app_commands.describe(stranka="Page number (default 1)")
     async def tag_list(self, itx: Interaction, stranka: int = 1) -> None:
         rows = await TagQueries.list_tags(database_service.pool, itx.guild_id or 0)
         if not rows:

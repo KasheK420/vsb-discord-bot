@@ -73,6 +73,28 @@ def test_admin_prikaz_na_pamet_existuje_a_je_chraneny():
     ne jen `default_permissions` (to je pouze viditelnost)."""
     import bot.cogs.ai as ai_mod
 
-    prikaz = next(c for c in ai_mod.AICog.ai.commands if c.name == "memory_of")
+    prikaz = next(c for c in ai_mod.AICog.ai_admin.commands if c.name == "memory-of")
     kontroly = getattr(prikaz, "checks", [])
-    assert kontroly, "/ai memory_of nemá žádnou runtime kontrolu oprávnění"
+    assert kontroly, "/ai-admin memory-of nemá žádnou runtime kontrolu oprávnění"
+
+
+def test_ai_admin_group_is_hidden_from_members():
+    """Discord honours default_permissions only on top-level commands, so the
+    staff commands live in their own group instead of under /ai."""
+    import bot.cogs.ai as ai_mod
+
+    group = ai_mod.AICog.ai_admin
+    assert group.default_permissions is not None
+    assert group.default_permissions.administrator
+    user_names = {c.name for c in ai_mod.AICog.ai.commands}
+    for staff in (
+        "reset-limit",
+        "memory-of",
+        "usage",
+        "refresh",
+        "config",
+        "set-model",
+        "channels",
+    ):
+        assert staff in {c.name for c in group.commands}
+        assert staff not in user_names

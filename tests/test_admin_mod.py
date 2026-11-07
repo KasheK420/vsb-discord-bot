@@ -4,7 +4,7 @@ Unit tests for the manual moderator tooling (admin.py + service helpers).
 These cover the pure, Discord/DB-free logic that decides:
   - how a timeout duration string is parsed and clamped,
   - whether a manual moderation target is valid (self/bot/owner/admin/hierarchy),
-  - the runtime dry-run override toggled by /dryrun,
+  - the runtime dry-run override toggled by /mod-admin dryrun,
   - the shared admin/moderator permission gate.
 
 Run from repo root:
@@ -290,7 +290,9 @@ def test_wrong_role_fails_gate():
 # /mod command group registration + staff gating
 # --------------------------------------------------------------------------- #
 
-# All moderator commands now live as subcommands of the class-level /mod group.
+# Moderator commands live as subcommands of the class-level /mod group; the
+# administrator-only ones live in the sibling /mod-admin group, because Discord
+# honours default_permissions only on top-level commands/groups.
 EXPECTED_MOD_SUBCOMMANDS = {
     "warn",
     "warnings",
@@ -303,6 +305,8 @@ EXPECTED_MOD_SUBCOMMANDS = {
     "purge",
     "slowmode",
     "modconfig",
+}
+EXPECTED_MOD_ADMIN_SUBCOMMANDS = {
     "mod_check",
     "log_test",
     "dryrun",
@@ -319,16 +323,23 @@ def test_mod_group_contains_all_subcommands():
     from bot.cogs.admin import AdminCog
 
     names = {c.name for c in AdminCog.mod.commands}
-    assert names >= EXPECTED_MOD_SUBCOMMANDS, EXPECTED_MOD_SUBCOMMANDS - names
+    assert names == EXPECTED_MOD_SUBCOMMANDS, names ^ EXPECTED_MOD_SUBCOMMANDS
+
+
+def test_mod_admin_group_contains_all_admin_subcommands():
+    from bot.cogs.admin import AdminCog
+
+    names = {c.name for c in AdminCog.mod_admin.commands}
+    assert names == EXPECTED_MOD_ADMIN_SUBCOMMANDS, names ^ EXPECTED_MOD_ADMIN_SUBCOMMANDS
 
 
 def test_no_flat_moderator_commands_remain():
     # Nothing should be registered as a top-level app command on the cog:
-    # every moderator command must be a /mod subcommand.
+    # every moderator command must be a /mod or /mod-admin subcommand.
     from bot.cogs.admin import AdminCog
 
     flat = {c.name for c in AdminCog.__cog_app_commands__}
-    assert flat == {"mod"}, flat
+    assert flat == {"mod", "mod-admin"}, flat
 
 
 def test_mod_group_is_staff_gated():
@@ -340,6 +351,15 @@ def test_mod_group_is_staff_gated():
     # default_permissions hides /mod from non-staff at the Discord level.
     assert g.default_permissions is not None
     assert g.default_permissions.manage_messages is True
+
+
+def test_mod_admin_group_is_administrator_gated():
+    from bot.cogs.admin import AdminCog
+
+    g = AdminCog.mod_admin
+    assert g.guild_only is True
+    assert g.default_permissions is not None
+    assert g.default_permissions.administrator is True
 
 
 def test_mod_group_does_not_double_register_in_cog_load():

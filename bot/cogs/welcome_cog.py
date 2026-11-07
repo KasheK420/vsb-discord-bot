@@ -157,7 +157,7 @@ class WelcomeCog(commands.Cog):
         # You can override via env WELCOME_POEM_MODEL if you want to experiment.
         # Retired keys are remapped by AIService.resolve_model_key(), so a stale
         # value here degrades to a live model instead of 404-ing.
-        model = os.getenv("WELCOME_POEM_MODEL", "gpt-oss-120b")
+        model = os.getenv("WELCOME_POEM_MODEL", "").strip() or None
 
         tone = {
             "welcome": "vřelé uvítání a přátelská, studentská atmosféra",

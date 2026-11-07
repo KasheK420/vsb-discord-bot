@@ -294,9 +294,9 @@ class EconomyCog(commands.Cog):
             logger.error(f"Error awarding reaction XP: {e}")
 
     # --- Slash Commands ---
-    group = app_commands.Group(name="xp", description="XP / body")
+    group = app_commands.Group(name="xp", description="XP / points")
 
-    @group.command(name="me", description="Zobrazí tvé XP a body")
+    @group.command(name="me", description="Show your XP and points")
     async def xp_me(self, itx: Interaction):
         """Show user's XP stats."""
         await itx.response.defer(ephemeral=True)
@@ -325,14 +325,14 @@ class EconomyCog(commands.Cog):
             logger.error(f"Error getting stats: {e}")
             await itx.followup.send("Chyba při načítání dat.", ephemeral=True)
 
-    @group.command(name="top", description="Žebříček podle XP/bodů (se stránkováním)")
-    @app_commands.describe(by="Podle čeho řadit")
+    @group.command(name="top", description="Leaderboard by XP/points (paginated)")
+    @app_commands.describe(by="What to sort by")
     @app_commands.choices(
         by=[
             app_commands.Choice(name="XP", value="xp"),
-            app_commands.Choice(name="Body", value="points"),
-            app_commands.Choice(name="Zprávy", value="messages"),
-            app_commands.Choice(name="Reakce získané", value="reactions_received"),
+            app_commands.Choice(name="Points", value="points"),
+            app_commands.Choice(name="Messages", value="messages"),
+            app_commands.Choice(name="Reactions received", value="reactions_received"),
         ]
     )
     async def xp_top(self, itx: Interaction, by: app_commands.Choice[str] | None = None):
@@ -350,7 +350,7 @@ class EconomyCog(commands.Cog):
             logger.error(f"Error getting leaderboard: {e}")
             await itx.followup.send("Chyba při načítání žebříčku.", ephemeral=True)
 
-    @group.command(name="balance", description="Zobrazí tvůj zůstatek bodů")
+    @group.command(name="balance", description="Show your points balance")
     async def xp_balance(self, itx: Interaction):
         """Quick balance check (alias-friendly entrypoint)."""
         await itx.response.defer(ephemeral=True)
@@ -364,7 +364,7 @@ class EconomyCog(commands.Cog):
             logger.error(f"Error getting balance: {e}")
             await itx.followup.send("Chyba při načítání zůstatku.", ephemeral=True)
 
-    @group.command(name="daily", description="Vyber si denní odměnu v bodech (každých 24 h)")
+    @group.command(name="daily", description="Claim your daily points reward (every 24 h)")
     async def xp_daily(self, itx: Interaction):
         """Claim the daily points reward (24h cooldown, streak bonus)."""
         await itx.response.defer(ephemeral=True)
@@ -395,8 +395,8 @@ class EconomyCog(commands.Cog):
         emb.add_field(name="💰 Nový zůstatek", value=f"**{res['points']}** bodů", inline=True)
         await itx.followup.send(embed=emb, ephemeral=True)
 
-    @group.command(name="pay", description="Převeď body jinému uživateli")
-    @app_commands.describe(user="Komu", amount="Kolik bodů")
+    @group.command(name="pay", description="Transfer points to another user")
+    @app_commands.describe(user="Recipient", amount="Number of points")
     async def xp_pay(self, itx: Interaction, user: discord.User, amount: int):
         """Transfer points to another user (atomic, with all the guards)."""
         await itx.response.defer(ephemeral=True)

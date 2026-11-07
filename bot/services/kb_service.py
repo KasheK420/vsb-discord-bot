@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import asyncpg
+
+from bot.utils.kb_markdown import SOURCE_PREFIX, KBDoc, load_directory, or_tsquery
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +27,23 @@ class KBArticle:
     category: str | None
     body: str
     tags: list[str]
+
+
+KB_DIRECTORY = Path(__file__).resolve().parents[2] / "kb"
+
+
+async def sync_kb_directory(pool: asyncpg.Pool, directory: Path = KB_DIRECTORY) -> dict[str, int]:
+    """Load kb/*.md into kb_articles at startup. Never raises."""
+    try:
+        from bot.database.queries.kb_queries import KBQueries
+
+        await KBQueries.ensure_schema(pool)
+        stats = await KBService(pool).sync_markdown(load_directory(directory))
+        logger.info("[KB] markdown sync: %s", stats)
+        return stats
+    except Exception as e:
+        logger.warning("[KB] markdown sync failed: %s", e)
+        return {}
 
 
 class KBService:
@@ -124,31 +144,38 @@ class KBService:
           2) Trigram similarity to tolerate typos/inflections.
         Returns: [{id, title, url, category, snippet, rank, similarity}]
         """
-        # plainto_tsquery works reasonably for multi-language with 'simple'
+        # OR of stemmed words (see kb_markdown.or_tsquery): the old AND query
+        # needed every word of a natural question to appear and raised a
+        # syntax error on "?" or ":".
+        ts_text = or_tsquery(query)
+        if not ts_text:
+            return []
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 """
                 with q as (
                     select
-                        to_tsquery('simple', unaccent(regexp_replace($1, '\s+', ' & ', 'g'))) as ts,
-                        unaccent($1) as uq
+                        to_tsquery('simple', immutable_unaccent($3)) as ts,
+                        immutable_unaccent($1) as uq
                 )
                 select
                     a.id, a.title, a.url, a.category,
                     ts_rank_cd(a.content_fts, q.ts) as rank,
-                    greatest(similarity(unaccent(a.title), q.uq),
-                             similarity(unaccent(a.body),  q.uq)) as sim,
-                    -- simple snippet (first 250 chars)
-                    left(a.body, 250) as snippet
+                    greatest(similarity(immutable_unaccent(a.title), q.uq),
+                             word_similarity(q.uq, immutable_unaccent(a.body))) as sim,
+                    left(a.body, 250) as snippet,
+                    left(a.body, 1500) as body
                 from kb_articles a, q
                 where a.content_fts @@ q.ts
-                   or unaccent(a.title) % q.uq
-                   or unaccent(a.body)  % q.uq
-                order by (ts_rank_cd(a.content_fts, q.ts) * 0.7 + greatest(similarity(unaccent(a.title), q.uq), similarity(unaccent(a.body), q.uq)) * 0.3) desc
+                   or immutable_unaccent(a.title) % q.uq
+                order by (ts_rank_cd(a.content_fts, q.ts) * 0.7
+                          + greatest(similarity(immutable_unaccent(a.title), q.uq),
+                                     word_similarity(q.uq, immutable_unaccent(a.body))) * 0.3) desc
                 limit $2
                 """,
                 query,
                 limit,
+                ts_text,
             )
 
         out = []
@@ -166,9 +193,64 @@ class KBService:
                     "rank": rank,
                     "similarity": sim,
                     "snippet": r["snippet"],
+                    "body": r["body"],
                 }
             )
         return out
+
+    # ---------- Markdown sync (kb/*.md in the repo) ----------
+
+    async def sync_markdown(self, docs: list[KBDoc]) -> dict[str, int]:
+        """Make the file-sourced articles match ``docs`` exactly.
+
+        File articles are recognised by ``category = 'file:<name>'``; articles
+        added by hand (/kb-admin add) are never touched.
+        """
+        stats = {"inserted": 0, "updated": 0, "deleted": 0}
+        wanted = {(d.source, d.title): d for d in docs}
+        async with self.pool.acquire() as conn, conn.transaction():
+            rows = await conn.fetch(
+                "select id, title, category, body, url, tags from kb_articles "
+                "where category like $1",
+                SOURCE_PREFIX + "%",
+            )
+            seen: set[tuple[str, str]] = set()
+            for r in rows:
+                key = (r["category"], r["title"])
+                doc = wanted.get(key)
+                if doc is None or key in seen:
+                    await conn.execute("delete from kb_articles where id = $1", r["id"])
+                    stats["deleted"] += 1
+                    continue
+                seen.add(key)
+                if (
+                    r["body"] != doc.body
+                    or r["url"] != doc.url
+                    or list(r["tags"] or []) != doc.tags
+                ):
+                    await conn.execute(
+                        "update kb_articles set body = $1, url = $2, tags = $3, "
+                        "updated_at = now() where id = $4",
+                        doc.body,
+                        doc.url,
+                        doc.tags,
+                        r["id"],
+                    )
+                    stats["updated"] += 1
+            for key, doc in wanted.items():
+                if key in seen:
+                    continue
+                await conn.execute(
+                    "insert into kb_articles (title, url, category, body, tags) "
+                    "values ($1, $2, $3, $4, $5)",
+                    doc.title,
+                    doc.url,
+                    doc.source,
+                    doc.body,
+                    doc.tags,
+                )
+                stats["inserted"] += 1
+        return stats
 
     # ---------- Auto-replies bookkeeping ----------
 

@@ -1,4 +1,5 @@
 # bot/services/service_loader.py
+import asyncio
 import logging
 from datetime import datetime
 
@@ -264,30 +265,8 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         from bot.cogs.shop_cog import ShopCog
         from bot.cogs.welcome_cog import WelcomeCog
 
-        await bot.add_cog(WelcomeCog(bot))
-        await bot.add_cog(HallOfFameCog(bot))
-        await bot.add_cog(HallOfShameCog(bot))
-
-        # Hall of Shame renderer for OUR moderation actions. Discord's AutoMod
-        # already posts its own (system, type 24) alerts into the same channel;
-        # this covers what AutoMod structurally cannot see — the honeypot, our
-        # spam heuristics and manual staff actions.
-        from bot.services.shame_reporter import ShameReporter, set_shame_reporter
-
-        set_shame_reporter(ShameReporter(bot, getattr(bot.config, "hall_of_shame_channel_id", 0)))
-        await bot.add_cog(EconomyCog(bot))
-        await bot.add_cog(GamblingCog(bot))
-        await bot.add_cog(ShopCog(bot))
-        await bot.add_cog(CasinoCog(bot))
-        await bot.add_cog(HealthCog(bot, bot.config))
-
-        auth_mgmt_cog = AuthManagementCog(
-            bot=bot, db_pool=database_service.pool, config=bot.config, embed_logger=embed_logger
-        )
-        await bot.add_cog(auth_mgmt_cog)
-
-        # New feature cogs (W9 MEE6-style + W10 stats + previously-unregistered HelpCenter).
-        # Each wrapped individually so one bad cog cannot abort the rest.
+        # Each cog wrapped individually so one bad cog cannot abort the rest
+        # (an exception in e.g. ShopCog.cog_load used to skip ~20 later cogs).
         # Počty do panelu běhu. Dřív každý cog hlásil vlastní zprávu do
         # Discordu; dvacet tři řádků „Loaded cog: X" je aplikační log, ne
         # informace pro člověka. Zajímavé je až shrnutí a to, co selhalo.
@@ -303,6 +282,32 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
                 nacteno["chyb"] += 1
                 nacteno["posledni"] = f"{label}: {exc}"
 
+        await _try_add("WelcomeCog", lambda: WelcomeCog(bot))
+        await _try_add("HallOfFameCog", lambda: HallOfFameCog(bot))
+        await _try_add("HallOfShameCog", lambda: HallOfShameCog(bot))
+
+        # Hall of Shame renderer for OUR moderation actions. Discord's AutoMod
+        # already posts its own (system, type 24) alerts into the same channel;
+        # this covers what AutoMod structurally cannot see — the honeypot, our
+        # spam heuristics and manual staff actions.
+        from bot.services.shame_reporter import ShameReporter, set_shame_reporter
+
+        set_shame_reporter(ShameReporter(bot, getattr(bot.config, "hall_of_shame_channel_id", 0)))
+        await _try_add("EconomyCog", lambda: EconomyCog(bot))
+        await _try_add("GamblingCog", lambda: GamblingCog(bot))
+        await _try_add("ShopCog", lambda: ShopCog(bot))
+        await _try_add("CasinoCog", lambda: CasinoCog(bot))
+        await _try_add("HealthCog", lambda: HealthCog(bot, bot.config))
+        await _try_add(
+            "AuthManagementCog",
+            lambda: AuthManagementCog(
+                bot=bot,
+                db_pool=database_service.pool,
+                config=bot.config,
+                embed_logger=embed_logger,
+            ),
+        )
+
         from bot.cogs.daily18_cog import Daily18Cog
         from bot.cogs.diagnostics_cog import DiagnosticsCog
         from bot.cogs.events_cog import EventsCog
@@ -312,6 +317,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         from bot.cogs.ip_ban_cog import IPBanCog
         from bot.cogs.leveling_cog import LevelingCog
         from bot.cogs.onboarding_extras_cog import OnboardingExtrasCog
+        from bot.cogs.price_watch_cog import PriceWatchCog
         from bot.cogs.reaction_roles_cog import ReactionRolesCog
         from bot.cogs.self_roles_cog import SelfRolesCog
         from bot.cogs.server_log_cog import ServerLogCog
@@ -334,6 +340,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         await _try_add("SelfRolesCog", lambda: SelfRolesCog(bot))
         await _try_add("TempVoiceCog", lambda: TempVoiceCog(bot))
         await _try_add("EventsCog", lambda: EventsCog(bot))
+        await _try_add("PriceWatchCog", lambda: PriceWatchCog(bot))
         await _try_add("HoneypotCog", lambda: HoneypotCog(bot))
         await _try_add("Daily18Cog", lambda: Daily18Cog(bot))
         await _try_add("VSBPanelsCog", lambda: VSBPanelsCog(bot))
@@ -359,6 +366,12 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
 
         dt = (datetime.utcnow() - t0).total_seconds()
         logger.info(f"Community cogs loaded in {dt:.2f}s")
+
+        # Knowledge base articles maintained as Markdown in kb/ (see kb/README.md).
+        if database_service.pool is not None:
+            from bot.services.kb_service import sync_kb_directory
+
+            asyncio.create_task(sync_kb_directory(database_service.pool), name="kb-sync")
 
         # Počty do panelu běhu, který si drží `main._update_startup_status`.
         # Vlastní panel tady nevzniká schválně — jeden aktualizovaný embed už
@@ -400,7 +413,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
                 )
 
                 ai_srv = get_ai_service()
-                ai_ok = bool(ai_srv and ai_srv.groq_api_key)
+                ai_ok = bool(ai_srv and (ai_srv.groq_api_key or ai_srv.anthropic_api_key))
                 mod = get_moderation()
                 mod_ok = bool(mod and mod.config.get("enabled"))
                 health.register_service(
@@ -460,11 +473,11 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
             await _usage.setup(embed_logger)
             _ai = get_ai_service()
             if _ai:
-                _ai.attach_usage_service(_usage)
                 _ai.serious_channel_ids = set(_cfg.serious_channel_ids or [])
+                bot.ai_budget_service = _ai.budget_service
             bot.groq_usage_service = _usage
             logger.info(
-                "Groq cost governance wired (budget $%.2f/mo, %d serious channels)",
+                "AI shared ledger wired (Groq envelope $%.2f/mo, %d serious channels)",
                 _cfg.groq_monthly_budget_usd,
                 len(_cfg.serious_channel_ids or []),
             )
@@ -548,7 +561,11 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
         from bot.utils.ai_helper import get_ai_service
 
         ai_service = get_ai_service()
-        ai_status = "✅ Ready" if ai_service and ai_service.groq_api_key else "⚠️ No API key"
+        ai_status = (
+            "✅ Ready"
+            if ai_service and (ai_service.groq_api_key or ai_service.anthropic_api_key)
+            else "⚠️ No API key"
+        )
         mod_status = (
             "✅ Ready" if _moderation and _moderation.config.get("enabled") else "⚠️ Disabled"
         )
@@ -625,6 +642,9 @@ async def get_service_status() -> dict:
                 "status": usage_stats.get("service_status", "unknown"),
                 "requests_last_hour": usage_stats.get("requests_last_hour", 0),
                 "available_models": usage_stats.get("available_models", 0),
+                "provider": usage_stats.get("provider", "local"),
+                "model": str(usage_stats.get("model") or "unavailable"),
+                "fallback_reason": usage_stats.get("fallback_reason", ""),
             }
     except Exception as e:
         status["ai_service"] = {"status": "error", "error": str(e)}

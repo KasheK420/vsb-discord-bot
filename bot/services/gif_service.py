@@ -1,10 +1,12 @@
 # bot/services/gif_service.py
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -14,6 +16,22 @@ logger = logging.getLogger(__name__)
 # vrací Forbidden deterministicky, dokud někdo klíč nevymění. Šest hodin je
 # kompromis mezi „po opravě se chytne sám" a „nespamuje logy ani API".
 _AUTH_DEAD_S = 6 * 3600
+
+
+def _curated_media_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        return (
+            parsed.scheme == "https"
+            and parsed.netloc == "static.klipy.com"
+            and parsed.path.startswith("/ii/")
+            and parsed.path.endswith(".gif")
+            and not parsed.query
+            and not parsed.fragment
+            and not any(ord(char) <= 32 for char in url)
+        )
+    except ValueError:
+        return False
 
 
 class GifClient:
@@ -48,10 +66,12 @@ class GifClient:
 
     async def _get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.BASE_URL}{path}"
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=params, timeout=8) as resp:
-                resp.raise_for_status()
-                return await resp.json()
+        async with (
+            aiohttp.ClientSession() as session,
+            session.get(url, params=params, timeout=8) as resp,
+        ):
+            resp.raise_for_status()
+            return await resp.json()
 
     async def search_gifs(
         self,
@@ -93,7 +113,7 @@ class GifClient:
                 logger.warning("GIF search failed for '%s': HTTP %s", query, e.status)
             return []
         except Exception as e:
-            logger.warning(f"GIF search failed for '{query}': {type(e).__name__}: {e}")
+            logger.warning("GIF search failed for '%s': %s", query, type(e).__name__)
             return []
 
         out: list[str] = []
@@ -114,6 +134,34 @@ class GifClient:
     async def best_gif(self, query: str) -> str | None:
         hits = await self.search_gifs(query, limit=6, randomize=True)
         return hits[0] if hits else None
+
+    async def curated_gif(self, candidates: tuple[str, ...]) -> str | None:
+        """Random approved media via this service, or no image if unavailable.
+
+        The caller supplies a reviewed pool, not arbitrary search results.
+        Check the public CDN without key-bearing query parameters or redirects;
+        never download/rehost the GIF. A failure does not block the message.
+        """
+        if not self.is_enabled:
+            return None
+        pool = tuple(url for url in candidates if _curated_media_url(url))
+        if not pool:
+            return None
+        url = random.choice(pool)
+        try:
+            async with asyncio.timeout(2.5):
+                async with (
+                    aiohttp.ClientSession() as session,
+                    session.head(
+                        url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=2.5)
+                    ) as response,
+                ):
+                    mime = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+                    if response.status == 200 and mime == "image/gif":
+                        return url
+        except Exception as error:
+            logger.debug("Curated GIF unavailable: %s", type(error).__name__)
+        return None
 
 
 #: Zpetna kompatibilita pro starsi importy; nove veci berou GifClient.

@@ -10,11 +10,12 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, tzinfo
 from pathlib import PurePosixPath
 from random import Random
 from typing import Any
 from urllib.parse import unquote, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import discord
 from discord import Interaction, app_commands
@@ -28,6 +29,13 @@ from bot.utils.daily18_components import RATING_FIELD_NAME, Daily18RatingView, r
 from bot.utils.daily18_facts import DailyFact, formatuj_fakt
 from bot.utils.daily18_logic import ma_se_poslat
 from bot.utils.daily18_rating import (
+    LEARNABLE_TAGS,
+    LEARNING_PRIOR,
+    MIN_TAG_DISTINCT_VOTERS,
+    QUERY_MULTIPLIER_MAX,
+    QUERY_MULTIPLIER_MIN,
+    QUERY_SIGNAL_SCALE,
+    TAG_AFFINITY_SCALE,
     LearningProfile,
     VoteSummary,
     format_vote_summary,
@@ -103,6 +111,23 @@ def _env_int(jmeno: str, vychozi: int) -> int:
     except ValueError:
         logger.warning("[Daily18] %s není číslo, beru %s", jmeno, vychozi)
         return vychozi
+
+
+def _prague_tz() -> tzinfo:
+    """Europe/Prague z tzdata; bez tzdata (např. holý Windows) spadne na UTC."""
+    try:
+        return ZoneInfo("Europe/Prague")
+    except ZoneInfoNotFoundError:
+        logger.warning("[Daily18] časová zóna Europe/Prague chybí, plánuji v UTC")
+        return UTC
+
+
+#: ``HODINA`` se vždy porovnává v pražském čase, ne v časové zóně kontejneru.
+PLANOVACI_TZ = _prague_tz()
+
+
+def _ted_praha() -> datetime:
+    return datetime.now(PLANOVACI_TZ)
 
 
 HODINA = _env_int("DAILY18_HOUR", 8)
@@ -259,6 +284,12 @@ class Krmivo:
         self.nadpis = nadpis
 
 
+#: Aktivní místnosti. „kluk" a „sranda" byly zrušeny — jejich historické řádky
+#: v DB zůstávají (CHECK constrainty je dál povolují), ale nic se do nich
+#: neposílá a nikde se nenabízejí.
+AKTIVNI_FEEDY = ("holka", "anime")
+
+
 def _krmiva() -> list[Krmivo]:
     return [
         Krmivo(
@@ -268,23 +299,19 @@ def _krmiva() -> list[Krmivo]:
             "💃 Holka dne",
         ),
         Krmivo(
-            "kluk",
-            _env_int("DAILY18_CHANNEL_BOY", 883397179887210566),
-            "redgifs",
-            "🕺 Kluk dne",
-        ),
-        Krmivo(
-            "sranda",
-            _env_int("DAILY18_CHANNEL_FUN", 878010477215633478),
-            "redgifs",
-            "😂 Sranda dne",
-        ),
-        Krmivo(
             "anime",
             _env_int("DAILY18_CHANNEL_ANIME", 878010659424583711),
             "anime",
             "🐱 Kočkoholka dne",
         ),
+    ]
+
+
+def _feed_choices() -> list[app_commands.Choice[str]]:
+    """Volby místností pro slash příkazy; jména jsou české názvy místností."""
+    return [
+        app_commands.Choice(name="Holka dne", value="holka"),
+        app_commands.Choice(name="Kočkoholka dne", value="anime"),
     ]
 
 
@@ -318,7 +345,7 @@ class Daily18Cog(commands.Cog):
         self.bot = bot
         self.embed_logger = getattr(bot, "embed_logger", None)
         self.service = Daily18Service()
-        self._feed_locks = {key: asyncio.Lock() for key in ("holka", "kluk", "sranda", "anime")}
+        self._feed_locks = {key: asyncio.Lock() for key in AKTIVNI_FEEDY}
         self._global_post_lock = asyncio.Lock()
         self._commit_blocked: set[str] = set()
         self._last_diagnostics: dict[str, SelectionDiagnostics] = {}
@@ -482,7 +509,7 @@ class Daily18Cog(commands.Cog):
     ) -> PreparedDailyPost | None:
         """Vybere médium a fakt bez DB zápisu a bez volání Discordu."""
         if krmivo.druh == "anime":
-            anime = await self.service.anime_obrazek(media_seen)
+            anime = await self.service.anime_obrazek(media_seen, profile=profile, rng=self._rng)
             if anime is None:
                 return None
             fact = await self.service.fakt(fact_seen, self._rng)
@@ -521,7 +548,7 @@ class Daily18Cog(commands.Cog):
         self, conn: Any, krmivo: Krmivo, guild_id: int
     ) -> LearningProfile | None:
         """Read bounded adaptation immediately before selection, failing back to base policy."""
-        if krmivo.druh != "redgifs":
+        if krmivo.klic not in LEARNABLE_TAGS:
             return None
         try:
             profile = await Daily18Queries.nacti_learning_profile(
@@ -823,7 +850,7 @@ class Daily18Cog(commands.Cog):
             await Daily18Queries.zapis_uspesny_post(
                 conn,
                 feed=krmivo.klic,
-                den=datetime.now().date(),
+                den=_ted_praha().date(),
                 automaticky=not rucne,
                 poradi=poradi,
                 media_key=prepared.media_key,
@@ -913,7 +940,7 @@ class Daily18Cog(commands.Cog):
                             if pauza:
                                 return "feed je pozastavený"
                             if not ma_se_poslat(
-                                ted=datetime.now(),
+                                ted=_ted_praha(),
                                 hodina=HODINA,
                                 posledni=posledni,
                             ):
@@ -968,9 +995,7 @@ class Daily18Cog(commands.Cog):
                                 int(kanal.guild.filesize_limit),
                             )
                         if prepared is None and not (rucne and source is QueueSource.QUEUE):
-                            profile = None
-                            if krmivo.druh == "redgifs":
-                                profile = await self._learning_profile(conn, krmivo, guild_id)
+                            profile = await self._learning_profile(conn, krmivo, guild_id)
                             if profile is not None and profile.is_active_for(krmivo.klic):
                                 prepared = await self._priprav(
                                     krmivo, media_seen, fact_seen, profile=profile
@@ -1305,7 +1330,7 @@ class Daily18Cog(commands.Cog):
     @tasks.loop(minutes=KONTROLA_MINUT)
     async def smycka(self) -> None:
         pool = database_service.pool
-        ted = datetime.now()
+        ted = _ted_praha()
         for krmivo in _krmiva():
             try:
                 posledni, pauza = await Daily18Queries.stav(pool, krmivo.klic)
@@ -1364,19 +1389,22 @@ class Daily18Cog(commands.Cog):
     async def _pockej_na_submission_cleanup(self) -> None:
         await self.bot.wait_until_ready()
 
+    # Celá skupina je jen pro správce (manage_guild); Discord ji ostatním ani
+    # nezobrazí. Jediný uživatelský příkaz je samostatný /nsfw-submit níže.
     daily18 = app_commands.Group(
         name="daily18",
-        description="Daily posts in age-restricted channels",
+        description="Staff tools for the daily 18+ posts",
         guild_only=True,
+        default_permissions=discord.Permissions(manage_guild=True),
     )
 
-    @daily18.command(name="status", description="Show configuration and state")
+    @daily18.command(name="status", description="Show Daily18 configuration and state")
     @app_commands.checks.has_permissions(manage_guild=True)
     async def status(self, interaction: Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
         pool = database_service.pool
         embed = discord.Embed(title="🔞 Denní příspěvky", color=discord.Color.blurple())
-        embed.add_field(name="Hodina odeslání", value=f"{HODINA}:00", inline=True)
+        embed.add_field(name="Hodina odeslání", value=f"{HODINA}:00 (Europe/Prague)", inline=True)
         embed.add_field(
             name="Skuteční lidé",
             value="RedGifs, jen ✅ ověření tvůrci — bez klíče, bez registrace",
@@ -1395,22 +1423,18 @@ class Daily18Cog(commands.Cog):
                 policy = REDGIFS_POLICIES[krmivo.klic]
                 radky.append("Kategorie: " + ", ".join(rule.query for rule in policy.rules))
                 radky.append("Ověření tvůrce: povinné")
+            elif krmivo.druh == "anime":
+                radky.append("Zdroje: Danbooru `cat_girl`, Konachan/yande.re `nekomimi`")
+                radky.append("Povinný kočkoholčí tag a rating explicit/questionable")
             diagnostics = self._last_diagnostics.get(krmivo.klic)
             radky.append("Poslední diagnostika: " + format_diagnostics(diagnostics))
             embed.add_field(name=krmivo.nadpis, value="\n".join(radky), inline=False)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @daily18.command(name="preview", description="Preview one feed without posting")
+    @daily18.command(name="preview", description="Preview one room's next pick without posting")
     @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.describe(feed="Which feed to preview")
-    @app_commands.choices(
-        feed=[
-            app_commands.Choice(name="holka", value="holka"),
-            app_commands.Choice(name="kluk", value="kluk"),
-            app_commands.Choice(name="sranda", value="sranda"),
-            app_commands.Choice(name="anime", value="anime"),
-        ]
-    )
+    @app_commands.describe(feed="Which Daily18 room to preview")
+    @app_commands.choices(feed=_feed_choices())
     async def preview(self, interaction: Interaction, feed: app_commands.Choice[str]) -> None:
         """Run the normal side-effect-free selector only in its target NSFW channel."""
         await interaction.response.defer(ephemeral=True)
@@ -1445,9 +1469,7 @@ class Daily18Cog(commands.Cog):
                 else:
                     media_seen = await Daily18Queries.videne_pro_feed(conn, krmivo.klic)
                 fact_seen = await Daily18Queries.videne_globalne(conn, "wikimedia:%")
-                profile = None
-                if krmivo.druh == "redgifs":
-                    profile = await self._learning_profile(conn, krmivo, int(kanal.guild.id))
+                profile = await self._learning_profile(conn, krmivo, int(kanal.guild.id))
                 if profile is not None and profile.is_active_for(krmivo.klic):
                     prepared = await self._priprav(krmivo, media_seen, fact_seen, profile=profile)
                 else:
@@ -1516,18 +1538,17 @@ class Daily18Cog(commands.Cog):
         embed.set_footer(text="Pouze náhled • bez odeslání a bez změny databáze")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @daily18.command(name="submit", description="Submit one verified item for moderator review")
+    @app_commands.command(
+        name="nsfw-submit",
+        description="Suggest one post for a Daily18 room (reviewed by moderators)",
+    )
+    @app_commands.guild_only()
     @app_commands.describe(
-        feed="Target Daily18 feed", url="Exact RedGIFs or booru post URL", note="Optional note"
+        feed="Target Daily18 room (use the command in that room's channel)",
+        url="Exact RedGIFs watch URL (Holka dne) or Danbooru/Konachan/yande.re post URL",
+        note="Optional note for moderators (max 300 characters)",
     )
-    @app_commands.choices(
-        feed=[
-            app_commands.Choice(name="holka", value="holka"),
-            app_commands.Choice(name="kluk", value="kluk"),
-            app_commands.Choice(name="sranda", value="sranda"),
-            app_commands.Choice(name="anime", value="anime"),
-        ]
-    )
+    @app_commands.choices(feed=_feed_choices())
     async def submit(
         self,
         interaction: Interaction,
@@ -1611,8 +1632,9 @@ class Daily18Cog(commands.Cog):
         }
         await interaction.followup.send(messages[result.status], ephemeral=True)
 
-    @daily18.command(name="queue", description="Show pending submissions in this target channel")
+    @daily18.command(name="queue", description="Show pending submissions for this room's channel")
     @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.describe(page="Page number, 10 submissions per page (1-100)")
     async def queue(self, interaction: Interaction, page: int = 1) -> None:
         await interaction.response.defer(ephemeral=True)
         if interaction.guild_id is None:
@@ -1665,6 +1687,11 @@ class Daily18Cog(commands.Cog):
 
     @daily18.command(name="review", description="Approve or reject one pending submission")
     @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.describe(
+        submission_id="Submission number shown by /daily18 queue",
+        decision="Approve into the posting queue or reject",
+        reason="Optional reason (max 300 characters)",
+    )
     @app_commands.choices(
         decision=[
             app_commands.Choice(name="approve", value="approve"),
@@ -1747,17 +1774,13 @@ class Daily18Cog(commands.Cog):
             except (discord.Forbidden, discord.NotFound, discord.HTTPException, AttributeError):
                 pass
 
-    @daily18.command(name="post_now", description="Post one feed immediately (test)")
+    @daily18.command(name="post_now", description="Post to one room immediately (outside schedule)")
     @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.describe(feed="Which feed to post")
-    @app_commands.choices(
-        feed=[
-            app_commands.Choice(name="holka", value="holka"),
-            app_commands.Choice(name="kluk", value="kluk"),
-            app_commands.Choice(name="sranda", value="sranda"),
-            app_commands.Choice(name="anime", value="anime"),
-        ]
+    @app_commands.describe(
+        feed="Which Daily18 room to post to",
+        source="Automatic pick or the next approved submission (default: automatic)",
     )
+    @app_commands.choices(feed=_feed_choices())
     @app_commands.choices(
         source=[
             app_commands.Choice(name="automatic", value="automatic"),
@@ -1792,16 +1815,12 @@ class Daily18Cog(commands.Cog):
         )
         await interaction.followup.send(f"**{krmivo.nadpis}** → {vysledek}", ephemeral=True)
 
-    @daily18.command(name="algorithm", description="Show or freeze bounded Daily18 learning")
+    @daily18.command(name="algorithm", description="Show or freeze learning from reactions")
     @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.describe(feed="RedGIFs feed", frozen="Persistently freeze or unfreeze learning")
-    @app_commands.choices(
-        feed=[
-            app_commands.Choice(name="holka", value="holka"),
-            app_commands.Choice(name="kluk", value="kluk"),
-            app_commands.Choice(name="sranda", value="sranda"),
-        ]
+    @app_commands.describe(
+        feed="Which Daily18 room", frozen="Persistently freeze (true) or unfreeze (false) learning"
     )
+    @app_commands.choices(feed=_feed_choices())
     async def algorithm(
         self,
         interaction: Interaction,
@@ -1813,6 +1832,7 @@ class Daily18Cog(commands.Cog):
         krmivo = next((item for item in _krmiva() if item.klic == feed.value), None)
         if (
             krmivo is None
+            or krmivo.klic not in LEARNABLE_TAGS
             or await self._interaction_target(interaction, krmivo, require_member=True) is None
         ):
             await interaction.followup.send(
@@ -1870,7 +1890,7 @@ class Daily18Cog(commands.Cog):
             return
         if profile is None:
             profile = LearningProfile.neutral(krmivo.klic, frozen=True, fallback_reason="invalid")
-        policy = REDGIFS_POLICIES[krmivo.klic]
+        policy = REDGIFS_POLICIES.get(krmivo.klic)
         embed = discord.Embed(
             title=f"Daily18 algoritmus — {krmivo.klic}", color=discord.Color.blurple()
         )
@@ -1886,11 +1906,21 @@ class Daily18Cog(commands.Cog):
             status = "Aktivní learning."
         status += f" Verze: {profile.version}; 90denních způsobilých hlasů: {profile.eligible_vote_count}."
         embed.add_field(name="Stav", value=status, inline=False)
-        weights = "\n".join(
-            f"{rule.query}: {rule.weight:g} → {rule.weight * profile.rule_multiplier(rule.query):.2f}"
-            for rule in policy.rules
-        )
-        embed.add_field(name="Základní → efektivní váhy", value=weights[:1024], inline=False)
+        if policy is not None:
+            weights = "\n".join(
+                f"{rule.query}: {rule.weight:g} → {rule.weight * profile.rule_multiplier(rule.query):.2f}"
+                for rule in policy.rules
+            )
+            embed.add_field(name="Základní → efektivní váhy", value=weights[:1024], inline=False)
+        else:
+            embed.add_field(
+                name="Výběr",
+                value=(
+                    "Booru kandidáti, kteří prošli filtry (max. 20), se řadí podle součtu "
+                    "tagových afinit; náhodně se vybírá mezi těmi do 1.0 od nejlepšího."
+                ),
+                inline=False,
+            )
         affinities = [(tag, value) for tag, value in profile.tag_affinities if value]
         positives = [
             f"+ {tag}: {value:+.2f}"
@@ -1904,14 +1934,20 @@ class Daily18Cog(commands.Cog):
         ][:5]
         tag_text = "\n".join((*positives, *negatives)) or "Žádná aktivní tagová afinita."
         embed.add_field(
-            name="Tagové afinity (min. 5 různých způsobilých voličů, ±2.0 součet)",
+            name=(
+                f"Tagové afinity (min. {MIN_TAG_DISTINCT_VOTERS} různí způsobilí voliči, "
+                "±2.0 součet)"
+            ),
             value=tag_text[:1024],
             inline=False,
         )
         embed.set_footer(
             text=(
-                "Okno 90 dní; min. 5 různých voličů; signal=(like-dislike)/(like+dislike+8); "
-                "query=clamp(1 + 0.60*signal, 0.70, 1.30); tag=0.75*signal; součet tagů [-2, 2]"
+                f"Okno 90 dní; min. {MIN_TAG_DISTINCT_VOTERS} různí voliči; "
+                f"signal=(like-dislike)/(like+dislike+{LEARNING_PRIOR}); "
+                f"query=clamp(1 + {QUERY_SIGNAL_SCALE:.2f}*signal, "
+                f"{QUERY_MULTIPLIER_MIN:.2f}, {QUERY_MULTIPLIER_MAX:.2f}); "
+                f"tag={TAG_AFFINITY_SCALE:.2f}*signal; součet tagů [-2, 2]"
             )[:2048]
         )
         if self._cached_algorithm_target(interaction, krmivo) is None:
@@ -1921,16 +1957,12 @@ class Daily18Cog(commands.Cog):
             return
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @daily18.command(name="pause", description="Pause or resume a feed")
+    @daily18.command(name="pause", description="Pause or resume scheduled posts in one room")
     @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.choices(
-        feed=[
-            app_commands.Choice(name="holka", value="holka"),
-            app_commands.Choice(name="kluk", value="kluk"),
-            app_commands.Choice(name="sranda", value="sranda"),
-            app_commands.Choice(name="anime", value="anime"),
-        ]
+    @app_commands.describe(
+        feed="Which Daily18 room", paused="True pauses scheduled posts, false resumes them"
     )
+    @app_commands.choices(feed=_feed_choices())
     async def pause(
         self,
         interaction: Interaction,

@@ -2,6 +2,7 @@
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 def _split_csv(name: str, default: str = "") -> list[str]:
@@ -108,8 +109,21 @@ class Config:
     # Channel where moderation/dry-run/human-in-the-loop embeds are posted.
     mod_log_channel_id: int = int(os.getenv("MOD_LOG_CHANNEL_ID", "0") or "0")
 
-    # AI Configuration (Groq API)
+    # AI providers. Inference always requires the durable shared ledger.
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
+    anthropic_api_key: str = os.getenv("ANTHROPIC_API_KEY", "")
+    anthropic_workspace_id: str = os.getenv("ANTHROPIC_WORKSPACE_ID", "")
+    anthropic_sonnet_model: str = os.getenv("ANTHROPIC_SONNET_MODEL", "claude-sonnet-5-5")
+    anthropic_opus_model: str = os.getenv("ANTHROPIC_OPUS_MODEL", "claude-opus-5-5")
+    anthropic_haiku_model: str = os.getenv("ANTHROPIC_HAIKU_MODEL", "claude-haiku-5-5")
+    anthropic_timeout_seconds: float = float(os.getenv("ANTHROPIC_TIMEOUT_SECONDS", "20"))
+    ai_request_deadline_seconds: float = float(os.getenv("AI_REQUEST_DEADLINE_SECONDS", "45"))
+    ai_monthly_budget_usd: str = os.getenv("AI_MONTHLY_BUDGET_USD", "200")
+    anthropic_monthly_budget_usd: str = os.getenv("ANTHROPIC_MONTHLY_BUDGET_USD", "190")
+    ai_budget_cycle_day: int = int(os.getenv("AI_BUDGET_CYCLE_DAY", "1"))
+    ai_daily_user_limit: int = int(os.getenv("AI_DAILY_USER_LIMIT", "30"))
+    ai_opus_daily_user_limit: int = int(os.getenv("AI_OPUS_DAILY_USER_LIMIT", "5"))
+    ai_opus_concurrency: int = int(os.getenv("AI_OPUS_CONCURRENCY", "2"))
     # Default language for user-facing bot messages (set to Czech as requested)
     default_language: str = os.getenv(
         "DEFAULT_LANGUAGE", "cs"
@@ -119,10 +133,18 @@ class Config:
     # NEW: AI mention reply + personas toggles
     ai_reply_on_mention: bool = _env_bool("AI_REPLY_ON_MENTION", True)
     ai_personas_enabled: bool = _env_bool("AI_PERSONAS_ENABLED", True)
-    WELCOME_POEM_MODEL: str = os.getenv("WELCOME_POEM_MODEL", "gpt-oss-120b")
+    # Separate opt-in for the one closed room; never a globally selectable style.
+    degeneral_persona_enabled: bool = _env_bool("DEGENERAL_PERSONA_ENABLED", False)
+    degeneral_groq_model: str = os.getenv("DEGENERAL_GROQ_MODEL", "openai/gpt-oss-120b")
+    # "groq" (default) or "claude" (normal Claude chat route, best Czech).
+    degeneral_provider: str = os.getenv("DEGENERAL_PROVIDER", "groq")
+    degeneral_lexicon_path: str = os.getenv("DEGENERAL_LEXICON_PATH", "") or str(
+        Path(__file__).resolve().parents[1] / "config" / "degeneral_lexicon.json"
+    )
+    WELCOME_POEM_MODEL: str = os.getenv("WELCOME_POEM_MODEL", "")
 
     # AI cost governance (Groq) — monthly hard budget in USD (default ~$12).
-    groq_monthly_budget_usd: float = float(os.getenv("GROQ_MONTHLY_BUDGET_USD", "12") or "12")
+    groq_monthly_budget_usd: float = float(os.getenv("GROQ_MONTHLY_BUDGET_USD", "10") or "10")
     # Channels where AI replies stay serious (no personas) — CSV of channel IDs.
     serious_channel_ids: list[int] = field(
         default_factory=lambda: [int(x) for x in _split_csv("AI_SERIOUS_CHANNEL_IDS")]
@@ -150,6 +172,8 @@ class Config:
     smtp_pass: str = os.getenv("SMTP_PASS", "")
 
     # Hall of Fame / Shame
+    # Posting is off even when an old HALL_OF_FAME_CHANNEL_ID remains configured.
+    hall_of_fame_enabled: bool = _env_bool("HALL_OF_FAME_ENABLED", False)
     hall_of_fame_channel_id: int = int(os.getenv("HALL_OF_FAME_CHANNEL_ID", "0") or "0")
     fame_reaction_threshold: int = int(os.getenv("FAME_REACTION_THRESHOLD", "20") or "20")
     hall_of_shame_channel_id: int = int(os.getenv("HALL_OF_SHAME_CHANNEL_ID", "0") or "0")

@@ -405,7 +405,8 @@ async def test_learning_profile_uses_bound_window_latest_votes_and_allowlisted_t
 
     assert profile.version == LEARNING_PROFILE_VERSION
     assert profile.eligible_vote_count == 7
-    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.30)
+    # signal = 8 / (8 + 8) = 0.5 → 1 + 1.2 * 0.5
+    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.60)
     assert profile.rule_multiplier("injected") == 1.0
     assert profile.tag_bonus(("solo", "injected")) == pytest.approx(5 / 13 * 0.75)
     sql = "\n".join(query for query, _args in conn.fetch_calls)
@@ -432,7 +433,8 @@ async def test_learning_profile_converts_asyncpg_style_records_before_strict_val
 
     assert profile.is_active_for("holka") is True
     assert profile.eligible_vote_count == 7
-    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.30)
+    # signal = 8 / (8 + 8) = 0.5 → 1 + 1.2 * 0.5
+    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.60)
     assert profile.tag_bonus(("solo",)) == pytest.approx(5 / 13 * 0.75)
 
 
@@ -468,6 +470,46 @@ async def test_learning_profile_rejects_non_exact_eligible_vote_count_from_datab
     assert profile.is_active_for("holka") is False
     assert profile.frozen is True
     assert profile.fallback_reason == "invalid"
+
+
+@pytest.mark.asyncio
+async def test_anime_learning_profile_counts_allowlisted_booru_tags_without_queries():
+    now = datetime(2026, 8, 11, 12, tzinfo=UTC)
+    conn = FakeConn(
+        learning_query_rows=[{"query": "Solo Female", "likes": 8, "dislikes": 0}],
+        learning_tag_rows=[
+            {"tag": "cat_ears", "likes": 3, "dislikes": 0, "voters": 3},
+            {"tag": "school_uniform", "likes": 100, "dislikes": 0, "voters": 20},
+        ],
+        learning_count=3,
+        learning_state={"frozen": False},
+    )
+
+    profile = await Daily18Queries.nacti_learning_profile(conn, 10, "anime", now)
+
+    assert profile.is_active_for("anime") is True
+    assert profile.query_multipliers == ()
+    assert dict(profile.tag_affinities) == {"cat_ears": pytest.approx(3 / 11 * 0.75)}
+    tag_args = [args for query, args in conn.fetch_calls if "latest_tag_votes" in query]
+    assert tag_args and tag_args[0][1] == "anime"
+    assert "cat_ears" in tag_args[0][3] and "school_uniform" not in tag_args[0][3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("feed", ["kluk", "sranda"])
+async def test_removed_rooms_have_no_learning_profile(feed):
+    conn = FakeConn(learning_state={"frozen": False})
+
+    profile = await Daily18Queries.nacti_learning_profile(
+        conn, 10, feed, datetime(2026, 8, 11, 12, tzinfo=UTC)
+    )
+
+    assert profile.is_active_for(feed) is False
+    assert conn.fetch_calls == []
+    with pytest.raises(ValueError):
+        await Daily18Queries.nastav_learning_frozen(
+            conn, guild_id=10, feed=feed, frozen=True, updated_by=20
+        )
 
 
 @pytest.mark.asyncio

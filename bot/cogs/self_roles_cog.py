@@ -498,8 +498,8 @@ class SelfRolesCog(commands.Cog):
             ephemeral=True,
         )
 
-    @group.command(name="create", description="Vytvoří self-role dropdown menu (admin)")
-    @app_commands.describe(title="Nadpis menu")
+    @group.command(name="create", description="Create a self-role dropdown menu (admin)")
+    @app_commands.describe(title="Menu title")
     async def create(self, interaction: Interaction, title: str = "Vyber si role"):
         if not isinstance(interaction.user, discord.Member) or not self._is_admin(interaction.user):
             return await interaction.response.send_message(
@@ -512,7 +512,7 @@ class SelfRolesCog(commands.Cog):
             ephemeral=True,
         )
 
-    @group.command(name="list", description="Vypíše self-role menu na serveru (admin)")
+    @group.command(name="list", description="List self-role menus on this server (admin)")
     async def list_cmd(self, interaction: Interaction):
         if not isinstance(interaction.user, discord.Member) or not self._is_admin(interaction.user):
             return await interaction.response.send_message(
@@ -533,8 +533,8 @@ class SelfRolesCog(commands.Cog):
             )
         await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
 
-    @group.command(name="delete", description="Smaže self-role menu podle message_id (admin)")
-    @app_commands.describe(message_id="ID zprávy s menu")
+    @group.command(name="delete", description="Delete a self-role menu by message_id (admin)")
+    @app_commands.describe(message_id="Message ID of the menu")
     async def delete_cmd(self, interaction: Interaction, message_id: str):
         if not isinstance(interaction.user, discord.Member) or not self._is_admin(interaction.user):
             return await interaction.response.send_message(
@@ -564,7 +564,7 @@ class SelfRolesCog(commands.Cog):
 
     @app_commands.command(
         name="selfrole_classes",
-        description="Rychlé menu z nakonfigurovaných rolí ročníků/tříd (admin)",
+        description="Quick menu from the configured year/class roles (admin)",
     )
     @app_commands.guild_only()
     @app_commands.default_permissions(manage_roles=True)

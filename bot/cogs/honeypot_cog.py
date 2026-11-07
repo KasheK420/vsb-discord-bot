@@ -981,11 +981,11 @@ class HoneypotCog(commands.Cog):
 
     honeypot = app_commands.Group(
         name="honeypot",
-        description="Správa nástražné místnosti proti spamu",
+        description="Manage the anti-spam honeypot channel",
         default_permissions=discord.Permissions(manage_messages=True),
     )
 
-    @honeypot.command(name="status", description="Stav nástražné místnosti")
+    @honeypot.command(name="status", description="Honeypot channel status")
     async def status(self, interaction: Interaction):
         stats = self.index.stats()
         embed = discord.Embed(title="🍯 Honeypot", color=discord.Color.blurple())
@@ -1021,13 +1021,14 @@ class HoneypotCog(commands.Cog):
             )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @honeypot.command(name="setup", description="Publikovat/aktualizovat varovný embed")
+    @honeypot.command(name="setup", description="Publish or update the warning embed")
     async def setup_cmd(self, interaction: Interaction):
         await interaction.response.defer(ephemeral=True)
         result = await self.ensure_warning_message()
         await interaction.followup.send(f"Varovný panel: {result}", ephemeral=True)
 
-    @honeypot.command(name="check", description="Kolik prohapšků má uživatel")
+    @honeypot.command(name="check", description="How many honeypot strikes a user has")
+    @app_commands.describe(user="User to check")
     async def check(self, interaction: Interaction, user: discord.User):
         if interaction.guild is None:
             return await interaction.response.send_message("Jen na serveru.", ephemeral=True)
@@ -1040,7 +1041,8 @@ class HoneypotCog(commands.Cog):
             ephemeral=True,
         )
 
-    @honeypot.command(name="reset", description="Vynulovat čítač uživatele")
+    @honeypot.command(name="reset", description="Reset a user's strike counter")
+    @app_commands.describe(user="User whose counter to reset")
     async def reset(self, interaction: Interaction, user: discord.User):
         if interaction.guild is None:
             return await interaction.response.send_message("Jen na serveru.", ephemeral=True)
@@ -1052,7 +1054,7 @@ class HoneypotCog(commands.Cog):
             ephemeral=True,
         )
 
-    @honeypot.command(name="list", description="Poslední zachycení")
+    @honeypot.command(name="list", description="Most recent catches")
     async def list_cmd(self, interaction: Interaction):
         if interaction.guild is None:
             return await interaction.response.send_message("Jen na serveru.", ephemeral=True)

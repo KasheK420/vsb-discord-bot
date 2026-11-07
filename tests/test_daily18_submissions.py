@@ -25,10 +25,10 @@ from bot.utils.daily18_submissions import (
             ),
         ),
         (
-            "kluk",
+            "holka",
             "https://redgifs.com/watch/Z9",
             SubmissionSource(
-                feed="kluk",
+                feed="holka",
                 source_kind="redgifs",
                 source_id="Z9",
                 canonical_url="https://www.redgifs.com/watch/Z9",
@@ -97,6 +97,8 @@ def test_parser_odmitne_nekanonickou_nebo_nebezpecnou_redgifs_identitu(raw):
         ("holka", "https://danbooru.donmai.us/posts/123"),
         ("kluk", "https://konachan.com/post/show/123"),
         ("sranda", "https://yande.re/post/show/123"),
+        ("kluk", "https://redgifs.com/watch/AbC123"),
+        ("sranda", "https://www.redgifs.com/watch/AbC123"),
         ("anime", "https://www.danbooru.donmai.us/posts/123"),
         ("anime", "https://danbooru.donmai.us/posts/-1"),
         ("anime", "https://konachan.com/post/show/12/extra"),

@@ -20,6 +20,7 @@ Run from repo root:
     .venv/Scripts/python.exe -m pytest tests/test_ai_models.py -v
 """
 
+import logging
 import os
 import sys
 
@@ -29,6 +30,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from bot.services.ai_budget_service import reservation_micro_usd  # noqa: E402
 from bot.services.ai_service import (  # noqa: E402
     DEFAULT_MODEL_KEY,
     FALLBACK_CHAIN,
@@ -38,25 +40,22 @@ from bot.services.ai_service import (  # noqa: E402
 )
 
 # Model IDs verified live against GET https://api.groq.com/openai/v1/models
-# on 2026-07-26. Text-generation models only (Whisper/Orpheus are audio and are
+# on 2026-10-30. Sanitized text-model snapshot supplied by the deployment audit.
+# Whisper/Orpheus are audio and are
 # deliberately not in the registry -- this bot never calls them).
 LIVE_GROQ_TEXT_MODELS = {
-    "llama-3.1-8b-instant",
-    "llama-3.3-70b-versatile",
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
     "openai/gpt-oss-safeguard-20b",
     "qwen/qwen3.6-27b",
-    "meta-llama/llama-prompt-guard-2-22m",
-    "meta-llama/llama-prompt-guard-2-86m",
-    "groq/compound",
-    "groq/compound-mini",
-    "allam-2-7b",
+    "qwen/qwen3.8-27b",
 }
 
 # Retired on Groq. Kept as an explicit list so the intent is obvious to the
 # next person reading this: these must never come back into the registry.
 RETIRED_GROQ_MODELS = {
+    "llama-3.1-8b-instant",
+    "llama-3.3-70b-versatile",
     "meta-llama/llama-4-scout-17b-16e-instruct",
     "meta-llama/llama-4-maverick-17b-128e-instruct",
     "meta-llama/llama-guard-4-12b",
@@ -103,7 +102,7 @@ def test_fallback_chain_is_live_and_not_only_the_default():
     assert len(set(FALLBACK_CHAIN)) >= 2, "Fallback chain needs an alternative to the default"
 
 
-@pytest.mark.parametrize("retired_key", ["llama4-scout", "llama4-maverick", "qwen3-32b"])
+@pytest.mark.parametrize("retired_key", sorted(RETIRED_MODEL_ALIASES))
 def test_retired_keys_alias_to_live_models(retired_key):
     """A stale env var or admin muscle memory must not reach a dead model."""
     assert retired_key in RETIRED_MODEL_ALIASES
@@ -119,13 +118,47 @@ def test_resolve_model_name_maps_retired_key_to_live_api_name():
     assert resolved in LIVE_GROQ_TEXT_MODELS
 
 
+@pytest.mark.parametrize(
+    "retired_key,expected_api",
+    [
+        ("llama-3-3-70b-128k", "openai/gpt-oss-120b"),
+        ("llama-3.3-70b-versatile", "openai/gpt-oss-120b"),
+        ("llama-3-1-8b-128k", "openai/gpt-oss-20b"),
+        ("llama-3.1-8b-instant", "openai/gpt-oss-20b"),
+        ("deepseek-r1-llama70b", "openai/gpt-oss-120b"),
+        ("deepseek-r1-distill-llama-70b", "openai/gpt-oss-120b"),
+        ("llama3-70b-8192", "openai/gpt-oss-120b"),
+        ("llama3-8b-8192", "openai/gpt-oss-20b"),
+        ("mixtral-8x7b-32768", "openai/gpt-oss-20b"),
+        ("gemma-7b-it", "openai/gpt-oss-20b"),
+    ],
+)
+def test_retired_llama_aliases_resolve_directly_to_live_priced_models(retired_key, expected_api):
+    svc = AIService()
+    assert retired_key in RETIRED_MODEL_ALIASES
+    target = RETIRED_MODEL_ALIASES[retired_key]
+    assert target not in RETIRED_MODEL_ALIASES
+    assert svc.resolve_model_name(retired_key) == expected_api
+    assert expected_api in LIVE_GROQ_TEXT_MODELS
+    assert reservation_micro_usd("groq", expected_api, 1000, 100) > 0
+
+
+@pytest.mark.asyncio
+async def test_october_live_catalog_does_not_report_retired_registry_models(caplog):
+    svc = AIService()
+    svc.supported_api_models = LIVE_GROQ_TEXT_MODELS.copy()
+    with caplog.at_level(logging.ERROR, logger="bot.services.ai_service"):
+        await svc._audit_registry_against_live_models()
+    assert not caplog.records
+
+
 def test_pick_supported_model_skips_dead_models():
     """
     Simulates the live /models set no longer containing the default. The guard
     must land on a *live* model, not bounce back to the dead default.
     """
     svc = AIService()
-    svc.supported_api_models = {"llama-3.1-8b-instant"}
+    svc.supported_api_models = {"openai/gpt-oss-20b"}
     key, api_name = svc.pick_supported_model("gpt-oss-120b")
-    assert api_name == "llama-3.1-8b-instant"
-    assert key in MODEL_REGISTRY
+    assert (key, api_name) == ("gpt-oss-20b", "openai/gpt-oss-20b")
+    assert reservation_micro_usd("groq", api_name, 1000, 100) > 0

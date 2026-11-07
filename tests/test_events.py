@@ -286,22 +286,38 @@ def test_humanize_lead_czech_grammar():
 
 
 # --------------------------------------------------------------------------- #
-# Server-vs-user split. /event is a MIXED group (create = staff; list/info =
-# user-facing), so it must NOT be Discord default-permission gated — otherwise
-# Discord would hide list/info from everyone. The staff-only /event create
-# therefore enforces its gate IN-HANDLER instead.
+# Server-vs-user split. Discord honours default_permissions only on top-level
+# groups, so /event (list/info/cancel, user-facing) stays ungated and the
+# staff-only create lives in the sibling /event-admin group (manage_guild).
+# The create handler additionally enforces its gate IN-HANDLER.
 # --------------------------------------------------------------------------- #
 
 
-def test_event_group_is_mixed_and_not_default_permission_gated():
+def test_event_group_is_user_facing_and_not_default_permission_gated():
     from discord import app_commands
 
     from bot.cogs.events_cog import EventsCog
 
     grp = EventsCog.group
     assert isinstance(grp, app_commands.Group)
-    # Mixed group -> no default_permissions (would hide user subcommands too).
+    assert grp.name == "event"
+    # User group -> no default_permissions (would hide user subcommands too).
     assert grp.default_permissions is None
+    assert {c.name for c in grp.commands} == {"list", "info", "cancel"}
+
+
+def test_event_admin_group_is_default_permission_gated():
+    from discord import app_commands
+
+    from bot.cogs.events_cog import EventsCog
+
+    grp = EventsCog.admin_group
+    assert isinstance(grp, app_commands.Group)
+    assert grp.name == "event-admin"
+    assert grp.default_permissions is not None
+    assert grp.default_permissions.manage_guild is True
+    assert grp.guild_only is True
+    assert [c.name for c in grp.commands] == ["create"]
 
 
 @pytest.mark.asyncio

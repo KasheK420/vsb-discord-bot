@@ -53,7 +53,7 @@ class VerificationCog(commands.Cog):
     # tree.add_command / tree.sync here.
     verify = app_commands.Group(
         name="verify",
-        description="Ověření VŠB",
+        description="VŠB verification",
         guild_only=True,
     )
 
@@ -85,9 +85,9 @@ class VerificationCog(commands.Cog):
 
     @verify.command(
         name="status",
-        description="Zjisti stav ověření / Check verification status",
+        description="Check verification status",
     )
-    @app_commands.describe(user="Koho zkontrolovat (jen pro správce) / User to check (admins only)")
+    @app_commands.describe(user="User to check (admins only)")
     async def verify_status(self, interaction: Interaction, user: discord.Member | None = None):
         """Show a user's verification status.
 

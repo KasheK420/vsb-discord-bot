@@ -47,8 +47,8 @@ def __service__():
 # ---------------------------------------------------------------------------
 MODEL_PRICING_USD_PER_MTOK: dict[str, dict[str, float]] = {
     # input, output
-    "openai/gpt-oss-120b": {"in": 0.15, "out": 0.75},
-    "openai/gpt-oss-20b": {"in": 0.10, "out": 0.50},
+    "openai/gpt-oss-120b": {"in": 0.15, "out": 0.60},
+    "openai/gpt-oss-20b": {"in": 0.075, "out": 0.30},
     "llama-3.3-70b-versatile": {"in": 0.59, "out": 0.79},
     "llama-3.1-8b-instant": {"in": 0.05, "out": 0.08},
 }
@@ -95,9 +95,9 @@ class GroqUsageService:
         self.embed_logger = None
 
         try:
-            self.monthly_budget_usd = float(os.getenv("GROQ_MONTHLY_BUDGET_USD", "12.0"))
+            self.monthly_budget_usd = float(os.getenv("GROQ_MONTHLY_BUDGET_USD", "10.0"))
         except (TypeError, ValueError):
-            self.monthly_budget_usd = 12.0
+            self.monthly_budget_usd = 10.0
 
         # Warn once we cross this fraction of the budget.
         self.warn_threshold = 0.80

@@ -42,6 +42,7 @@ class HallOfShameCog(commands.Cog):
         try:
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             self.bot.tree.add_command(self.group, guild=guild_obj)
+            self.bot.tree.add_command(self.admin_group, guild=guild_obj)
             # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
         except Exception as e:
             logger.warning(f"Shame group sync: {e}")
@@ -112,17 +113,25 @@ class HallOfShameCog(commands.Cog):
 
     # --- Slash commands ---
 
-    group = app_commands.Group(name="shame", description="Hall of Shame – žebříčky přestupků")
+    group = app_commands.Group(name="shame", description="Hall of Shame – offence leaderboards")
+    # Per-user history (incl. reasons) is staff-only. Discord honours
+    # default_permissions only on top-level groups, hence a sibling group.
+    admin_group = app_commands.Group(
+        name="shame-admin",
+        description="Hall of Shame – user offence history (staff)",
+        default_permissions=discord.Permissions(manage_messages=True),
+        guild_only=True,
+    )
 
-    @group.command(name="top", description="Zobrazí žebříček přestupků")
-    @app_commands.describe(metric="Podle čeho řadit", limit="počet výsledků (1–20)")
+    @group.command(name="top", description="Show the offence leaderboard")
+    @app_commands.describe(metric="What to sort by", limit="Number of results (1–20)")
     @app_commands.choices(
         metric=[
-            app_commands.Choice(name="Celkem (vše)", value="total"),
-            app_commands.Choice(name="Varování", value="warnings"),
-            app_commands.Choice(name="Kicky", value="kicks"),
-            app_commands.Choice(name="Bany", value="bans"),
-            app_commands.Choice(name="Timeouty", value="timeouts"),
+            app_commands.Choice(name="Total (all)", value="total"),
+            app_commands.Choice(name="Warnings", value="warnings"),
+            app_commands.Choice(name="Kicks", value="kicks"),
+            app_commands.Choice(name="Bans", value="bans"),
+            app_commands.Choice(name="Timeouts", value="timeouts"),
         ]
     )
     async def shame_top(
@@ -164,8 +173,9 @@ class HallOfShameCog(commands.Cog):
             embed=emb, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
 
-    @group.command(name="user", description="Statistiky přestupků uživatele")
-    @app_commands.describe(user="Uživatel, kterého chceš zkontrolovat")
+    @admin_group.command(name="user", description="Offence statistics of a user")
+    @app_commands.describe(user="User to check")
+    @app_commands.checks.has_permissions(manage_messages=True)
     async def shame_user(self, itx: Interaction, user: discord.User):
         await itx.response.defer(ephemeral=True)
         if database_service.pool is None:
@@ -194,8 +204,9 @@ class HallOfShameCog(commands.Cog):
             embed=emb, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
 
-    @group.command(name="recent", description="Posledních pár přestupků uživatele")
-    @app_commands.describe(user="Uživatel", limit="kolik událostí (1–20)")
+    @admin_group.command(name="recent", description="Most recent offences of a user")
+    @app_commands.describe(user="User to check", limit="Number of events (1–20)")
+    @app_commands.checks.has_permissions(manage_messages=True)
     async def shame_recent(self, itx: Interaction, user: discord.User, limit: int = 5):
         await itx.response.defer(ephemeral=True)
         if database_service.pool is None:
@@ -223,8 +234,8 @@ class HallOfShameCog(commands.Cog):
             embed=emb, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
 
-    @group.command(name="clear", description="Smaže přestupky uživatele (jen administrátor)")
-    @app_commands.describe(user="Uživatel, kterému se mají vymazat přestupky")
+    @admin_group.command(name="clear", description="Delete a user's offences (administrators only)")
+    @app_commands.describe(user="User whose offences should be deleted")
     @app_commands.checks.has_permissions(administrator=True)
     async def shame_clear(self, itx: Interaction, user: discord.User):
         await itx.response.defer(ephemeral=True)

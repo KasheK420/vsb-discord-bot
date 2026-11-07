@@ -66,6 +66,14 @@ class SelectionDiagnostics:
         self.rejected[reason] += 1
 
 
+#: Ženské signály: pravidla, jejichž tag sám o sobě pohlaví neurčuje (např.
+#: „Outdoor"), musí mít navíc aspoň jeden z nich, aby do „Holky dne" nepropadlo
+#: něco jiného.
+_ZENSKE_SIGNALY = frozenset({"female", "natural tits", "milf", "boobs", "tits", "pussy"})
+
+#: Místnosti „kluk" a „sranda" byly zrušeny; zůstává jen RedGIFs „holka".
+#: Každý dotaz musí projít stejnými věkovými a souhlasovými blocklisty níže —
+#: proto tu záměrně chybí věkově dvojznačné kategorie jako „Petite" či „Teen".
 REDGIFS_POLICIES = {
     "holka": RedgifsFeedPolicy(
         key="holka",
@@ -74,33 +82,17 @@ REDGIFS_POLICIES = {
             RedgifsQueryRule("Natural Tits", frozenset({"natural tits"}), weight=3),
             RedgifsQueryRule("MILF", frozenset({"milf"}), weight=2),
             RedgifsQueryRule("Boobs", frozenset({"boobs"}), weight=1),
+            RedgifsQueryRule("Amateur", frozenset({"amateur"}), _ZENSKE_SIGNALY, 2),
+            RedgifsQueryRule("Lingerie", frozenset({"lingerie"}), _ZENSKE_SIGNALY, 2),
+            RedgifsQueryRule("Redhead", frozenset({"redhead"}), _ZENSKE_SIGNALY, 1),
+            RedgifsQueryRule("Blonde", frozenset({"blonde"}), _ZENSKE_SIGNALY, 1),
+            RedgifsQueryRule("Brunette", frozenset({"brunette"}), _ZENSKE_SIGNALY, 1),
+            RedgifsQueryRule("Curvy", frozenset({"curvy"}), _ZENSKE_SIGNALY, 1),
+            RedgifsQueryRule("Big Ass", frozenset({"big ass"}), _ZENSKE_SIGNALY, 1),
+            RedgifsQueryRule("Shower", frozenset({"shower"}), _ZENSKE_SIGNALY, 1),
+            RedgifsQueryRule("Outdoor", frozenset({"outdoor"}), _ZENSKE_SIGNALY, 1),
         ),
-        focus_any=frozenset({"female", "natural tits", "milf", "boobs", "tits", "pussy"}),
-    ),
-    "kluk": RedgifsFeedPolicy(
-        key="kluk",
-        rules=(
-            RedgifsQueryRule("Solo Male", frozenset({"solo", "male masturbation"}), weight=4),
-            RedgifsQueryRule("Male Masturbation", frozenset({"male masturbation"}), weight=3),
-            RedgifsQueryRule("Twink", frozenset({"twink"}), weight=2),
-            RedgifsQueryRule(
-                "Jerk Off",
-                frozenset({"jerk off"}),
-                frozenset({"male masturbation", "cock", "big dick", "daddy", "twink"}),
-                1,
-            ),
-        ),
-        focus_any=frozenset(
-            {"male masturbation", "twink", "jerk off", "cock", "big dick", "daddy"}
-        ),
-    ),
-    "sranda": RedgifsFeedPolicy(
-        key="sranda",
-        rules=(
-            RedgifsQueryRule("r/NSFWFunny", frozenset({"r/nsfwfunny"}), weight=2),
-            RedgifsQueryRule("Funny Porn", frozenset({"funny porn"}), weight=1),
-        ),
-        focus_any=frozenset({"r/nsfwfunny", "funny porn"}),
+        focus_any=_ZENSKE_SIGNALY,
     ),
 }
 

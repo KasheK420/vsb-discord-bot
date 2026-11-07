@@ -134,11 +134,10 @@ class GamblingCog(commands.Cog):
         return self.channel_id == 0 or itx.channel_id == self.channel_id
 
     # Group
-    group = app_commands.Group(name="gamble", description="Hry o body")
+    group = app_commands.Group(name="gamble", description="Games for points")
 
     # -------- Balance ----------
-    @group.command(name="balance", description="Zobrazí tvůj zůstatek bodů")
-    async def gamble_balance(self, itx: Interaction):
+    async def _send_balance(self, itx: Interaction) -> None:
         if not self._check_channel(itx):
             return await itx.response.send_message(
                 "Použij prosím vyhrazený gambling kanál.", ephemeral=True
@@ -147,14 +146,18 @@ class GamblingCog(commands.Cog):
         pts = await get_points(itx.user.id)
         await itx.followup.send(f"💰 **Zůstatek:** {pts} bodů", ephemeral=True)
 
-    # Alias
-    @group.command(name="wallet", description="Alias pro balance — zůstatek bodů")
+    @group.command(name="balance", description="Show your points balance")
+    async def gamble_balance(self, itx: Interaction):
+        await self._send_balance(itx)
+
+    # Alias (a Command object is not callable, so both share the helper)
+    @group.command(name="wallet", description="Alias for balance — your points balance")
     async def gamble_wallet(self, itx: Interaction):
-        await self.gamble_balance(itx)
+        await self._send_balance(itx)
 
     # -------- Dice (panel) ----------
     @group.command(
-        name="dice", description="Otevře panel pro kostku: nastav sázku a vyber číslo (1–6)."
+        name="dice", description="Open the dice panel: set your bet and pick a number (1–6)"
     )
     async def gamble_dice(self, itx: Interaction):
         if not self._check_channel(itx):
@@ -167,7 +170,7 @@ class GamblingCog(commands.Cog):
         await itx.response.send_message(view.status_text(), view=view, ephemeral=True)
 
     # -------- Slots (panel) ----------
-    @group.command(name="slots", description="Slot machine 4×5 (10 linií). Otevře ovládací panel.")
+    @group.command(name="slots", description="Slot machine 4×5 (10 lines). Opens the control panel")
     async def gamble_slots(self, itx: Interaction):
         if not self._check_channel(itx):
             return await itx.response.send_message(

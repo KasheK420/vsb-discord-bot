@@ -250,15 +250,16 @@ class TempVoiceCog(commands.Cog):
     # --------------------------------------------------------- /voicehub group #
     voicehub_group = app_commands.Group(
         name="voicehub",
-        description="Správa hub kanálu (join-to-create)",
+        description="Manage the hub channel (join-to-create)",
         guild_only=True,
         default_permissions=discord.Permissions(manage_channels=True),
     )
 
     @voicehub_group.command(
-        name="set", description="Nastaví hub hlasový kanál (vstup vytvoří dočasný kanál)."
+        name="set", description="Set the hub voice channel (joining creates a temp channel)"
     )
-    @app_commands.describe(kanal="Hlasový kanál, který bude sloužit jako hub")
+    @app_commands.rename(kanal="channel")
+    @app_commands.describe(kanal="Voice channel that will act as the hub")
     async def voicehub_set(self, itx: Interaction, kanal: discord.VoiceChannel) -> None:
         if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):
             return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
@@ -276,11 +277,12 @@ class TempVoiceCog(commands.Cog):
 
     # ------------------------------------------------------------- /voice group #
     voice_group = app_commands.Group(
-        name="voice", description="Správa tvého dočasného hlasového kanálu"
+        name="voice", description="Manage your temporary voice channel"
     )
 
-    @voice_group.command(name="rename", description="Přejmenuje tvůj dočasný kanál.")
-    @app_commands.describe(nazev="Nový název kanálu")
+    @voice_group.command(name="rename", description="Rename your temporary channel")
+    @app_commands.rename(nazev="name")
+    @app_commands.describe(nazev="New channel name")
     async def voice_rename(self, itx: Interaction, nazev: str) -> None:
         channel = await self._resolve_owned_channel(itx)
         if channel is None:
@@ -299,8 +301,9 @@ class TempVoiceCog(commands.Cog):
             )
         await itx.response.send_message(f"✅ Kanál přejmenován na **{clean}**.", ephemeral=True)
 
-    @voice_group.command(name="limit", description="Nastaví limit uživatelů (0 = bez limitu).")
-    @app_commands.describe(pocet="Maximální počet uživatelů (0–99, 0 = bez limitu)")
+    @voice_group.command(name="limit", description="Set the user limit (0 = no limit)")
+    @app_commands.rename(pocet="count")
+    @app_commands.describe(pocet="Maximum number of users (0–99, 0 = no limit)")
     async def voice_limit(self, itx: Interaction, pocet: int) -> None:
         channel = await self._resolve_owned_channel(itx)
         if channel is None:
@@ -317,11 +320,11 @@ class TempVoiceCog(commands.Cog):
         txt = "bez limitu" if limit == 0 else f"{limit} uživatelů"
         await itx.response.send_message(f"✅ Limit nastaven na **{txt}**.", ephemeral=True)
 
-    @voice_group.command(name="lock", description="Zamkne kanál (nikdo další se nepřipojí).")
+    @voice_group.command(name="lock", description="Lock the channel (nobody else can join)")
     async def voice_lock(self, itx: Interaction) -> None:
         await self._set_lock(itx, locked=True)
 
-    @voice_group.command(name="unlock", description="Odemkne kanál.")
+    @voice_group.command(name="unlock", description="Unlock the channel")
     async def voice_unlock(self, itx: Interaction) -> None:
         await self._set_lock(itx, locked=False)
 
@@ -348,7 +351,7 @@ class TempVoiceCog(commands.Cog):
 
     @voice_group.command(
         name="claim",
-        description="Převezme kanál, pokud jeho vlastník odešel.",
+        description="Take over the channel if its owner has left",
     )
     async def voice_claim(self, itx: Interaction) -> None:
         pool = database_service.pool
@@ -383,8 +386,9 @@ class TempVoiceCog(commands.Cog):
             ephemeral=True,
         )
 
-    @voice_group.command(name="kick", description="Vyhodí uživatele z tvého kanálu.")
-    @app_commands.describe(uzivatel="Koho vyhodit z kanálu")
+    @voice_group.command(name="kick", description="Kick a user from your channel")
+    @app_commands.rename(uzivatel="user")
+    @app_commands.describe(uzivatel="User to kick from the channel")
     async def voice_kick(self, itx: Interaction, uzivatel: discord.Member) -> None:
         channel = await self._resolve_owned_channel(itx)
         if channel is None:

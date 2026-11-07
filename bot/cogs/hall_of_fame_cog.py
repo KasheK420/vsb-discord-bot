@@ -47,11 +47,13 @@ def should_use_image(rendered: bytes | None) -> bool:
 
 
 class HallOfFameCog(commands.Cog):
-    """Posts messages that reach reaction threshold into Hall of Fame channel with an AI quip (CZ)."""
+    """Preserves Hall of Fame history; posting requires an explicit opt-in."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.embed_logger = getattr(bot, "embed_logger", None)
+        # A configured legacy channel is not consent to resume reposting.
+        self.enabled = getattr(bot.config, "hall_of_fame_enabled", False) is True
         self.hof_channel_id = getattr(bot.config, "hall_of_fame_channel_id", 0)
         self.threshold = getattr(bot.config, "fame_reaction_threshold", 20)
         # --- Rate-limit protection -------------------------------------------
@@ -97,7 +99,7 @@ class HallOfFameCog(commands.Cog):
             return sum(r.count for r in message.reactions)
 
     async def _post_to_hof(self, message: discord.Message, total: int):
-        if not self.hof_channel_id:
+        if not self.enabled or not self.hof_channel_id:
             return
         if database_service.pool is None:
             return
@@ -187,7 +189,7 @@ class HallOfFameCog(commands.Cog):
             )
 
     async def _check_message(self, message: discord.Message):
-        if not message or not message.guild or message.author.bot:
+        if not self.enabled or not message or not message.guild or message.author.bot:
             return
         if message.channel.id == self.hof_channel_id:
             return
@@ -237,7 +239,7 @@ class HallOfFameCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_reaction_add(self, reaction: discord.Reaction, user: discord.User):
-        if reaction.message.guild is None:
+        if not self.enabled or reaction.message.guild is None:
             return
         await self._check_message(reaction.message)
 
@@ -246,10 +248,10 @@ class HallOfFameCog(commands.Cog):
 
     # --- Slash commands ---
 
-    group = app_commands.Group(name="hof", description="Hall of Fame – síň slávy")
+    group = app_commands.Group(name="hof", description="Hall of Fame – most starred messages")
 
-    @group.command(name="top", description="Žebříček nejslavnějších autorů (top hvězdy)")
-    @app_commands.describe(limit="počet výsledků (1–25)")
+    @group.command(name="top", description="Leaderboard of the most starred authors")
+    @app_commands.describe(limit="Number of results (1–25)")
     async def hof_top(self, itx: Interaction, limit: int = 10):
         await itx.response.defer(ephemeral=True)
         if database_service.pool is None:
@@ -259,9 +261,7 @@ class HallOfFameCog(commands.Cog):
         limit = max(1, min(25, limit))
         rows = await HOFQueries.leaderboard(database_service.pool, limit=limit)
         if not rows:
-            return await itx.followup.send(
-                "Síň slávy je zatím prázdná. Buď první! 🏆", ephemeral=True
-            )
+            return await itx.followup.send("V historii Síně slávy zatím nic není.", ephemeral=True)
         medals = {1: "🥇", 2: "🥈", 3: "🥉"}
         lines = []
         for i, r in enumerate(rows, 1):
