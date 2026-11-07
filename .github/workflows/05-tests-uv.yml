@@ -14,7 +14,7 @@ jobs:
     # The suite takes ~15 s; a hang (e.g. a lost cancellation) must not burn hours.
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
