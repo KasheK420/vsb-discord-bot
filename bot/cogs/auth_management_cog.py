@@ -63,7 +63,7 @@ MENTIONS_PER_MESSAGE = 40
 # něco špatně, a zastavit to.
 #
 # První vlna je **pilotní** a menší. Po ní se kampaň sama pozastaví a čeká na
-# `/auth campaign akce:pokracovat`. Z neodvolatelné akce se tím stane akce
+# `/auth campaign action:resume`. Z neodvolatelné akce se tím stane akce
 # s kontrolním bodem — a to je celý smysl.
 # Sníženo 2026-08-03 po karanténě od Discordu (viz DM_DELAY_S). Sto lidí denně
 # znamená, že kampaň nad 3 000 lidmi potrvá měsíc — což je u roční záležitosti
@@ -210,7 +210,7 @@ class AuthManagementCog(commands.Cog):
     # při přidání cogu; centrální guild-only sync je v main._sync_app_commands.
     auth = app_commands.Group(
         name="auth",
-        description="Správa ověření (staff)",
+        description="Verification management (staff)",
         guild_only=True,
         default_permissions=discord.Permissions(manage_guild=True),
     )
@@ -792,7 +792,7 @@ class AuthManagementCog(commands.Cog):
                 f"Oslovujeme **{self.wave_remaining}** lidí"
                 + (
                     ". Po pilotní vlně se kampaň **sama zastaví** a počká na "
-                    "`/auth campaign akce:pokracovat`."
+                    "`/auth campaign action:resume`."
                     if pilot
                     else f", ve frontě jich zbývá {len(self.purge_queue)}."
                 )
@@ -831,8 +831,8 @@ class AuthManagementCog(commands.Cog):
             ),
             (
                 "Zkontroluj, že lidem zůstaly ostatní role a že jim výzva došla. "
-                "Pokračuje se příkazem `/auth campaign akce:pokracovat`, "
-                "ukončí `/auth campaign akce:ukoncit`."
+                "Pokračuje se příkazem `/auth campaign action:resume`, "
+                "ukončí `/auth campaign action:stop`."
                 if pilot
                 else f"Další vlna za {WAVE_INTERVAL_HOURS:g} h. "
                 f"Ve frontě zbývá {len(self.purge_queue)} lidí."
@@ -887,7 +887,7 @@ class AuthManagementCog(commands.Cog):
 
         for idx, user_id in enumerate(batch):
             # Brzda uvnitř dávky. Bez téhle kontroly `/auth campaign
-            # akce:pozastavit` ani `akce:ukoncit` nezastaví rozpracovanou dávku:
+            # action:pause` ani `action:stop` nezastaví rozpracovanou dávku:
             # `batch` je lokální seznam a smyčka obsahuje `await`, takže se
             # slash příkaz provede mezi dvěma uživateli, ohlásí „nikomu dalšímu
             # se nic neodebere" — a zbylým až 100 lidem se ověření stejně vezme.
@@ -947,7 +947,7 @@ class AuthManagementCog(commands.Cog):
                     "Přeskočeno": str(stats["skipped"]),
                     "Chyb": str(stats["failed"]),
                     "Zbývá ve frontě": str(len(self.purge_queue)),
-                    "Pokračovat": "`/auth campaign akce:pokracovat`",
+                    "Pokračovat": "`/auth campaign action:resume`",
                 },
             )
 
@@ -975,7 +975,7 @@ class AuthManagementCog(commands.Cog):
             await self._finish_wave()
 
         # `purge_in_progress` v podmínce je podstatné: `/auth campaign
-        # akce:ukoncit` vyprázdní frontu, a bez téhle kontroly by to doběhnutá
+        # action:stop` vyprázdní frontu, a bez téhle kontroly by to doběhnutá
         # dávka vyhodnotila jako řádné dokončení kampaně — poslala by do admin
         # logu „Re-verifikace dokončena" hned vedle „Re-verifikace ukončena"
         # a hlavně spustila `announce_unreachable()`, tedy veřejné zmínky lidí
@@ -1139,10 +1139,10 @@ class AuthManagementCog(commands.Cog):
     # Slash příkazy
     # ------------------------------------------------------------------ #
 
-    @auth.command(name="force_reverify", description="Vyžádat nové ověření od uživatele")
+    @auth.command(name="force_reverify", description="Require a user to verify again")
     @app_commands.describe(
-        user="Konkrétní uživatel",
-        all_users="Vyžádat po VŠECH (nebezpečné!)",
+        user="A specific user",
+        all_users="Require it from EVERYONE (dangerous!)",
     )
     async def force_reverify(
         self,
@@ -1233,8 +1233,8 @@ class AuthManagementCog(commands.Cog):
                 "Zadej uživatele, nebo použij all_users=True", ephemeral=True
             )
 
-    @auth.command(name="user_cas_info", description="Zobrazit CAS atributy uživatele")
-    @app_commands.describe(user="Uživatel")
+    @auth.command(name="user_cas_info", description="Show a user's CAS attributes")
+    @app_commands.describe(user="User to inspect")
     async def user_cas_info(self, interaction: discord.Interaction, user: discord.Member):
         if not self.is_admin(interaction.user):
             await interaction.response.send_message(
@@ -1328,8 +1328,8 @@ class AuthManagementCog(commands.Cog):
 
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @auth.command(name="restore_roles", description="Ručně vrátit zazálohované role")
-    @app_commands.describe(user="Uživatel")
+    @auth.command(name="restore_roles", description="Manually restore backed-up roles")
+    @app_commands.describe(user="User whose roles to restore")
     async def restore_roles(self, interaction: discord.Interaction, user: discord.Member):
         if not self.is_admin(interaction.user):
             await interaction.response.send_message(
@@ -1386,7 +1386,7 @@ class AuthManagementCog(commands.Cog):
             },
         )
 
-    @auth.command(name="purge_status", description="Stav re-verifikační kampaně")
+    @auth.command(name="purge_status", description="Status of the re-verification campaign")
     async def purge_status(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         await self.ensure_ready()
@@ -1420,7 +1420,7 @@ class AuthManagementCog(commands.Cog):
             if self.paused:
                 embed.add_field(
                     name="Čeká na tebe",
-                    value="`/auth campaign akce:pokracovat`\nnebo `akce:ukoncit`",
+                    value="`/auth campaign action:resume`\nnebo `action:stop`",
                     inline=True,
                 )
 
@@ -1466,13 +1466,14 @@ class AuthManagementCog(commands.Cog):
 
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @auth.command(name="campaign", description="Pozastavit, obnovit nebo ukončit re-verifikaci")
-    @app_commands.describe(akce="Co udělat s běžící kampaní")
+    @auth.command(name="campaign", description="Pause, resume or stop the re-verification")
+    @app_commands.rename(akce="action")
+    @app_commands.describe(akce="What to do with the running campaign")
     @app_commands.choices(
         akce=[
-            app_commands.Choice(name="pozastavit", value="pause"),
-            app_commands.Choice(name="pokracovat", value="resume"),
-            app_commands.Choice(name="ukoncit", value="stop"),
+            app_commands.Choice(name="pause", value="pause"),
+            app_commands.Choice(name="resume", value="resume"),
+            app_commands.Choice(name="stop", value="stop"),
         ]
     )
     async def campaign_control(self, interaction: discord.Interaction, akce: str):
@@ -1544,7 +1545,7 @@ class AuthManagementCog(commands.Cog):
 
     @auth.command(
         name="remind_unreachable",
-        description="Veřejně připomenout těm, komu neprošlo DM",
+        description="Publicly remind users whose DM could not be delivered",
     )
     async def remind_unreachable(self, interaction: discord.Interaction):
         """Ruční spuštění veřejné připomínky.
@@ -1573,7 +1574,7 @@ class AuthManagementCog(commands.Cog):
 
     @auth.command(
         name="setup",
-        description="Vyvěsit ověřovací zprávu s VŠB SSO tlačítkem",
+        description="Post the verification message with the VŠB SSO button",
     )
     async def setup_verification(self, interaction: discord.Interaction):
         """Vyvěsí SSO ověřovací zprávu (staff)."""

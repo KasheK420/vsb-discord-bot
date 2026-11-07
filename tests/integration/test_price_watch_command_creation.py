@@ -239,7 +239,7 @@ async def test_first_preview_uses_existing_observed_history(clean_db):
 @pytest.mark.asyncio
 async def test_public_builtin_rule_change_redirects_to_settings_before_fetch(clean_db):
     h = await harness(clean_db)
-    with pytest.raises(ValueError, match="nastaveni"):
+    with pytest.raises(ValueError, match="/prices-admin settings"):
         await PriceWatchCog.pridat.callback(h.cog, h.interaction, MONSTER, limit=22, verejne=True)
     h.fetcher.assert_not_awaited()
 
@@ -274,4 +274,4 @@ async def test_initial_confirmation_stays_within_discord_embed_limit(clean_db):
     embed = h.interaction.followup.send.call_args.kwargs["embed"]
     assert len(embed) <= 6000
     assert 0 < len(embed.fields) <= 8
-    assert "20" in embed.description and "prehled" in embed.footer.text
+    assert "20" in embed.description and "/prices overview" in embed.footer.text

@@ -299,9 +299,9 @@ class PriceWatchService:
         url = validate_product_url(url)
         cfg = self.settings()
         if not cfg["enabled"]:
-            raise ValueError("Hlídače jsou vypnuté. Admin je zapne přes /slevy nastaveni.")
+            raise ValueError("Hlídače jsou vypnuté. Admin je zapne přes /prices-admin settings.")
         if public and url in {u for _, u in BUILTINS}:
-            raise ValueError("Společné limity Monsteru a Kofoly uprav přes /slevy nastaveni.")
+            raise ValueError("Společné limity Monsteru a Kofoly uprav přes /prices-admin settings.")
         rule = parse_rule(encode(rule)) if rule is not None else self.default_watch_rule(url)
         fetcher = self.fetcher or fetch_offers
         try:

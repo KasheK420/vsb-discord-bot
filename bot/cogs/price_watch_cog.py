@@ -52,7 +52,7 @@ class PriceTarget(Protocol):
 
 def build_digest(notes: Iterable[Notification]) -> tuple[discord.Embed, list[Notification]]:
     embed = discord.Embed(title="Akce, které stojí za zmínku", color=0x53B37C)
-    embed.description = "Další nabídky a lokalita: /slevy prehled"
+    embed.description = "Další nabídky a lokalita: /prices overview"
     included: list[Notification] = []
     for note in notes:
         text = notification_text(note)[:1024]
@@ -102,14 +102,26 @@ def paginate_parts(parts: Iterable[str]) -> list[str]:
 
 class PriceWatchCog(commands.Cog):
     group = app_commands.Group(
-        name="slevy", description="Monster, Kofola a vlastní cenoví hlídači", guild_only=True
+        name="prices", description="Monster, Kofola and custom price watchers", guild_only=True
+    )
+    # Discord honours default_permissions only on top-level groups, so the
+    # admin subcommands live in a sibling group (is_admin is still enforced).
+    admin_group = app_commands.Group(
+        name="prices-admin",
+        description="Price watcher administration",
+        default_permissions=discord.Permissions(administrator=True),
+        guild_only=True,
     )
 
     def __init__(self, bot: Any) -> None:
         self.bot = bot
         self._service: PriceWatchService | None = None
         self._lookup_service: PriceLookupService | None = None
-        self.trigger_cooldown = TriggerCooldown()
+        # Per channel+product 10 min; one person gets at most one embed per
+        # 10 min, 3 per hour and 6 per day, whatever products they name.
+        self.trigger_cooldown = TriggerCooldown(
+            user_seconds=600, user_hourly_limit=3, user_daily_limit=6
+        )
         self._trigger_messages: dict[int, float] = {}
         self.last_check: float | None = None
         self.gifs = GifClient(
@@ -138,14 +150,16 @@ class PriceWatchCog(commands.Cog):
             settings=lambda: cfg.section("price_watch") if cfg else {},
         )
         await self.service.setup()
-        self.bot.tree.add_command(self.group, guild=discord.Object(id=self.bot.config.guild_id))
+        guild = discord.Object(id=self.bot.config.guild_id)
+        self.bot.tree.add_command(self.group, guild=guild)
+        self.bot.tree.add_command(self.admin_group, guild=guild)
         self.check_prices.start()
 
     async def cog_unload(self) -> None:
         self.check_prices.cancel()
-        self.bot.tree.remove_command(
-            self.group.name, guild=discord.Object(id=self.bot.config.guild_id)
-        )
+        guild = discord.Object(id=self.bot.config.guild_id)
+        self.bot.tree.remove_command(self.group.name, guild=guild)
+        self.bot.tree.remove_command(self.admin_group.name, guild=guild)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -263,7 +277,7 @@ class PriceWatchCog(commands.Cog):
         embed.title = (
             " + ".join("Monster" if key == "monster" else "Kofola" for key in keys) + " · ceny"
         )
-        embed.set_footer(text="Na vyžádání · všechny nabídky: /slevy prehled")
+        embed.set_footer(text="Na vyžádání · všechny nabídky: /prices overview")
         description = "\n".join(statuses)
         budget = 6000 - (len(embed) - len(embed.description or ""))
         embed.description = description[:budget]
@@ -307,11 +321,16 @@ class PriceWatchCog(commands.Cog):
             self.service.pool, cast(int, interaction.guild_id), interaction.user.id, product_id
         )
         if product is None:
-            raise ValueError("Produkt není dostupný. Seznam: /slevy prehled")
+            raise ValueError("Produkt není dostupný. Seznam: /prices overview")
         return product
 
     @group.command(
-        name="prehled", description="Aktuální nabídky a stav posledního načtení, jen pro tebe."
+        name="overview", description="Current offers and last check status (only for you)"
+    )
+    @app_commands.rename(produkt="product", stranka="page")
+    @app_commands.describe(
+        produkt="Product to show (default: all)",
+        stranka="Page number (default 1)",
     )
     async def prehled(
         self, interaction: discord.Interaction, produkt: int | None = None, stranka: int = 1
@@ -352,24 +371,32 @@ class PriceWatchCog(commands.Cog):
             raise ValueError(f"Zvol stránku 1 až {len(pages)}.")
         body = (
             pages[stranka - 1]
-            + f"\n\nStrana {stranka}/{len(pages)} · další: /slevy prehled stranka:<číslo>"
+            + f"\n\nStrana {stranka}/{len(pages)} · další: /prices overview page:<číslo>"
         )
         await interaction.followup.send(
             neutralize_mentions(body), ephemeral=True, allowed_mentions=SAFE_MENTIONS
         )
 
     @group.command(
-        name="hlidat", description="Osobní DM hlídač: cena, procentní pokles, nebo obojí."
+        name="watch", description="Personal DM watcher: price limit, percent drop, or both"
+    )
+    @app_commands.rename(produkt="product", jednotka="unit", pokles_procent="drop_percent")
+    @app_commands.describe(
+        produkt="Product to watch",
+        limit="Max price in CZK; price OR drop is enough",
+        jednotka="Price limit per package or per litre",
+        pokles_procent="Drop 1-99 %; also pick a reference",
+        reference="Price source the drop is measured against",
     )
     @app_commands.choices(
         jednotka=[
-            app_commands.Choice(name="Za balení", value="baleni"),
-            app_commands.Choice(name="Za litr", value="litr"),
+            app_commands.Choice(name="Per package", value="baleni"),
+            app_commands.Choice(name="Per litre", value="litr"),
         ],
         reference=[
-            app_commands.Choice(name="Sleva podle Kupi", value="kupi"),
-            app_commands.Choice(name="Naše historie", value="historie"),
-            app_commands.Choice(name="Oba zdroje (stačí jeden)", value="oboji"),
+            app_commands.Choice(name="Kupi discount", value="kupi"),
+            app_commands.Choice(name="Our history", value="historie"),
+            app_commands.Choice(name="Both sources (either is enough)", value="oboji"),
         ],
     )
     async def hlidat(
@@ -421,7 +448,7 @@ class PriceWatchCog(commands.Cog):
             if str(current).lower() in f"{p['title']} {p['id']}".lower()
         ][:25]
 
-    @group.command(name="moje", description="Tvoje hlídače, pravidla a chyby doručení.")
+    @group.command(name="mine", description="Your watchers, rules and delivery errors")
     async def moje(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
         rows = await Q.subscriptions(
@@ -433,11 +460,12 @@ class PriceWatchCog(commands.Cog):
             for r in rows
         ]
         await interaction.followup.send(
-            neutralize_mentions("\n".join(lines) or "Zatím nic nehlídáš. /slevy hlidat")[:1900],
+            neutralize_mentions("\n".join(lines) or "Zatím nic nehlídáš. /prices watch")[:1900],
             ephemeral=True,
         )
 
-    @group.command(name="zrusit", description="Zruší tvůj osobní hlídač.")
+    @group.command(name="cancel", description="Cancel one of your personal watchers")
+    @app_commands.describe(id="Watcher ID (see /prices mine)")
     async def zrusit(self, interaction: discord.Interaction, id: int) -> None:
         await interaction.response.defer(ephemeral=True)
         removed = await Q.cancel(
@@ -448,25 +476,26 @@ class PriceWatchCog(commands.Cog):
         )
 
     @group.command(
-        name="pridat", description="Vlož Kupi odkaz a rovnou spusť hlídání. Veřejně jen admin."
+        name="add", description="Paste a Kupi link and start watching it. Public: admin only"
     )
+    @app_commands.rename(jednotka="unit", pokles_procent="drop_percent", verejne="public")
     @app_commands.describe(
-        url="Přímý odkaz https://www.kupi.cz/sleva/produkt",
-        limit="Nejvyšší cena v Kč; stačí splnit cenu NEBO pokles",
-        jednotka="Cenový limit za balení nebo litr",
-        pokles_procent="Pokles 1-99 %; vyber také referenci",
-        reference="Zdroj ceny, vůči které měříme pokles",
-        verejne="Admin: společný hlídač do generalu místo osobních DM",
+        url="Direct link https://www.kupi.cz/sleva/product",
+        limit="Max price in CZK; price OR drop is enough",
+        jednotka="Price limit per package or per litre",
+        pokles_procent="Drop 1-99 %; also pick a reference",
+        reference="Price source the drop is measured against",
+        verejne="Admin: shared watcher posting to general instead of personal DMs",
     )
     @app_commands.choices(
         jednotka=[
-            app_commands.Choice(name="Za balení", value="baleni"),
-            app_commands.Choice(name="Za litr", value="litr"),
+            app_commands.Choice(name="Per package", value="baleni"),
+            app_commands.Choice(name="Per litre", value="litr"),
         ],
         reference=[
-            app_commands.Choice(name="Sleva podle Kupi", value="kupi"),
-            app_commands.Choice(name="Naše historie", value="historie"),
-            app_commands.Choice(name="Oba zdroje (stačí jeden)", value="oboji"),
+            app_commands.Choice(name="Kupi discount", value="kupi"),
+            app_commands.Choice(name="Our history", value="historie"),
+            app_commands.Choice(name="Both sources (either is enough)", value="oboji"),
         ],
     )
     async def pridat(
@@ -519,7 +548,7 @@ class PriceWatchCog(commands.Cog):
             f"{status} První kontrola hotová.\n"
             f"Automatické kontroly každých {cfg['interval_hours']} h; upozornění od další kontroly."
         )[:1000]
-        embed.set_footer(text=f"/slevy prehled produkt:{result.product['id']} · /slevy moje")
+        embed.set_footer(text=f"/prices overview product:{result.product['id']} · /prices mine")
         description_budget = 6000 - (len(embed) - len(embed.description or ""))
         embed.description = description[:description_budget]
         await add_price_gif(embed, included, self.gifs)
@@ -529,7 +558,28 @@ class PriceWatchCog(commands.Cog):
             allowed_mentions=SAFE_MENTIONS,
         )
 
-    @group.command(name="nastaveni", description="Admin: společné limity, lokalita, kanál a role.")
+    @admin_group.command(name="settings", description="Shared limits, location, channel and roles")
+    @app_commands.rename(
+        monster_cena="monster_price",
+        kofola_litr="kofola_per_litre",
+        sleva_zdroje="source_discount",
+        pokles_historie="history_drop",
+        kanal="channel",
+        interval_hodin="interval_hours",
+        lokalita="location",
+        zapnuto="enabled",
+    )
+    @app_commands.describe(
+        monster_cena="Shared Monster price limit in CZK",
+        kofola_litr="Shared Kofola limit in CZK per litre",
+        sleva_zdroje="Minimum Kupi discount in %",
+        pokles_historie="Minimum drop vs. our price history in %",
+        role="Role allowed to add custom products (toggles)",
+        kanal="Channel for shared notifications",
+        interval_hodin="Check interval in hours",
+        lokalita="Kupi location",
+        zapnuto="Enable or disable the watchers",
+    )
     async def nastaveni(
         self,
         interaction: discord.Interaction,
@@ -592,8 +642,19 @@ class PriceWatchCog(commands.Cog):
             ephemeral=True,
         )
 
-    @group.command(
-        name="sdilet", description="Admin: zveřejní vlastní produkt se schválenými pravidly."
+    @admin_group.command(name="share", description="Publish a custom product with approved rules")
+    @app_commands.rename(produkt="product", verejne="public", cena="price", jednotka="unit")
+    @app_commands.describe(
+        produkt="Product ID",
+        verejne="Share the product publicly",
+        cena="Price limit in CZK",
+        jednotka="Price limit per package or per litre",
+    )
+    @app_commands.choices(
+        jednotka=[
+            app_commands.Choice(name="Per package", value="baleni"),
+            app_commands.Choice(name="Per litre", value="litr"),
+        ],
     )
     async def sdilet(
         self,
@@ -622,7 +683,7 @@ class PriceWatchCog(commands.Cog):
             raise ValueError("Produkt neexistuje.")
         await interaction.followup.send("Veřejné sdílení produktu upraveno.", ephemeral=True)
 
-    @group.command(name="doruceni", description="Admin: nejistá doručení k ručnímu ověření.")
+    @admin_group.command(name="delivery", description="Uncertain deliveries awaiting manual review")
     async def doruceni(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
         if not is_admin(interaction.user, self.bot.config):
@@ -754,9 +815,11 @@ class PriceWatchCog(commands.Cog):
                 await Q.reviewed(
                     self.service.pool,
                     record["id"],
-                    "Doručení nelze potvrdit; ruční ověření přes /slevy doruceni.",
+                    "Doručení nelze potvrdit; ruční ověření přes /prices-admin delivery.",
                 )
-                logger.warning("Unconfirmed price delivery: id=%s; /slevy doruceni", record["id"])
+                logger.warning(
+                    "Unconfirmed price delivery: id=%s; /prices-admin delivery", record["id"]
+                )
 
     @tasks.loop(minutes=5)
     async def check_prices(self) -> None:

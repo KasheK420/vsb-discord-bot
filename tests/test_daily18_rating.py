@@ -10,10 +10,12 @@ from bot.utils.daily18_rating import (
     CANDIDATE_TAG_BONUS_MAX,
     CANDIDATE_TAG_BONUS_MIN,
     LEARNABLE_TAGS,
+    LEARNING_PRIOR,
     LEARNING_WINDOW_DAYS,
     MIN_TAG_DISTINCT_VOTERS,
     QUERY_MULTIPLIER_MAX,
     QUERY_MULTIPLIER_MIN,
+    QUERY_SIGNAL_SCALE,
     TAG_AFFINITY_SCALE,
     Daily18Post,
     LearningProfile,
@@ -75,13 +77,14 @@ def test_learning_signal_uses_neutral_prior(likes, dislikes, expected):
 
 @pytest.mark.parametrize(
     ("likes", "dislikes", "expected"),
-    [(1000, 0, 1.30), (0, 1000, 0.70), (0, 0, 1.0)],
+    [(1000, 0, 2.00), (0, 1000, 0.40), (0, 0, 1.0), (8, 0, 1.6), (0, 8, 0.4)],
 )
 def test_query_multiplier_is_neutral_prior_and_clamped(likes, dislikes, expected):
     assert query_multiplier(likes, dislikes) == pytest.approx(expected)
 
 
-def test_tag_affinity_requires_five_eligible_votes_and_is_clamped():
+def test_tag_affinity_requires_three_eligible_votes_and_is_clamped():
+    assert MIN_TAG_DISTINCT_VOTERS == 3
     assert tag_affinity(100, 0, MIN_TAG_DISTINCT_VOTERS - 1) == 0.0
     assert tag_affinity(1000, 0, MIN_TAG_DISTINCT_VOTERS) == pytest.approx(
         TAG_AFFINITY_SCALE * (1000 / 1008)
@@ -98,8 +101,10 @@ def test_tag_affinity_vyzaduje_presny_celociselny_pocet_volicu(distinct_voters):
 
 def test_public_rating_constants_match_bounded_policy():
     assert LEARNING_WINDOW_DAYS == 90
-    assert QUERY_MULTIPLIER_MIN == 0.70
-    assert QUERY_MULTIPLIER_MAX == 1.30
+    assert QUERY_MULTIPLIER_MIN == 0.40
+    assert QUERY_MULTIPLIER_MAX == 2.00
+    assert QUERY_SIGNAL_SCALE == 1.20
+    assert LEARNING_PRIOR == 8
     assert (CANDIDATE_TAG_BONUS_MIN, CANDIDATE_TAG_BONUS_MAX) == (-2.0, 2.0)
 
 
@@ -133,16 +138,34 @@ def test_learning_profile_ignores_unknown_keys_and_requires_exact_tag_allowlist(
         eligible_vote_count=9,
     )
 
-    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.30)
+    assert profile.rule_multiplier("Solo Female") == pytest.approx(2.00)
     assert profile.rule_multiplier("not configured") == 1.0
     assert profile.tag_bonus(("natural tits", "injected tag")) == pytest.approx(0.375)
     assert "injected tag" not in dict(profile.tag_affinities)
     assert LEARNABLE_TAGS["holka"] == frozenset(
-        {"solo", "female", "natural tits", "milf", "boobs", "tits", "pussy"}
+        {
+            "solo",
+            "female",
+            "natural tits",
+            "milf",
+            "boobs",
+            "tits",
+            "pussy",
+            "amateur",
+            "redhead",
+            "blonde",
+            "brunette",
+            "curvy",
+            "big ass",
+            "lingerie",
+            "shower",
+            "outdoor",
+        }
     )
+    assert set(LEARNABLE_TAGS) == {"holka", "anime"}
 
 
-def test_learning_profile_is_neutral_when_frozen_invalid_or_anime():
+def test_learning_profile_is_neutral_when_frozen_invalid_or_removed_feed():
     profile = LearningProfile.from_aggregates(
         "holka",
         configured_queries=("Solo Female",),
@@ -154,7 +177,46 @@ def test_learning_profile_is_neutral_when_frozen_invalid_or_anime():
 
     assert profile.is_active_for("holka") is False
     assert profile.tag_bonus(("solo",)) == 0.0
-    assert LearningProfile.neutral("anime").is_active_for("anime") is False
+    assert LearningProfile.neutral("anime").is_active_for("anime") is True
+    assert LearningProfile.neutral("anime", frozen=True).is_active_for("anime") is False
+    for removed in ("kluk", "sranda"):
+        assert LearningProfile.neutral(removed).is_active_for(removed) is False
+        assert (
+            LearningProfile.from_aggregates(
+                removed,
+                configured_queries=(),
+                query_rows=(),
+                tag_rows=({"tag": "solo", "likes": 99, "dislikes": 0, "voters": 5},),
+                eligible_vote_count=5,
+            ).fallback_reason
+            == "invalid"
+        )
+
+
+def test_anime_profile_learns_only_allowlisted_booru_tags():
+    profile = LearningProfile.from_aggregates(
+        "anime",
+        configured_queries=(),
+        query_rows=({"query": "Solo Female", "likes": 99, "dislikes": 0},),
+        tag_rows=(
+            {"tag": "cat_ears", "likes": 8, "dislikes": 0, "voters": 3},
+            {"tag": "maid", "likes": 0, "dislikes": 8, "voters": 3},
+            {"tag": "school_uniform", "likes": 99, "dislikes": 0, "voters": 99},
+            {"tag": "small_breasts", "likes": 99, "dislikes": 0, "voters": 99},
+            {"tag": "thighhighs", "likes": 99, "dislikes": 0, "voters": 2},
+        ),
+        eligible_vote_count=16,
+    )
+
+    assert profile.is_active_for("anime")
+    assert profile.query_multipliers == ()
+    assert dict(profile.tag_affinities) == {
+        "cat_ears": pytest.approx(0.375),
+        "maid": pytest.approx(-0.375),
+    }
+    assert profile.tag_bonus(("cat_ears", "school_uniform", "maid")) == pytest.approx(0.0)
+    assert "school_uniform" not in LEARNABLE_TAGS["anime"]
+    assert "small_breasts" not in LEARNABLE_TAGS["anime"]
 
 
 def test_learning_allowlist_and_profile_reject_mutation_invalid_values_and_version_mismatch():

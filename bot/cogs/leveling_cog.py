@@ -338,10 +338,10 @@ class LevelingCog(commands.Cog):
 
     # ------------------------------ slash ---------------------------------- #
 
-    group = app_commands.Group(name="level", description="Levely a žebříčky")
+    group = app_commands.Group(name="level", description="Levels and leaderboards")
 
-    @group.command(name="rank", description="Zobrazí tvoji (nebo cizí) rank kartu")
-    @app_commands.describe(user="Uživatel (volitelné, výchozí ty)")
+    @group.command(name="rank", description="Show your (or someone else's) rank card")
+    @app_commands.describe(user="User (optional, defaults to you)")
     async def rank(self, itx: Interaction, user: discord.Member | None = None):
         await itx.response.defer()
         target = user or itx.user
@@ -351,12 +351,12 @@ class LevelingCog(commands.Cog):
         else:
             await itx.followup.send(fallback)
 
-    @group.command(name="leaderboard", description="Top 10 podle XP nebo bodů")
-    @app_commands.describe(by="xp nebo points")
+    @group.command(name="leaderboard", description="Top 10 by XP or points")
+    @app_commands.describe(by="xp or points")
     @app_commands.choices(
         by=[
             app_commands.Choice(name="XP", value="xp"),
-            app_commands.Choice(name="Body", value="points"),
+            app_commands.Choice(name="Points", value="points"),
         ]
     )
     async def leaderboard(self, itx: Interaction, by: str = "xp"):
@@ -375,7 +375,7 @@ class LevelingCog(commands.Cog):
             )
         await itx.followup.send(embed=embed, view=view)
 
-    @group.command(name="me", description="Alias pro /level rank — tvoje karta")
+    @group.command(name="me", description="Alias for /level rank — your card")
     async def level_me(self, itx: Interaction):
         await self.rank.callback(self, itx, None)
 

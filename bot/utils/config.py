@@ -135,7 +135,9 @@ class Config:
     ai_personas_enabled: bool = _env_bool("AI_PERSONAS_ENABLED", True)
     # Separate opt-in for the one closed room; never a globally selectable style.
     degeneral_persona_enabled: bool = _env_bool("DEGENERAL_PERSONA_ENABLED", False)
-    degeneral_groq_model: str = os.getenv("DEGENERAL_GROQ_MODEL", "qwen/qwen3.8-27b")
+    degeneral_groq_model: str = os.getenv("DEGENERAL_GROQ_MODEL", "openai/gpt-oss-120b")
+    # "groq" (default) or "claude" (normal Claude chat route, best Czech).
+    degeneral_provider: str = os.getenv("DEGENERAL_PROVIDER", "groq")
     degeneral_lexicon_path: str = os.getenv("DEGENERAL_LEXICON_PATH", "") or str(
         Path(__file__).resolve().parents[1] / "config" / "degeneral_lexicon.json"
     )

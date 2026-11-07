@@ -248,10 +248,10 @@ class HallOfFameCog(commands.Cog):
 
     # --- Slash commands ---
 
-    group = app_commands.Group(name="hof", description="Hall of Fame – síň slávy")
+    group = app_commands.Group(name="hof", description="Hall of Fame – most starred messages")
 
-    @group.command(name="top", description="Žebříček nejslavnějších autorů (top hvězdy)")
-    @app_commands.describe(limit="počet výsledků (1–25)")
+    @group.command(name="top", description="Leaderboard of the most starred authors")
+    @app_commands.describe(limit="Number of results (1–25)")
     async def hof_top(self, itx: Interaction, limit: int = 10):
         await itx.response.defer(ephemeral=True)
         if database_service.pool is None:

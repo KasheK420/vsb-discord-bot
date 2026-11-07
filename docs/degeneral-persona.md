@@ -6,7 +6,7 @@ evidence is kept separately from source documentation.
 
 The only eligible room is text channel `1332463141929615390` in the configured
 guild. No other channel, DM or child thread can select this persona, including
-through a forged caller persona object or a global `/ai styl` choice. Read-only
+through a forged caller persona object or a global `/ai style` choice. Read-only
 Discord verification confirmed the actual de-general room denies @everyone
 visibility, has two role access grants and gives the bot the needed permissions.
 Existing moderation already whitelists it; moderation settings are unchanged.
@@ -21,17 +21,34 @@ retain all their existing serious-topic rules.
 Explicit bot mentions and `/ai ask` use the scoped style while preserving
 standard quotas, public/ephemeral settings and authorized Opus behavior.
 Active Degeneral persona replies use Groq with configured `DEGENERAL_GROQ_MODEL`
-(default `qwen/qwen3.8-27b`), with stable GPT-OSS 120B then 20B backups.
-This applies to mentions, `/ai ask` and spontaneous `channel_banter`. Plain,
-disabled and sensitive-topic replies keep the ordinary Claude policy. Global
-model choices cannot override the scoped persona route. The Qwen model is a
-preview; account catalogue validation plus technical-error fallback handles
-its disappearance. Model refusals are returned without trying other models.
-Authentication, credit and budget failures do not dispatch another provider.
-The Groq output cap reserves at least 1024 completion tokens for reasoning
-models while the existing visible-length instruction still keeps banter short.
-Qwen runs in instruct mode with reasoning hidden.
-They use only the current message, no global user profile, and do not consume
+(default `openai/gpt-oss-120b`, low reasoning effort), with GPT-OSS 20B as
+backup; `qwen/qwen3.8-27b` stays selectable. `DEGENERAL_PROVIDER=claude` sends
+room replies through the normal Claude route instead. This applies to mentions,
+`/ai ask` and spontaneous `channel_banter`. Plain, disabled and sensitive-topic
+replies keep the ordinary Claude policy. Model refusals are returned without
+trying other models. Authentication, credit and budget failures do not dispatch
+another provider.
+
+## 2026-11-07 rework
+
+Members found the room persona stiff: bad Czech, forced profanity, no real
+sarcasm. Causes and fixes:
+
+- Qwen 27B writes broken Czech (Slovak mix-ins, invented words). A side-by-side
+  run of the same ten prompts on Groq's catalogue (qwen3.8-27b, qwen3.6-27b,
+  gpt-oss-120b) put GPT-OSS 120B clearly ahead; Claude Sonnet was better still.
+- The persona was appended to the VŠB helper prompt (including "follow server
+  rules"), so the model hedged between two identities. The room now gets a
+  standalone prompt (`degeneral_system_prompt`) with few-shot examples.
+- Twelve randomly sampled dictionary inflections were injected per prompt, which
+  made swearing land in odd places. The dictionary is now only validated and
+  used by the output guard and language detection; tone comes from examples.
+- Replies are capped to one or two sentences (`max_tokens` 120, hard trim to
+  320 characters at a sentence end).
+- Mentions and spontaneous replies see the last 10-12 room lines including
+  Clanker's own, with author names, so jokes can follow the conversation.
+
+They use the recent room lines, no global user profile, and do not consume
 the author's personal request quota. Rates are process-local:
 
 - 8% of eligible messages;
@@ -41,7 +58,7 @@ the author's personal request quota. Rates are process-local:
 
 Bot/webhook/system messages, commands, pasted code/quotes, URLs-only text,
 sensitive situations and price-keyword messages do not trigger spontaneous
-banter. `/ai styl off` disables both room jokes and spontaneous replies for that
+banter. `/ai style off` disables both room jokes and spontaneous replies for that
 author in the current bot session; like other style choices it resets on restart.
 Budget/provider failures remain silent for unsolicited replies.
 

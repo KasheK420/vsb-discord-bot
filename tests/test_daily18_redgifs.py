@@ -54,18 +54,18 @@ def test_normalizace_zachova_viceslovny_tag():
     ],
 )
 def test_id_redgifs_musi_byt_prazdny_nebo_ascii_alfanumericky(ident, reason):
-    policy = REDGIFS_POLICIES["sranda"]
+    policy = REDGIFS_POLICIES["holka"]
 
     assert (
-        posud_kandidata(_gif("r/NSFWFunny", id=ident), policy, policy.rules[0], set()).reason
+        posud_kandidata(_gif("Solo", "Female", id=ident), policy, policy.rules[0], set()).reason
         == reason
     )
 
 
 def test_platne_alfanumericke_id_ma_kanonickou_redgifs_stranku():
-    policy = REDGIFS_POLICIES["sranda"]
+    policy = REDGIFS_POLICIES["holka"]
 
-    result = posud_kandidata(_gif("r/NSFWFunny", id="AbC123z"), policy, policy.rules[0], set())
+    result = posud_kandidata(_gif("Solo", "Female", id="AbC123z"), policy, policy.rules[0], set())
 
     assert result.reason is None
     assert result.media.page_url == "https://www.redgifs.com/watch/AbC123z"
@@ -78,12 +78,15 @@ def test_platne_alfanumericke_id_ma_kanonickou_redgifs_stranku():
         ("holka", "Natural Tits", ("Natural Tits",)),
         ("holka", "MILF", ("MILF",)),
         ("holka", "Boobs", ("Boobs",)),
-        ("kluk", "Solo Male", ("Solo", "Male Masturbation")),
-        ("kluk", "Male Masturbation", ("Male Masturbation",)),
-        ("kluk", "Twink", ("Twink",)),
-        ("kluk", "Jerk Off", ("Jerk Off", "Cock")),
-        ("sranda", "r/NSFWFunny", ("r/NSFWFunny",)),
-        ("sranda", "Funny Porn", ("Funny Porn",)),
+        ("holka", "Amateur", ("Amateur", "Female")),
+        ("holka", "Lingerie", ("Lingerie", "Boobs")),
+        ("holka", "Redhead", ("Redhead", "Tits")),
+        ("holka", "Blonde", ("Blonde", "Pussy")),
+        ("holka", "Brunette", ("Brunette", "Natural Tits")),
+        ("holka", "Curvy", ("Curvy", "MILF")),
+        ("holka", "Big Ass", ("Big Ass", "Female")),
+        ("holka", "Shower", ("Shower", "Boobs")),
+        ("holka", "Outdoor", ("Outdoor", "Female")),
     ],
 )
 def test_schvalene_pravidlo_pusti_presnou_shodu(feed, query, tags):
@@ -226,40 +229,62 @@ def test_solo_female_vyzaduje_oba_tagy():
     )
 
 
-def test_muscular_girl_neprojde_do_kluka():
-    policy = REDGIFS_POLICIES["kluk"]
-    result = posud_kandidata(
-        _gif("Solo", "Muscles", "Muscular Girl"), policy, _rule("kluk", "Solo Male"), set()
-    )
+@pytest.mark.parametrize(
+    ("query", "tags"),
+    [
+        ("Outdoor", ("Outdoor", "Male")),
+        ("Shower", ("Shower", "Cock")),
+        ("Amateur", ("Amateur",)),
+        ("Big Ass", ("Big Ass", "Gay")),
+    ],
+)
+def test_genderove_neutralni_pravidlo_vyzaduje_zensky_signal(query, tags):
+    policy = REDGIFS_POLICIES["holka"]
+    result = posud_kandidata(_gif(*tags), policy, _rule("holka", query), set())
     assert result.reason == "rule_mismatch"
 
 
+def test_zrusene_mistnosti_nemaji_politiku():
+    assert set(REDGIFS_POLICIES) == {"holka"}
+
+
+def test_zadne_pravidlo_holky_neni_vekove_dvojznacne_ani_blokovane():
+    from bot.utils.daily18_redgifs import _unsafe_reason
+
+    policy = REDGIFS_POLICIES["holka"]
+    for rule in policy.rules:
+        tags = frozenset(rule.required_all | {normalizuj_tag(rule.query)})
+        assert _unsafe_reason(tags) is None, rule.query
+        assert "petite" not in tags and "teen" not in tags
+
+
 def test_neovereny_a_videny_kandidat_neprojde():
-    policy = REDGIFS_POLICIES["sranda"]
+    policy = REDGIFS_POLICIES["holka"]
     rule = policy.rules[0]
     assert (
-        posud_kandidata(_gif("r/NSFWFunny", verified=False), policy, rule, set()).reason
+        posud_kandidata(_gif("Solo", "Female", verified=False), policy, rule, set()).reason
         == "unverified"
     )
     assert (
-        posud_kandidata(_gif("r/NSFWFunny"), policy, rule, {"redgifs:Abc123"}).reason
+        posud_kandidata(_gif("Solo", "Female"), policy, rule, {"redgifs:Abc123"}).reason
         == "already_seen"
     )
 
 
 def test_neuverejneny_nebo_neuplny_kandidat_neprojde():
-    policy = REDGIFS_POLICIES["sranda"]
+    policy = REDGIFS_POLICIES["holka"]
     rule = policy.rules[0]
     assert (
-        posud_kandidata(_gif("r/NSFWFunny", published=False), policy, rule, set()).reason
+        posud_kandidata(_gif("Solo", "Female", published=False), policy, rule, set()).reason
         == "unpublished"
     )
     assert (
-        posud_kandidata(_gif("r/NSFWFunny", id=""), policy, rule, set()).reason
+        posud_kandidata(_gif("Solo", "Female", id=""), policy, rule, set()).reason
         == "missing_identity"
     )
     assert (
-        posud_kandidata(_gif("r/NSFWFunny", tags=[]), policy, rule, set()).reason == "missing_tags"
+        posud_kandidata(_gif("Solo", "Female", tags=[]), policy, rule, set()).reason
+        == "missing_tags"
     )
 
 
@@ -276,10 +301,10 @@ def test_neuverejneny_nebo_neuplny_kandidat_neprojde():
     ],
 )
 def test_identita_a_tagy_vyzaduji_presne_api_typy(overrides, reason):
-    policy = REDGIFS_POLICIES["sranda"]
+    policy = REDGIFS_POLICIES["holka"]
 
     assert (
-        posud_kandidata(_gif("r/NSFWFunny", **overrides), policy, policy.rules[0], set()).reason
+        posud_kandidata(_gif("Solo", "Female", **overrides), policy, policy.rules[0], set()).reason
         == reason
     )
 
@@ -300,18 +325,18 @@ def test_identita_a_tagy_vyzaduji_presne_api_typy(overrides, reason):
     ],
 )
 def test_nebezpecne_nebo_chybejici_medium_se_odmitne(url):
-    policy = REDGIFS_POLICIES["sranda"]
-    raw = _gif("r/NSFWFunny")
+    policy = REDGIFS_POLICIES["holka"]
+    raw = _gif("Solo", "Female")
     raw["urls"]["hd"] = url
     assert posud_kandidata(raw, policy, policy.rules[0], set()).reason == "missing_media"
 
 
 @pytest.mark.parametrize("duration", [0, -1, 120.1, float("nan"), float("inf"), float("-inf")])
 def test_neplatna_delka_se_odmitne(duration):
-    policy = REDGIFS_POLICIES["sranda"]
+    policy = REDGIFS_POLICIES["holka"]
     assert (
         posud_kandidata(
-            _gif("r/NSFWFunny", duration=duration), policy, policy.rules[0], set()
+            _gif("Solo", "Female", duration=duration), policy, policy.rules[0], set()
         ).reason
         == "invalid_duration"
     )
@@ -319,27 +344,27 @@ def test_neplatna_delka_se_odmitne(duration):
 
 @pytest.mark.parametrize("duration", ["12", True, False, None, {"seconds": 12}])
 def test_pritomna_delka_vyzaduje_konecne_neboolovske_cislo(duration):
-    policy = REDGIFS_POLICIES["sranda"]
+    policy = REDGIFS_POLICIES["holka"]
 
     assert (
         posud_kandidata(
-            _gif("r/NSFWFunny", duration=duration), policy, policy.rules[0], set()
+            _gif("Solo", "Female", duration=duration), policy, policy.rules[0], set()
         ).reason
         == "invalid_duration"
     )
 
 
 def test_chybejici_delka_zustava_povolena():
-    policy = REDGIFS_POLICIES["sranda"]
-    raw = _gif("r/NSFWFunny")
+    policy = REDGIFS_POLICIES["holka"]
+    raw = _gif("Solo", "Female")
     del raw["duration"]
 
     assert posud_kandidata(raw, policy, policy.rules[0], set()).reason is None
 
 
 def test_kandidat_preda_delku_a_url_media():
-    policy = REDGIFS_POLICIES["sranda"]
-    result = posud_kandidata(_gif("r/NSFWFunny", duration=45), policy, policy.rules[0], set())
+    policy = REDGIFS_POLICIES["holka"]
+    result = posud_kandidata(_gif("Solo", "Female", duration=45), policy, policy.rules[0], set())
     assert result.reason is None
     assert result.media.duration_seconds == 45.0
     assert result.media.video == "https://media.redgifs.com/Abc123.mp4"
@@ -350,7 +375,21 @@ def test_vazene_poradi_je_deterministicke_s_injektovanym_rng():
     first = [r.query for r in serad_pravidla(REDGIFS_POLICIES["holka"], Random(7))]
     second = [r.query for r in serad_pravidla(REDGIFS_POLICIES["holka"], Random(7))]
     assert first == second
-    assert set(first) == {"Solo Female", "Natural Tits", "MILF", "Boobs"}
+    assert set(first) == {
+        "Solo Female",
+        "Natural Tits",
+        "MILF",
+        "Boobs",
+        "Amateur",
+        "Lingerie",
+        "Redhead",
+        "Blonde",
+        "Brunette",
+        "Curvy",
+        "Big Ass",
+        "Shower",
+        "Outdoor",
+    }
 
 
 def test_vyber_pouzije_nejlepsi_kvalitu_a_zapise_diagnostiku():

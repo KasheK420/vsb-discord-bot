@@ -164,7 +164,7 @@ class PriceWatchQueries:
                     )
                 )
             if public and product is not None and product["owner_id"] == 0:
-                raise ValueError("Vestavěný produkt nastav přes /slevy nastaveni.")
+                raise ValueError("Vestavěný produkt nastav přes /prices-admin settings.")
             if product is None:
                 product = _row(
                     await conn.fetchrow(

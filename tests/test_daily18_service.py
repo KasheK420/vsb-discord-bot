@@ -241,12 +241,8 @@ async def test_redgifs_zkusi_dalsi_pravidlo_ale_ne_trending():
     )
 
     assert media is not None and media.id == "GoodOne"
-    assert {call["tags"] for call in calls} <= {
-        "Solo Female",
-        "Natural Tits",
-        "MILF",
-        "Boobs",
-    }
+    holka_queries = {rule.query for rule in REDGIFS_POLICIES["holka"].rules}
+    assert {call["tags"] for call in calls} <= holka_queries
     assert all(call["type"] == "g" for call in calls)
     assert all(
         call["order"] == "trending" and call["count"] == "80" and call["page"] in {"1", "2", "3"}
@@ -258,7 +254,7 @@ async def test_redgifs_zkusi_dalsi_pravidlo_ale_ne_trending():
         if call["tags"] != first_query:
             break
         first_query_calls.append(call)
-    assert first_query in {"Solo Female", "Natural Tits", "MILF", "Boobs"}
+    assert first_query in holka_queries
     assert len(first_query_calls) == 3
     assert sorted(call["page"] for call in first_query_calls) == ["1", "2", "3"]
     assert all(call["tags"] == first_query for call in first_query_calls)
@@ -271,7 +267,7 @@ async def test_redgifs_429_skonci_bez_nepresneho_fallbacku():
     service = _service_with_status(429)
 
     media, diag = await service.redgifs_video(
-        policy=REDGIFS_POLICIES["sranda"], global_seen=set(), rng=Random(1)
+        policy=REDGIFS_POLICIES["holka"], global_seen=set(), rng=Random(1)
     )
 
     assert media is None
@@ -284,7 +280,7 @@ async def test_redgifs_neplatny_json_temporary_tokenu_skonci_bez_site(payload):
     service, session = _service_with_malformed_token(payload)
 
     media, diagnostics = await service.redgifs_video(
-        policy=REDGIFS_POLICIES["sranda"], global_seen=set(), rng=Random(1)
+        policy=REDGIFS_POLICIES["holka"], global_seen=set(), rng=Random(1)
     )
 
     assert media is None
@@ -885,7 +881,7 @@ async def test_exact_anime_pouzije_povoleny_provider_a_stavajici_filtr():
     service = Daily18Service()
     payload = {
         "id": 123,
-        "tag_string": "catgirl solo",
+        "tag_string": "cat_girl solo",
         "rating": "e",
         "file_url": "https://cdn.donmai.us/original/a/b/test.jpg",
         "is_banned": False,
@@ -970,3 +966,167 @@ async def test_exact_anime_smazany_nebo_jine_id_fail_closed():
         )
         assert outcome.validated is None
         service.stahni_submission_media.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_exact_anime_bez_kockoholciho_tagu_neprojde():
+    service = Daily18Service()
+    payload = {
+        "id": 123,
+        "tag_string": "catgirl solo 1girl",
+        "rating": "e",
+        "file_url": "https://cdn.donmai.us/original/a/b/test.jpg",
+        "is_banned": False,
+        "is_deleted": False,
+    }
+    session = _ExactItemSession(payload)
+
+    async def _sess():
+        return session
+
+    service._sess = _sess
+    service.stahni_submission_media = AsyncMock(return_value=b"image")
+    outcome = await service.over_navrh(
+        SubmissionSource("anime", "danbooru", "123", "https://danbooru.donmai.us/posts/123"),
+        global_seen=set(),
+        max_output_bytes=8 * 1024 * 1024,
+    )
+
+    assert outcome.validated is None
+    assert outcome.reason == "unsafe_anime"
+    service.stahni_submission_media.assert_not_awaited()
+
+
+# --------------------------------------------------------------------------- #
+# Ko?koholka dne (booru)
+# --------------------------------------------------------------------------- #
+
+
+def test_booru_dotazy_vyzaduji_kockoholky_a_explicit():
+    urls = {zdroj.jmeno: zdroj.url for zdroj in modul.ZDROJE}
+
+    # Danbooru povol? nep?ihl??en?m jen dva tagy.
+    assert "tags=rating%3Aexplicit+cat_girl&" in urls["danbooru"]
+    assert "tags=rating%3Aexplicit+nekomimi&" in urls["konachan"]
+    assert "tags=rating%3Aexplicit+nekomimi&" in urls["yandere"]
+
+
+def _booru(ident, tags, rating="e", url=None):
+    return {
+        "id": ident,
+        "tag_string": tags,
+        "rating": rating,
+        "file_url": url or f"https://cdn.donmai.us/original/{ident}.jpg",
+        "is_banned": False,
+        "is_deleted": False,
+    }
+
+
+def _anime_service(monkeypatch, items):
+    service = Daily18Service()
+    pages = {"danbooru": items}
+
+    async def _stranka(zdroj):
+        return [dict(item) for item in pages.get(zdroj.jmeno, [])]
+
+    async def _nespi(_delay):
+        return None
+
+    service._stahni_stranku = _stranka
+    monkeypatch.setattr(modul.asyncio, "sleep", _nespi)
+    return service
+
+
+@pytest.mark.asyncio
+async def test_anime_zahodi_bez_ratingu_bez_kockoholky_a_zakazane(monkeypatch):
+    service = _anime_service(
+        monkeypatch,
+        [
+            _booru(1, "cat_girl solo", rating=None),
+            _booru(2, "1girl solo nude"),
+            _booru(3, "cat_ears loli"),
+            _booru(4, "cat_ears young"),
+            _booru(5, "cat_tail kindergarten"),
+            _booru(6, "nekomimi elementary_school_student"),
+            _booru(7, "animal_ear_fluff solo", rating="s"),
+            _booru(8, "cat_ears solo", rating="q"),
+        ],
+    )
+
+    vysledek = await service.anime_obrazek(set(), rng=Random(1))
+
+    assert vysledek is not None and vysledek["id"] == 8
+    assert vysledek["klic"] == "danbooru:8"
+
+
+@pytest.mark.asyncio
+async def test_anime_bez_pouzitelneho_kandidata_vrati_none(monkeypatch):
+    service = _anime_service(monkeypatch, [_booru(1, "1girl solo"), _booru(2, "cat_girl")])
+
+    assert await service.anime_obrazek({"danbooru:2"}, rng=Random(1)) is None
+
+
+@pytest.mark.asyncio
+async def test_anime_learning_upredni_oblibene_tagy_jen_mezi_bezpecnymi(monkeypatch):
+    from bot.utils.daily18_rating import LearningProfile
+
+    profile = LearningProfile.from_aggregates(
+        "anime",
+        configured_queries=(),
+        query_rows=(),
+        tag_rows=(
+            {"tag": "maid", "likes": 1000, "dislikes": 0, "voters": 3},
+            {"tag": "thighhighs", "likes": 1000, "dislikes": 0, "voters": 3},
+            {"tag": "nude", "likes": 0, "dislikes": 1000, "voters": 3},
+        ),
+        eligible_vote_count=3000,
+    )
+    items = [_booru(ident, "cat_girl solo nude") for ident in range(1, 10)]
+    items.append(_booru(50, "cat_girl maid thighhighs"))
+    items.append(_booru(51, "cat_girl maid thighhighs loli"))
+
+    for seed in range(20):
+        service = _anime_service(monkeypatch, items)
+        vysledek = await service.anime_obrazek(set(), profile=profile, rng=Random(seed))
+        assert vysledek is not None and vysledek["id"] == 50
+
+
+@pytest.mark.asyncio
+async def test_anime_zmrazeny_nebo_chybejici_profil_vybira_neutralne(monkeypatch):
+    from bot.utils.daily18_rating import LearningProfile
+
+    items = [_booru(ident, "cat_girl solo nude") for ident in range(1, 10)]
+    items.append(_booru(50, "cat_girl maid thighhighs"))
+    frozen = LearningProfile.neutral("anime", frozen=True)
+
+    vybrane = set()
+    for seed in range(30):
+        for profile in (None, frozen):
+            service = _anime_service(monkeypatch, items)
+            vysledek = await service.anime_obrazek(set(), profile=profile, rng=Random(seed))
+            assert vysledek is not None
+            vybrane.add(vysledek["id"])
+    assert len(vybrane) > 2
+
+
+def test_vyber_anime_kandidata_respektuje_okno_jedne_jednotky():
+    from bot.utils.daily18_rating import LearningProfile
+
+    profile = LearningProfile(
+        "anime",
+        tag_affinities=(("cat_ears", 0.75), ("maid", 0.5), ("nude", -0.75)),
+    )
+    best = {"id": 1, "tagy": "cat_ears maid"}
+    close = {"id": 2, "tagy": "cat_ears"}
+    far = {"id": 3, "tagy": "nude"}
+
+    vybrane = {
+        modul.vyber_anime_kandidata([best, close, far], profile, Random(seed))["id"]
+        for seed in range(40)
+    }
+
+    assert vybrane == {1, 2}
+    assert modul.anime_skore(best, profile) == pytest.approx(1.25)
+    assert modul.anime_skore(best, None) == 0.0
+    with pytest.raises(ValueError):
+        modul.vyber_anime_kandidata([], profile, Random(1))

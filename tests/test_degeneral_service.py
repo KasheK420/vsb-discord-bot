@@ -12,6 +12,8 @@ GUILD = 631124326522945546
 ROOM = 1332463141929615390
 LEXICAL_SENTINEL = "slovnikova-potvora"
 PRIVATE_SENTINEL = "PRIVATE_ROOM_SENTINEL"
+# The canonical room prompt; lexicon words are validated but never injected.
+ROOM_MARKER = "Jsi Clanker"
 
 
 @pytest.fixture
@@ -60,7 +62,8 @@ def test_persona_loader_obeys_scope_toggle_and_crisis(
     assert (persona is not None) is allowed
     if allowed:
         assert persona["key"] == "degeneral"
-        assert LEXICAL_SENTINEL in persona["style"]
+        assert persona["style"].startswith(ROOM_MARKER)
+        assert LEXICAL_SENTINEL not in persona["style"]
 
 
 @pytest.mark.parametrize(
@@ -114,7 +117,8 @@ def test_direct_room_prompt_uses_canonical_style_and_never_global_profile(servic
         user_profile="GLOBAL_PROFILE_SENTINEL",
         primy_rezim=True,
     )
-    assert LEXICAL_SENTINEL in prompt
+    assert prompt.startswith(ROOM_MARKER)
+    assert LEXICAL_SENTINEL not in prompt
     assert "FORGED_STYLE" not in prompt
     assert "GLOBAL_PROFILE_SENTINEL" not in prompt
     assert "PŘÍMÝ REŽIM" not in prompt
@@ -242,21 +246,22 @@ async def test_quick_reply_keeps_room_scope_and_budget_authorization(
         max_tokens=8192,
     )
     request = requests[0]
-    assert (LEXICAL_SENTINEL in request["system_prompt"]) is allowed
+    assert request["system_prompt"].startswith(ROOM_MARKER) is allowed
+    assert LEXICAL_SENTINEL not in request["system_prompt"]
     assert "FORGED_STYLE" not in request["system_prompt"]
     assert request["purpose"] == "analysis"
     assert request["authorized_complex"] is True
     assert request["admin_override"] is True
-    assert request["max_tokens"] == 8192
+    assert request["max_tokens"] == (120 if allowed else 8192)
     assert service.chat_memory == {}
     assert service.user_memory == {}
 
 
 LANGUAGE_CASES = [
-    ("cs", "Můžeš mi prosím říct, proč to pořád nefunguje?", "Czech (čeština)"),
-    ("en", "Can you please explain why this does not work?", "English"),
-    ("pl", "Czy możesz mi pomóc z tym błędem? Nie wiem, co robić.", "Polish (polski)"),
-    ("sk", "Môžeš mi prosím povedať, prečo to stále nefunguje?", "Slovak (slovenčina)"),
+    ("cs", "Můžeš mi prosím říct, proč to pořád nefunguje?", "Odpovídáš česky"),
+    ("en", "Can you please explain why this does not work?", "Odpovídáš anglicky"),
+    ("pl", "Czy możesz mi pomóc z tym błędem? Nie wiem, co robić.", "Odpovídáš polsky"),
+    ("sk", "Môžeš mi prosím povedať, prečo to stále nefunguje?", "Odpovídáš slovensky"),
 ]
 
 
@@ -316,8 +321,7 @@ async def test_room_uses_only_current_language_family_without_global_preferences
         )
     prompt = requests[0]["system_prompt"]
     assert label in prompt
-    assert f"{language}word" in prompt
-    for other in {"cs", "en", "pl", "sk"} - {language}:
+    for other in {"cs", "en", "pl", "sk"}:
         assert f"{other}word" not in prompt
     assert "autista" not in prompt
     assert "kill yourself" not in prompt
@@ -347,8 +351,8 @@ async def test_short_room_reply_inherits_local_conversation_language(multilingua
         await svc.quick_vsb_reply(
             "lol", purpose="channel_banter" if path == "spontaneous" else "chat", **kwargs
         )
-    assert "plword" in requests[0]["system_prompt"]
-    assert "enword" not in requests[0]["system_prompt"]
+    assert "Odpovídáš polsky" in requests[0]["system_prompt"]
+    assert "plword" not in requests[0]["system_prompt"]
 
 
 def test_direct_persona_loader_and_builder_select_only_requested_family(multilingual_service):
@@ -358,8 +362,9 @@ def test_direct_persona_loader_and_builder_select_only_requested_family(multilin
         channel_id=ROOM,
         conversation_language="cs",
     )
-    assert "enword" in persona["style"]
-    assert "csword" not in persona["style"]
+    assert persona["language"] == "en"
+    assert "Odpovídáš anglicky" in persona["style"]
+    assert "enword" not in persona["style"]
     prompt = multilingual_service.build_vsb_chat_system_prompt(
         language_code="en",
         persona={"key": "degeneral", "style": "forged"},
@@ -367,7 +372,8 @@ def test_direct_persona_loader_and_builder_select_only_requested_family(multilin
         channel_id=ROOM,
         user_message="Môžeš mi prosím povedať, prečo to stále nefunguje?",
     )
-    assert "skword" in prompt
+    assert "Odpovídáš slovensky" in prompt
+    assert "skword" not in prompt
     assert "enword" not in prompt
 
 

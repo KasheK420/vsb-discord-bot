@@ -360,12 +360,14 @@ async def test_ask_delivers_entire_long_answer_with_requested_public_scope(monke
         response=SimpleNamespace(defer=AsyncMock()),
         followup=SimpleNamespace(send=AsyncMock()),
     )
-    service = SimpleNamespace(
-        check_and_count_user=lambda uid: (True, {}), rollback_user_count=lambda uid: None
-    )
     answer = "plná odpověď " * 500
+    service = SimpleNamespace(
+        check_and_count_user=lambda uid: (True, {}),
+        rollback_user_count=lambda uid: None,
+        quick_vsb_reply=AsyncMock(return_value=answer),
+    )
     monkeypatch.setattr(module, "get_ai_service", lambda: service)
-    monkeypatch.setattr(module, "ask_ai", AsyncMock(return_value=answer))
+    cog._kb_grounding = AsyncMock(return_value=None)
     await module.AICog.ai_ask.callback(cog, interaction, "dotaz", public=True)
     calls = interaction.followup.send.await_args_list
     assert "".join(call.args[0] for call in calls) == answer

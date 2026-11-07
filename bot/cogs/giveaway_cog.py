@@ -120,7 +120,7 @@ class GiveawayCog(commands.Cog):
 
     group = app_commands.Group(
         name="giveaway",
-        description="Giveaway / soutěže",
+        description="Giveaways / contests",
         guild_only=True,
         default_permissions=discord.Permissions(manage_guild=True),
     )
@@ -130,11 +130,12 @@ class GiveawayCog(commands.Cog):
             return True
         return any(r.id == self.admin_role_id for r in getattr(member, "roles", []))
 
-    @group.command(name="start", description="Spustí giveaway (jen pro adminy).")
+    @group.command(name="start", description="Start a giveaway (admins only)")
+    @app_commands.rename(trvani="duration", vyhra="prize", pocet_vyhercu="winners")
     @app_commands.describe(
-        trvani="Doba trvání, např. 10m / 2h / 1d",
-        vyhra="Co se vyhrává",
-        pocet_vyhercu="Počet výherců (default 1)",
+        trvani="Duration, e.g. 10m / 2h / 1d",
+        vyhra="What can be won",
+        pocet_vyhercu="Number of winners (default 1)",
     )
     async def start(
         self,
@@ -188,8 +189,8 @@ class GiveawayCog(commands.Cog):
         )
         logger.info(f"[Giveaway] started msg={msg.id} prize={vyhra!r} ends={end_at.isoformat()}")
 
-    @group.command(name="end", description="Předčasně ukončí giveaway (admin).")
-    @app_commands.describe(message_id="ID zprávy giveaway")
+    @group.command(name="end", description="End a giveaway early (admin)")
+    @app_commands.describe(message_id="Giveaway message ID")
     async def end_now(self, itx: Interaction, message_id: str) -> None:
         if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):
             return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
@@ -206,10 +207,11 @@ class GiveawayCog(commands.Cog):
         await self._finalize(gw)
         await itx.followup.send("✅ Giveaway ukončen.", ephemeral=True)
 
-    @group.command(name="reroll", description="Vylosuje nové výherce skončeného giveaway (admin).")
+    @group.command(name="reroll", description="Draw new winners of a finished giveaway (admin)")
+    @app_commands.rename(pocet_vyhercu="winners")
     @app_commands.describe(
-        message_id="ID zprávy giveaway",
-        pocet_vyhercu="Kolik nových výherců vylosovat (default 1)",
+        message_id="Giveaway message ID",
+        pocet_vyhercu="How many new winners to draw (default 1)",
     )
     async def reroll(self, itx: Interaction, message_id: str, pocet_vyhercu: int = 1) -> None:
         if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):

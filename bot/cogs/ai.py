@@ -8,6 +8,7 @@ from discord import Interaction, app_commands
 from discord.ext import commands
 
 from bot.services.ai_service import BudgetExceededError, RateLimitError
+from bot.services.bot_config_service import get_config_service
 from bot.services.gif_service import GifClient
 from bot.services.search_service import search_web
 from bot.utils.ai_helper import (
@@ -21,6 +22,7 @@ from bot.utils.ai_helper import (
     smart_reply,
     translate_message,
 )
+from bot.utils import ai_channels
 from bot.utils.channel_guard import may_send_to, refuse_and_log
 from bot.utils.degeneral_language import resolve_degeneral_language
 from bot.utils.degeneral_persona import SpontaneousPolicy, is_degeneral_scope, is_sensitive_text
@@ -276,11 +278,51 @@ def _looks_like_question(text: str) -> bool:
     return first in _QUESTION_STARTERS
 
 
+def _display_name(user: Any) -> str:
+    name = getattr(user, "display_name", None)
+    return name if isinstance(name, str) and name else "Někdo"
+
+
+class WhisperView(discord.ui.View):
+    """One button: answer the original question privately to its author."""
+
+    TIMEOUT = 120
+
+    def __init__(self, cog: "AICog", author_id: int, query: str) -> None:
+        super().__init__(timeout=self.TIMEOUT)
+        self.cog = cog
+        self.author_id = author_id
+        self.query = query[:2000]
+        self.used = False
+
+    @discord.ui.button(label="Odpověz jen mně", emoji="🤫", style=discord.ButtonStyle.primary)
+    async def reveal(self, interaction: Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "Tohle je odpověď pro někoho jiného. Zeptej se sám přes `/ai ask`.",
+                ephemeral=True,
+            )
+            return
+        if self.used:
+            await interaction.response.send_message("Odpověď už máš výš.", ephemeral=True)
+            return
+        self.used = True
+        await self.cog.whisper_answer(interaction, self.query)
+
+
 class AICog(commands.Cog):
     # Class-level slash command group. Registered automatically; central
     # guild-only sync in main._sync_app_commands (copy_global_to) scopes it
     # to the guild. AI is user-facing → no default_permissions here.
-    ai = app_commands.Group(name="ai", description="AI asistent VŠB", guild_only=True)
+    ai = app_commands.Group(name="ai", description="VŠB AI assistant", guild_only=True)
+    # Staff commands live in their own group: Discord honours default_permissions
+    # only on top-level commands, so admin subcommands of /ai were visible to all.
+    ai_admin = app_commands.Group(
+        name="ai-admin",
+        description="AI administration",
+        guild_only=True,
+        default_permissions=discord.Permissions(administrator=True),
+    )
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -303,6 +345,8 @@ class AICog(commands.Cog):
         self.ctx_reply_post = app_commands.ContextMenu(
             name="AI: Reply (post)", callback=self._ctx_ai_reply_post
         )
+        # Hidden from members without the permission the callback checks anyway.
+        self.ctx_reply_post.default_permissions = discord.Permissions(manage_messages=True)
         self.ctx_summarize = app_commands.ContextMenu(
             name="AI: Summarize", callback=self._ctx_ai_summarize
         )
@@ -354,6 +398,26 @@ class AICog(commands.Cog):
             return scoped
         return service.choose_persona(key) if key and key != "off" else None
 
+    async def _room_context(self, message: discord.Message, limit: int = 12) -> list[str]:
+        """Recent room lines, oldest first, including Clanker's own replies.
+
+        Without its own lines the model cannot follow up on a joke it just
+        made; other bots and empty messages are still skipped.
+        """
+        bot_user = getattr(self.bot, "user", None)
+        lines: list[str] = []
+        try:
+            async for m in message.channel.history(limit=limit, before=message, oldest_first=False):
+                if not m.content:
+                    continue
+                if bot_user is not None and m.author.id == bot_user.id:
+                    lines.append(f"Clanker: {m.content[:300]}")
+                elif not m.author.bot:
+                    lines.append(f"{_display_name(m.author)}: {m.content[:300]}")
+        except Exception:
+            return []
+        return list(reversed(lines))
+
     async def _maybe_degeneral_reply(self, message: discord.Message) -> bool:
         cfg = getattr(self.bot, "config", None)
         if cfg is None:
@@ -390,7 +454,8 @@ class AICog(commands.Cog):
             return False
         try:
             text = await service.quick_vsb_reply(
-                user_message=(message.content or "")[:1200],
+                user_message=f"{_display_name(message.author)}: {(message.content or '')[:1200]}",
+                conversation_context=await self._room_context(message, limit=10),
                 guild_id=message.guild.id,
                 channel_id=message.channel.id,
                 conversation_language=self._degeneral_language,
@@ -398,9 +463,8 @@ class AICog(commands.Cog):
                 funny=True,
                 purpose="channel_banter",
                 max_tokens=100,
-                instruction="Krátká spontánní reakce na autora právě této zprávy, nejvýš dvě věty. "
-                "Smíš mu odmlouvat nebo ho popíchnout; nadávku jen když sedí. "
-                "Nezapojuj další lidi, neoznamuj žádnou personu a nezahlcuj chat.",
+                instruction="Nikdo tě nezavolal, jen se sám vložíš do hovoru: jedna krátká "
+                "věta na poslední zprávu, ideálně s pointou navazující na konverzaci.",
             )
             # Budget/provider failure should not create unsolicited status spam.
             if text and service.active_provider != "local":
@@ -414,44 +478,70 @@ class AICog(commands.Cog):
             logger.warning("Degeneral spontaneous reply unavailable: %s", type(exc).__name__)
         return True
 
-    @ai.command(name="styl", description="Vyber styl odpovědí na své zmínky bota.")
-    @app_commands.describe(style="Platí pro tebe na tomto serveru do restartu bota.")
+    # One style switch instead of the former /ai styl + /ai mode pair, which
+    # people mixed up. "direct" is the persisted no-hedging mode; the others are
+    # session-only reply styles.
+    _STYLE_LABELS = {
+        "auto": "Automaticky",
+        "classmate": "Spolužák",
+        "dry": "Suchý humor",
+        "concise": "Bez omáčky",
+        "debugger": "Debug parťák",
+        "roast": "Lehký roast na tvůj účet",
+        "off": "Věcně, bez vtipkování",
+        "direct": "Přímý (bez servítků a moralizování)",
+    }
+
+    @ai.command(
+        name="style", description="Choose how the AI replies to you (no value = show current)."
+    )
+    @app_commands.describe(style="Reply style; most reset on bot restart, 'direct' is saved")
     @app_commands.choices(
         style=[
-            app_commands.Choice(name="Automaticky (přirozeně, občas suchý humor)", value="auto"),
-            app_commands.Choice(name="Spolužák", value="classmate"),
-            app_commands.Choice(name="Suchý humor", value="dry"),
-            app_commands.Choice(name="Bez omáčky", value="concise"),
-            app_commands.Choice(name="Debug parťák", value="debugger"),
-            app_commands.Choice(name="Lehký roast na můj účet", value="roast"),
-            app_commands.Choice(name="Věcně, bez vtipkování", value="off"),
+            app_commands.Choice(name="Automatic (natural, occasional dry humour)", value="auto"),
+            app_commands.Choice(name="Classmate", value="classmate"),
+            app_commands.Choice(name="Dry humour", value="dry"),
+            app_commands.Choice(name="Straight to the point", value="concise"),
+            app_commands.Choice(name="Debug buddy", value="debugger"),
+            app_commands.Choice(name="Light roast at my expense", value="roast"),
+            app_commands.Choice(name="Factual, no jokes", value="off"),
+            app_commands.Choice(name="Direct (no hedging, swearing OK)", value="direct"),
         ]
     )
-    async def ai_style(self, interaction: Interaction, style: str = "auto") -> None:
-        labels = {
-            "auto": "Automaticky",
-            "classmate": "Spolužák",
-            "dry": "Suchý humor",
-            "concise": "Bez omáčky",
-            "debugger": "Debug parťák",
-            "roast": "Lehký roast na tvůj účet",
-            "off": "Věcně, bez vtipkování",
-        }
-        if style not in labels:
-            return await interaction.response.send_message(
-                "Tenhle styl neznám. Vyber jednu z možností v `/ai styl`.", ephemeral=True
-            )
+    async def ai_style(self, interaction: Interaction, style: str | None = None) -> None:
         key = (int(interaction.guild_id or 0), int(interaction.user.id))
+        ai_service = get_ai_service()
+        uid = str(interaction.user.id)
+        if style is None:
+            direct = bool(ai_service and await ai_service.ma_primy_rezim(uid))
+            current = "direct" if direct else self._reply_styles.get(key, "auto")
+            return await interaction.response.send_message(
+                f"Tvůj styl: **{self._STYLE_LABELS.get(current, current)}**.\n"
+                "-# Změníš přes `/ai style`.",
+                ephemeral=True,
+            )
+        if style not in self._STYLE_LABELS:
+            return await interaction.response.send_message(
+                "Tenhle styl neznám. Vyber jednu z možností v `/ai style`.", ephemeral=True
+            )
         self._reply_styles.pop(key, None)
-        if style != "auto":
+        if style not in ("auto", "direct"):
             if len(self._reply_styles) >= 4096:
                 self._reply_styles.pop(next(iter(self._reply_styles)))
             self._reply_styles[key] = style
+        if ai_service is not None:
+            await ai_service.nastav_primy_rezim(uid, style == "direct")
+        note = (
+            "Ukládá se natrvalo. Model má vlastní meze; když něco odmítne, nebude o tom kázat."
+            if style == "direct"
+            else "Platí do restartu bota."
+        )
         await interaction.response.send_message(
-            f"Styl: **{labels[style]}**. Platí pro tvoje zmínky na tomto serveru do restartu bota. "
-            "Vážné dotazy a informační kanály zůstávají věcné. Zpět: `/ai styl auto`.",
+            f"Styl: **{self._STYLE_LABELS[style]}**. {note}\n"
+            "-# Vážné dotazy a informační kanály zůstávají věcné. Zpět: `/ai style auto`.",
             ephemeral=True,
         )
+        logger.info("[AI] %s set reply style to %s", uid, style)
 
     @staticmethod
     def _looks_serious(raw: str) -> bool:
@@ -495,7 +585,7 @@ class AICog(commands.Cog):
             if pool is None:
                 return None
             kb = KBService(pool)
-            hits = await kb.search(text, limit=2)
+            hits = await kb.search(text, limit=3)
         except Exception:
             return None
         if not hits:
@@ -505,9 +595,11 @@ class AICog(commands.Cog):
             line = f"- {h['title']}"
             if h.get("url"):
                 line += f" → {h['url']}"
-            snip = h.get("snippet")
-            if snip:
-                lines.append(line + f"\n  {snip[:200]}")
+            # The whole (sectioned) article, not its first 200 characters:
+            # the answer was usually further down than the intro.
+            text_part = h.get("body") or h.get("snippet")
+            if text_part:
+                lines.append(line + f"\n  {text_part[:900]}")
             else:
                 lines.append(line)
         return "\n".join(lines)
@@ -714,8 +806,85 @@ class AICog(commands.Cog):
             return False
         return True
 
+    # ---- public-reply allowlist ----
+
+    def _ai_channels_section(self) -> dict[str, Any]:
+        cfg = get_config_service()
+        return cfg.section(ai_channels.SECTION) if cfg else dict(ai_channels.DEFAULTS)
+
+    def _public_ai_allowed(self, channel: Any) -> bool:
+        return ai_channels.is_allowed(
+            getattr(channel, "id", None),
+            getattr(channel, "parent_id", None),
+            ai_channels.allowed_ids(self._ai_channels_section()),
+        )
+
+    def _allowed_mentions_text(self) -> str:
+        ids = sorted(ai_channels.allowed_ids(self._ai_channels_section()))
+        return ", ".join(f"<#{cid}>" for cid in ids) or "—"
+
+    async def _offer_whisper(self, message: discord.Message, query: str) -> None:
+        """Outside the allowlist: a short self-deleting offer instead of a public answer."""
+        if ai_channels.outside_mode(self._ai_channels_section()) != "whisper":
+            return
+        view = WhisperView(self, message.author.id, query)
+        try:
+            await message.reply(
+                content=(
+                    "🤫 Tady veřejně neodpovídám. Klikni a odpověď uvidíš jen ty, "
+                    f"nebo se zeptej v {self._allowed_mentions_text()}."
+                ),
+                view=view,
+                mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none(),
+                delete_after=WhisperView.TIMEOUT,
+            )
+        except Exception as e:
+            logger.debug("whisper offer failed: %s", e)
+
+    async def whisper_answer(self, interaction: Interaction, query: str) -> None:
+        """Answer visible only to the asker (button click on a whisper offer)."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        ai_service = get_ai_service()
+        if ai_service is None:
+            await interaction.followup.send("AI teď není dostupná.", ephemeral=True)
+            return
+        uid = str(interaction.user.id)
+        allowed, _ = ai_service.check_and_count_user(uid)
+        if not allowed:
+            await interaction.followup.send(_limit_message(ai_service, uid), ephemeral=True)
+            return
+        try:
+            answer = await ai_service.quick_vsb_reply(
+                user_message=query,
+                user_id=uid,
+                kb_facts=await self._kb_grounding(query),
+                funny=False,
+            )
+        except Exception as e:
+            ai_service.rollback_user_count(uid)
+            logger.warning("whisper answer failed: %s", type(e).__name__)
+            await interaction.followup.send(
+                "AI teď nezvládla odpovědět, zkus to za chvíli.", ephemeral=True
+            )
+            return
+        answer = answer or "Na tohle mi nic rozumného nevyšlo."
+        for offset in range(0, len(answer), 1900):
+            await interaction.followup.send(
+                answer[offset : offset + 1900],
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
     async def cog_load(self):
         """Called by discord.py when the cog is fully loaded."""
+        cfg = get_config_service()
+        if cfg:
+            try:
+                cfg.register_defaults(ai_channels.SECTION, ai_channels.DEFAULTS)
+                await cfg.reload(force=True)
+            except Exception as e:
+                logger.warning("ai_channels defaults registration failed: %s", e)
         # Propagate serious-channel config into the AI service so persona gating
         # works for mention replies as well (the service-side check).
         try:
@@ -741,6 +910,14 @@ class AICog(commands.Cog):
 
         # Slash/context-menu sync handled once centrally in main._sync_app_commands
         # (avoids per-cog tree.sync rate-limiting that slowed startup to minutes).
+
+    async def cog_unload(self) -> None:
+        for menu in (self.ctx_reply, self.ctx_reply_post, self.ctx_summarize):
+            for guild in (discord.Object(id=self.bot.config.guild_id), None):
+                try:
+                    self.bot.tree.remove_command(menu.name, type=menu.type, guild=guild)
+                except Exception:
+                    pass
 
     # Context menu command handlers
     async def _ctx_ai_reply_post(self, interaction: Interaction, message: discord.Message):
@@ -772,6 +949,10 @@ class AICog(commands.Cog):
 
         # --- USAGE LIMIT GUARD ---
         ai_service = get_ai_service()
+        if ai_service is None:
+            return await interaction.followup.send(
+                "AI teď není dostupná. Zkus to za chvíli.", ephemeral=True
+            )
         allowed, counters = ai_service.check_and_count_user(str(interaction.user.id))
         if not allowed:
             if self.embed_logger:
@@ -877,7 +1058,7 @@ class AICog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ Failed to post: {e}", ephemeral=True)
 
-    @ai.command(name="reset_limit", description="Reset AI usage limits for a user (admin only).")
+    @ai_admin.command(name="reset-limit", description="Reset a member's AI usage limit.")
     @app_commands.checks.has_permissions(administrator=True)
     @app_commands.describe(
         user="The user to reset limits for",
@@ -917,7 +1098,7 @@ class AICog(commands.Cog):
                         description=f"<@{interaction.user.id}> reset {limit_type} limit for <@{user_id}>",
                         level=LogLevel.SUCCESS,
                         fields={
-                            "Command": "/ai_reset_user_limit",
+                            "Command": "/ai reset_user_limit",
                             "Admin": f"<@{interaction.user.id}>",
                             "Target User": f"<@{user_id}>",
                             "Limit Type": limit_type.capitalize(),
@@ -941,10 +1122,13 @@ class AICog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ Failed to reset limit: {e}", ephemeral=True)
 
-    @ai.command(name="ask", description="Ask the AI anything (short helpful answer).")
+    @ai.command(name="ask", description="Ask the AI anything; only you see the answer by default.")
+    @app_commands.rename(narocne="deep", vyjimka="budget_override")
     @app_commands.describe(
         prompt="What do you want to ask?",
-        public="Post the answer publicly in the channel (default: off/ephemeral).",
+        public="Post the answer in the channel (only in AI channels)",
+        narocne="Deeper analysis with the strongest model (VIP and staff)",
+        vyjimka="Staff only: allow over the monthly budget threshold",
     )
     async def ai_ask(
         self,
@@ -954,6 +1138,8 @@ class AICog(commands.Cog):
         narocne: bool = False,
         vyjimka: bool = False,
     ):
+        # Public answers follow the same channel allowlist as mentions.
+        public = bool(public) and self._public_ai_allowed(getattr(interaction, "channel", None))
         await interaction.response.defer(ephemeral=not public)
 
         is_admin = self._is_ai_admin(interaction.user)
@@ -983,7 +1169,7 @@ class AICog(commands.Cog):
                         "Hour": f"{counters['hour']}/{ai_service.user_limits['per_hour']}",
                         "Day": f"{counters['day']}/{ai_service.user_limits['per_day']}",
                         "Week": f"{counters['week']}/{ai_service.user_limits['per_week']}",
-                        "Command": "/ai_ask",
+                        "Command": "/ai ask",
                     },
                 )
             return await interaction.followup.send(
@@ -1015,12 +1201,17 @@ class AICog(commands.Cog):
                     admin_override=vyjimka and is_admin,
                 )
             else:
-                answer = await ask_ai(
-                    prompt=prompt,
-                    system_context="You are a helpful Discord assistant.",
-                    max_length=8192 if narocne else 4096,
-                    purpose="analysis" if narocne else "chat",
+                # Same VŠB prompt and knowledge base as mention replies; the old
+                # generic "helpful Discord assistant" prompt knew nothing local.
+                answer = await ai_service.quick_vsb_reply(
+                    user_message=prompt,
                     user_id=str(interaction.user.id),
+                    guild_id=getattr(interaction, "guild_id", None),
+                    channel_id=getattr(interaction, "channel_id", None),
+                    funny=False,
+                    kb_facts=await self._kb_grounding(prompt),
+                    max_tokens=8192 if narocne else 4096,
+                    purpose="analysis" if narocne else "chat",
                     authorized_complex=narocne,
                     admin_override=vyjimka and is_admin,
                 )
@@ -1078,6 +1269,10 @@ class AICog(commands.Cog):
 
         # --- USAGE LIMIT GUARD ---
         ai_service = get_ai_service()
+        if ai_service is None:
+            return await interaction.followup.send(
+                "AI teď není dostupná. Zkus to za chvíli.", ephemeral=True
+            )
         allowed, counters = ai_service.check_and_count_user(str(interaction.user.id))
         if not allowed:
             if self.embed_logger:
@@ -1090,7 +1285,7 @@ class AICog(commands.Cog):
                         "Hour": f"{counters['hour']}/{ai_service.user_limits['per_hour']}",
                         "Day": f"{counters['day']}/{ai_service.user_limits['per_day']}",
                         "Week": f"{counters['week']}/{ai_service.user_limits['per_week']}",
-                        "Command": "/ai_translate",
+                        "Command": "/ai translate",
                     },
                 )
             return await interaction.followup.send(
@@ -1108,7 +1303,7 @@ class AICog(commands.Cog):
                     description=f"<@{interaction.user.id}> translated text",
                     level=LogLevel.SUCCESS,
                     fields={
-                        "Command": "/ai_translate",
+                        "Command": "/ai translate",
                         "User": f"<@{interaction.user.id}>",
                         "Target Language": to_language,
                         "Original Length": f"{len(text)} chars",
@@ -1147,6 +1342,10 @@ class AICog(commands.Cog):
 
         # --- USAGE LIMIT GUARD ---
         ai_service = get_ai_service()
+        if ai_service is None:
+            return await interaction.followup.send(
+                "AI teď není dostupná. Zkus to za chvíli.", ephemeral=True
+            )
         allowed, counters = ai_service.check_and_count_user(str(interaction.user.id))
         if not allowed:
             if self.embed_logger:
@@ -1159,7 +1358,7 @@ class AICog(commands.Cog):
                         "Hour": f"{counters['hour']}/{ai_service.user_limits['per_hour']}",
                         "Day": f"{counters['day']}/{ai_service.user_limits['per_day']}",
                         "Week": f"{counters['week']}/{ai_service.user_limits['per_week']}",
-                        "Command": "/ai_explain",
+                        "Command": "/ai explain",
                     },
                 )
             return await interaction.followup.send(
@@ -1179,7 +1378,7 @@ class AICog(commands.Cog):
                     description=f"<@{interaction.user.id}> requested an AI explanation",
                     level=LogLevel.SUCCESS,
                     fields={
-                        "Command": "/ai_explain",
+                        "Command": "/ai explain",
                         "User": f"<@{interaction.user.id}>",
                         "Concept": concept[:100] + ("..." if len(concept) > 100 else ""),
                         "Context": context or "Discord server",
@@ -1218,6 +1417,10 @@ class AICog(commands.Cog):
 
         # --- USAGE LIMIT GUARD ---
         ai_service = get_ai_service()
+        if ai_service is None:
+            return await interaction.followup.send(
+                "AI teď není dostupná. Zkus to za chvíli.", ephemeral=True
+            )
         allowed, counters = ai_service.check_and_count_user(str(interaction.user.id))
         if not allowed:
             if self.embed_logger:
@@ -1230,7 +1433,7 @@ class AICog(commands.Cog):
                         "Hour": f"{counters['hour']}/{ai_service.user_limits['per_hour']}",
                         "Day": f"{counters['day']}/{ai_service.user_limits['per_day']}",
                         "Week": f"{counters['week']}/{ai_service.user_limits['per_week']}",
-                        "Command": "/ai_improve",
+                        "Command": "/ai improve",
                     },
                 )
             return await interaction.followup.send(
@@ -1252,7 +1455,7 @@ class AICog(commands.Cog):
                     description=f"<@{interaction.user.id}> improved text with AI",
                     level=LogLevel.SUCCESS,
                     fields={
-                        "Command": "/ai_improve",
+                        "Command": "/ai improve",
                         "User": f"<@{interaction.user.id}>",
                         "Original Length": f"{len(text)} chars",
                         "Improved Length": f"{len(result)} chars",
@@ -1274,40 +1477,15 @@ class AICog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ Improve failed: {e}", ephemeral=True)
 
-    @ai.command(name="reset", description="Vymaž svou konverzační paměť s AI (začni znovu).")
-    async def ai_reset(self, interaction: Interaction):
-        """Let a user wipe their own per-user AI conversation memory."""
-        ai_service = get_ai_service()
-        if not ai_service:
-            return await interaction.response.send_message(
-                "❌ AI služba není dostupná.", ephemeral=True
-            )
-        try:
-            ai_service.clear_chat_history(str(interaction.user.id))
-        except Exception:
-            pass
-        if self.embed_logger:
-            await self.embed_logger.log_custom(
-                service="AI Commands",
-                title="AI Memory Reset",
-                description=f"<@{interaction.user.id}> reset their own AI memory",
-                level=LogLevel.INFO,
-                fields={"Command": "/ai_reset", "User": f"<@{interaction.user.id}>"},
-            )
-        await interaction.response.send_message(
-            "🧹 Tvoje konverzační paměť s AI byla smazána. Začínáme s čistým štítem!",
-            ephemeral=True,
-        )
-
-    @ai.command(name="lang", description="Nastav, jakým jazykem ti má AI odpovídat.")
-    @app_commands.describe(language="Jazyk odpovědí (nebo 'auto' pro detekci)")
+    @ai.command(name="lang", description="Choose the language the AI replies in.")
+    @app_commands.describe(language="Reply language, or auto-detect from your message")
     @app_commands.choices(
         language=[
             app_commands.Choice(name="Čeština", value="cs"),
             app_commands.Choice(name="Slovenčina", value="sk"),
             app_commands.Choice(name="Polski", value="pl"),
             app_commands.Choice(name="English", value="en"),
-            app_commands.Choice(name="Auto (detekce z textu)", value="auto"),
+            app_commands.Choice(name="Auto (detect from text)", value="auto"),
         ]
     )
     async def ai_lang(self, interaction: Interaction, language: str):
@@ -1336,63 +1514,16 @@ class AICog(commands.Cog):
                 title="AI Language Preference Set",
                 description=f"<@{interaction.user.id}> set AI language preference",
                 level=LogLevel.INFO,
-                fields={"Command": "/ai_lang", "Language": labels.get(language, language)},
+                fields={"Command": "/ai lang", "Language": labels.get(language, language)},
             )
         await interaction.response.send_message(
             f"🌐 Hotovo, budu ti odpovídat: **{labels.get(language, language)}**.",
             ephemeral=True,
         )
 
-    @ai.command(name="mode", description="Přepni styl odpovědí AI (zdvořilý / přímý).")
-    @app_commands.describe(primy="Zapnout přímý režim — bez servítků, bez moralizování")
-    async def ai_mode(self, interaction: Interaction, primy: bool | None = None):
-        """
-        Přepínač stylu, který si každý nastavuje sám.
-
-        Bez parametru jen ukáže, co má zapnuté — přepínač, u kterého se nedá
-        zjistit stav, lidi přepínají naslepo a pak si stěžují na obojí.
-
-        Ephemeral: je to jeho nastavení, ne oznámení pro kanál.
-        """
-        ai_service = get_ai_service()
-        if ai_service is None:
-            return await interaction.response.send_message(
-                "❌ AI služba není dostupná.", ephemeral=True
-            )
-
-        uid = str(interaction.user.id)
-        if primy is None:
-            zapnuto = await ai_service.ma_primy_rezim(uid)
-            return await interaction.response.send_message(
-                f"Máš zapnutý **{'přímý' if zapnuto else 'zdvořilý'}** režim.\n"
-                "-# Přepneš přes `/ai mode primy:True` nebo `False`.",
-                ephemeral=True,
-            )
-
-        await ai_service.nastav_primy_rezim(uid, primy)
-        if primy:
-            zprava = (
-                "😈 **Přímý režim zapnutý.**\n"
-                "Odpovídám bez servítků: žádné omluvy, žádné moralizování, "
-                "sprostá slova i ostré názory v pořádku.\n"
-                "-# Pozor: model má vlastní meze, které tímhle neobejdu — "
-                "když něco odmítne, odmítne to i tak. Jen o tom nebude kázat."
-            )
-        else:
-            zprava = "🙂 **Zdvořilý režim zapnutý.** Zpátky do normálu."
-        await interaction.response.send_message(zprava, ephemeral=True)
-
-        # Do logu, ne do kanálu: je užitečné vědět, kdo si co zapnul, kdyby se
-        # pak řešilo, proč bot někomu odpověděl jinak než jindy.
-        logger.info(
-            "[AI] %s (%s) přepnul přímý režim na %s",
-            interaction.user,
-            uid,
-            primy,
-        )
-
-    @ai.command(name="memory", description="Co si o tobě AI dlouhodobě pamatuje (a smazání).")
-    @app_commands.describe(smazat="Smazat celou uloženou paměť")
+    @ai.command(name="memory", description="Show what the AI remembers about you, or delete it.")
+    @app_commands.rename(smazat="delete")
+    @app_commands.describe(smazat="Delete your whole stored AI memory and conversation")
     async def ai_memory(self, interaction: Interaction, smazat: bool = False):
         """
         Průhlednost paměti: každý vidí přesně to, co se vkládá do jeho promptu,
@@ -1442,19 +1573,20 @@ class AICog(commands.Cog):
         await interaction.response.send_message(
             "🗒️ **Tohle si o tobě dlouhodobě pamatuju** (vkládá se to do každé "
             f"naší konverzace):\n>>> {blok[:1500]}{navic}\n\n"
-            "Smazat všechno jde přes `/ai memory smazat:True`.",
+            "Smazat všechno jde přes `/ai memory delete:True`.",
             ephemeral=True,
         )
 
-    @ai.command(
-        name="memory_of",
-        description="Zobrazit, co si AI pamatuje o konkrétním uživateli (admin).",
+    @ai_admin.command(
+        name="memory-of",
+        description="Show (or delete) what the AI remembers about a member.",
     )
     @app_commands.checks.has_permissions(administrator=True)
     @app_commands.describe(
-        user="Uživatel, jehož paměť chceš zobrazit",
-        smazat="Smazat mu paměť (použij, když si o to řekl)",
+        user="Member whose AI memory to show",
+        smazat="Delete their memory (e.g. on request)",
     )
+    @app_commands.rename(smazat="delete")
     async def ai_memory_of(
         self, interaction: Interaction, user: discord.Member, smazat: bool = False
     ):
@@ -1507,7 +1639,7 @@ class AICog(commands.Cog):
                 casti.append(f">>> {blok[:1400]}")
             if rozjete:
                 casti.append(f"Rozjetých konverzací v krátkodobé paměti: **{rozjete}**")
-            casti.append("Smazat jde přes `/ai memory_of user:… smazat:True`.")
+            casti.append("Smazat jde přes `/ai-admin memory-of user:… delete:True`.")
             text = "\n".join(casti)
 
         await interaction.response.send_message(text, ephemeral=True)
@@ -1528,6 +1660,10 @@ class AICog(commands.Cog):
 
         # --- USAGE LIMIT GUARD ---
         ai_service = get_ai_service()
+        if ai_service is None:
+            return await interaction.followup.send(
+                "AI teď není dostupná. Zkus to za chvíli.", ephemeral=True
+            )
         allowed, counters = ai_service.check_and_count_user(str(interaction.user.id))
         if not allowed:
             if self.embed_logger:
@@ -1631,6 +1767,10 @@ class AICog(commands.Cog):
 
         # --- USAGE LIMIT GUARD ---
         ai_service = get_ai_service()
+        if ai_service is None:
+            return await interaction.followup.send(
+                "AI teď není dostupná. Zkus to za chvíli.", ephemeral=True
+            )
         allowed, counters = ai_service.check_and_count_user(str(interaction.user.id))
         if not allowed:
             if self.embed_logger:
@@ -1764,6 +1904,24 @@ class AICog(commands.Cog):
                         replied_to = await message.channel.fetch_message(ref.message_id)
                     except Exception:
                         replied_to = None
+
+            # Public answers only in allowlisted channels; elsewhere a private
+            # "whisper" offer (or nothing for a bare ping).
+            if not self._public_ai_allowed(message.channel):
+                whisper_query = clean_text
+                if replied_to and replied_to.content:
+                    whisper_query = (
+                        f"{clean_text}\n\n[Reaguje na zprávu]: {replied_to.content[:600]}"
+                        if clean_text
+                        else replied_to.content
+                    )
+                if whisper_query and not refuse_and_log(
+                    getattr(message.channel, "id", None),
+                    getattr(self.bot, "config", None),
+                    kdo="AI nabídka soukromé odpovědi",
+                ):
+                    await self._offer_whisper(message, whisper_query)
+                return
 
             # Empty mention with no reply context: nudge the user instead of
             # feeding the model a bare mention (which produced "dumb" replies).
@@ -1925,16 +2083,22 @@ class AICog(commands.Cog):
 
             # Build small recent human-only context
             history_lines: list[str] = []
-            try:
-                async for m in message.channel.history(limit=6, before=message, oldest_first=False):
-                    if m.author.bot:
-                        continue
-                    if not m.content:
-                        continue
-                    history_lines.append(f"{m.author.display_name}: {m.content[:400]}")
-            except Exception:
-                pass
-            history_lines = list(reversed(history_lines))
+            if private_room:
+                history_lines = await self._room_context(message)
+                effective_query = f"{_display_name(message.author)}: {effective_query}"
+            else:
+                try:
+                    async for m in message.channel.history(
+                        limit=6, before=message, oldest_first=False
+                    ):
+                        if m.author.bot:
+                            continue
+                        if not m.content:
+                            continue
+                        history_lines.append(f"{m.author.display_name}: {m.content[:400]}")
+                except Exception:
+                    pass
+                history_lines = list(reversed(history_lines))
 
             # Optional KB grounding: pull a couple of relevant server facts.
             kb_facts = await self._kb_grounding(effective_query)
@@ -2260,7 +2424,7 @@ class AICog(commands.Cog):
             logger.exception("aiusage failed")
             await ctx.reply(f"❌ Nepodařilo se načíst AI usage: {e}", mention_author=False)
 
-    @ai.command(name="usage", description="Zobraz odhad AI nákladů tento měsíc (admin).")
+    @ai_admin.command(name="usage", description="Show this month's estimated AI spend.")
     @app_commands.checks.has_permissions(administrator=True)
     async def ai_usage_slash(self, interaction: Interaction):
         await interaction.response.defer(ephemeral=True)
@@ -2279,44 +2443,8 @@ class AICog(commands.Cog):
                 f"❌ Nepodařilo se načíst AI usage: {e}", ephemeral=True
             )
 
-    # Nice error handling
-    @commands.Cog.listener()
-    async def on_app_command_error(
-        self, interaction: Interaction, error: app_commands.AppCommandError
-    ):
-        from discord.app_commands import errors
-
-        if self.embed_logger:
-            await self.embed_logger.log_error(
-                service="AI Commands",
-                error=error,
-                context=f"AI command error - User: {interaction.user.id}, Command: {getattr(interaction.command, 'name', 'unknown')}",
-            )
-
-        try:
-            if isinstance(error, errors.CommandOnCooldown):
-                await interaction.response.send_message(
-                    "⏳ Hold up, that command is on cooldown.", ephemeral=True
-                )
-            elif isinstance(error, errors.MissingPermissions):
-                await interaction.response.send_message(
-                    "❌ You don't have permission to use this.", ephemeral=True
-                )
-            else:
-                logger.exception("AI Cog command error")
-                if interaction.response.is_done():
-                    await interaction.followup.send(
-                        "❌ Command failed unexpectedly.", ephemeral=True
-                    )
-                else:
-                    await interaction.response.send_message(
-                        "❌ Command failed unexpectedly.", ephemeral=True
-                    )
-        except Exception:
-            pass
-
-    @ai.command(
-        name="obnovit", description="Potvrdit obnovený kredit/oprávnění a odblokovat AI providera"
+    @ai_admin.command(
+        name="refresh", description="Confirm restored credit and unblock the AI providers."
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def ai_recover(self, interaction: Interaction) -> Any:
@@ -2343,8 +2471,72 @@ class AICog(commands.Cog):
                 ephemeral=True,
             )
 
+    @ai_admin.command(
+        name="channels", description="Show or change where the AI may answer publicly."
+    )
+    @app_commands.describe(
+        action="What to do (default: show the list)",
+        channel="Channel to allow or deny (default: this channel)",
+        outside="Behaviour outside the list: private 'whisper' button or silence",
+    )
+    @app_commands.choices(
+        action=[
+            app_commands.Choice(name="Show list", value="list"),
+            app_commands.Choice(name="Allow channel", value="allow"),
+            app_commands.Choice(name="Deny channel", value="deny"),
+        ],
+        outside=[
+            app_commands.Choice(name="Offer a private answer (whisper)", value="whisper"),
+            app_commands.Choice(name="Stay silent", value="silent"),
+        ],
+    )
+    @app_commands.checks.has_permissions(administrator=True)
+    async def ai_channels_cmd(
+        self,
+        interaction: Interaction,
+        action: str = "list",
+        channel: discord.TextChannel | None = None,
+        outside: str | None = None,
+    ) -> Any:
+        cfg = get_config_service()
+        section = self._ai_channels_section()
+        if action in ("allow", "deny") or outside:
+            if cfg is None:
+                return await interaction.response.send_message(
+                    "Konfigurace teď není dostupná (databáze?).", ephemeral=True
+                )
+            patch: dict[str, Any] = {}
+            if action in ("allow", "deny"):
+                target_id = channel.id if channel else interaction.channel_id
+                if target_id is None:
+                    return await interaction.response.send_message(
+                        "Nevím, který kanál myslíš.", ephemeral=True
+                    )
+                patch["allowed"] = ai_channels.with_channel(
+                    section, int(target_id), action == "allow"
+                )
+            if outside:
+                patch["outside"] = outside
+            if not await cfg.patch_section(
+                ai_channels.SECTION, patch, updated_by=f"discord:{interaction.user.id}"
+            ):
+                return await interaction.response.send_message(
+                    "Uložení selhalo, nic se nezměnilo.", ephemeral=True
+                )
+            logger.info("[AI] %s changed ai_channels: %s", interaction.user.id, patch)
+            section = self._ai_channels_section()
+        mode = ai_channels.outside_mode(section)
+        await interaction.response.send_message(
+            f"🤖 AI veřejně odpovídá v: {self._allowed_mentions_text()}\n"
+            "Mimo seznam: "
+            + ("nabídne odpověď jen pro tazatele 🤫" if mode == "whisper" else "mlčí")
+            + "\n-# Price reactions to brand names are not affected.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     # Admin: config viewer
-    @ai.command(name="config", description="Show AI service configuration and models")
+    @ai_admin.command(name="config", description="Show AI service configuration and models.")
     @app_commands.checks.has_permissions(administrator=True)
     async def ai_config(self, interaction: Interaction):
         await interaction.response.defer(ephemeral=True)
@@ -2367,7 +2559,7 @@ class AICog(commands.Cog):
                 description=f"<@{interaction.user.id}> viewed AI configuration",
                 level=LogLevel.INFO,
                 fields={
-                    "Command": "/ai_config",
+                    "Command": "/ai config",
                     "Executed By": f"<@{interaction.user.id}>",
                     "Models Available": str(len(cfg.get("available_models", []))),
                     "Current Model": cfg.get("default_model_display", "unknown"),
@@ -2464,8 +2656,8 @@ class AICog(commands.Cog):
                 break
         return choices
 
-    @ai.command(name="set_model", description="Set the AI default model")
-    @app_commands.describe(model_key="Model key (use autocomplete or /ai config)")
+    @ai_admin.command(name="set-model", description="Set the default AI model.")
+    @app_commands.describe(model_key="Model key (use autocomplete or /ai-admin config)")
     @app_commands.autocomplete(model_key=_model_autocomplete)
     @app_commands.checks.has_permissions(administrator=True)
     async def ai_set_model(self, interaction: Interaction, model_key: str):
@@ -2489,7 +2681,7 @@ class AICog(commands.Cog):
                     description=f"<@{interaction.user.id}> set AI model to raw API name",
                     level=LogLevel.WARNING,
                     fields={
-                        "Command": "/ai_set_model",
+                        "Command": "/ai set_model",
                         "Executed By": f"<@{interaction.user.id}>",
                         "Model Key": f"`{model_key}`",
                         "Type": "Raw API Name (not in registry)",
@@ -2500,7 +2692,7 @@ class AICog(commands.Cog):
 
             return await interaction.followup.send(
                 f"⚠️ `{model_key}` is not in registry; set as raw API name. "
-                f"If provider rejects it, switch to a known key from `/ai_config`.",
+                f"If provider rejects it, switch to a known key from `/ai-admin config`.",
                 ephemeral=True,
             )
 
@@ -2519,7 +2711,7 @@ class AICog(commands.Cog):
                 description=f"<@{interaction.user.id}> changed the default AI model",
                 level=LogLevel.SUCCESS,
                 fields={
-                    "Command": "/ai_set_model",
+                    "Command": "/ai set_model",
                     "Executed By": f"<@{interaction.user.id}>",
                     "New Model": info["display"],
                     "Model Key": f"`{model_key}`",

@@ -318,7 +318,7 @@ class DiagnosticsCog(commands.Cog):
     # (tester_ids / admin / moderator) je druhá pojistka.
     diag = app_commands.Group(
         name="diag",
-        description="Diagnostika (staff/tester)",
+        description="Diagnostics (staff/tester)",
         guild_only=True,
         default_permissions=discord.Permissions(manage_guild=True),
     )
@@ -482,7 +482,7 @@ class DiagnosticsCog(commands.Cog):
         report, all_ok = await self._run_selftest()
         await ctx.send(embed=self._selftest_embed(report, all_ok))
 
-    @diag.command(name="selftest", description="Smoke test komponent bota.")
+    @diag.command(name="selftest", description="Smoke test of the bot components")
     async def selftest_slash(self, itx: Interaction) -> None:
         if not self._is_authorized(itx.user):
             return await self._deny_itx(itx)
@@ -923,7 +923,7 @@ class DiagnosticsCog(commands.Cog):
 
     @diag.command(
         name="functest",
-        description="Hloubkový bezpečný funkční test bota (uklízí po sobě).",
+        description="Deep, safe functional test of the bot (cleans up after itself)",
     )
     async def functest_slash(self, itx: Interaction) -> None:
         if not self._is_authorized(itx.user):
@@ -1001,8 +1001,8 @@ class DiagnosticsCog(commands.Cog):
             return await ctx.send("Použití: `!modtest <text>`")
         await ctx.send(embed=await self._run_modtest(text))
 
-    @diag.command(name="modtest", description="Náhled moderační klasifikace bez provedení akce.")
-    @app_commands.describe(text="Text k otestování")
+    @diag.command(name="modtest", description="Preview moderation classification without acting")
+    @app_commands.describe(text="Text to test")
     async def modtest_slash(self, itx: Interaction, text: str) -> None:
         if not self._is_authorized(itx.user):
             return await self._deny_itx(itx)
@@ -1045,9 +1045,7 @@ class DiagnosticsCog(commands.Cog):
             return await self._deny_ctx(ctx)
         await ctx.send(embed=await self._run_authtest(ctx.author.id))
 
-    @diag.command(
-        name="authtest", description="Vygeneruje testovací CAS login URL a ověří /health."
-    )
+    @diag.command(name="authtest", description="Generate a test CAS login URL and check /health")
     async def authtest_slash(self, itx: Interaction) -> None:
         if not self._is_authorized(itx.user):
             return await self._deny_itx(itx)
@@ -1120,8 +1118,11 @@ class DiagnosticsCog(commands.Cog):
             return await ctx.send("Použití: `!aitest <dotaz>`")
         await ctx.send(embed=await self._run_aitest(dotaz))
 
-    @diag.command(name="aitest", description="Pošle dotaz AI chatu a vrátí odpověď + tokeny.")
-    @app_commands.describe(dotaz="Dotaz pro AI")
+    @diag.command(
+        name="aitest", description="Send a prompt to the AI chat and return reply + tokens"
+    )
+    @app_commands.rename(dotaz="query")
+    @app_commands.describe(dotaz="Prompt for the AI")
     async def aitest_slash(self, itx: Interaction, dotaz: str) -> None:
         if not self._is_authorized(itx.user):
             return await self._deny_itx(itx)

@@ -28,19 +28,19 @@ time; inferred campaign starts are displayed as "valid until" only.
 
 ### Commands
 
-- `/slevy prehled [produkt] [stranka]`: paginated private view of every visible
+- `/prices overview [product] [page]`: paginated private view of every visible
   product/offer, including locality, membership conditions and data freshness.
-- `/slevy hlidat produkt [limit] [jednotka] [pokles_procent] [reference]`:
+- `/prices watch product [limit] [unit] [drop_percent] [reference]`:
   personal DM watch; price OR percentage. Reference is `kupi`, `historie` or
   `oboji` and mandatory when specifying a percentage. At most five watches.
-- `/slevy moje`, `/slevy zrusit id`: manage only your own subscriptions.
-- `/slevy pridat url [limit] [jednotka] [pokles_procent] [reference] [verejne]`:
+- `/prices mine`, `/prices cancel id`: manage only your own subscriptions.
+- `/prices add url [limit] [unit] [drop_percent] [reference] [public]`:
   VIP/allowed roles/admins can paste an exact Kupi product URL, set price OR
   percentage limits and immediately activate a personal DM watch. Percentage
-  reference is mandatory when specifying a percentage. Admin-only `verejne:true`
+  reference is mandatory when specifying a percentage. Admin-only `public:true`
   creates/updates a shared watch in the configured general channel, without
   also creating a personal DM subscription. Shared builtin Monster/Kofola rules
-  stay under `/slevy nastaveni`; personal limits can differ independently.
+  stay under `/prices-admin settings`; personal limits can differ independently.
   Omitting both limits uses Monster/Kofola defaults for those two products, or
   the configured source/history percentage thresholds for a custom product.
   The command fetches and evaluates current offers immediately and returns a
@@ -51,10 +51,10 @@ time; inferred campaign starts are displayed as "valid until" only.
   updates the watch; public URLs are reused across admins. The guild product
   lock and user watch lock protect quotas under concurrent commands, including
   rollback when a new private product would exceed the five-watch limit.
-- `/slevy nastaveni`: admin config; specifying a role toggles that role in
+- `/prices-admin settings`: admin config; specifying a role toggles that role in
   the allowlist. A VIP role ID of0 grants nobody access.
-- `/slevy sdilet`: admin promotion of a custom product with public rules.
-- `/slevy doruceni`: admin visibility into uncertain sends requiring review.
+- `/prices-admin share`: admin promotion of a custom product with public rules.
+- `/prices-admin delivery`: admin visibility into uncertain sends requiring review.
 
 No private subscription is exposed through autocomplete/listing or redirected
 to a public channel when DMs fail. Delivery checks current guild membership.

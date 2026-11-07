@@ -273,9 +273,17 @@ class HelpCenterCog(commands.Cog):
 
     # ----- slash commands (admin) -----
 
-    group = app_commands.Group(name="kb", description="Knowledge base management")
+    group = app_commands.Group(name="kb", description="Knowledge base")
+    # Discord honours default_permissions only on top-level commands/groups, so
+    # staff-only subcommands live in their own group instead of under /kb.
+    admin_group = app_commands.Group(
+        name="kb-admin",
+        description="Knowledge base management (admin)",
+        default_permissions=discord.Permissions(administrator=True),
+        guild_only=True,
+    )
 
-    @group.command(name="add", description="Add or update a KB article")
+    @admin_group.command(name="add", description="Add or update a KB article")
     @app_commands.describe(
         title="Title of the article",
         url="Optional source URL",
@@ -321,7 +329,9 @@ class HelpCenterCog(commands.Cog):
             )
         await interaction.followup.send(f"✅ KB článek uložen (id `{art_id}`).", ephemeral=True)
 
-    @group.command(name="search", description="Search KB manually (test what the bot would find)")
+    @admin_group.command(
+        name="search", description="Search KB manually (test what the bot would find)"
+    )
     @app_commands.checks.has_permissions(administrator=True)
     @app_commands.describe(query="What to search for", limit="How many results")
     async def kb_search(self, interaction: Interaction, query: str, limit: int | None = 5):
@@ -344,8 +354,8 @@ class HelpCenterCog(commands.Cog):
             lines.append(line)
         await interaction.followup.send("\n".join(lines)[:1950], ephemeral=True)
 
-    @group.command(name="faq", description="Rychlé vyhledání odpovědi ve znalostní bázi")
-    @app_commands.describe(query="Na co se chceš zeptat?")
+    @group.command(name="faq", description="Quickly look up an answer in the knowledge base")
+    @app_commands.describe(query="What do you want to ask?")
     async def kb_faq(self, interaction: Interaction, query: str):
         """Public-friendly FAQ lookup usable by anyone (ephemeral)."""
         await interaction.response.defer(ephemeral=True)
@@ -376,7 +386,7 @@ class HelpCenterCog(commands.Cog):
             embed=emb, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
 
-    @group.command(name="status", description="Show Help Center config status")
+    @admin_group.command(name="status", description="Show Help Center config status")
     @app_commands.checks.has_permissions(administrator=True)
     async def kb_status(self, interaction: Interaction):
         await interaction.response.defer(ephemeral=True)
@@ -388,18 +398,7 @@ class HelpCenterCog(commands.Cog):
             ephemeral=True,
         )
 
-    # ----- cog load -----
-
-    async def cog_load(self):
-        # Register slash group into your guild for instant availability (optional)
-        try:
-            guild_obj = discord.Object(id=self.bot.config.guild_id)
-            self.bot.tree.add_command(self.group, guild=guild_obj)
-            # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
-        except Exception as e:
-            logger.warning(f"HelpCenterCog sync warning: {e}")
-            try:
-                self.bot.tree.add_command(self.group)
-                # central sync handled once in main._sync_app_commands (avoids startup rate-limit)
-            except Exception as e2:
-                logger.warning(f"HelpCenterCog global sync warning: {e2}")
+    # Both groups are class-level, so add_cog registers them globally and
+    # main._sync_app_commands copies them into the guild scope. A manual
+    # tree.add_command here (especially a global fallback) would collide with
+    # that auto-registration and raise CommandAlreadyRegistered.

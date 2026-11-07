@@ -729,7 +729,7 @@ class VSBPanelsCog(commands.Cog):
         publish_panel() finds our own message by its footer marker and edits it
         in place, so this is idempotent — editing a panel's text and deploying
         is enough to update the server. Set VSB_PANELS_AUTOPUBLISH=false to
-        manage them by hand via /vsb_panely publish instead.
+        manage them by hand via /vsb-panels publish instead.
         """
         if os.getenv("VSB_PANELS_AUTOPUBLISH", "true").lower() not in ("1", "true", "yes"):
             return
@@ -782,13 +782,13 @@ class VSBPanelsCog(commands.Cog):
     # ---------------- commands ----------------
 
     vsb = app_commands.Group(
-        name="vsb_panely",
-        description="Správa stálých VŠB panelů (role, informace, pravidla)",
+        name="vsb-panels",
+        description="Manage the standing VŠB panels (roles, info, rules)",
         default_permissions=discord.Permissions(manage_guild=True),
     )
 
-    @vsb.command(name="publish", description="Publikovat nebo aktualizovat panely")
-    @app_commands.describe(panel="Konkrétní panel, nebo prázdné pro všechny")
+    @vsb.command(name="publish", description="Publish or update the panels")
+    @app_commands.describe(panel="A specific panel, or empty for all")
     async def publish(self, interaction: Interaction, panel: str | None = None):
         await interaction.response.defer(ephemeral=True)
         targets = [PANELS_BY_KEY[panel]] if panel in PANELS_BY_KEY else list(ALL_PANELS)
@@ -811,10 +811,11 @@ class VSBPanelsCog(commands.Cog):
 
     @vsb.command(
         name="cleanup",
-        description="Smazat zprávy starého bota Vrátný (výchozí je jen náhled)",
+        description="Delete messages of the old Vrátný bot (preview by default)",
     )
+    @app_commands.rename(potvrdit="confirm")
     @app_commands.describe(
-        potvrdit="Zaškrtni pro skutečné smazání. Bez toho jen ukážu, co bych smazal."
+        potvrdit="Set to True to really delete. Otherwise only a preview is shown."
     )
     async def cleanup(self, interaction: Interaction, potvrdit: bool = False):
         await interaction.response.defer(ephemeral=True)
@@ -829,7 +830,7 @@ class VSBPanelsCog(commands.Cog):
             return await interaction.followup.send(
                 f"**Náhled** — našel jsem {total} zpráv od Vrátného:\n"
                 + "\n".join(lines)
-                + "\n\nSmazání je nevratné. Spusť znovu s `potvrdit: True`.",
+                + "\n\nSmazání je nevratné. Spusť znovu s `confirm: True`.",
                 ephemeral=True,
             )
 
@@ -916,7 +917,7 @@ class VSBPanelsCog(commands.Cog):
                     failed += 1
         return deleted, failed
 
-    @vsb.command(name="status", description="Přehled definovaných panelů")
+    @vsb.command(name="status", description="Overview of the defined panels")
     async def status(self, interaction: Interaction):
         problems = validate_panels()
         embed = discord.Embed(

@@ -230,12 +230,14 @@ async def test_private_room_slash_ask_uses_scoped_prompt_and_preserves_budget_fl
 
 
 @pytest.mark.asyncio
-async def test_slash_ask_outside_room_preserves_existing_generic_path(
+async def test_slash_ask_outside_room_uses_plain_vsb_prompt(
     room: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    generic = AsyncMock(return_value="Normal outside response")
+    generic = AsyncMock(return_value="Generic response")
     monkeypatch.setattr("bot.cogs.ai.ask_ai", generic)
     room.cog._is_ai_admin = lambda _: True
+    room.cog._kb_grounding = AsyncMock(return_value="- KB fakt")
+    room.service.quick_vsb_reply.return_value = "Normal outside response"
     interaction = SimpleNamespace(
         guild_id=1,
         channel_id=20,
@@ -244,8 +246,11 @@ async def test_slash_ask_outside_room_preserves_existing_generic_path(
         followup=SimpleNamespace(send=AsyncMock()),
     )
     await AICog.ai_ask.callback(room.cog, interaction, prompt="Normální dotaz")
-    generic.assert_awaited_once()
-    room.service.quick_vsb_reply.assert_not_awaited()
+    generic.assert_not_awaited()
+    kwargs = room.service.quick_vsb_reply.call_args.kwargs
+    assert kwargs["funny"] is False
+    assert kwargs["kb_facts"] == "- KB fakt"
+    assert kwargs["channel_id"] == 20
     assert interaction.followup.send.call_args.args[0] == "Normal outside response"
 
 

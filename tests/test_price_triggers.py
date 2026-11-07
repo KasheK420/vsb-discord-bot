@@ -197,6 +197,28 @@ def test_configured_durations_control_expiry() -> None:
     assert cooldown.claim(10, 2, ("monster",)) == ("monster",)
 
 
+def test_rolling_user_limits_stop_one_person_spamming_across_products() -> None:
+    from bot.utils.price_triggers import TriggerCooldown
+
+    clock = FakeClock()
+    cooldown = TriggerCooldown(
+        channel_seconds=0, user_seconds=60, user_hourly_limit=2, user_daily_limit=3, clock=clock
+    )
+
+    assert cooldown.claim(10, 1, ("monster",)) == ("monster",)
+    clock.now = 60.0
+    assert cooldown.claim(11, 1, ("kofola",)) == ("kofola",)
+    clock.now = 600.0
+    assert cooldown.claim(12, 1, ("monster",)) == ()  # hourly cap
+    assert cooldown.claim(12, 2, ("monster",)) == ("monster",)  # others unaffected
+    clock.now = 3601.0
+    assert cooldown.claim(12, 1, ("monster",)) == ("monster",)
+    clock.now = 7300.0
+    assert cooldown.claim(12, 1, ("kofola",)) == ()  # daily cap
+    clock.now = 86401.0
+    assert cooldown.claim(12, 1, ("kofola",)) == ("kofola",)
+
+
 @pytest.mark.parametrize("limit", [0, -1])
 def test_cooldown_requires_a_positive_storage_bound(limit: int) -> None:
     from bot.utils.price_triggers import TriggerCooldown

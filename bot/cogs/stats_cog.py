@@ -224,14 +224,14 @@ class StatsCog(commands.Cog):
 
     # ----------------------------- commands ------------------------------- #
 
-    group = app_commands.Group(name="stats", description="Statistiky serveru")
+    group = app_commands.Group(name="stats", description="Server statistics")
 
     def _guild_id_for(self, itx: Interaction) -> int:
         """Bezpečně zjistí guild_id (interakce > config), bez pádu když config chybí."""
         cfg = getattr(self.bot, "config", None)
         return int(itx.guild_id or getattr(cfg, "guild_id", 0) or 0)
 
-    @group.command(name="serverstats", description="Přehled aktivity serveru")
+    @group.command(name="serverstats", description="Server activity overview")
     async def serverstats(self, itx: Interaction):
         await itx.response.defer(ephemeral=True)
         pool = database_service.pool
@@ -364,8 +364,8 @@ class StatsCog(commands.Cog):
         emb.set_footer(text="VŠB Discord • Statistiky")
         return emb
 
-    @group.command(name="userstats", description="Statistiky uživatele")
-    @app_commands.describe(user="Uživatel (výchozí: ty)")
+    @group.command(name="userstats", description="User statistics")
+    @app_commands.describe(user="User (default: you)")
     async def userstats(self, itx: Interaction, user: discord.Member | None = None):
         await itx.response.defer(ephemeral=True)
         target = user or itx.user
@@ -376,7 +376,7 @@ class StatsCog(commands.Cog):
             logger.error(f"userstats error: {e}")
             await itx.followup.send("Chyba při načítání statistik uživatele.", ephemeral=True)
 
-    @group.command(name="me", description="Rychlý přehled tvých statistik")
+    @group.command(name="me", description="Quick overview of your statistics")
     async def me(self, itx: Interaction):
         await itx.response.defer(ephemeral=True)
         try:
@@ -386,8 +386,8 @@ class StatsCog(commands.Cog):
             logger.error(f"stats me error: {e}")
             await itx.followup.send("Chyba při načítání tvých statistik.", ephemeral=True)
 
-    @group.command(name="topchannels", description="Žebříček kanálů podle aktivity")
-    @app_commands.describe(days="Počet dní (1–90, výchozí 7)")
+    @group.command(name="topchannels", description="Channel leaderboard by activity")
+    @app_commands.describe(days="Number of days (1–90, default 7)")
     async def topchannels(self, itx: Interaction, days: int = 7):
         await itx.response.defer(ephemeral=True)
         days = clamp_days(days, default=7)

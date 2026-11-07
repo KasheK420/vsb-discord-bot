@@ -177,7 +177,7 @@ async def test_public_submission_refuses_builtin_rule_changes(clean_db: asyncpg.
         clean_db, 1, 0, "Builtin", URL, public=True, rule={"price_limit": "20"}
     )
     await Q.snapshot(clean_db, builtin["id"], [{"price_czk": "19"}])
-    with pytest.raises(ValueError, match="/slevy nastaveni"):
+    with pytest.raises(ValueError, match="/prices-admin settings"):
         await Q.create_watch(
             clean_db, 1, 10, "Submitted title", URL, {"price_limit": "27"}, OFFERS, public=True
         )

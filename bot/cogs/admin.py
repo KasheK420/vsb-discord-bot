@@ -145,12 +145,20 @@ class AdminCog(commands.Cog):
 
     mod = app_commands.Group(
         name="mod",
-        description="Moderace (jen staff)",
+        description="Moderation (staff only)",
         guild_only=True,
         default_permissions=discord.Permissions(manage_messages=True),
     )
+    # Discord honours default_permissions only on top-level groups, so the
+    # administrator-only subcommands live in their own gated group.
+    mod_admin = app_commands.Group(
+        name="mod-admin",
+        description="Moderation administration (administrators only)",
+        guild_only=True,
+        default_permissions=discord.Permissions(administrator=True),
+    )
 
-    @mod.command(name="reload", description="Reload moderation configuration")
+    @mod_admin.command(name="reload", description="Reload moderation configuration")
     @app_commands.checks.has_permissions(administrator=True)
     async def mod_reload(self, interaction: Interaction):
         await interaction.response.defer(ephemeral=True)
@@ -175,7 +183,7 @@ class AdminCog(commands.Cog):
                     description=f"<@{interaction.user.id}> reloaded moderation configuration",
                     level=LogLevel.SUCCESS,
                     fields={
-                        "Command": "/mod reload",
+                        "Command": "/mod-admin reload",
                         "Executed By": f"<@{interaction.user.id}>",
                         "Status": "✅ Success",
                     },
@@ -190,7 +198,7 @@ class AdminCog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ Reload failed: {e}", ephemeral=True)
 
-    @mod.command(name="stats", description="Show moderation statistics")
+    @mod_admin.command(name="stats", description="Show moderation statistics")
     @app_commands.checks.has_permissions(administrator=True)
     async def mod_stats(self, interaction: Interaction):
         mod = get_moderation()
@@ -203,7 +211,7 @@ class AdminCog(commands.Cog):
                 description=f"<@{interaction.user.id}> requested moderation statistics",
                 level=LogLevel.INFO,
                 fields={
-                    "Command": "/mod stats",
+                    "Command": "/mod-admin stats",
                     "Executed By": f"<@{interaction.user.id}>",
                     "Stats Retrieved": str(len(stats)) + " items" if stats else "unavailable",
                 },
@@ -215,7 +223,7 @@ class AdminCog(commands.Cog):
         )
         await interaction.response.send_message(text, ephemeral=True)
 
-    @mod.command(name="reset_daily", description="Reset daily AI limits")
+    @mod_admin.command(name="reset_daily", description="Reset daily AI limits")
     @app_commands.checks.has_permissions(administrator=True)
     async def mod_reset_daily(self, interaction: Interaction):
         mod = get_moderation()
@@ -240,7 +248,7 @@ class AdminCog(commands.Cog):
                 description=f"<@{interaction.user.id}> reset daily AI usage limits",
                 level=LogLevel.SUCCESS,
                 fields={
-                    "Command": "/mod reset_daily",
+                    "Command": "/mod-admin reset_daily",
                     "Executed By": f"<@{interaction.user.id}>",
                     "Previous Count": str(old_count),
                     "New Count": "0",
@@ -250,9 +258,12 @@ class AdminCog(commands.Cog):
 
         await interaction.response.send_message("✅ Daily AI limits reset", ephemeral=True)
 
-    @mod.command(
+    @mod_admin.command(
         name="lockdown",
         description="Panic switch: enable slowmode on all text channels (or 0 to lift)",
+    )
+    @app_commands.describe(
+        slowmode_seconds="Slowmode in seconds for all text channels (0 = lift, max 21600)"
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def mod_lockdown(self, interaction: Interaction, slowmode_seconds: int = 30):
@@ -282,7 +293,7 @@ class AdminCog(commands.Cog):
                 description=f"<@{interaction.user.id}> toggled lockdown ({action})",
                 level=LogLevel.CRITICAL,
                 fields={
-                    "Command": "/mod lockdown",
+                    "Command": "/mod-admin lockdown",
                     "Executed By": f"<@{interaction.user.id}>",
                     "Slowmode": action,
                     "Channels Affected": str(affected),
@@ -292,7 +303,8 @@ class AdminCog(commands.Cog):
             f"🔒 Lockdown {action} applied to {affected} channels.", ephemeral=True
         )
 
-    @mod.command(name="mod_check", description="Run moderation analyzer on sample text")
+    @mod_admin.command(name="mod_check", description="Run moderation analyzer on sample text")
+    @app_commands.describe(text="Sample text to analyze")
     @app_commands.checks.has_permissions(administrator=True)
     async def mod_check(self, interaction: Interaction, text: str):
         await interaction.response.defer(ephemeral=True)
@@ -317,7 +329,7 @@ class AdminCog(commands.Cog):
                     description=f"<@{interaction.user.id}> tested moderation analyzer",
                     level=LogLevel.INFO,
                     fields={
-                        "Command": "/mod_check",
+                        "Command": "/mod-admin mod_check",
                         "Executed By": f"<@{interaction.user.id}>",
                         "Test Text Length": f"{len(text)} chars",
                         "Suspicion Score": str(score),
@@ -448,8 +460,8 @@ class AdminCog(commands.Cog):
     # ----------------------------------------------------------------- #
     # Manual moderator commands (slash, ephemeral, audited)
     # ----------------------------------------------------------------- #
-    @mod.command(name="warn", description="Varovat uživatele (uloží se do historie)")
-    @app_commands.describe(user="Koho varovat", reason="Důvod varování")
+    @mod.command(name="warn", description="Warn a user (saved to their history)")
+    @app_commands.describe(user="User to warn", reason="Reason for the warning")
     async def warn(self, interaction: Interaction, user: discord.Member, reason: str):
         await interaction.response.defer(ephemeral=True)
         if not self._ensure_mod(interaction):
@@ -490,8 +502,8 @@ class AdminCog(commands.Cog):
             ephemeral=True,
         )
 
-    @mod.command(name="warnings", description="Zobrazit historii varování uživatele")
-    @app_commands.describe(user="Koho zkontrolovat")
+    @mod.command(name="warnings", description="Show a user's warning history")
+    @app_commands.describe(user="User to check")
     async def warnings(self, interaction: Interaction, user: discord.Member):
         await interaction.response.defer(ephemeral=True)
         if not self._ensure_mod(interaction):
@@ -536,8 +548,8 @@ class AdminCog(commands.Cog):
 
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @mod.command(name="clearwarnings", description="Smazat všechna varování uživatele")
-    @app_commands.describe(user="Komu vymazat varování")
+    @mod.command(name="clearwarnings", description="Delete all of a user's warnings")
+    @app_commands.describe(user="User whose warnings to clear")
     async def clearwarnings(self, interaction: Interaction, user: discord.Member):
         await interaction.response.defer(ephemeral=True)
         if not self._ensure_mod(interaction):
@@ -569,11 +581,11 @@ class AdminCog(commands.Cog):
             f"✅ Smazáno {deleted} záznamů pro <@{user.id}>.", ephemeral=True
         )
 
-    @mod.command(name="timeout", description="Dočasně umlčet uživatele (timeout)")
+    @mod.command(name="timeout", description="Temporarily mute a user (timeout)")
     @app_commands.describe(
-        user="Koho umlčet",
-        duration="Doba (např. 10m, 1h, 2d, 45s)",
-        reason="Důvod",
+        user="User to mute",
+        duration="Duration (e.g. 10m, 1h, 2d, 45s)",
+        reason="Reason",
     )
     async def timeout(
         self, interaction: Interaction, user: discord.Member, duration: str, reason: str = "n/a"
@@ -620,8 +632,8 @@ class AdminCog(commands.Cog):
             f"✅ <@{user.id}> umlčen na {format_duration(seconds)}.", ephemeral=True
         )
 
-    @mod.command(name="untimeout", description="Zrušit timeout uživatele")
-    @app_commands.describe(user="Komu zrušit timeout")
+    @mod.command(name="untimeout", description="Remove a user's timeout")
+    @app_commands.describe(user="User whose timeout to remove")
     async def untimeout(self, interaction: Interaction, user: discord.Member):
         await interaction.response.defer(ephemeral=True)
         if not self._ensure_mod(interaction):
@@ -644,8 +656,8 @@ class AdminCog(commands.Cog):
         )
         await interaction.followup.send(f"✅ Timeout zrušen pro <@{user.id}>.", ephemeral=True)
 
-    @mod.command(name="kick", description="Vyhodit uživatele ze serveru")
-    @app_commands.describe(user="Koho vyhodit", reason="Důvod")
+    @mod.command(name="kick", description="Kick a user from the server")
+    @app_commands.describe(user="User to kick", reason="Reason")
     async def kick(self, interaction: Interaction, user: discord.Member, reason: str = "n/a"):
         await interaction.response.defer(ephemeral=True)
         if not self._ensure_mod(interaction):
@@ -683,18 +695,18 @@ class AdminCog(commands.Cog):
         )
         await interaction.followup.send(f"✅ <@{user.id}> vyhozen.", ephemeral=True)
 
-    @mod.command(name="ban", description="Zabanovat uživatele")
+    @mod.command(name="ban", description="Ban a user")
     @app_commands.describe(
-        user="Koho zabanovat",
-        reason="Důvod",
-        delete_message_days="Kolik dní zpráv smazat (0–7)",
+        user="User to ban",
+        reason="Reason",
+        delete_message_days="Days of messages to delete (0–7)",
     )
     async def ban(
         self,
         interaction: Interaction,
         user: discord.Member,
         reason: str = "n/a",
-        delete_message_days: int = 0,
+        delete_message_days: app_commands.Range[int, 0, 7] = 0,
     ):
         await interaction.response.defer(ephemeral=True)
         if not self._ensure_mod(interaction):
@@ -736,8 +748,8 @@ class AdminCog(commands.Cog):
         )
         await interaction.followup.send(f"✅ <@{user.id}> zabanován.", ephemeral=True)
 
-    @mod.command(name="unban", description="Odbanovat uživatele podle ID")
-    @app_commands.describe(user_id="ID uživatele k odbanování", reason="Důvod")
+    @mod.command(name="unban", description="Unban a user by ID")
+    @app_commands.describe(user_id="ID of the user to unban", reason="Reason")
     async def unban(self, interaction: Interaction, user_id: str, reason: str = "n/a"):
         await interaction.response.defer(ephemeral=True)
         if not self._ensure_mod(interaction):
@@ -844,10 +856,10 @@ class AdminCog(commands.Cog):
         )
         return summary
 
-    @mod.command(name="purge", description="Smazat N zpráv v kanálu")
+    @mod.command(name="purge", description="Delete N messages in this channel")
     @app_commands.describe(
-        count="Kolik zpráv SMAZAT (1–100). S filtrem = počet zpráv daného uživatele.",
-        user="Volitelně: mazat jen zprávy tohoto uživatele",
+        count="Messages to DELETE (1–100). With a filter = that user's messages.",
+        user="Optional: delete only this user's messages",
     )
     async def purge(self, interaction: Interaction, count: int, user: discord.Member | None = None):
         await interaction.response.defer(ephemeral=True)
@@ -894,8 +906,8 @@ class AdminCog(commands.Cog):
         )
         await interaction.followup.send(summary, ephemeral=True)
 
-    @mod.command(name="slowmode", description="Nastavit slowmode v aktuálním kanálu")
-    @app_commands.describe(seconds="Sekundy mezi zprávami (0 = vypnuto, max 21600)")
+    @mod.command(name="slowmode", description="Set slowmode in the current channel")
+    @app_commands.describe(seconds="Seconds between messages (0 = off, max 21600)")
     async def slowmode(self, interaction: Interaction, seconds: int):
         await interaction.response.defer(ephemeral=True)
         if not self._ensure_mod(interaction):
@@ -935,7 +947,7 @@ class AdminCog(commands.Cog):
         )
         await interaction.followup.send(f"✅ Slowmode: {label}.", ephemeral=True)
 
-    @mod.command(name="modconfig", description="Zobrazit aktuální stav moderace")
+    @mod.command(name="modconfig", description="Show the current moderation status")
     async def modconfig(self, interaction: Interaction):
         await interaction.response.defer(ephemeral=True)
         if not self._ensure_mod(interaction):
@@ -980,10 +992,10 @@ class AdminCog(commands.Cog):
         embed.add_field(name="Kategorie slov", value=str(st["bad_word_categories"]), inline=True)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @mod.command(name="dryrun", description="Přepnout dry-run (shadow) režim moderace za běhu")
-    @app_commands.describe(
-        state="on = jen logovat, off = reálné akce, reset = vrátit na config/env"
+    @mod_admin.command(
+        name="dryrun", description="Toggle moderation dry-run (shadow) mode at runtime"
     )
+    @app_commands.describe(state="on = log only, off = real actions, reset = back to config/env")
     @app_commands.choices(
         state=[
             app_commands.Choice(name="on", value="on"),
@@ -1061,7 +1073,14 @@ class AdminCog(commands.Cog):
             except Exception:
                 pass
 
-    @mod.command(name="sync", description="Force re-sync of all slash/context commands")
+    @mod_admin.command(name="sync", description="Force re-sync of all slash/context commands")
+    @app_commands.describe(scope="guild = fast sync to this server, global = up to 1 hour")
+    @app_commands.choices(
+        scope=[
+            app_commands.Choice(name="guild", value="guild"),
+            app_commands.Choice(name="global", value="global"),
+        ]
+    )
     @app_commands.checks.has_permissions(administrator=True)
     async def sync_commands(self, interaction: Interaction, scope: str = "guild"):
         """
@@ -1080,7 +1099,7 @@ class AdminCog(commands.Cog):
                         description=f"<@{interaction.user.id}> synced guild slash commands",
                         level=LogLevel.SUCCESS,
                         fields={
-                            "Command": "/sync_commands",
+                            "Command": "/mod-admin sync",
                             "Executed By": f"<@{interaction.user.id}>",
                             "Scope": "Guild",
                             "Guild ID": str(self.bot.config.guild_id),
@@ -1102,7 +1121,7 @@ class AdminCog(commands.Cog):
                         description=f"<@{interaction.user.id}> synced global slash commands",
                         level=LogLevel.SUCCESS,
                         fields={
-                            "Command": "/sync_commands",
+                            "Command": "/mod-admin sync",
                             "Executed By": f"<@{interaction.user.id}>",
                             "Scope": "Global",
                             "Commands Synced": str(len(synced)),
@@ -1124,7 +1143,7 @@ class AdminCog(commands.Cog):
                 )
             await interaction.followup.send(f"❌ Sync failed: {e}", ephemeral=True)
 
-    @mod.command(name="config", description="Show the current moderation.json (paginated)")
+    @mod_admin.command(name="config", description="Show the current moderation.json (paginated)")
     @app_commands.checks.has_permissions(administrator=True)
     async def mod_config(self, interaction: Interaction):
         await interaction.response.defer(ephemeral=True)
@@ -1147,7 +1166,7 @@ class AdminCog(commands.Cog):
                 description=f"<@{interaction.user.id}> viewed moderation configuration",
                 level=LogLevel.INFO,
                 fields={
-                    "Command": "/mod_config",
+                    "Command": "/mod-admin config",
                     "Executed By": f"<@{interaction.user.id}>",
                     "Config Version": str(mod.config.get("version", "unknown")),
                     "Config Status": "Enabled" if mod.config.get("enabled") else "Disabled",
@@ -1244,7 +1263,7 @@ class AdminCog(commands.Cog):
         view = PagedEmbedView(pages, author_id=interaction.user.id, timeout=120)
         await interaction.followup.send(embed=pages[0], view=view, ephemeral=True)
 
-    @mod.command(name="log_test", description="Post a test embed to the admin log channel")
+    @mod_admin.command(name="log_test", description="Post a test embed to the admin log channel")
     @app_commands.checks.has_permissions(administrator=True)
     async def log_test(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)

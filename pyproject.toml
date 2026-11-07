@@ -103,5 +103,6 @@ testpaths = ["tests"]
 # ~3 sekundách. Spuštění: `pytest -m integration` (CLI -m přebije addopts).
 markers = [
     "integration: vyžaduje skutečný PostgreSQL přes TEST_DATABASE_URL (viz tests/conftest.py)",
+    "real_ai_allowlist: nevypínat allowlist veřejných AI odpovědí (viz tests/conftest.py)",
 ]
 addopts = "-m 'not integration'"

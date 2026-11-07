@@ -2,7 +2,7 @@
 #
 # SUPPORT TICKET system for the VŠB Discord (Czech community).
 #
-#   * /ticket panel  (staff) — posts an embed with an "Otevřít ticket" button into
+#   * /ticket-admin panel  (staff) — posts an embed with an "Otevřít ticket" button into
 #     the current channel. The button is a PERSISTENT view (custom_id "ticket:open")
 #     so it survives bot restarts.
 #   * Clicking the button opens a PRIVATE thread visible only to the opener + staff,
@@ -10,7 +10,7 @@
 #     with staff buttons "Převzít" (claim) and "Zavřít" (close).
 #   * "Zavřít" / `/ticket close` archives the thread, sets state=closed and (if a log
 #     channel is configured) writes a short transcript/audit line there.
-#   * /ticket list (staff) — lists currently open/claimed tickets.
+#   * /ticket-admin list (staff) — lists currently open/claimed tickets.
 #
 # Limit: a user may hold only ONE open ticket at a time (enforced both by a DB
 # partial-unique index and by an explicit count check for a friendly message).
@@ -369,7 +369,15 @@ class TicketReopenView(discord.ui.View):
 class TicketCog(commands.Cog):
     """Support ticket system with persistent buttons and private threads."""
 
-    group = app_commands.Group(name="ticket", description="Support tickety")
+    group = app_commands.Group(name="ticket", description="Support tickets")
+    # Discord honours default_permissions only on top-level groups, so staff
+    # subcommands live in a sibling group (each still checks _member_is_staff).
+    admin_group = app_commands.Group(
+        name="ticket-admin",
+        description="Support ticket management (staff)",
+        default_permissions=discord.Permissions(manage_messages=True),
+        guild_only=True,
+    )
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -425,6 +433,7 @@ class TicketCog(commands.Cog):
         try:
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             self.bot.tree.add_command(self.group, guild=guild_obj)
+            self.bot.tree.add_command(self.admin_group, guild=guild_obj)
             # central sync handled once in main._sync_app_commands
         except Exception as e:
             logger.warning(f"Ticket group registration: {e}")
@@ -656,7 +665,7 @@ class TicketCog(commands.Cog):
             channel_id=channel.id,
             thread_id=thread.id,
             opener_id=interaction.user.id,
-            # The column existed but nothing ever wrote to it, so /ticket list
+            # The column existed but nothing ever wrote to it, so /ticket-admin list
             # showed a wall of indistinguishable rows.
             subject=f"[{category.key}] {subject}"[:250] if subject else f"[{category.key}]",
         )
@@ -894,7 +903,7 @@ class TicketCog(commands.Cog):
     # Slash commands
     # ----------------------------------------------------------------- #
 
-    @group.command(name="panel", description="Pošle do kanálu panel pro otevírání ticketů (tým)")
+    @admin_group.command(name="panel", description="Post the ticket-opening panel to this channel")
     async def panel(self, interaction: Interaction):
         if not isinstance(interaction.user, discord.Member) or not _member_is_staff(
             interaction.user, self.bot.config
@@ -1065,15 +1074,15 @@ class TicketCog(commands.Cog):
 
         logger.info("[Tickets] panel: %s", await self.publish_panel(channel))
 
-    @group.command(name="close", description="Zavře aktuální ticket")
+    @group.command(name="close", description="Close the current ticket")
     async def close_cmd(self, interaction: Interaction):
         await self.handle_close(interaction)
 
-    @group.command(name="reopen", description="Znovu otevře zavřený ticket (tým)")
+    @admin_group.command(name="reopen", description="Reopen a closed ticket")
     async def reopen_cmd(self, interaction: Interaction):
         await self.handle_reopen(interaction)
 
-    @group.command(name="list", description="Vypíše otevřené tickety (tým)")
+    @admin_group.command(name="list", description="List open tickets")
     async def list_cmd(self, interaction: Interaction):
         if not isinstance(interaction.user, discord.Member) or not _member_is_staff(
             interaction.user, self.bot.config

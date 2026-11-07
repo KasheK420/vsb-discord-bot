@@ -2,7 +2,7 @@
 #
 # Eventy / deadliny pro VŠB komunitu (zkoušky, termíny, akce).
 #
-# Uživatel vytvoří event příkazem ``/event create`` s absolutním datem ve formátu
+# Tým vytvoří event příkazem ``/event-admin create`` s absolutním datem ve formátu
 # ``YYYY-MM-DD HH:MM`` (chápáno jako lokální čas Europe/Prague). Bot pošle embed
 # s RSVP tlačítky (Půjdu / Nepůjdu / Možná) a živě zobrazuje počty účastníků.
 #
@@ -188,7 +188,7 @@ class EventRSVPView(discord.ui.View):
 
 
 class EventsCog(commands.Cog):
-    """Eventy / deadliny: /event create|list|info|cancel + automatické připomínky."""
+    """Eventy / deadliny: /event list|info|cancel, /event-admin create + připomínky."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
@@ -205,6 +205,7 @@ class EventsCog(commands.Cog):
         try:
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             self.bot.tree.add_command(self.group, guild=guild_obj)
+            self.bot.tree.add_command(self.admin_group, guild=guild_obj)
             # centrální sync řeší main._sync_app_commands (žádný sync zde)
         except Exception as e:
             logger.warning(f"[Events] group register: {e}")
@@ -213,22 +214,33 @@ class EventsCog(commands.Cog):
         if self.check_events.is_running():
             self.check_events.cancel()
 
-    group = app_commands.Group(name="event", description="Eventy / deadliny / termíny")
+    group = app_commands.Group(name="event", description="Events, deadlines and dates")
+    # Discord honours default_permissions only on top-level groups, so the
+    # staff-only create lives in a sibling group (still re-checked in-handler).
+    admin_group = app_commands.Group(
+        name="event-admin",
+        description="Event management (staff)",
+        default_permissions=discord.Permissions(manage_guild=True),
+        guild_only=True,
+    )
 
     def _is_admin(self, member: discord.Member) -> bool:
         if member.guild_permissions.manage_guild or member.guild_permissions.administrator:
             return True
         return any(r.id == self.admin_role_id for r in getattr(member, "roles", []))
 
-    # ---- /event create -------------------------------------------------- #
+    # ---- /event-admin create -------------------------------------------- #
 
-    @group.command(name="create", description="Vytvoří event/deadline s RSVP tlačítky.")
+    @admin_group.command(name="create", description="Create an event/deadline with RSVP buttons")
+    @app_commands.rename(
+        nazev="name", kdy="when", popis="description", kanal="channel", pripominky="reminders"
+    )
     @app_commands.describe(
-        nazev="Název eventu",
-        kdy="Datum a čas ve formátu RRRR-MM-DD HH:MM (čas Europe/Prague)",
-        popis="Volitelný popis",
-        kanal="Volitelný kanál, kam event poslat (default aktuální)",
-        pripominky="Připomínky v hodinách před akcí, např. '24, 1' (default 24 a 1)",
+        nazev="Event name",
+        kdy="Date and time as YYYY-MM-DD HH:MM (Europe/Prague time)",
+        popis="Optional description",
+        kanal="Optional channel to post the event in (default: current)",
+        pripominky="Reminders in hours before the event, e.g. '24, 1' (default 24 and 1)",
     )
     async def create(
         self,
@@ -239,8 +251,8 @@ class EventsCog(commands.Cog):
         kanal: discord.TextChannel | None = None,
         pripominky: str | None = None,
     ) -> None:
-        # Staff-only subcommand inside a mixed group (list/info are user-facing),
-        # so the group can't be Discord-gated — guard here instead.
+        # default_permissions can be overridden per server, so keep the
+        # in-handler gate as well.
         if not isinstance(itx.user, discord.Member) or not self._is_admin(itx.user):
             return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
         try:
@@ -302,7 +314,7 @@ class EventsCog(commands.Cog):
 
     # ---- /event list ---------------------------------------------------- #
 
-    @group.command(name="list", description="Vypíše nadcházející eventy.")
+    @group.command(name="list", description="List upcoming events")
     async def list_events(self, itx: Interaction) -> None:
         pool = database_service.pool
         events = await EventQueries.upcoming(pool, itx.guild_id or 0, limit=20)
@@ -325,8 +337,8 @@ class EventsCog(commands.Cog):
 
     # ---- /event info ---------------------------------------------------- #
 
-    @group.command(name="info", description="Detail eventu podle ID.")
-    @app_commands.describe(id="ID eventu (viz /event list)")
+    @group.command(name="info", description="Show event details by ID")
+    @app_commands.describe(id="Event ID (see /event list)")
     async def info(self, itx: Interaction, id: int) -> None:
         pool = database_service.pool
         event = await EventQueries.get(pool, id)
@@ -338,8 +350,8 @@ class EventsCog(commands.Cog):
 
     # ---- /event cancel -------------------------------------------------- #
 
-    @group.command(name="cancel", description="Zruší event (autor nebo admin).")
-    @app_commands.describe(id="ID eventu (viz /event list)")
+    @group.command(name="cancel", description="Cancel an event (author or admin)")
+    @app_commands.describe(id="Event ID (see /event list)")
     async def cancel(self, itx: Interaction, id: int) -> None:
         pool = database_service.pool
         is_admin = isinstance(itx.user, discord.Member) and self._is_admin(itx.user)

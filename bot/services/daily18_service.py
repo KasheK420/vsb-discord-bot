@@ -122,6 +122,11 @@ class _PinnedResolver(aiohttp.abc.AbstractResolver):
 #: rozlišovací schopností rate limitu a stačí i na sérii smůly.
 POKUSU = 10
 
+#: Kolik prošlých kandidátů nejvýš posbírat pro výběr podle naučených afinit.
+#: Každá stránka má 40 položek; posuzuje se jich nejvýš ``ANIME_KONTROLA``.
+ANIME_MAX_KANDIDATU = 20
+ANIME_KONTROLA = 40
+
 
 class BooruZdroj:
     """Jeden booru web. Rozdíly mezi nimi jsou jen v URL a jménech polí."""
@@ -149,10 +154,15 @@ class BooruZdroj:
 
 #: Pořadí je záměrné: Danbooru první, protože jeho moderace je z těch tří
 #: nejpřísnější a tagy nejúplnější — a na tazích celý filtr stojí.
+#:
+#: „Kočkoholka dne" opravdu chce kočkoholky: Danbooru nepřihlášeným povolí
+#: jen dva tagy, proto `rating:explicit cat_girl`; Konachan a yande.re tag
+#: `cat_girl` nemají a používají `nekomimi`. Po stažení se to ještě jednou
+#: ověřuje přes ``KOCKOHOLKA_TAGY`` (viz ``je_pouzitelny``).
 ZDROJE = [
     BooruZdroj(
         "danbooru",
-        "https://danbooru.donmai.us/posts.json?tags=rating%3Aexplicit&limit=40&page={page}",
+        "https://danbooru.donmai.us/posts.json?tags=rating%3Aexplicit+cat_girl&limit=40&page={page}",
         {
             "id": "id",
             "tagy": "tag_string",
@@ -165,17 +175,47 @@ ZDROJE = [
     ),
     BooruZdroj(
         "konachan",
-        "https://konachan.com/post.json?tags=rating%3Aexplicit&limit=40&page={page}",
+        "https://konachan.com/post.json?tags=rating%3Aexplicit+nekomimi&limit=40&page={page}",
         {"id": "id", "tagy": "tags", "rating": "rating", "soubor": "file_url"},
         "https://konachan.com/post/show/{id}",
     ),
     BooruZdroj(
         "yandere",
-        "https://yande.re/post.json?tags=rating%3Aexplicit&limit=40&page={page}",
+        "https://yande.re/post.json?tags=rating%3Aexplicit+nekomimi&limit=40&page={page}",
         {"id": "id", "tagy": "tags", "rating": "rating", "soubor": "file_url"},
         "https://yande.re/post/show/{id}",
     ),
 ]
+
+
+def anime_tagy(tag_string: object) -> tuple[str, ...]:
+    """Normalizované booru tagy — stejný tvar, jaký se ukládá k postu do DB."""
+    return tuple(sorted({tag.strip().casefold() for tag in str(tag_string or "").split() if tag}))
+
+
+def anime_skore(kandidat: Mapping[str, Any], profile: LearningProfile | None) -> float:
+    """Součet naučených afinit allowlistovaných tagů; bez aktivního profilu 0."""
+    if profile is None or not profile.is_active_for("anime"):
+        return 0.0
+    return profile.tag_bonus(anime_tagy(kandidat.get("tagy")))
+
+
+def vyber_anime_kandidata(
+    kandidati: list[dict[str, Any]],
+    profile: LearningProfile | None,
+    rng: random.Random,
+) -> dict[str, Any]:
+    """Náhodně mezi kandidáty do 1.0 od nejlepšího skóre (vzor z RedGIFs)."""
+    if not kandidati:
+        raise ValueError("výběr anime kandidáta potřebuje aspoň jednoho kandidáta")
+    skore = [anime_skore(kandidat, profile) for kandidat in kandidati]
+    nejlepsi = max(skore)
+    nejlepsi_kandidati = [
+        kandidat
+        for kandidat, hodnota in zip(kandidati, skore, strict=True)
+        if hodnota >= nejlepsi - 1.0
+    ]
+    return rng.choice(nejlepsi_kandidati)
 
 
 class Daily18Service:
@@ -218,19 +258,36 @@ class Daily18Service:
             return []
         return data if isinstance(data, list) else []
 
-    async def anime_obrazek(self, uz_videne: set[str]) -> dict[str, Any] | None:
-        """Jeden použitelný anime obrázek, nebo ``None``.
+    async def anime_obrazek(
+        self,
+        uz_videne: set[str],
+        *,
+        profile: LearningProfile | None = None,
+        rng: random.Random | None = None,
+    ) -> dict[str, Any] | None:
+        """Jeden použitelný anime obrázek (kočkoholka), nebo ``None``.
 
         ``None`` znamená „dnes nic" a je to legitimní výsledek. Radši nic než
         něco neprověřeného — v tomhle kanálu je mlčení levnější než omyl.
+
+        Z první stránky, která něco použitelného vrátí, se posbírá až
+        ``ANIME_MAX_KANDIDATU`` prošlých kandidátů. Každý dostane skóre jako
+        součet naučených tagových afinit (``profile.tag_bonus``) a vybere se
+        náhodně mezi těmi, kdo jsou do 1.0 od nejlepšího — stejný vzor jako
+        u RedGIFs. Bez aktivního profilu je skóre všude 0, tedy čistě náhodný
+        výběr. Afinita jen řadí kandidáty, kteří už prošli všemi filtry.
         """
+        nahoda = rng if rng is not None else random.Random()
         poradi = ZDROJE[:]
-        random.shuffle(poradi)
+        nahoda.shuffle(poradi)
 
         for zdroj in poradi:
             polozky = await self._stahni_stranku(zdroj)
-            random.shuffle(polozky)
-            for syrovy in polozky[:POKUSU]:
+            nahoda.shuffle(polozky)
+            kandidati: list[dict[str, Any]] = []
+            for syrovy in polozky[:ANIME_KONTROLA]:
+                if not isinstance(syrovy, dict):
+                    continue
                 p = zdroj.prelozit(syrovy)
                 klic = dedup_klic(p["zdroj"], p["id"])
                 if klic in uz_videne:
@@ -241,12 +298,17 @@ class Daily18Service:
                     file_url=p["soubor"],
                     banned=p["banned"],
                     deleted=p["deleted"],
+                    vyzaduj_kockoholku=True,
                 )
                 if duvod:
                     logger.debug("[Daily18] %s/%s zahozen: %s", p["zdroj"], p["id"], duvod)
                     continue
                 p["klic"] = klic
-                return p
+                kandidati.append(p)
+                if len(kandidati) >= ANIME_MAX_KANDIDATU:
+                    break
+            if kandidati:
+                return vyber_anime_kandidata(kandidati, profile, nahoda)
             await asyncio.sleep(0.3)
 
         logger.warning("[Daily18] žádný použitelný anime obrázek — dnes se nic nepošle")
@@ -397,6 +459,7 @@ class Daily18Service:
             file_url=anime["soubor"],
             banned=bool(anime["banned"]),
             deleted=bool(anime["deleted"]),
+            vyzaduj_kockoholku=True,
         )
         if reason is not None:
             return SubmissionValidation(None, "unsafe_anime")
@@ -411,7 +474,7 @@ class Daily18Service:
         if body is None:
             return SubmissionValidation(None, "media_unavailable")
         anime["klic"] = media_key
-        tags = tuple(sorted({tag.casefold() for tag in str(anime["tagy"]).split() if tag}))
+        tags = anime_tagy(anime["tagy"])
         return SubmissionValidation(
             ValidatedSubmission(
                 source=source,

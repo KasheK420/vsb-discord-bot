@@ -1,4 +1,5 @@
 # bot/services/service_loader.py
+import asyncio
 import logging
 from datetime import datetime
 
@@ -264,30 +265,8 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         from bot.cogs.shop_cog import ShopCog
         from bot.cogs.welcome_cog import WelcomeCog
 
-        await bot.add_cog(WelcomeCog(bot))
-        await bot.add_cog(HallOfFameCog(bot))
-        await bot.add_cog(HallOfShameCog(bot))
-
-        # Hall of Shame renderer for OUR moderation actions. Discord's AutoMod
-        # already posts its own (system, type 24) alerts into the same channel;
-        # this covers what AutoMod structurally cannot see — the honeypot, our
-        # spam heuristics and manual staff actions.
-        from bot.services.shame_reporter import ShameReporter, set_shame_reporter
-
-        set_shame_reporter(ShameReporter(bot, getattr(bot.config, "hall_of_shame_channel_id", 0)))
-        await bot.add_cog(EconomyCog(bot))
-        await bot.add_cog(GamblingCog(bot))
-        await bot.add_cog(ShopCog(bot))
-        await bot.add_cog(CasinoCog(bot))
-        await bot.add_cog(HealthCog(bot, bot.config))
-
-        auth_mgmt_cog = AuthManagementCog(
-            bot=bot, db_pool=database_service.pool, config=bot.config, embed_logger=embed_logger
-        )
-        await bot.add_cog(auth_mgmt_cog)
-
-        # New feature cogs (W9 MEE6-style + W10 stats + previously-unregistered HelpCenter).
-        # Each wrapped individually so one bad cog cannot abort the rest.
+        # Each cog wrapped individually so one bad cog cannot abort the rest
+        # (an exception in e.g. ShopCog.cog_load used to skip ~20 later cogs).
         # Počty do panelu běhu. Dřív každý cog hlásil vlastní zprávu do
         # Discordu; dvacet tři řádků „Loaded cog: X" je aplikační log, ne
         # informace pro člověka. Zajímavé je až shrnutí a to, co selhalo.
@@ -302,6 +281,32 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
                 logger.error(f"Failed to load cog {label}: {exc}")
                 nacteno["chyb"] += 1
                 nacteno["posledni"] = f"{label}: {exc}"
+
+        await _try_add("WelcomeCog", lambda: WelcomeCog(bot))
+        await _try_add("HallOfFameCog", lambda: HallOfFameCog(bot))
+        await _try_add("HallOfShameCog", lambda: HallOfShameCog(bot))
+
+        # Hall of Shame renderer for OUR moderation actions. Discord's AutoMod
+        # already posts its own (system, type 24) alerts into the same channel;
+        # this covers what AutoMod structurally cannot see — the honeypot, our
+        # spam heuristics and manual staff actions.
+        from bot.services.shame_reporter import ShameReporter, set_shame_reporter
+
+        set_shame_reporter(ShameReporter(bot, getattr(bot.config, "hall_of_shame_channel_id", 0)))
+        await _try_add("EconomyCog", lambda: EconomyCog(bot))
+        await _try_add("GamblingCog", lambda: GamblingCog(bot))
+        await _try_add("ShopCog", lambda: ShopCog(bot))
+        await _try_add("CasinoCog", lambda: CasinoCog(bot))
+        await _try_add("HealthCog", lambda: HealthCog(bot, bot.config))
+        await _try_add(
+            "AuthManagementCog",
+            lambda: AuthManagementCog(
+                bot=bot,
+                db_pool=database_service.pool,
+                config=bot.config,
+                embed_logger=embed_logger,
+            ),
+        )
 
         from bot.cogs.daily18_cog import Daily18Cog
         from bot.cogs.diagnostics_cog import DiagnosticsCog
@@ -361,6 +366,12 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
 
         dt = (datetime.utcnow() - t0).total_seconds()
         logger.info(f"Community cogs loaded in {dt:.2f}s")
+
+        # Knowledge base articles maintained as Markdown in kb/ (see kb/README.md).
+        if database_service.pool is not None:
+            from bot.services.kb_service import sync_kb_directory
+
+            asyncio.create_task(sync_kb_directory(database_service.pool), name="kb-sync")
 
         # Počty do panelu běhu, který si drží `main._update_startup_status`.
         # Vlastní panel tady nevzniká schválně — jeden aktualizovaný embed už

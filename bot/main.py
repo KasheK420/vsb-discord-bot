@@ -20,6 +20,7 @@ from bot.cogs.ai import AICog
 from bot.database.database_service import database_service
 from bot.services.auth_service import AuthService
 from bot.services.logging_service import EmbedLogger, LogLevel
+from bot.utils.app_command_errors import VSBCommandTree
 from bot.utils.config import Config
 from bot.utils.logging_config import setup_logging
 from bot.utils.mention_guard import SAFE_MENTIONS
@@ -46,6 +47,9 @@ class VSBBot(commands.Bot):
             command_prefix=config.command_prefix,
             intents=intents,
             allowed_mentions=SAFE_MENTIONS,
+            # The default !help listed staff-only prefix commands to everyone.
+            help_command=None,
+            tree_cls=VSBCommandTree,
         )
         self.config = config
         self.db_service = database_service
@@ -193,9 +197,20 @@ class VSBBot(commands.Bot):
                         f"Admin log channel {self.config.admin_log_channel_id} not available: {e}"
                     )
 
-            await self.add_cog(AdminCog(self))
-            await self.add_cog(VerificationCog(self, get_onboarding()))
-            await self.add_cog(AICog(self))
+            # One failing cog must not take the other two down with it.
+            for make_cog in (
+                lambda: AdminCog(self),
+                lambda: VerificationCog(self, get_onboarding()),
+                lambda: AICog(self),
+            ):
+                try:
+                    await self.add_cog(make_cog())
+                except Exception as cog_error:
+                    logger.exception("Failed to load cog: %s", cog_error)
+                    if self.embed_logger:
+                        await self.embed_logger.log_error(
+                            service="Bot Startup", error=cog_error, context="Cog load failed"
+                        )
 
             await self._update_startup_status(
                 "Cogs loaded",
@@ -509,6 +524,20 @@ class VSBBot(commands.Bot):
 
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError):
         """Handle command errors"""
+        # Every "!slovo" from people, other bots or web-defined custom commands
+        # used to land in the admin log as an error.
+        if isinstance(error, commands.CommandNotFound):
+            return
+        if isinstance(error, commands.CheckFailure | commands.UserInputError):
+            try:
+                await ctx.reply(
+                    "❌ Tohle nejde: chybí oprávnění nebo špatné zadání.",
+                    mention_author=False,
+                    delete_after=20,
+                )
+            except discord.HTTPException:
+                pass
+            return
         logger.error(f"Command error in {ctx.command}: {error}")
 
         if self.embed_logger:

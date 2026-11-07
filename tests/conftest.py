@@ -142,6 +142,22 @@ def _skip_reason() -> str | None:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.fixture(autouse=True)
+def _ai_public_everywhere(request, monkeypatch):
+    """Mention tests predate the public-reply allowlist and use arbitrary ids.
+
+    The allowlist itself is tested in tests/test_ai_channels.py, which opts
+    out with ``@pytest.mark.real_ai_allowlist``.
+    """
+    if request.node.get_closest_marker("real_ai_allowlist"):
+        return
+    try:
+        from bot.cogs.ai import AICog
+    except Exception:
+        return
+    monkeypatch.setattr(AICog, "_public_ai_allowed", lambda self, channel: True)
+
+
 @pytest.fixture(scope="session")
 def pg_url() -> str:
     """URL testovací DB; přeskočí jen lokálně bez URL, ostatní chyby shodí."""

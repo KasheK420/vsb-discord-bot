@@ -104,7 +104,8 @@ class SubmissionValidation:
     reason: str | None
 
 
-_REDGIFS_FEEDS = frozenset({"holka", "kluk", "sranda"})
+# Jediná aktivní RedGIFs místnost; zrušené „kluk" a „sranda" už návrhy nepřijímají.
+_REDGIFS_FEEDS = frozenset({"holka"})
 _ANIME_PATHS = {
     "danbooru.donmai.us": ("danbooru", ("posts",)),
     "konachan.com": ("konachan", ("post", "show")),

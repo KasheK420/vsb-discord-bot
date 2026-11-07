@@ -10,10 +10,10 @@ from types import MappingProxyType
 
 LEARNING_WINDOW_DAYS = 90
 MIN_MEMBER_AGE_DAYS = 7
-MIN_TAG_DISTINCT_VOTERS = 5
-QUERY_MULTIPLIER_MIN = 0.70
-QUERY_MULTIPLIER_MAX = 1.30
-QUERY_SIGNAL_SCALE = 0.60
+MIN_TAG_DISTINCT_VOTERS = 3
+QUERY_MULTIPLIER_MIN = 0.40
+QUERY_MULTIPLIER_MAX = 2.00
+QUERY_SIGNAL_SCALE = 1.20
 TAG_AFFINITY_SCALE = 0.75
 CANDIDATE_TAG_BONUS_MIN = -2.0
 CANDIDATE_TAG_BONUS_MAX = 2.0
@@ -22,20 +22,78 @@ LEARNING_PROFILE_VERSION = 1
 
 # This is intentionally a versioned source-code allowlist.  Database data may
 # only adjust the bounded values attached to these existing policy tags.
+# Historické místnosti „kluk" a „sranda" byly zrušeny; jejich řádky v DB zůstávají
+# čitelné, ale learning se pro ně už nepočítá.
 LEARNABLE_TAGS = MappingProxyType(
     {
-        "holka": frozenset({"solo", "female", "natural tits", "milf", "boobs", "tits", "pussy"}),
-        "kluk": frozenset(
-            {"solo", "male masturbation", "twink", "jerk off", "cock", "big dick", "daddy"}
+        "holka": frozenset(
+            {
+                "solo",
+                "female",
+                "natural tits",
+                "milf",
+                "boobs",
+                "tits",
+                "pussy",
+                "amateur",
+                "redhead",
+                "blonde",
+                "brunette",
+                "curvy",
+                "big ass",
+                "lingerie",
+                "shower",
+                "outdoor",
+            }
         ),
-        "sranda": frozenset({"r/nsfwfunny", "funny porn"}),
+        # Booru tagy (podtržítková forma, casefold) — ukládají se tak u anime postů.
+        "anime": frozenset(
+            {
+                "cat_ears",
+                "cat_tail",
+                "solo",
+                "large_breasts",
+                "medium_breasts",
+                "thighhighs",
+                "lingerie",
+                "maid",
+                "swimsuit",
+                "bikini",
+                "blush",
+                "smile",
+                "looking_at_viewer",
+                "nude",
+                "pussy",
+                "nipples",
+                "ass",
+                "from_behind",
+                "multiple_girls",
+                "yuri",
+            }
+        ),
     }
 )
 LEARNABLE_QUERIES = MappingProxyType(
     {
-        "holka": frozenset({"Solo Female", "Natural Tits", "MILF", "Boobs"}),
-        "kluk": frozenset({"Solo Male", "Male Masturbation", "Twink", "Jerk Off"}),
-        "sranda": frozenset({"r/NSFWFunny", "Funny Porn"}),
+        "holka": frozenset(
+            {
+                "Solo Female",
+                "Natural Tits",
+                "MILF",
+                "Boobs",
+                "Amateur",
+                "Redhead",
+                "Blonde",
+                "Brunette",
+                "Curvy",
+                "Big Ass",
+                "Lingerie",
+                "Shower",
+                "Outdoor",
+            }
+        ),
+        # Anime nemá dotazová pravidla, učí se jen tagové afinity kandidátů.
+        "anime": frozenset(),
     }
 )
 
@@ -75,7 +133,7 @@ class Daily18Post:
 
 @dataclass(frozen=True)
 class LearningProfile:
-    """Validated, immutable optional adaptation for one approved RedGIFs feed."""
+    """Validated, immutable optional adaptation for one approved learnable feed."""
 
     feed: str
     query_multipliers: tuple[tuple[str, float], ...] = ()
@@ -286,13 +344,17 @@ def learning_signal(likes: int, dislikes: int) -> float:
 
 
 def query_multiplier(likes: int, dislikes: int) -> float:
-    """Scale only an already-approved query's base weight."""
+    """Scale only an already-approved query's base weight.
+
+    ``clamp(1 + 1.2 * signal, 0.40, 2.00)``; prior +8 v jmenovateli signálu drží
+    malé vzorky blízko neutrálu.
+    """
     value = 1.0 + QUERY_SIGNAL_SCALE * learning_signal(likes, dislikes)
     return min(QUERY_MULTIPLIER_MAX, max(QUERY_MULTIPLIER_MIN, value))
 
 
 def tag_affinity(likes: int, dislikes: int, distinct_voters: int) -> float:
-    """Return no tag signal until the anti-manipulation voter threshold."""
+    """Return no tag signal until the anti-manipulation threshold of 3 distinct voters."""
     if type(distinct_voters) is not int or distinct_voters < 0:
         raise ValueError("počet hlasujících musí být nezáporný")
     if distinct_voters < MIN_TAG_DISTINCT_VOTERS:

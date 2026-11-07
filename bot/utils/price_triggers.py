@@ -2,7 +2,7 @@
 
 import re
 import unicodedata
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
 from time import monotonic
 from typing import TypeVar
@@ -107,22 +107,47 @@ class TriggerCooldown:
         user_seconds: float = 30,
         clock: Callable[[], float] = monotonic,
         max_entries: int = 4096,
+        *,
+        user_hourly_limit: int | None = None,
+        user_daily_limit: int | None = None,
     ) -> None:
         if max_entries < 1:
             raise ValueError("max_entries must be positive")
+        for limit in (user_hourly_limit, user_daily_limit):
+            if limit is not None and limit < 1:
+                raise ValueError("user limits must be positive")
         self._channel_seconds = channel_seconds
         self._user_seconds = user_seconds
         self._clock = clock
         self._max_entries = max_entries
+        self._user_hourly_limit = user_hourly_limit
+        self._user_daily_limit = user_daily_limit
         self._channels: OrderedDict[tuple[int, str], float] = OrderedDict()
         self._users: OrderedDict[int, float] = OrderedDict()
+        # Rolling per-user history, so one person cannot keep the bot posting
+        # price embeds by naming a different product every cooldown window.
+        self._history: OrderedDict[int, deque[float]] = OrderedDict()
+
+    def _over_rolling_limit(self, user_id: int, now: float) -> bool:
+        history = self._history.get(user_id)
+        if not history:
+            return False
+        while history and history[0] <= now - 86400:
+            history.popleft()
+        if not history:
+            self._history.pop(user_id, None)
+            return False
+        if self._user_daily_limit is not None and len(history) >= self._user_daily_limit:
+            return True
+        hourly = sum(stamp > now - 3600 for stamp in history)
+        return self._user_hourly_limit is not None and hourly >= self._user_hourly_limit
 
     def claim(self, channel_id: int, user_id: int, keys: Iterable[str]) -> tuple[str, ...]:
         """Reserve allowed keys immediately; rejected claims never refresh expiry."""
         now = self._clock()
         _prune_expired(self._channels, now)
         _prune_expired(self._users, now)
-        if user_id in self._users:
+        if user_id in self._users or self._over_rolling_limit(user_id, now):
             return ()
         allowed = tuple(
             key for key in dict.fromkeys(keys) if (channel_id, key) not in self._channels
@@ -137,4 +162,10 @@ class TriggerCooldown:
                 self._max_entries,
             )
         _remember(self._users, user_id, now + self._user_seconds, self._max_entries)
+        if self._user_hourly_limit is not None or self._user_daily_limit is not None:
+            history = self._history.pop(user_id, None) or deque(maxlen=64)
+            history.append(now)
+            if len(self._history) >= self._max_entries:
+                self._history.popitem(last=False)
+            self._history[user_id] = history
         return allowed

@@ -41,6 +41,7 @@ from bot.utils.degeneral_persona import (
     build_degeneral_persona,
     is_degeneral_scope,
     is_sensitive_text,
+    trim_degeneral_reply,
 )
 from bot.utils.degeneral_vocabulary import load_vocabulary
 from bot.utils.mention_guard import contains_mention, neutralize_mentions
@@ -886,7 +887,7 @@ class AIService:
             "en": "English",
         }.get((code or "cs").lower(), "Czech (čeština)")
 
-    #: Co se přidá do promptu, když si člověk zapne přímý režim (/ai mode).
+    #: Co se přidá do promptu, když si člověk zapne přímý režim (/ai style direct).
     #:
     #: Co tenhle blok opravdu řeší
     #: ---------------------------
@@ -907,7 +908,7 @@ class AIService:
     #: povedlo bota přimět, aby označoval cizí členy, a z nástroje pro zábavu
     #: se tím stal nástroj proti nim.
     PRIMY_REZIM_PROMPT = (
-        "PŘÍMÝ REŽIM (uživatel si ho vědomě zapnul příkazem /ai mode):\n"
+        "PŘÍMÝ REŽIM (uživatel si ho vědomě zapnul příkazem /ai style direct):\n"
         "- Odpověz na to, na co se ptá. Nepředělávej otázku na jinou, na kterou "
         "se ti odpovídá pohodlněji.\n"
         "- Žádné omluvy, žádné „jako AI nemohu“, žádná varování, o která nikdo "
@@ -992,6 +993,15 @@ class AIService:
             logger.warning("[AI] Degeneral lexicon unavailable (%s)", type(exc).__name__)
             return None
 
+    def _degeneral_on_groq(self) -> bool:
+        """Room replies go to Groq unless DEGENERAL_PROVIDER=claude.
+
+        Claude wrote the most natural Czech in the 2026-11-07 comparison, but
+        the owner prefers Groq; the switch keeps the option one env var away.
+        """
+        provider = str(getattr(self.config, "degeneral_provider", "groq") or "groq")
+        return provider.strip().lower() != "claude"
+
     def _guard_degeneral_output(self, reply: str, *, language_code: str, purpose: str) -> str:
         """Never publish or remember blocked words emitted by a room persona."""
         fallback = {
@@ -1050,6 +1060,10 @@ class AIService:
                 if persona
                 else None
             )
+            if persona and persona.get("style"):
+                # Standalone room prompt; layering it on the helper prompt made
+                # the model hedge between two identities.
+                return persona["style"]
         elif persona and persona.get("key") == "degeneral":
             persona = None
 
@@ -1640,6 +1654,7 @@ class AIService:
         max_tokens: int,
         temperature: float,
         timeout: float,
+        banter: bool = False,
     ) -> dict[str, Any]:
         started = time.monotonic()
         # gpt-oss uses max_completion_tokens for visible + reasoning output.
@@ -1650,10 +1665,14 @@ class AIService:
             "temperature": temperature,
             "stream": False,
         }
-        if model == "qwen/qwen3.8-27b":
+        if model.startswith("qwen/"):
             # Instruct mode for short banter; never publish private reasoning.
             body["reasoning_effort"] = "none"
             body["reasoning_format"] = "hidden"
+        elif banter and model.startswith("openai/gpt-oss"):
+            # One-liners do not need deliberation; low effort keeps them fast
+            # and leaves the completion budget for the visible text.
+            body["reasoning_effort"] = "low"
         try:
             async with (
                 aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session,
@@ -1918,6 +1937,7 @@ class AIService:
                                 max_tokens=output_limit,
                                 temperature=temperature,
                                 timeout=min(remaining, GROQ_TIMEOUT_S),
+                                banter=groq_persona,
                             )
                     except asyncio.CancelledError:
                         # A cancelled/outer-timeout task may already be billed.
@@ -2404,11 +2424,16 @@ Provide 3-5 actionable suggestions."""
         # Build message list: ad-hoc channel context FIRST (right after the main
         # system prompt — never a system message mid-conversation), then the
         # per-user/per-channel memory, then the new user message.
+        banter = bool(private_room and chosen_persona)
         msgs: list[dict[str, str]] = []
         if conversation_context:
-            ctx = "Nedávný kontext kanálu:\n" + "\n".join(conversation_context[-6:])
+            ctx = "Nedávný kontext kanálu:\n" + "\n".join(
+                conversation_context[-(12 if banter else 6) :]
+            )
             msgs.append({"role": "system", "content": ctx})
-        if user_id:
+        # The room context already contains Clanker's own lines; per-user
+        # history on top would repeat them.
+        if user_id and not (banter and conversation_context):
             msgs.extend(self.get_chat_history(str(user_id), channel_id))
         msgs.append({"role": "user", "content": user_message})
 
@@ -2417,17 +2442,18 @@ Provide 3-5 actionable suggestions."""
         result = await self.generate_response(
             messages=msgs,
             system_prompt=system_prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
+            max_tokens=120 if banter else max_tokens,
+            temperature=0.9 if banter else temperature,
             model=model,
             respect_input_language=False,
             purpose="chat",
             user_id=user_id,
-            groq_persona=bool(private_room and chosen_persona),
+            groq_persona=banter and self._degeneral_on_groq(),
         )
         reply = result["content"]
-        if private_room and chosen_persona:
+        if banter:
             reply = self._guard_degeneral_output(reply, language_code=language_code, purpose="chat")
+            reply = trim_degeneral_reply(reply)
 
         # Persist the turn into per-user/per-channel memory.
         if user_id:
@@ -2463,6 +2489,7 @@ Provide 3-5 actionable suggestions."""
         purpose: str = "chat",
         authorized_complex: bool = False,
         admin_override: bool = False,
+        kb_facts: str | None = None,
     ) -> str:
         """
         Stateless VSB-grade single answer, with no user-memory reads or writes.
@@ -2502,6 +2529,7 @@ Provide 3-5 actionable suggestions."""
         system_prompt = self.build_vsb_chat_system_prompt(
             language_code=language_code,
             persona=selected_persona,
+            kb_facts=kb_facts,
             guild_id=guild_id,
             channel_id=channel_id,
             user_message=user_message,
@@ -2509,30 +2537,34 @@ Provide 3-5 actionable suggestions."""
         if instruction:
             system_prompt += "\nÚKOL: " + instruction
 
+        banter = bool(private_room and selected_persona)
         msgs: list[dict[str, str]] = []
         if conversation_context:
-            ctx = "Nedávný kontext kanálu:\n" + "\n".join(conversation_context[-6:])
+            ctx = "Nedávný kontext kanálu:\n" + "\n".join(
+                conversation_context[-(12 if banter else 6) :]
+            )
             msgs.append({"role": "system", "content": ctx})
         msgs.append({"role": "user", "content": user_message})
 
         result = await self.generate_response(
             messages=msgs,
             system_prompt=system_prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
+            max_tokens=min(max_tokens, 120) if banter else max_tokens,
+            temperature=0.9 if banter else temperature,
             model=model,
             respect_input_language=False,
             purpose=purpose,
             user_id=user_id,
             authorized_complex=authorized_complex,
             admin_override=admin_override,
-            groq_persona=bool(private_room and selected_persona),
+            groq_persona=banter and self._degeneral_on_groq(),
         )
         reply = result["content"]
-        if private_room and selected_persona:
+        if banter:
             reply = self._guard_degeneral_output(
                 reply, language_code=language_code, purpose=purpose
             )
+            reply = trim_degeneral_reply(reply)
         return reply
 
     # ---------------------------------------------------------------- #

@@ -1333,10 +1333,15 @@ class Daily18Queries:
         feed: str,
         now: datetime,
     ) -> LearningProfile:
-        """Return only 90-day, eligible, latest-per-voter aggregates for one feed."""
-        if conn is None or feed not in REDGIFS_POLICIES or feed not in LEARNABLE_TAGS:
+        """Return only 90-day, eligible, latest-per-voter aggregates for one feed.
+
+        Učí se jen feedy v ``LEARNABLE_TAGS`` (RedGIFs „holka" a booru „anime").
+        Anime nemá dotazová pravidla, takže se u něj počítají jen tagové afinity.
+        """
+        if conn is None or feed not in LEARNABLE_TAGS:
             return LearningProfile.neutral(feed, frozen=True)
-        policy = REDGIFS_POLICIES[feed]
+        policy = REDGIFS_POLICIES.get(feed)
+        configured_queries = tuple(rule.query for rule in policy.rules) if policy else ()
         # READ COMMITTED would take a fresh snapshot for every aggregate query.
         # The profile must instead describe one immutable selection instant.
         async with conn.transaction(isolation="repeatable_read", readonly=True):
@@ -1419,7 +1424,7 @@ class Daily18Queries:
             )
         return LearningProfile.from_aggregates(
             feed,
-            configured_queries=tuple(rule.query for rule in policy.rules),
+            configured_queries=configured_queries,
             query_rows=query_rows,
             tag_rows=tag_rows,
             eligible_vote_count=eligible_vote_count,

@@ -16,8 +16,10 @@ from datetime import date, datetime
 import pytest
 
 from bot.utils.daily18_logic import (
+    KOCKOHOLKA_TAGY,
     ZAKAZANE_TAGY,
     dedup_klic,
+    je_kockoholka,
     je_pouzitelny,
     je_zakazany,
     je_zakazany_tag,
@@ -39,6 +41,11 @@ from bot.utils.daily18_logic import (
         "toddlercon",
         "1girl aged_down blue_eyes",
         "underage",
+        "cat_ears young",
+        "cat_girl toddler",
+        "nekomimi kindergarten",
+        "cat_tail elementary_school_student",
+        "cat_girl child",
     ],
 )
 def test_detsky_obsah_se_zahodi(tagy):
@@ -141,7 +148,17 @@ def test_seznam_obsahuje_pravni_minimum():
     Pojistka proti tomu, aby někdo seznam „uklidil" a nevšiml si, co maže.
     Komentář u konstanty říká, že první skupina se nedotýká; tohle to vynutí.
     """
-    for povinny in ("loli", "shota", "toddlercon", "bestiality"):
+    for povinny in (
+        "loli",
+        "shota",
+        "toddlercon",
+        "bestiality",
+        "aged_down",
+        "young",
+        "toddler",
+        "kindergarten",
+        "elementary_school_student",
+    ):
         assert povinny in ZAKAZANE_TAGY
 
 
@@ -188,6 +205,39 @@ def test_neocekavany_rating_se_nepousti():
     """Když zdroj vrátí něco jiného, než jsme chtěli, je to důvod couvnout."""
     assert je_pouzitelny(**_post(rating="g")) is not None
     assert je_pouzitelny(**_post(rating="s")) is not None
+
+
+def test_chybejici_rating_se_nepousti():
+    """O příspěvku bez ratingu nic nevíme — „nevím" je tady „ne"."""
+    assert je_pouzitelny(**_post(rating=None)) is not None
+    assert je_pouzitelny(**_post(rating="")) is not None
+
+
+@pytest.mark.parametrize("rating", ["e", "explicit", "q", "questionable", "E"])
+def test_explicitni_nebo_questionable_rating_projde(rating):
+    assert je_pouzitelny(**_post(rating=rating)) is None
+
+
+@pytest.mark.parametrize("tag", sorted(KOCKOHOLKA_TAGY))
+def test_kockoholka_projde_s_kazdym_kocicim_tagem(tag):
+    tagy = f"1girl nude {tag}"
+    assert je_kockoholka(tagy)
+    assert je_pouzitelny(**_post(tag_string=tagy), vyzaduj_kockoholku=True) is None
+
+
+@pytest.mark.parametrize("tagy", ["1girl nude", "catgirl nude", "dog_ears nude", "fox_girl"])
+def test_bez_kociciho_tagu_kockoholka_neprojde(tagy):
+    assert je_pouzitelny(**_post(tag_string=tagy), vyzaduj_kockoholku=True) is not None
+    assert je_pouzitelny(**_post(tag_string=tagy)) is None
+
+
+def test_kocici_tag_neprebije_blocklist():
+    assert je_pouzitelny(**_post(tag_string="cat_girl loli"), vyzaduj_kockoholku=True) is not None
+
+
+def test_kockoholci_tagy_jsou_presne_tyto():
+    ocekavane = frozenset({"cat_girl", "cat_ears", "nekomimi", "cat_tail", "animal_ear_fluff"})
+    assert ocekavane == KOCKOHOLKA_TAGY
 
 
 def test_tagy_rozhoduji_i_kdyz_je_zbytek_v_poradku():
