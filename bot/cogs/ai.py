@@ -286,7 +286,7 @@ def _display_name(user: Any) -> str:
 class WhisperView(discord.ui.View):
     """One button: answer the original question privately to its author."""
 
-    TIMEOUT = 120
+    TIMEOUT = 30
 
     def __init__(self, cog: "AICog", author_id: int, query: str) -> None:
         super().__init__(timeout=self.TIMEOUT)
@@ -307,7 +307,8 @@ class WhisperView(discord.ui.View):
             await interaction.response.send_message("Odpověď už máš výš.", ephemeral=True)
             return
         self.used = True
-        await self.cog.whisper_answer(interaction, self.query)
+        self.stop()
+        await self.cog.whisper_answer(interaction, self.query, delete_offer=True)
 
 
 class AICog(commands.Cog):
@@ -830,10 +831,7 @@ class AICog(commands.Cog):
         view = WhisperView(self, message.author.id, query)
         try:
             await message.reply(
-                content=(
-                    "🤫 Tady veřejně neodpovídám. Klikni a odpověď uvidíš jen ty, "
-                    f"nebo se zeptej v {self._allowed_mentions_text()}."
-                ),
+                content="🤫 Odpovím jen tobě.",
                 view=view,
                 mention_author=False,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -842,9 +840,17 @@ class AICog(commands.Cog):
         except Exception as e:
             logger.debug("whisper offer failed: %s", e)
 
-    async def whisper_answer(self, interaction: Interaction, query: str) -> None:
+    async def whisper_answer(
+        self, interaction: Interaction, query: str, delete_offer: bool = False
+    ) -> None:
         """Answer visible only to the asker (button click on a whisper offer)."""
         await interaction.response.defer(ephemeral=True, thinking=True)
+        if delete_offer and interaction.message is not None:
+            # Ephemeral followups hang on the interaction token, not on this message.
+            try:
+                await interaction.message.delete()
+            except Exception as e:
+                logger.debug("whisper offer delete failed: %s", e)
         ai_service = get_ai_service()
         if ai_service is None:
             await interaction.followup.send("AI teď není dostupná.", ephemeral=True)
