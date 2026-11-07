@@ -1,6 +1,6 @@
 # Runtime dependencies (lower bounds). The image installs the exact, hashed
 # versions from requirements.lock; regenerate it with `make lock` after editing.
-discord.py>=2.3.0
+discord.py>=2.7.1
 aiohttp>=3.9.0
 asyncpg>=0.29.0
 python-dotenv>=1.0.0
