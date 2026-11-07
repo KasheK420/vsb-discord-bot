@@ -798,7 +798,7 @@ async def test_learning_aggregates_latest_distinct_eligible_votes_window_and_fre
     profile = await _learning_profile(clean_db, 10, "holka", now)
     assert profile.is_active_for("holka") is True
     assert profile.eligible_vote_count == 6
-    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.0 + 0.60 * 3 / 13)
+    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.0 + 1.20 * 3 / 13)
     assert profile.tag_bonus(("solo", "injected")) == pytest.approx(0.75 * 3 / 13)
     assert dict(profile.tag_affinities)["solo"] == pytest.approx(0.75 * 3 / 13)
     assert "injected" not in dict(profile.tag_affinities)
@@ -880,7 +880,7 @@ async def test_learning_schema_rejects_invalid_post_source_and_keeps_submission_
                 """)}
 
     profile = await _learning_profile(clean_db, 10, "holka", now)
-    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.0 + 0.60 * 5 / 13)
+    assert profile.rule_multiplier("Solo Female") == pytest.approx(1.0 + 1.20 * 5 / 13)
     assert dict(profile.tag_affinities)["female"] == pytest.approx(-0.75 * 5 / 13)
     assert set(constraints) == {
         "daily18_posts_source_kind_check",

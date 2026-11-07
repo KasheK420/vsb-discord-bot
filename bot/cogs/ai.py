@@ -11,6 +11,7 @@ from bot.services.ai_service import BudgetExceededError, RateLimitError
 from bot.services.bot_config_service import get_config_service
 from bot.services.gif_service import GifClient
 from bot.services.search_service import search_web
+from bot.utils import ai_channels
 from bot.utils.ai_helper import (
     ask_ai,
     explain_concept,
@@ -22,7 +23,6 @@ from bot.utils.ai_helper import (
     smart_reply,
     translate_message,
 )
-from bot.utils import ai_channels
 from bot.utils.channel_guard import may_send_to, refuse_and_log
 from bot.utils.degeneral_language import resolve_degeneral_language
 from bot.utils.degeneral_persona import SpontaneousPolicy, is_degeneral_scope, is_sensitive_text
