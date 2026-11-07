@@ -1,63 +1,104 @@
-"""Disabled Hall of Fame must stay inert even with a configured channel."""
+"""Hall of Fame rules (2026-11-07) and the disabled switch."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from bot.cogs.hall_of_fame_cog import HallOfFameCog
+from bot.cogs.hall_of_fame_cog import HallOfFameCog, decide, hof_footer, is_public_source
 from bot.database.database_service import database_service
+
+
+def _config(**overrides):
+    base = dict(
+        hall_of_fame_enabled=False,
+        hall_of_fame_channel_id=321,
+        hall_of_fame_proposal_channel_id=654,
+        hall_of_shame_channel_id=987,
+        fame_star_threshold=5,
+        fame_proposal_threshold=5,
+        fame_max_age_days=7,
+        guild_id=1,
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
 
 
 @pytest.fixture
 def cog(monkeypatch):
     monkeypatch.setattr(database_service, "pool", object())
-    return HallOfFameCog(SimpleNamespace(config=SimpleNamespace(hall_of_fame_channel_id=321)))
+    return HallOfFameCog(SimpleNamespace(config=_config()))
+
+
+def _payload(**kw):
+    base = dict(guild_id=1, channel_id=10, message_id=123, member=SimpleNamespace(bot=False))
+    base.update(kw)
+    return SimpleNamespace(**base)
 
 
 @pytest.mark.asyncio
-async def test_reaction_event_cannot_start_hof_work_when_disabled(cog, monkeypatch):
-    check = AsyncMock()
-    monkeypatch.setattr(cog, "_check_message", check)
-    reaction = SimpleNamespace(message=SimpleNamespace(guild=object()))
-    await cog.on_reaction_add(reaction, SimpleNamespace())
-    check.assert_not_awaited()
+async def test_disabled_hof_ignores_reactions(cog):
+    cog._schedule = lambda *a: pytest.fail("must not schedule work when disabled")
+    await cog.on_raw_reaction_add(_payload())
 
 
 @pytest.mark.asyncio
-async def test_direct_check_cannot_enumerate_reactors_when_disabled(cog, monkeypatch):
-    count = AsyncMock(return_value=50)
-    monkeypatch.setattr(cog, "_effective_reaction_count", count)
+async def test_enabled_hof_schedules_one_check_per_message(monkeypatch):
+    monkeypatch.setattr(database_service, "pool", object())
+    cog = HallOfFameCog(SimpleNamespace(config=_config(hall_of_fame_enabled=True)))
+    calls = []
+    cog._schedule = lambda ch, mid: calls.append((ch, mid))
+    await cog.on_raw_reaction_add(_payload())
+    await cog.on_raw_reaction_add(_payload(member=SimpleNamespace(bot=True)))
+    await cog.on_raw_reaction_add(_payload(guild_id=2))
+    await cog.on_raw_reaction_add(_payload(channel_id=321))  # the Hall itself
+    assert calls == [(10, 123)]
+
+
+@pytest.mark.asyncio
+async def test_disabled_hof_cannot_post(cog, monkeypatch):
     from bot.database.queries.hof_queries import HOFQueries
 
     was_posted = AsyncMock(return_value=False)
     monkeypatch.setattr(HOFQueries, "was_posted", was_posted)
-    message = SimpleNamespace(
-        id=123,
-        guild=object(),
-        author=SimpleNamespace(bot=False),
-        channel=SimpleNamespace(id=99),
-        reactions=[SimpleNamespace(count=50)],
-    )
-    await cog._check_message(message)
-    count.assert_not_awaited()
+    assert await cog._post_to_hof(SimpleNamespace(id=1), 50, source="stars") is False
     was_posted.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_direct_post_cannot_read_or_write_database_when_disabled(cog, monkeypatch):
-    from bot.database.queries.hof_queries import HOFQueries
+@pytest.mark.parametrize(
+    "stars,anyone,expected",
+    [
+        (5, 5, "hall"),
+        (5, 20, "hall"),
+        (4, 9, "propose"),
+        (0, 5, "propose"),
+        (4, 4, "none"),
+        (0, 0, "none"),
+    ],
+)
+def test_stars_go_straight_in_other_reactions_become_proposals(stars, anyone, expected):
+    assert decide(stars, anyone, 5, 5) == expected
 
-    was_posted = AsyncMock(return_value=True)
-    monkeypatch.setattr(HOFQueries, "was_posted", was_posted)
-    await cog._post_to_hof(SimpleNamespace(id=123), 50)
-    was_posted.assert_not_awaited()
+
+def test_footer_explains_automatic_stars():
+    text = hof_footer(5, "stars")
+    assert "5" in text and "automaticky" in text and "⭐" in text
+    assert "admini" in hof_footer(5, "approved")
 
 
-@pytest.mark.asyncio
-async def test_enabled_hof_reaction_still_reaches_existing_checker():
-    cog = HallOfFameCog(SimpleNamespace(config=SimpleNamespace(hall_of_fame_enabled=True)))
-    cog._check_message = AsyncMock()
-    message = SimpleNamespace(guild=object())
-    await cog.on_reaction_add(SimpleNamespace(message=message), SimpleNamespace())
-    cog._check_message.assert_awaited_once_with(message)
+class _Channel(SimpleNamespace):
+    def permissions_for(self, role):
+        return SimpleNamespace(view_channel=self.public)
+
+
+def test_only_public_non_nsfw_channels_feed_the_hall():
+    guild = SimpleNamespace(default_role=object())
+    public = _Channel(id=1, guild=guild, nsfw=False, public=True)
+    private = _Channel(id=2, guild=guild, nsfw=False, public=False)
+    nsfw = _Channel(id=3, guild=guild, nsfw=True, public=True)
+    excluded = _Channel(id=4, guild=guild, nsfw=False, public=True)
+    assert is_public_source(public, {4})
+    assert not is_public_source(private, {4})
+    assert not is_public_source(nsfw, {4})
+    assert not is_public_source(excluded, {4})
+    assert not is_public_source(None, set())

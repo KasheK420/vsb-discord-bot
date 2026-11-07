@@ -171,6 +171,42 @@ class ShameQueries:
         return [dict(r) for r in rows]
 
     @staticmethod
+    async def leaderboard_since(
+        pool: asyncpg.Pool, *, days: int | None, by: str = "total", limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """Leaderboard counted from ``shame_events`` within the last ``days``.
+
+        ``days=None`` means all time. Counting events rather than the
+        cumulative ``shame_stats`` lets old offences expire from the ranking
+        without deleting the history moderators still need.
+        """
+        if pool is None:
+            return []
+        limit = max(1, min(200, int(limit)))
+        col = normalize_metric(by) if by != "total" else None
+        order_expr = col or "total"
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"""
+                SELECT user_id,
+                       count(*) FILTER (WHERE kind = 'warn')::int    AS warnings,
+                       count(*) FILTER (WHERE kind = 'kick')::int    AS kicks,
+                       count(*) FILTER (WHERE kind = 'ban')::int     AS bans,
+                       count(*) FILTER (WHERE kind = 'timeout')::int AS timeouts,
+                       count(*)::int                                 AS total,
+                       max(at)                                       AS last_at
+                FROM shame_events
+                WHERE $1::int IS NULL OR at > now() - make_interval(days => $1::int)
+                GROUP BY user_id
+                ORDER BY {order_expr} DESC, last_at DESC, user_id ASC
+                LIMIT $2
+                """,
+                days,
+                limit,
+            )
+        return [dict(r) for r in rows if r[order_expr] > 0]
+
+    @staticmethod
     async def get_recent_events(
         pool: asyncpg.Pool, user_id: int, limit: int = 10
     ) -> list[dict[str, Any]]:

@@ -1642,8 +1642,9 @@ class SmartModerationService:
         """
         actions_config = self.config.get("actions", {})
 
-        # Persist the warning regardless of dry-run (review/audit trail).
-        await self._persist_warning(message, action, warning)
+        # Offences are recorded only when something really happened to the
+        # user (below), never for review_only or dry-run: the record is now
+        # also posted to the public Hall of Shame channel.
 
         # review_only: never punitive. Queue for manual review, do not delete on punishment path.
         if action == "review_only":
@@ -1674,6 +1675,7 @@ class SmartModerationService:
 
         if action == "dm_warning":
             await self._send_warning_dm(message, warning)
+            await self._persist_warning(message, action, warning)
 
         elif action.startswith("timeout:"):
             # MUTE-FIRST: escalating timeout. Duration is baked into the action
@@ -1683,7 +1685,8 @@ class SmartModerationService:
             except (ValueError, IndexError):
                 seconds = self.escalation_timeout_seconds(0)
             seconds = max(1, min(seconds, MAX_TIMEOUT_SECONDS))
-            await self._timeout_user(message, timedelta(seconds=seconds), warning)
+            if await self._timeout_user(message, timedelta(seconds=seconds), warning):
+                await self._persist_warning(message, f"timeout:{seconds}", warning)
 
         elif action == "kick":
             # Kick requires human confirmation (no autonomous kick).
@@ -1733,37 +1736,27 @@ class SmartModerationService:
         Persist the warning to the existing shame_* tables. Graceful no-op when
         the DB pool is unavailable (never raises).
         """
-        try:
-            from ..database.database_service import database_service
-            from ..database.queries.shame_queries import ShameQueries
-        except Exception:
-            return
+        from .shame_service import kind_for_moderation_action, record_action
 
-        pool = getattr(database_service, "pool", None)
-        if pool is None:
+        kind = kind_for_moderation_action(action)
+        if kind is None:
+            # review_only / none: nothing happened to the user, so it is not
+            # an offence (it used to be stored as a warning).
             return
-
-        kind_map = {
-            "dm_warning": "warn",
-            "review_only": "warn",
-            "kick": "kick",
-            "ban": "ban",
-        }
-        if action.startswith("timeout:"):
-            kind = "timeout"
-        else:
-            kind = kind_map.get(action, "warn")
         reason = ", ".join(warning.get("violations", [])[:5]) or warning.get("ai_reason", "")
-        try:
-            await ShameQueries.add_event(
-                pool,
-                user_id=int(message.author.id),
-                kind=kind,
-                reason=reason[:500],
-                moderator_id=None,
-            )
-        except Exception as e:
-            logger.warning("[Moderation] failed to persist warning: %s", e)
+        label = None
+        if action.startswith("timeout:"):
+            label = f"Timeout {action.split(':', 1)[1]}"
+        await record_action(
+            getattr(self, "bot", None),
+            user=message.author,
+            kind=kind,
+            reason=reason,
+            channel_id=getattr(message.channel, "id", None),
+            content=message.content or "",
+            rule=f"Automatická moderace: {reason}" if reason else "Automatická moderace",
+            action_label=label,
+        )
 
     async def _send_warning_dm(self, message: discord.Message, warning: dict):
         """Send warning via DM"""
@@ -1829,8 +1822,10 @@ class SmartModerationService:
                         context=f"Failed to send warning to {message.author.id}",
                     )
 
-    async def _timeout_user(self, message: discord.Message, duration: timedelta, warning: dict):
-        """Timeout user with explanation"""
+    async def _timeout_user(
+        self, message: discord.Message, duration: timedelta, warning: dict
+    ) -> bool:
+        """Timeout user with explanation. True when the timeout was applied."""
         try:
             until = datetime.now(UTC) + duration
             await message.author.timeout(
@@ -1875,6 +1870,7 @@ class SmartModerationService:
                         error=e,
                         context="Failed to generate timeout explanation with AI",
                     )
+            return True
 
         except discord.Forbidden:
             logger.warning(f"Cannot timeout user {message.author.id} - insufficient permissions")
@@ -1884,6 +1880,7 @@ class SmartModerationService:
                     error=Exception("Insufficient permissions to timeout user"),
                     context=f"Cannot timeout user {message.author.id}",
                 )
+            return False
 
     async def _kick_user(self, message: discord.Message, warning: dict):
         """Kick user from server"""
@@ -2204,6 +2201,17 @@ class SmartModerationService:
                 datetime.now(UTC) + timedelta(minutes=5),
                 reason="Message spam - rate limit exceeded",
             )
+            from .shame_service import record_action
+
+            await record_action(
+                self.bot,
+                user=message.author,
+                kind="timeout",
+                reason="Spam zprávami (překročen limit)",
+                channel_id=getattr(message.channel, "id", None),
+                rule="Automatická moderace: spam zprávami",
+                action_label="Timeout 5 min",
+            )
 
             if self.embed_logger:
                 await self.embed_logger.log_custom(
@@ -2343,6 +2351,17 @@ class SmartModerationService:
                 return
 
             await member.timeout(datetime.now(UTC) + timedelta(minutes=2), reason="Reaction spam")
+            from .shame_service import record_action
+
+            await record_action(
+                self.bot,
+                user=member,
+                kind="timeout",
+                reason="Spam reakcemi (překročen limit)",
+                channel_id=getattr(channel, "id", None),
+                rule="Automatická moderace: spam reakcemi",
+                action_label="Timeout 2 min",
+            )
             if self.embed_logger:
                 await self.embed_logger.log_custom(
                     service="Smart Moderation",
@@ -3181,10 +3200,26 @@ class _StaffActionView(discord.ui.View):
         guild = interaction.guild
         member = guild.get_member(self.target.id) if guild else None
         try:
+            done = False
             if self.kind == "ban":
                 await guild.ban(self.target, reason=reason, delete_message_days=1)
+                done = True
             elif self.kind == "kick" and member:
                 await member.kick(reason=reason)
+                done = True
+            if done:
+                from .shame_service import record_action
+
+                violations = ", ".join(self.warning.get("violations", [])[:5])
+                await record_action(
+                    interaction.client,
+                    user=self.target,
+                    kind=self.kind,
+                    reason=violations,
+                    moderator=interaction.user,
+                    content=self.warning.get("message_content", "") or "",
+                    rule=f"Automatická moderace (potvrzeno): {violations}",
+                )
             await interaction.response.edit_message(
                 content=f"✅ {self.kind.upper()} provedeno na <@{self.target.id}> (potvrdil <@{interaction.user.id}>).",
                 view=None,

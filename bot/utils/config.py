@@ -176,6 +176,14 @@ class Config:
     hall_of_fame_enabled: bool = _env_bool("HALL_OF_FAME_ENABLED", False)
     hall_of_fame_channel_id: int = int(os.getenv("HALL_OF_FAME_CHANNEL_ID", "0") or "0")
     fame_reaction_threshold: int = int(os.getenv("FAME_REACTION_THRESHOLD", "20") or "20")
+    # 2026-11-07 rules: ⭐ from N people = straight into the Hall of Fame; any
+    # reactions from N people = proposal for admins to approve.
+    fame_star_threshold: int = int(os.getenv("FAME_STAR_THRESHOLD", "5") or "5")
+    fame_proposal_threshold: int = int(os.getenv("FAME_PROPOSAL_THRESHOLD", "5") or "5")
+    fame_max_age_days: int = int(os.getenv("FAME_MAX_AGE_DAYS", "7") or "7")
+    hall_of_fame_proposal_channel_id: int = int(
+        os.getenv("HALL_OF_FAME_PROPOSAL_CHANNEL_ID", "1563181668486094848") or "0"
+    )
     hall_of_shame_channel_id: int = int(os.getenv("HALL_OF_SHAME_CHANNEL_ID", "0") or "0")
 
     # Economy / XP

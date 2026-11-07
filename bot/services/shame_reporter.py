@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import Any
 
 import discord
 
@@ -46,7 +47,7 @@ class ShameAction:
     content: str = ""  # what they wrote
     trigger: str = ""  # the specific keyword/signal, if any
     severity: str = "block"  # block | warn | info
-    moderator: discord.abc.User | None = None  # set for manual actions
+    moderator: Any = None  # set for manual actions; anything with ``.mention``
     # Zásah, který nevypovídá o člověku, ale o jeho účtu — typicky honeypot.
     # Mění celé vyznění záznamu z „tenhle porušil pravidla“ na „tenhle účet je
     # nejspíš napadený, pozor na to, co rozesílá“.
@@ -89,8 +90,10 @@ def build_embed(event: ShameAction) -> discord.Embed:
     if event.likely_compromised:
         return _build_compromised_embed(event)
 
+    # Manual and audit-log actions have no message to quote; the old
+    # "(bez textu — příloha nebo embed)" placeholder would be misleading there.
     embed = discord.Embed(
-        description=quote_content(event.content),
+        description=quote_content(event.content) if (event.content or "").strip() else None,
         color=_colour(event.severity),
     )
     embed.set_author(
