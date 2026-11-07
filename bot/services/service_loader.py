@@ -11,6 +11,7 @@ from bot.services.logging_service import EmbedLogger, LogLevel
 from bot.services.onboarding_service import OnboardingService
 from bot.services.smart_moderation_service import SmartModerationService
 from bot.utils.ai_helper import get_ai_service, init_ai_service
+from bot.utils.background import spawn
 from bot.utils.webserver import OAuthWebServer
 
 logger = logging.getLogger(__name__)
@@ -68,7 +69,7 @@ async def init_core_services(bot: discord.Client, config):
                     error=e,
                     context="Authentication service initialization failed",
                 )
-            except:
+            except Exception:
                 pass
         raise
 
@@ -89,7 +90,7 @@ async def init_core_services(bot: discord.Client, config):
                     error=e,
                     context="OAuth web server initialization failed",
                 )
-            except:
+            except Exception:
                 pass
         raise
 
@@ -110,7 +111,7 @@ async def init_core_services(bot: discord.Client, config):
                     error=e,
                     context="Onboarding service initialization failed",
                 )
-            except:
+            except Exception:
                 pass
         # Don't raise - onboarding is not critical
 
@@ -368,7 +369,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
         if database_service.pool is not None:
             from bot.services.kb_service import sync_kb_directory
 
-            asyncio.create_task(sync_kb_directory(database_service.pool), name="kb-sync")
+            spawn(sync_kb_directory(database_service.pool), name="kb-sync")
 
         # Počty do panelu běhu, který si drží `main._update_startup_status`.
         # Vlastní panel tady nevzniká schválně — jeden aktualizovaný embed už
@@ -487,7 +488,7 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
                 await embed_logger.log_error(
                     service="Service Loader", error=e, context="AI service initialization failed"
                 )
-            except:
+            except Exception:
                 pass
         # Don't raise - AI is not critical for basic bot operation
 
@@ -539,7 +540,7 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
                     error=e,
                     context="Moderation service initialization failed",
                 )
-            except:
+            except Exception:
                 pass
         # Don't raise - moderation is not critical for basic bot operation
 

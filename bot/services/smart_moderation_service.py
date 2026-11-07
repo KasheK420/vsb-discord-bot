@@ -37,6 +37,7 @@ from ..database.queries.moderation_queue_queries import (
 )
 from ..database.queries.user_warning_state_queries import UserWarningStateQueries
 from ..utils.ai_helper import ask_ai, moderate_message
+from ..utils.background import spawn
 from ..utils.config import Config
 from .logging_service import LogLevel
 
@@ -2739,6 +2740,17 @@ class SmartModerationService:
             if not self.user_reaction_limits[user_id]:
                 del self.user_reaction_limits[user_id]
 
+        # Spam-detection history only matters for minutes; drop idle users so
+        # the dicts don't grow with every member who ever wrote a message.
+        for user_id in list(self.user_message_history.keys()):
+            history = self.user_message_history[user_id]
+            if not history or current_time - history[-1]["timestamp"] > 600:
+                del self.user_message_history[user_id]
+        for user_id in list(self.user_cross_channel.keys()):
+            events = self.user_cross_channel[user_id]
+            if not events or current_time - events[-1][2] > 600:
+                del self.user_cross_channel[user_id]
+
         # Clean old warnings (keep for configured duration)
         retention_days = self.config.get("logging", {}).get("store_user_history_days", 90)
         cutoff_time = datetime.now(UTC) - timedelta(days=retention_days)
@@ -2941,7 +2953,7 @@ class SmartModerationService:
         self._ai_calls_date = date.today()
 
         if self.embed_logger:
-            asyncio.create_task(
+            spawn(
                 self.embed_logger.log_custom(
                     service="Smart Moderation",
                     title="Daily Limits Reset",

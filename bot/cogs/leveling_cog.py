@@ -14,6 +14,7 @@
 # shown here always matches the one economy_cog persists.
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 
@@ -262,7 +263,8 @@ class LevelingCog(commands.Cog):
             avatar_bytes = None
 
         try:
-            png = render_rank_card(
+            png = await asyncio.to_thread(
+                render_rank_card,
                 username=user.display_name,
                 avatar_bytes=avatar_bytes,
                 level=level,

@@ -36,6 +36,7 @@ from bot.services.ai_routing import (
 )
 from bot.services.anthropic_client import AnthropicClient, ProviderError, classify_error
 from bot.services.logging_service import EmbedLogger, LogCategory, LogLevel
+from bot.utils.background import spawn
 from bot.utils.degeneral_language import resolve_degeneral_language
 from bot.utils.degeneral_persona import (
     build_degeneral_persona,
@@ -2462,9 +2463,7 @@ Provide 3-5 actionable suggestions."""
             # Dlouhodobá paměť se aktualizuje na pozadí — odpověď na ni nečeká.
             if not private_room:
                 try:
-                    asyncio.create_task(
-                        self.maybe_update_user_memory(str(user_id), user_message, reply)
-                    )
+                    spawn(self.maybe_update_user_memory(str(user_id), user_message, reply))
                 except RuntimeError:  # pragma: no cover - žádný běžící loop (testy)
                     pass
 
