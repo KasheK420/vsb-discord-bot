@@ -184,6 +184,14 @@ class Config:
     hall_of_fame_proposal_channel_id: int = int(
         os.getenv("HALL_OF_FAME_PROPOSAL_CHANNEL_ID", "1563181668486094848") or "0"
     )
+    # Channels (and their threads) the Hall of Fame never takes posts from.
+    hall_of_fame_excluded_channel_ids: list[int] = field(
+        default_factory=lambda: [
+            int(x)
+            for x in _split_csv("HALL_OF_FAME_EXCLUDED_CHANNEL_IDS", "690424189173235763")
+            if x.strip().isdigit()
+        ]
+    )
     hall_of_shame_channel_id: int = int(os.getenv("HALL_OF_SHAME_CHANNEL_ID", "0") or "0")
 
     # Economy / XP

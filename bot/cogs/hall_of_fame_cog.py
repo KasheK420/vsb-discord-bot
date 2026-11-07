@@ -167,6 +167,11 @@ class HallOfFameCog(commands.Cog):
             )
             if cid
         }
+        # Owner-excluded channels (e.g. 690424189173235763); threads inherit
+        # this through is_public_source's parent check.
+        self.excluded.update(
+            int(cid) for cid in (getattr(cfg, "hall_of_fame_excluded_channel_ids", None) or [])
+        )
         self._famed: set[int] = set()
         self._famed_max = 4096
         self._last_check: dict[int, float] = {}
