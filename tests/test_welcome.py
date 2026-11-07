@@ -27,13 +27,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.welcome_cog import (  # noqa: E402
+from bot.cogs.welcome_cog import (
     WelcomeCog,
     _defang_mentions,
     _poem_farewell_fallback,
     _poem_welcome_fallback,
 )
-from bot.services.ai_service import BudgetExceededError  # noqa: E402
+from bot.services.ai_service import BudgetExceededError
 
 # --------------------------------------------------------------------------- #
 # _defang_mentions

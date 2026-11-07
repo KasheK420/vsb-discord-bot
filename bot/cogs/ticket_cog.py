@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 from dataclasses import dataclass
@@ -671,10 +672,8 @@ class TicketCog(commands.Cog):
         )
         if row is None:
             # Lost a race against the partial-unique index -> user already has one.
-            try:
+            with contextlib.suppress(discord.HTTPException):
                 await thread.delete()
-            except discord.HTTPException:
-                pass
             return await interaction.followup.send(
                 "Už máš otevřený ticket. Nejdřív ho prosím zavři.", ephemeral=True
             )
@@ -686,10 +685,8 @@ class TicketCog(commands.Cog):
         self._ticket_threads[thread.id] = int(row["id"])
 
         # Add the opener to the private thread and post the control panel.
-        try:
+        with contextlib.suppress(discord.HTTPException):
             await thread.add_user(interaction.user)
-        except discord.HTTPException:
-            pass
 
         staff_mentions = self._staff_mentions(guild)
         embed = discord.Embed(

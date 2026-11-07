@@ -32,15 +32,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.auth_management_cog import (  # noqa: E402
+from bot.cogs.auth_management_cog import (
     next_wave_action,
     should_start_campaign,
     sso_managed_role_ids,
     wave_size_for,
 )
-from bot.database.queries.reverification_queries import current_campaign  # noqa: E402
-from bot.services.incident_service import IncidentTracker, fingerprint  # noqa: E402
-from bot.services.logging_service import LogCategory, LogLevel, discord_log_policy  # noqa: E402
+from bot.database.queries.reverification_queries import current_campaign
+from bot.services.incident_service import IncidentTracker, fingerprint
+from bot.services.logging_service import LogCategory, LogLevel, discord_log_policy
 
 
 class FakeConfig:
@@ -566,6 +566,5 @@ def test_tempo_je_pod_hranici_hromadne_rozesilky():
 
 
 def test_pilotni_vlna_je_mensi_nez_bezna():
-    import bot.cogs.auth_management_cog as mod
 
     assert wave_size_for(0) < wave_size_for(1)

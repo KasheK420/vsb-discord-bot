@@ -29,22 +29,22 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
-from bot.database.queries.bot_config_queries import BotConfigQueries  # noqa: E402
-from bot.database.queries.bot_logs_queries import parse_delete_count  # noqa: E402
-from bot.database.queries.moderation_queue_queries import (  # noqa: E402
+from bot.database.queries.bot_config_queries import BotConfigQueries
+from bot.database.queries.bot_logs_queries import parse_delete_count
+from bot.database.queries.moderation_queue_queries import (
     ModerationQueueQueries,
     is_stale_pending,
     normalize_severity,
     severity_from_score,
 )
-from bot.services.bot_config_service import (  # noqa: E402
+from bot.services.bot_config_service import (
     BotConfigService,
     build_effective,
     deep_merge,
     filter_overlay,
 )
-from bot.services.bot_log_sink import COLLAPSE_WINDOW_S, DBLogHandler, level_name  # noqa: E402
-from bot.services.smart_moderation_service import SmartModerationService  # noqa: E402
+from bot.services.bot_log_sink import COLLAPSE_WINDOW_S, DBLogHandler, level_name
+from bot.services.smart_moderation_service import SmartModerationService
 
 # --------------------------------------------------------------------------- #
 # helpers

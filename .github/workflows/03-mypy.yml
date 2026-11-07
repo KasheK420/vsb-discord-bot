@@ -2,8 +2,11 @@ name: Mypy Type Check
 
 on:
   push:
-    branches: [ main, master, dev, develop, stage* ]
+    branches: [ main ]
   pull_request:
+
+permissions:
+  contents: read
 
 concurrency:
   group: mypy-${{ github.ref }}
@@ -12,50 +15,19 @@ concurrency:
 jobs:
   mypy:
     runs-on: ubuntu-latest
-    # Advisory: the codebase has ~1000 findings under the strict config in
-    # pyproject.toml. Keep the signal without blocking deploys until the
-    # typing debt is addressed.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.11'
 
-      - name: Install deps
+      - name: Install dependencies
         run: |
-          pip install -r requirements.txt
-          pip install mypy
+          pip install --require-hashes -r requirements.lock
+          pip install $(grep -E '^mypy==' requirements-dev.txt)
 
+      # Modules with typing debt are listed in pyproject.toml ([tool.mypy]
+      # overrides, ignore_errors); everything else must type-check.
       - name: mypy
         run: mypy bot
-
-  daily18-mypy:
-    name: Daily18 mypy (required)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install deps
-        run: |
-          pip install -r requirements.txt
-          pip install mypy
-
-      - name: mypy Daily18 exact eight-file gate
-        run: >-
-          mypy
-          bot/utils/daily18_redgifs.py
-          bot/utils/daily18_facts.py
-          bot/utils/daily18_rating.py
-          bot/utils/daily18_submissions.py
-          bot/utils/daily18_components.py
-          bot/services/daily18_service.py
-          bot/database/queries/daily18_queries.py
-          bot/cogs/daily18_cog.py

@@ -30,8 +30,8 @@ if ROOT not in sys.path:
 
 from datetime import UTC
 
-from bot.cogs.economy_cog import _cooldown_ok  # noqa: E402
-from bot.database.queries.economy_queries import (  # noqa: E402
+from bot.cogs.economy_cog import _cooldown_ok
+from bot.database.queries.economy_queries import (
     XP_PER_LEVEL_UNIT,
     EconomyQueries,
     level_to_xp,

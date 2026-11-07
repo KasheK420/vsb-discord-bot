@@ -19,8 +19,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.health_cog import HealthCog  # noqa: E402
-from bot.services.health_service import (  # noqa: E402
+from bot.cogs.health_cog import HealthCog
+from bot.services.health_service import (
     _bytes_h,
     _fmt_bool,
     _format_duration,

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import time
+from typing import ClassVar
 
 import discord
 from discord import Interaction, app_commands
@@ -432,7 +433,7 @@ class LeaderboardView(discord.ui.View):
     """Paged leaderboard. Prev/Next buttons re-query a single page (10 rows)."""
 
     PAGE_SIZE = 10
-    _LABELS = {
+    _LABELS: ClassVar[dict[str, str]] = {
         "xp": "XP",
         "points": "Body",
         "messages": "Zprávy",

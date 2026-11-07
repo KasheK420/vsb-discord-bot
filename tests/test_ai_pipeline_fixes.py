@@ -25,7 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.services.ai_service import AIService, RateLimitError  # noqa: E402
+from bot.services.ai_service import AIService, RateLimitError
 
 
 @pytest.fixture

@@ -19,8 +19,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.services.ai_service import AIService  # noqa: E402
-from bot.utils.vsb_katalog import _fact_line, extract_candidates  # noqa: E402
+from bot.services.ai_service import AIService
+from bot.utils.vsb_katalog import _fact_line, extract_candidates
 
 
 def _service() -> AIService:

@@ -20,7 +20,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.utils.temp_voice_logic import (  # noqa: E402
+from bot.utils.temp_voice_logic import (
     MAX_CHANNEL_NAME,
     can_claim_ownership,
     clamp_user_limit,

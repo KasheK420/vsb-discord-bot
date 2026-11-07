@@ -31,14 +31,14 @@ def progress_pct(xp: int, current_floor: int, next_floor: int) -> int:
     if span <= 0:
         return 100
     done = xp - current_floor
-    pct = int(round(done * 100 / span))
+    pct = round(done * 100 / span)
     return max(0, min(100, pct))
 
 
 def render_bar(pct: int, width: int = 20, *, fill: str = "█", empty: str = "░") -> str:
     """Pure text progress bar of ``width`` chars for a 0..100 percentage."""
     pct = max(0, min(100, int(pct)))
-    filled = int(round(pct * width / 100))
+    filled = round(pct * width / 100)
     filled = max(0, min(width, filled))
     return fill * filled + empty * (width - filled)
 

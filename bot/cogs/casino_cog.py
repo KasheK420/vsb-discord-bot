@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import secrets
+from typing import ClassVar
 
 import discord
 from discord import Interaction, app_commands
@@ -241,10 +243,8 @@ class CasinoCog(commands.Cog):
         # in (a concurrent buy during the awaits may have already grown the pool,
         # so add rather than overwrite) and persist so it survives a restart.
         self.lottery_pool += carry
-        try:
+        with contextlib.suppress(Exception):
             await LotteryQueries.reset_round(database_service.pool, self.lottery_pool)
-        except Exception:
-            pass
 
     @draw_lottery.before_loop
     async def _before_draw_lottery(self):
@@ -620,8 +620,8 @@ class BlackjackView(_SafeView):
         self.player.append(self.deck.pop())
         self.dealer.append(self.deck.pop())
 
-        p_total, p_bj = _hand_total(self.player)
-        d_total, d_bj = _hand_total(self.dealer)
+        _p_total, p_bj = _hand_total(self.player)
+        _d_total, d_bj = _hand_total(self.dealer)
 
         if p_bj or d_bj:
             await asyncio.sleep(0.5)
@@ -827,15 +827,13 @@ class BlackjackView(_SafeView):
             return
         self.closed = True
         # auto-stand
-        try:
+        with contextlib.suppress(Exception):
             await self._finish(final=True)
-        except Exception:
-            pass
 
 
 # ================= RPS VIEW =================
 class RPSView(_SafeView):
-    CHOICES = [("✊", "rock"), ("✋", "paper"), ("✌️", "scissors")]
+    CHOICES: ClassVar[list[tuple[str, str]]] = [("✊", "rock"), ("✋", "paper"), ("✌️", "scissors")]
 
     def __init__(self, cog: CasinoCog, user_id: int, bet: int):
         super().__init__(timeout=90)
@@ -1165,9 +1163,9 @@ class MinesView(_SafeView):
 
 # ================= ROULETTE VIEW =================
 class RouletteView(_SafeView):
-    REDS = {1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36}
+    REDS: ClassVar[set[int]] = {1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36}
     BLACKS = set(range(1, 37)) - REDS
-    GREEN = {0}
+    GREEN: ClassVar[set[int]] = {0}
 
     def __init__(self, cog: CasinoCog, user_id: int, balance: int, unit_bet: int = 10):
         super().__init__(timeout=300)
@@ -1465,7 +1463,7 @@ class RouletteView(_SafeView):
             text = f"Výsledek: {outcome}\nBilance: **{delta:+d}** • Nový zůstatek: **{new_bal}**"
             # lock bets after round
             for c in self.children:
-                if isinstance(c, discord.ui.Button) or isinstance(c, discord.ui.Select):
+                if isinstance(c, (discord.ui.Button, discord.ui.Select)):
                     c.disabled = True
             await self._safe_edit(itx, embed=self.build_embed(text), view=self)
         finally:
@@ -1473,7 +1471,7 @@ class RouletteView(_SafeView):
 
     async def on_timeout(self) -> None:
         for c in self.children:
-            if isinstance(c, discord.ui.Button) or isinstance(c, discord.ui.Select):
+            if isinstance(c, (discord.ui.Button, discord.ui.Select)):
                 c.disabled = True
 
 

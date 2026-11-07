@@ -6,6 +6,7 @@ Fixed CAS Authentication Service - handles duplicate users and state management
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -380,7 +381,7 @@ class AuthService:
         # state we cannot persist (and cannot validate on callback) would silently
         # fail later. Tell the user clearly instead.
         if self.db_pool is None:
-            try:
+            with contextlib.suppress(Exception):
                 await interaction.response.send_message(
                     "⚠️ Ověření je dočasně nedostupné (výpadek databáze). "
                     "Zkus to prosím za chvíli.\n"
@@ -388,8 +389,6 @@ class AuthService:
                     "Please try again shortly.",
                     ephemeral=True,
                 )
-            except Exception:
-                pass
             logger.warning("handle_auth_button: db_pool is None, refused auth start")
             return
 
@@ -944,9 +943,11 @@ class AuthService:
                 jen_web=True,
             )
 
-        async with aiohttp.ClientSession() as session:
-            async with session.get(validate_url, timeout=15) as resp:
-                xml_response = await resp.text()
+        async with (
+            aiohttp.ClientSession() as session,
+            session.get(validate_url, timeout=15) as resp,
+        ):
+            xml_response = await resp.text()
 
         try:
             root = ET.fromstring(xml_response)
@@ -1020,8 +1021,10 @@ class AuthService:
         # Always work with BIGINT-compatible integers for DB columns
         try:
             discord_user_id_int = int(discord_user_id)
-        except ValueError:
-            raise ValueError(f"Invalid discord_user_id (not an integer): {discord_user_id}")
+        except ValueError as err:
+            raise ValueError(
+                f"Invalid discord_user_id (not an integer): {discord_user_id}"
+            ) from err
 
         login = user_info.get("uid", "").lower()
         email = user_info.get("mail", "")

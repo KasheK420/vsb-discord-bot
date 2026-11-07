@@ -22,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.server_log_cog import (  # noqa: E402
+from bot.cogs.server_log_cog import (
     _env_flag,
     account_age_days,
     diff_roles,
@@ -166,13 +166,13 @@ def test_env_flag_empty_string_uses_default(monkeypatch):
 # (regression: _safe_send bypassed routing and spammed the root channel).
 # --------------------------------------------------------------------------- #
 
-import asyncio  # noqa: E402
-from collections import deque  # noqa: E402
+import asyncio
+from collections import deque
 
-import discord  # noqa: E402
+import discord
 
-from bot.cogs.server_log_cog import ServerLogCog  # noqa: E402
-from bot.services.logging_service import LogCategory  # noqa: E402
+from bot.cogs.server_log_cog import ServerLogCog
+from bot.services.logging_service import LogCategory
 
 
 def _make_cog(embed_logger):

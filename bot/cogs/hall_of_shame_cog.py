@@ -1,6 +1,7 @@
 # bot/cogs/hall_of_shame_cog.py
 from __future__ import annotations
 
+import contextlib
 import logging
 
 import discord
@@ -258,15 +259,13 @@ class HallOfShameCog(commands.Cog):
             )
         deleted = await ShameQueries.clear_user(database_service.pool, user.id)
         if self.embed_logger:
-            try:
+            with contextlib.suppress(Exception):
                 await self.embed_logger.log_custom(
                     service="HallOfShame",
                     title="Shame záznamy smazány",
                     description=f"<@{itx.user.id}> vymazal/a přestupky uživatele <@{user.id}>",
                     fields={"Smazané události": str(deleted)},
                 )
-            except Exception:
-                pass
         await itx.followup.send(
             f"🧹 Smazáno **{deleted}** událostí uživatele **{user}**.", ephemeral=True
         )

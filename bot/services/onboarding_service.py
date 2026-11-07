@@ -490,7 +490,7 @@ class OnboardingService:
             f"Account age: {account_age_days:.1f} days - Risk: {risk_level}"
         )
 
-    async def handle_user_leave(self, member: discord.Member, was_verified: bool = None):
+    async def handle_user_leave(self, member: discord.Member, was_verified: bool | None = None):
         """Handle user leaving the server with logging."""
         verification_status = (
             "✅ Verified"

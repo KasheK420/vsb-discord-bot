@@ -14,7 +14,7 @@ jobs:
 
     services:
       postgres:
-        # Stejná major verze jako produkce (docker-compose.yml: postgres:15-alpine).
+        # Same major version as production.
         image: postgres:15-alpine
         env:
           POSTGRES_USER: itest
@@ -37,18 +37,17 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
-          python-version: '3.12'
+          python-version: '3.11'
 
       - name: Install dependencies
         run: |
           uv venv --clear
-          uv pip install -r requirements.txt -r requirements-dev.txt
+          uv pip install --require-hashes -r requirements.lock
+          uv pip install -r requirements-dev.txt
 
       - name: Verify PostgreSQL is reachable
         run: psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c "SELECT 1"
 
-      # Bez markeru by addopts z pyproject.toml integrační testy vyloučily;
-      # -m na příkazové řádce addopts přebije. -rs vypíše důvody skipů, což je
-      # u téhle sady polovina užitečného výstupu.
+      # -m integration overrides the default addopts; -rs prints skip reasons.
       - name: Run integration tests
         run: uv run pytest -m integration -q -rs

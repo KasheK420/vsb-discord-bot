@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.self_roles_cog import (  # noqa: E402
+from bot.cogs.self_roles_cog import (
     MAX_OPTIONS,
     build_custom_id,
     clamp_bounds,
@@ -30,7 +30,7 @@ from bot.cogs.self_roles_cog import (  # noqa: E402
     parse_custom_id,
     validate_selection,
 )
-from bot.database.queries.self_roles_queries import parse_labels, parse_role_ids  # noqa: E402
+from bot.database.queries.self_roles_queries import parse_labels, parse_role_ids
 
 # --------------------------------------------------------------------------- #
 # custom_id round-trip

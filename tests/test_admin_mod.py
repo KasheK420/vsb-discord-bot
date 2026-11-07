@@ -27,7 +27,7 @@ if ROOT not in sys.path:
 # module collected in the same session. Only SmartModerationService needs the
 # repo root (its config path is relative), so the chdir lives in its fixture.
 
-from bot.services.smart_moderation_service import (  # noqa: E402
+from bot.services.smart_moderation_service import (
     MAX_TIMEOUT_SECONDS,
     SmartModerationService,
     format_duration,

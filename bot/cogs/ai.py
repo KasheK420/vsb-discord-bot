@@ -1,7 +1,8 @@
 # bot/cogs/ai.py
+import contextlib
 import logging
 import random
-from typing import Any
+from typing import Any, ClassVar
 
 import discord
 from discord import Interaction, app_commands
@@ -482,7 +483,7 @@ class AICog(commands.Cog):
     # One style switch instead of the former /ai styl + /ai mode pair, which
     # people mixed up. "direct" is the persisted no-hedging mode; the others are
     # session-only reply styles.
-    _STYLE_LABELS = {
+    _STYLE_LABELS: ClassVar[dict[str, str]] = {
         "auto": "Automaticky",
         "classmate": "Spolužák",
         "dry": "Suchý humor",
@@ -559,10 +560,8 @@ class AICog(commands.Cog):
         for attr in ("serious_channel_ids", "ai_serious_channel_ids", "info_channel_ids"):
             vals = getattr(cfg, attr, None) if cfg else None
             if vals:
-                try:
+                with contextlib.suppress(Exception):
                     ids.update(int(v) for v in vals)
-                except Exception:
-                    pass
         return ids
 
     def _channel_is_serious(self, channel: discord.abc.GuildChannel) -> bool:
@@ -669,14 +668,12 @@ class AICog(commands.Cog):
             return True
 
         # No GIF found (or Tenor disabled): friendly Czech message.
-        try:
+        with contextlib.suppress(Exception):
             await message.channel.send(
                 content=f"😅 Nenašel jsem žádný GIF pro **{query[:100]}**.",
                 reference=ref,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        except Exception:
-            pass
         return True
 
     async def _handle_web_intent(self, message: discord.Message, query: str) -> bool:
@@ -702,14 +699,12 @@ class AICog(commands.Cog):
 
         ref = message.to_reference(fail_if_not_exists=False)
         if not result or not result.get("summary"):
-            try:
+            with contextlib.suppress(Exception):
                 await message.channel.send(
                     content=f"🔍 K dotazu **{query[:100]}** jsem nic nenašel.",
                     reference=ref,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
-            except Exception:
-                pass
             return True
 
         title = (result.get("title") or query)[:256]
@@ -920,10 +915,8 @@ class AICog(commands.Cog):
     async def cog_unload(self) -> None:
         for menu in (self.ctx_reply, self.ctx_reply_post, self.ctx_summarize):
             for guild in (discord.Object(id=self.bot.config.guild_id), None):
-                try:
+                with contextlib.suppress(Exception):
                     self.bot.tree.remove_command(menu.name, type=menu.type, guild=guild)
-                except Exception:
-                    pass
 
     # Context menu command handlers
     async def _ctx_ai_reply_post(self, interaction: Interaction, message: discord.Message):
@@ -1932,14 +1925,12 @@ class AICog(commands.Cog):
             # Empty mention with no reply context: nudge the user instead of
             # feeding the model a bare mention (which produced "dumb" replies).
             if not clean_text and not (replied_to and replied_to.content):
-                try:
+                with contextlib.suppress(Exception):
                     await message.reply(
                         content="Ahoj! Napiš mi za zmínku i otázku 🙂 (např. `@bot jak na rekurzi v Pythonu?`)",
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
-                except Exception:
-                    pass
                 return
 
             # --- USAGE LIMIT GUARD ---
@@ -1976,15 +1967,13 @@ class AICog(commands.Cog):
                 # takže zbývá krátká odpověď, která po chvíli zmizí. Člověk se
                 # na obrazovku dívá — právě něco napsal — takže ji uvidí,
                 # a kanál po sobě neušpiní.
-                try:
+                with contextlib.suppress(Exception):
                     await message.reply(
                         content=_limit_message(ai_service, message.author.id),
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions.none(),
                         delete_after=25,
                     )
-                except Exception:
-                    pass
                 return
 
             # Build the effective query: the user's text, or (if they only pinged
@@ -2160,14 +2149,12 @@ class AICog(commands.Cog):
                 # NEVER silent: tell the user the budget is exhausted.
                 # No reply was produced → give the burned usage slot back.
                 ai_service.rollback_user_count(str(message.author.id))
-                try:
+                with contextlib.suppress(Exception):
                     await message.reply(
                         content=f"⚠️ {e}",
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
-                except Exception:
-                    pass
                 if self.embed_logger:
                     await self.embed_logger.log_warning(
                         title="AI Budget Exhausted (mention)",
@@ -2178,14 +2165,12 @@ class AICog(commands.Cog):
             except RateLimitError as e:
                 # NEVER silent: short "zkus to za chvilku" instead of nothing.
                 ai_service.rollback_user_count(str(message.author.id))
-                try:
+                with contextlib.suppress(Exception):
                     await message.reply(
                         content=f"⏳ {e}",
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
-                except Exception:
-                    pass
                 if self.embed_logger:
                     await self.embed_logger.log_warning(
                         title="AI Rate Limited (mention)",
@@ -2221,7 +2206,7 @@ class AICog(commands.Cog):
                     getattr(message.channel, "id", "?"),
                     message.author.id,
                 )
-                try:
+                with contextlib.suppress(Exception):
                     await message.reply(
                         content=(
                             "Na tohle mi nic rozumného nevyšlo. Zkus to prosím "
@@ -2231,8 +2216,6 @@ class AICog(commands.Cog):
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
-                except Exception:
-                    pass
                 return
 
             # Post publicly as a reply. Use a reference with fail_if_not_exists=False
@@ -2373,7 +2356,7 @@ class AICog(commands.Cog):
             )
 
         # Visual budget bar (10 segments).
-        filled = max(0, min(10, int(round(pct / 10.0))))
+        filled = max(0, min(10, round(pct / 10.0)))
         bar = "█" * filled + "░" * (10 - filled)
         em.add_field(name="Vyčerpáno", value=f"`{bar}` {pct:.1f}%", inline=False)
 

@@ -17,6 +17,7 @@ reposted from private channels.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import logging
 import re
@@ -334,10 +335,8 @@ class HallOfFameCog(commands.Cog):
                 source=source,
             )
             if not inserted:
-                try:
+                with contextlib.suppress(discord.HTTPException):
                     await sent.delete()
-                except discord.HTTPException:
-                    pass
                 return False
         if self.embed_logger:
             await self.embed_logger.log_custom(
@@ -479,10 +478,8 @@ class HallOfFameCog(commands.Cog):
             if post:
                 ch = self.bot.get_channel(int(post["posted_in"]))
                 if isinstance(ch, discord.TextChannel):
-                    try:
+                    with contextlib.suppress(discord.HTTPException):
                         await ch.get_partial_message(int(post["fame_message_id"])).delete()
-                    except discord.HTTPException:
-                        pass
                 await HOFQueries.delete_post(pool, payload.message_id)
                 self._famed.discard(payload.message_id)
             await self._close_proposal(payload.message_id, "deleted", None)

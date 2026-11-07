@@ -21,16 +21,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.onboarding_extras_cog import (  # noqa: E402
+from bot.cogs.onboarding_extras_cog import (
     compute_expiry,
     format_member_ordinal,
     member_count_caption,
 )
-from bot.database.queries.onboarding_extras_queries import (  # noqa: E402
+from bot.database.queries.onboarding_extras_queries import (
     OnboardingExtrasQueries,
     parse_role_ids,
 )
-from bot.utils.utility_logic import DurationError  # noqa: E402
+from bot.utils.utility_logic import DurationError
 
 # --------------------------------------------------------------------------- #
 # compute_expiry

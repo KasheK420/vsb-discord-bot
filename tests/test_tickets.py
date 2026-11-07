@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.database.queries.ticket_queries import (  # noqa: E402
+from bot.database.queries.ticket_queries import (
     MAX_OPEN_TICKETS_PER_USER,
     STATE_CLAIMED,
     STATE_CLOSED,

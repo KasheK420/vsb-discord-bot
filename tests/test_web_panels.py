@@ -25,16 +25,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import discord  # noqa: E402
+import discord
 
-from bot.cogs.web_panels_cog import WebPanelsCog, WebPanelView, build_message_kwargs  # noqa: E402
-from bot.database.queries.panel_publish_queries import (  # noqa: E402
+from bot.cogs.web_panels_cog import WebPanelsCog, WebPanelView, build_message_kwargs
+from bot.database.queries.panel_publish_queries import (
     VALID_ACTIONS,
     VALID_STATUS,
     PanelPublishQueries,
     _decode,
 )
-from bot.utils.panel_payload import (  # noqa: E402
+from bot.utils.panel_payload import (
     MAX_CUSTOM_ID,
     build_component_id,
     describe_errors,

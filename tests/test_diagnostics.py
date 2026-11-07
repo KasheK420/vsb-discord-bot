@@ -18,9 +18,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from discord import app_commands  # noqa: E402
+from discord import app_commands
 
-from bot.cogs.diagnostics_cog import (  # noqa: E402
+from bot.cogs.diagnostics_cog import (
     REQUIRED_COGS,
     SELFTEST_COMPONENTS,
     DiagnosticsCog,
@@ -30,7 +30,7 @@ from bot.cogs.diagnostics_cog import (  # noqa: E402
     status_icon,
     summarize_moderation,
 )
-from bot.cogs.server_log_cog import (  # noqa: E402
+from bot.cogs.server_log_cog import (
     account_age_days,
     diff_roles,
     redact_links,
@@ -249,7 +249,7 @@ def test_evaluate_required_cogs_reports_missing():
 
 
 def test_evaluate_required_cogs_ignores_extra_loaded():
-    loaded = REQUIRED_COGS + ["EconomyCog", "TicketCog"]
+    loaded = [*REQUIRED_COGS, "EconomyCog", "TicketCog"]
     ok, _ = evaluate_required_cogs(loaded)
     assert ok is True
 

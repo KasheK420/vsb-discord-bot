@@ -15,6 +15,8 @@ try:
 except Exception:
     psutil = None  # optional; handled gracefully
 
+import contextlib
+
 from ..database.database_service import database_service
 
 logger = logging.getLogger(__name__)
@@ -75,10 +77,8 @@ class HealthMonitorService:
         # Prime psutil's cpu_percent so the first real reading isn't a bogus 0.0%.
         # psutil.cpu_percent(interval=None) needs a prior call to establish a delta.
         if psutil:
-            try:
+            with contextlib.suppress(Exception):
                 psutil.cpu_percent(interval=None)
-            except Exception:
-                pass
 
     # ---------- Public API ----------
 
@@ -122,10 +122,9 @@ class HealthMonitorService:
         """
         old = self._message
         if old is not None:
-            try:
+            # already gone / no perms — orphan it, nothing fatal
+            with contextlib.suppress(Exception):
                 await old.delete()
-            except Exception:
-                pass  # already gone / no perms — orphan it, nothing fatal
         self._message = None
         self._store_message_id(0)
         await self._ensure_message()
@@ -210,11 +209,10 @@ class HealthMonitorService:
         if bot_user_id is not None:
             try:
                 async for m in chan.history(limit=50):
-                    if m.author.id == bot_user_id and m.embeds:
-                        if m.embeds[0].title == fingerprint:
-                            self._message = m
-                            self._store_message_id(m.id)
-                            return
+                    if m.author.id == bot_user_id and m.embeds and m.embeds[0].title == fingerprint:
+                        self._message = m
+                        self._store_message_id(m.id)
+                        return
             except Exception:
                 pass
 

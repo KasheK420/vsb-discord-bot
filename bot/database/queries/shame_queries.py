@@ -151,10 +151,7 @@ class ShameQueries:
         limit = clamp_limit(limit)
         col = normalize_metric(by) if by != "total" else None
 
-        if col is None:
-            order_expr = "(warnings + kicks + bans + timeouts)"
-        else:
-            order_expr = col
+        order_expr = "(warnings + kicks + bans + timeouts)" if col is None else col
 
         async with pool.acquire() as conn:
             rows = await conn.fetch(

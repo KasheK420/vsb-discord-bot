@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.services.ai_service import AIService, BudgetExceededError  # noqa: E402
+from bot.services.ai_service import AIService, BudgetExceededError
 
 
 @pytest.fixture
@@ -398,7 +398,7 @@ async def test_quick_vsb_reply_appends_instruction(patched_svc):
 # --------------------------------------------------------------------------- #
 
 
-from bot.services.logging_service import LogCategory  # noqa: E402
+from bot.services.logging_service import LogCategory
 
 
 class _FakeAggLogger:

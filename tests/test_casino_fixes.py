@@ -24,8 +24,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs import casino_cog as cc  # noqa: E402
-from bot.cogs.casino_cog import (  # noqa: E402
+from bot.cogs import casino_cog as cc
+from bot.cogs.casino_cog import (
     CRASH_HOUSE_EDGE,
     RANKS,
     CasinoCog,

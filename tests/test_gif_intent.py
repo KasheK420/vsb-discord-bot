@@ -26,7 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.ai import _has_intent_trigger  # noqa: E402
+from bot.cogs.ai import _has_intent_trigger
 
 
 @pytest.mark.parametrize(

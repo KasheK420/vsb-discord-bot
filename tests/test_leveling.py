@@ -26,15 +26,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.reaction_roles_cog import build_custom_id, parse_custom_id  # noqa: E402
-from bot.database.queries.economy_queries import level_to_xp, xp_to_level  # noqa: E402
-from bot.database.queries.leveling_queries import (  # noqa: E402
+from bot.cogs.reaction_roles_cog import build_custom_id, parse_custom_id
+from bot.database.queries.economy_queries import level_to_xp, xp_to_level
+from bot.database.queries.leveling_queries import (
     LevelingQueries,
     progress_pct,
     render_bar,
     sort_key,
 )
-from bot.database.queries.reaction_roles_queries import parse_roles  # noqa: E402
+from bot.database.queries.reaction_roles_queries import parse_roles
 
 # --------------------------------------------------------------------------- #
 # progress_pct

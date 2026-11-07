@@ -26,7 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.utils.webserver import is_bot_user_agent  # noqa: E402
+from bot.utils.webserver import is_bot_user_agent
 
 # Skutečný User-Agent z produkčního logu, který ticket spotřeboval.
 GOOGLE_READ_ALOUD = (

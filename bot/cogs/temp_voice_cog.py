@@ -124,7 +124,6 @@ class TempVoiceCog(commands.Cog):
     ) -> None:
         if member.bot:
             return
-        pool = database_service.pool
 
         # 1) Joined the hub -> spawn a personal temp channel and move them in.
         if after.channel is not None and (

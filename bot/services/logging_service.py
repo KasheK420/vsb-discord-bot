@@ -191,7 +191,7 @@ def _normalize_fields(
 ) -> tuple[tuple[str, str], ...]:
     """Normalize fields into a sorted, hashable tuple of (name, value) pairs."""
     if not fields:
-        return tuple()
+        return ()
 
     pairs: list[tuple[str, str]] = []
     if isinstance(fields, dict):
@@ -570,15 +570,16 @@ class EmbedLogger:
 
         return False
 
-    async def _safe_send(self, embed: Embed, content_hash: str = None) -> discord.Message | None:
+    async def _safe_send(
+        self, embed: Embed, content_hash: str | None = None
+    ) -> discord.Message | None:
         """
         Send embed if channel is ready and rate limiting allows.
         """
-        if not self._setup_done:
-            if self._setup_attempted and not self.admin_channel:
-                self.admin_channel = await self._resolve_channel()
-                if self.admin_channel:
-                    self._setup_done = True
+        if not self._setup_done and self._setup_attempted and not self.admin_channel:
+            self.admin_channel = await self._resolve_channel()
+            if self.admin_channel:
+                self._setup_done = True
 
         if not self.admin_channel:
             return None
@@ -1284,10 +1285,8 @@ class EmbedLogger:
         except asyncio.CancelledError:
             # Final flush on shutdown (best effort).
             for category, key, title in list(self._flush_jobs):
-                try:
+                with contextlib.suppress(Exception):
                     await self.flush_summary(category, key, title)
-                except Exception:
-                    pass
             raise
 
     async def shutdown(self) -> None:
@@ -1296,10 +1295,8 @@ class EmbedLogger:
         self._flush_task = None
         if task is not None and not task.done():
             task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
-            except (asyncio.CancelledError, Exception):
-                pass
 
     def _create_base_embed(self, title: str, description: str, level: LogLevel) -> Embed:
         """Create base embed with consistent formatting"""
@@ -1386,10 +1383,8 @@ class EmbedLogger:
             msg_channel_id = getattr(getattr(message, "channel", None), "id", None)
             if target is not None and msg_channel_id != getattr(target, "id", None):
                 # Pending embed landed elsewhere -> repost in the right place.
-                try:
+                with contextlib.suppress(Exception):
                     await message.delete()
-                except Exception:
-                    pass
                 await self._safe_send_to(target, embed)
             else:
                 await message.edit(embed=embed)

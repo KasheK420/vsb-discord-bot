@@ -23,7 +23,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
-from bot.services.smart_moderation_service import (  # noqa: E402
+from bot.services.smart_moderation_service import (
     SmartModerationService,
     detect_cross_channel_spam,
     detect_pii,

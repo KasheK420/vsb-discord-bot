@@ -23,10 +23,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import bot.cogs.ai as ai_mod  # noqa: E402
-from bot.cogs.ai import AICog  # noqa: E402
-from bot.cogs.gifpool_cog import looks_like_gif_url  # noqa: E402
-from bot.database.queries.gifpool_queries import GifPoolQueries  # noqa: E402
+import bot.cogs.ai as ai_mod
+from bot.cogs.ai import AICog
+from bot.cogs.gifpool_cog import looks_like_gif_url
+from bot.database.queries.gifpool_queries import GifPoolQueries
 
 # --------------------------------------------------------------------------- #
 # looks_like_gif_url (pure)

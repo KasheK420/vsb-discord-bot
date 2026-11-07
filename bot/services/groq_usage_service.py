@@ -18,6 +18,7 @@ Design notes:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from datetime import UTC, datetime
@@ -207,10 +208,9 @@ class GroqUsageService:
             logger.warning("GroqUsageService: record_usage persist failed: %s", e)
 
         # Soft warning at the warn threshold.
-        try:
+        # never let logging break the call
+        with contextlib.suppress(Exception):
             await self._maybe_warn()
-        except Exception:  # pragma: no cover - never let logging break the call
-            pass
 
         return cost
 

@@ -538,9 +538,7 @@ class AuthManagementCog(commands.Cog):
         if any(role.id in self.protected_roles for role in member.roles):
             return True
         perms = getattr(member, "guild_permissions", None)
-        if perms and (perms.administrator or perms.manage_guild or perms.ban_members):
-            return True
-        return False
+        return bool(perms and (perms.administrator or perms.manage_guild or perms.ban_members))
 
     def _admin_role_ids(self) -> set[int]:
         """Role, které dávají přístup ke správě (admin + moderátor), bez 0."""

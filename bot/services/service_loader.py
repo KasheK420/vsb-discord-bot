@@ -1,5 +1,5 @@
 # bot/services/service_loader.py
-import asyncio
+import contextlib
 import logging
 from datetime import datetime
 
@@ -39,6 +39,12 @@ async def init_core_services(bot: discord.Client, config):
         logger.error(f"Failed to initialize database service: {e}")
         raise
 
+    # Verification tables the auth flow writes to; every other module
+    # creates its own tables in its own ensure_schema().
+    from bot.database.queries.core_schema_queries import CoreSchemaQueries
+
+    await CoreSchemaQueries.ensure_schema(database_service.pool)
+
     # Create logger object but DO NOT require cache here.
     embed_logger = None
     if config.admin_log_channel_id and int(config.admin_log_channel_id) != 0:
@@ -63,14 +69,12 @@ async def init_core_services(bot: discord.Client, config):
     except Exception as e:
         logger.error(f"Failed to initialize authentication service: {e}")
         if embed_logger:
-            try:
+            with contextlib.suppress(Exception):
                 await embed_logger.log_error(
                     service="Service Loader",
                     error=e,
                     context="Authentication service initialization failed",
                 )
-            except Exception:
-                pass
         raise
 
     # Initialize web server
@@ -84,14 +88,12 @@ async def init_core_services(bot: discord.Client, config):
     except Exception as e:
         logger.error(f"Failed to start OAuth web server: {e}")
         if embed_logger:
-            try:
+            with contextlib.suppress(Exception):
                 await embed_logger.log_error(
                     service="Service Loader",
                     error=e,
                     context="OAuth web server initialization failed",
                 )
-            except Exception:
-                pass
         raise
 
     # Initialize onboarding service
@@ -105,14 +107,12 @@ async def init_core_services(bot: discord.Client, config):
     except Exception as e:
         logger.error(f"Failed to initialize onboarding service: {e}")
         if embed_logger:
-            try:
+            with contextlib.suppress(Exception):
                 await embed_logger.log_error(
                     service="Service Loader",
                     error=e,
                     context="Onboarding service initialization failed",
                 )
-            except Exception:
-                pass
         # Don't raise - onboarding is not critical
 
     # --- Shared bot <-> web contract tables (docs/2026-07-28-db-kontrakt-web.md)
@@ -187,12 +187,10 @@ async def init_core_services(bot: discord.Client, config):
     except Exception as e:
         logger.error(f"Failed to ensure KB schema (non-fatal): {e}")
         if embed_logger:
-            try:
+            with contextlib.suppress(Exception):
                 await embed_logger.log_error(
                     service="Service Loader", error=e, context="KB schema bootstrap failed"
                 )
-            except Exception:
-                pass
 
     # Log successful core services initialization
     total_init_time = (datetime.utcnow() - _initialization_start).total_seconds()
@@ -450,7 +448,6 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
 
     ai_init_time = 0.0
     mod_init_time = 0.0
-    community_time = 0.0
 
     # Initialize AI service
     try:
@@ -484,12 +481,10 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
     except Exception as e:
         logger.error(f"Failed to initialize AI service: {e}")
         if embed_logger:
-            try:
+            with contextlib.suppress(Exception):
                 await embed_logger.log_error(
                     service="Service Loader", error=e, context="AI service initialization failed"
                 )
-            except Exception:
-                pass
         # Don't raise - AI is not critical for basic bot operation
 
     # Initialize moderation service
@@ -534,22 +529,19 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
     except Exception as e:
         logger.error(f"Failed to initialize moderation service: {e}")
         if embed_logger:
-            try:
+            with contextlib.suppress(Exception):
                 await embed_logger.log_error(
                     service="Service Loader",
                     error=e,
                     context="Moderation service initialization failed",
                 )
-            except Exception:
-                pass
         # Don't raise - moderation is not critical for basic bot operation
 
     # Load community cogs (Welcome + Help-Center)
     try:
-        community_time = await init_community_cogs(bot, embed_logger)
+        await init_community_cogs(bot, embed_logger)
     except Exception as e:
         logger.warning(f"Community cogs load raised: {e}")
-        community_time = 0.0
 
     # Log AI and moderation initialization
     total_ai_mod_time = (datetime.utcnow() - start_time).total_seconds()

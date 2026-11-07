@@ -1,4 +1,5 @@
 # bot/cogs/verification.py
+import contextlib
 import logging
 
 import discord
@@ -346,12 +347,10 @@ class VerificationCog(commands.Cog):
                     "❌ You don't have permission to use this command.", ephemeral=True
                 )
             except Exception:
-                try:
+                with contextlib.suppress(Exception):
                     await interaction.followup.send(
                         "❌ You don't have permission to use this command.", ephemeral=True
                     )
-                except Exception:
-                    pass
         else:
             try:
                 if interaction.response.is_done():

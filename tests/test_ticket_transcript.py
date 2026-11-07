@@ -28,7 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.utils.ticket_transcript import (  # noqa: E402
+from bot.utils.ticket_transcript import (
     ATTACHMENT_PREFIX,
     DEFAULT_RETENTION_DAYS,
     EMBED_MARKER,

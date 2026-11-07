@@ -16,6 +16,7 @@ import asyncio
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import ClassVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -48,7 +49,11 @@ class _Message:
         "ngl tohle je úplně nejlepší hláška co tu kdy padla 😂 "
         "přihlašte mě do síně slávy hned teď ⭐🔥"
     )
-    reactions = [_Reaction("⭐", 23), _Reaction("😂", 15), _Reaction("🔥", 8)]
+    reactions: ClassVar[list[_Reaction]] = [
+        _Reaction("⭐", 23),
+        _Reaction("😂", 15),
+        _Reaction("🔥", 8),
+    ]
     created_at = datetime(2026, 6, 7, 14, 32, tzinfo=UTC)
     channel = _Channel()
 

@@ -81,7 +81,7 @@ def radial_glow(radius: int, color, strength: float = 1.0) -> Image.Image:
     for r in range(radius, 0, -1):
         alpha = int(255 * strength * (1 - r / radius) ** 2)
         dr.ellipse((radius - r, radius - r, radius + r, radius + r), fill=alpha)
-    glow = Image.new("RGBA", (d, d), color + (0,))
+    glow = Image.new("RGBA", (d, d), (*color, 0))
     glow.putalpha(a)
     return glow
 
@@ -226,17 +226,17 @@ def reaction_pill(draw_img, x, y, emoji, count, tf, ef, *, h=40, highlight=False
 # --------------------------------------------------------------------------- #
 # Mock data
 # --------------------------------------------------------------------------- #
-DATA = dict(
-    author="KasheK",
-    initial="K",
-    av_c1=(88, 101, 242),  # blurple
-    av_c2=(235, 69, 158),  # pink
-    content="ngl tohle je úplně nejlepší hláška co tu kdy padla 😂 přihlašte mě do síně slávy hned teď ⭐🔥",
-    channel="#general",
-    when="dnes v 14:32",
-    reactions=[("⭐", 23), ("😂", 15), ("🔥", 8)],
-    stars=23,
-)
+DATA = {
+    "author": "KasheK",
+    "initial": "K",
+    "av_c1": (88, 101, 242),  # blurple
+    "av_c2": (235, 69, 158),  # pink
+    "content": "ngl tohle je úplně nejlepší hláška co tu kdy padla 😂 přihlašte mě do síně slávy hned teď ⭐🔥",
+    "channel": "#general",
+    "when": "dnes v 14:32",
+    "reactions": [("⭐", 23), ("😂", 15), ("🔥", 8)],
+    "stars": 23,
+}
 
 GOLD = (255, 196, 70)
 GOLD_SOFT = (240, 206, 120)
@@ -257,7 +257,7 @@ def variant_discord(d=DATA) -> Image.Image:
 
     body = wrap_rich(d["content"], tf, ef, W - 200)
     H = 150 + len(body) * 42 + 70
-    img = Image.new("RGBA", (W, H), DISCORD_BG + (255,))
+    img = Image.new("RGBA", (W, H), (*DISCORD_BG, 255))
     dr = ImageDraw.Draw(img)
 
     # top gold ribbon
@@ -366,7 +366,7 @@ def variant_clean(d=DATA) -> Image.Image:
     inner_h = 150 + len(body) * 42 + 70
     bg = diag_gradient(W, inner_h + 80, (30, 32, 48), (42, 33, 64)).convert("RGBA")
 
-    panel, pad = rounded_panel((W - 80, inner_h), 26, DISCORD_PANEL + (255,))
+    panel, pad = rounded_panel((W - 80, inner_h), 26, (*DISCORD_PANEL, 255))
     px, py = 40 - pad, 40 - pad
     bg.alpha_composite(panel, (px, py))
     img = bg

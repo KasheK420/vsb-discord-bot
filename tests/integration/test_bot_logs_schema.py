@@ -29,8 +29,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.database.queries.bot_logs_queries import BotLogsQueries  # noqa: E402
-from bot.services.bot_log_sink import BotLogSink  # noqa: E402
+from bot.database.queries.bot_logs_queries import BotLogsQueries
+from bot.services.bot_log_sink import BotLogSink
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 

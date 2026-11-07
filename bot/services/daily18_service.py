@@ -45,6 +45,7 @@ from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import aiohttp
+from aiohttp.abc import ResolveResult
 
 from bot.utils.daily18_facts import DailyFact, vyber_wikimedia_fakt
 from bot.utils.daily18_logic import dedup_klic, je_pouzitelny
@@ -96,18 +97,20 @@ class _PinnedResolver(aiohttp.abc.AbstractResolver):
     def __init__(self, target: _ResolvedRedgifsTarget):
         self._target = target
 
-    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET) -> list[dict]:
+    async def resolve(
+        self, host: str, port: int = 0, family: int = socket.AF_INET
+    ) -> list[ResolveResult]:
         if host.casefold().rstrip(".") != self._target.hostname:
             raise OSError("pinned resolver odmítl jiný hostname")
         return [
-            {
-                "hostname": host,
-                "host": address,
-                "port": port or self._target.port,
-                "family": address_family,
-                "proto": socket.IPPROTO_TCP,
-                "flags": socket.AI_NUMERICHOST,
-            }
+            ResolveResult(
+                hostname=host,
+                host=address,
+                port=port or self._target.port,
+                family=address_family,
+                proto=socket.IPPROTO_TCP,
+                flags=socket.AI_NUMERICHOST,
+            )
             for address_family, address in self._target.addresses
         ]
 

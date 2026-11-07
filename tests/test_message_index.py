@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.services.message_index_service import RecentMessageIndex  # noqa: E402
+from bot.services.message_index_service import RecentMessageIndex
 
 
 def test_records_and_returns_user_messages():

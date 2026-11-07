@@ -310,44 +310,46 @@ class EconomyQueries:
             raise ValueError("Amount must be > 0")
         if from_user == to_user:
             raise ValueError("Cannot transfer to self")
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                await EconomyQueries._ensure_row(conn, from_user)
-                await EconomyQueries._ensure_row(conn, to_user)
-                # Lock both rows in a stable order to avoid deadlocks.
-                lo, hi = sorted((from_user, to_user))
-                await conn.fetch(
-                    "SELECT user_id FROM xp_stats WHERE user_id = ANY($1::bigint[]) ORDER BY user_id FOR UPDATE",
-                    [lo, hi],
-                )
-                src = await conn.fetchrow("SELECT points FROM xp_stats WHERE user_id=$1", from_user)
-                if int(src["points"]) < amount:
-                    raise ValueError("Insufficient points")
-                await conn.execute(
-                    "UPDATE xp_stats SET points = points - $2, last_updated = now() WHERE user_id=$1",
-                    from_user,
-                    amount,
-                )
-                await conn.execute(
-                    "UPDATE xp_stats SET points = points + $2, last_updated = now() WHERE user_id=$1",
-                    to_user,
-                    amount,
-                )
-                await conn.execute(
-                    "INSERT INTO xp_events(user_id, kind, delta_xp, delta_points, meta) VALUES ($1,'transfer_out',0,$2,$3)",
-                    from_user,
-                    -amount,
-                    meta,
-                )
-                await conn.execute(
-                    "INSERT INTO xp_events(user_id, kind, delta_xp, delta_points, meta) VALUES ($1,'transfer_in',0,$2,$3)",
-                    to_user,
-                    amount,
-                    meta,
-                )
-                fp = await conn.fetchval("SELECT points FROM xp_stats WHERE user_id=$1", from_user)
-                tp = await conn.fetchval("SELECT points FROM xp_stats WHERE user_id=$1", to_user)
-                return {"from": int(fp), "to": int(tp)}
+        async with (
+            pool.acquire() as conn,
+            conn.transaction(),
+        ):
+            await EconomyQueries._ensure_row(conn, from_user)
+            await EconomyQueries._ensure_row(conn, to_user)
+            # Lock both rows in a stable order to avoid deadlocks.
+            lo, hi = sorted((from_user, to_user))
+            await conn.fetch(
+                "SELECT user_id FROM xp_stats WHERE user_id = ANY($1::bigint[]) ORDER BY user_id FOR UPDATE",
+                [lo, hi],
+            )
+            src = await conn.fetchrow("SELECT points FROM xp_stats WHERE user_id=$1", from_user)
+            if int(src["points"]) < amount:
+                raise ValueError("Insufficient points")
+            await conn.execute(
+                "UPDATE xp_stats SET points = points - $2, last_updated = now() WHERE user_id=$1",
+                from_user,
+                amount,
+            )
+            await conn.execute(
+                "UPDATE xp_stats SET points = points + $2, last_updated = now() WHERE user_id=$1",
+                to_user,
+                amount,
+            )
+            await conn.execute(
+                "INSERT INTO xp_events(user_id, kind, delta_xp, delta_points, meta) VALUES ($1,'transfer_out',0,$2,$3)",
+                from_user,
+                -amount,
+                meta,
+            )
+            await conn.execute(
+                "INSERT INTO xp_events(user_id, kind, delta_xp, delta_points, meta) VALUES ($1,'transfer_in',0,$2,$3)",
+                to_user,
+                amount,
+                meta,
+            )
+            fp = await conn.fetchval("SELECT points FROM xp_stats WHERE user_id=$1", from_user)
+            tp = await conn.fetchval("SELECT points FROM xp_stats WHERE user_id=$1", to_user)
+            return {"from": int(fp), "to": int(tp)}
 
     @staticmethod
     async def claim_daily(
@@ -372,31 +374,33 @@ class EconomyQueries:
         if pool is None:
             raise RuntimeError("Databáze není dostupná")
         cooldown_secs = cooldown_hours * 3600
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                await EconomyQueries._ensure_row(conn, user_id)
-                row = await conn.fetchrow(
-                    "SELECT points, daily_last_claim, daily_streak FROM xp_stats WHERE user_id=$1 FOR UPDATE",
-                    user_id,
-                )
-                now = await conn.fetchval("SELECT now()")
-                last = row["daily_last_claim"]
-                if last is not None:
-                    elapsed = (now - last).total_seconds()
-                    if elapsed < cooldown_secs:
-                        return {
-                            "claimed": False,
-                            "retry_after": int(cooldown_secs - elapsed),
-                            "points": int(row["points"]),
-                        }
-                    # If they claimed within 2× window keep the streak, else reset.
-                    streak = (int(row["daily_streak"]) + 1) if elapsed <= 2 * cooldown_secs else 1
-                else:
-                    streak = 1
-                bonus_days = min(streak, max_streak_bonus_days) - 1
-                reward = base_reward + streak_bonus * max(0, bonus_days)
-                await conn.execute(
-                    """
+        async with (
+            pool.acquire() as conn,
+            conn.transaction(),
+        ):
+            await EconomyQueries._ensure_row(conn, user_id)
+            row = await conn.fetchrow(
+                "SELECT points, daily_last_claim, daily_streak FROM xp_stats WHERE user_id=$1 FOR UPDATE",
+                user_id,
+            )
+            now = await conn.fetchval("SELECT now()")
+            last = row["daily_last_claim"]
+            if last is not None:
+                elapsed = (now - last).total_seconds()
+                if elapsed < cooldown_secs:
+                    return {
+                        "claimed": False,
+                        "retry_after": int(cooldown_secs - elapsed),
+                        "points": int(row["points"]),
+                    }
+                # If they claimed within 2× window keep the streak, else reset.
+                streak = (int(row["daily_streak"]) + 1) if elapsed <= 2 * cooldown_secs else 1
+            else:
+                streak = 1
+            bonus_days = min(streak, max_streak_bonus_days) - 1
+            reward = base_reward + streak_bonus * max(0, bonus_days)
+            await conn.execute(
+                """
                     UPDATE xp_stats
                        SET points = points + $2,
                            daily_last_claim = now(),
@@ -404,25 +408,25 @@ class EconomyQueries:
                            last_updated = now()
                      WHERE user_id = $1
                     """,
-                    user_id,
-                    reward,
-                    streak,
-                )
-                await conn.execute(
-                    "INSERT INTO xp_events(user_id, kind, delta_xp, delta_points, meta) VALUES ($1,'daily',0,$2,$3)",
-                    user_id,
-                    reward,
-                    f"streak={streak}",
-                )
-                new_points = await conn.fetchval(
-                    "SELECT points FROM xp_stats WHERE user_id=$1", user_id
-                )
-                return {
-                    "claimed": True,
-                    "reward": reward,
-                    "streak": streak,
-                    "points": int(new_points),
-                }
+                user_id,
+                reward,
+                streak,
+            )
+            await conn.execute(
+                "INSERT INTO xp_events(user_id, kind, delta_xp, delta_points, meta) VALUES ($1,'daily',0,$2,$3)",
+                user_id,
+                reward,
+                f"streak={streak}",
+            )
+            new_points = await conn.fetchval(
+                "SELECT points FROM xp_stats WHERE user_id=$1", user_id
+            )
+            return {
+                "claimed": True,
+                "reward": reward,
+                "streak": streak,
+                "points": int(new_points),
+            }
 
 
 class LotteryQueries:

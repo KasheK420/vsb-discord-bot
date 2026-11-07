@@ -36,8 +36,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.services.incident_service import IncidentTracker, fingerprint  # noqa: E402
-from bot.services.logging_service import (  # noqa: E402
+from bot.services.incident_service import IncidentTracker
+from bot.services.logging_service import (
     DEFAULT_DEDUP_TTL,
     EmbedLogger,
     LogCategory,
@@ -46,7 +46,6 @@ from bot.services.logging_service import (  # noqa: E402
     _DedupCache,
     _env_flag,
     compute_dedup_key,
-    discord_log_policy,
     infer_category,
 )
 
@@ -257,7 +256,7 @@ def test_env_flag_default(monkeypatch):
 # Async integration with fakes (no real Discord)
 # --------------------------------------------------------------------------- #
 
-import discord  # noqa: E402
+import discord
 
 
 class FakeMessage:

@@ -16,6 +16,8 @@ from discord.ext import commands
 # Add parent directory to path
 sys.path.append(str(Path(__file__).parent.parent))
 
+import contextlib
+
 from bot.cogs.ai import AICog
 from bot.database.database_service import database_service
 from bot.services.auth_service import AuthService
@@ -514,9 +516,6 @@ class VSBBot(commands.Bot):
         logger.exception(f"Error in event {event}")
 
         if self.embed_logger:
-            import traceback
-
-            error_info = traceback.format_exc()
             await self.embed_logger.log_error(
                 service="Bot Core",
                 error=Exception(f"Event error: {event}"),
@@ -530,14 +529,12 @@ class VSBBot(commands.Bot):
         if isinstance(error, commands.CommandNotFound):
             return
         if isinstance(error, commands.CheckFailure | commands.UserInputError):
-            try:
+            with contextlib.suppress(discord.HTTPException):
                 await ctx.reply(
                     "❌ Tohle nejde: chybí oprávnění nebo špatné zadání.",
                     mention_author=False,
                     delete_after=20,
                 )
-            except discord.HTTPException:
-                pass
             return
         logger.error(f"Command error in {ctx.command}: {error}")
 

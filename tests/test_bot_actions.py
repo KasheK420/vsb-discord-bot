@@ -32,17 +32,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import discord  # noqa: E402
-from multidict import CIMultiDict  # noqa: E402
+import discord
+from multidict import CIMultiDict
 
-import bot.utils.webserver as webserver  # noqa: E402
-from bot.cogs.bot_actions_cog import BotActionsCog, _is_timed_out  # noqa: E402
-from bot.database.queries.bot_actions_queries import (  # noqa: E402
+import bot.utils.webserver as webserver
+from bot.cogs.bot_actions_cog import BotActionsCog, _is_timed_out
+from bot.database.queries.bot_actions_queries import (
     VALID_STATUS,
     BotActionsQueries,
     _decode,
 )
-from bot.utils.bot_actions import (  # noqa: E402
+from bot.utils.bot_actions import (
     ADMIN_KINDS,
     AUDIT_REASON_LIMIT,
     DRY_RUN_EXEMPT_KINDS,
@@ -74,7 +74,7 @@ from bot.utils.bot_actions import (  # noqa: E402
     web_log_entry,
     web_log_level,
 )
-from bot.utils.nudge import (  # noqa: E402
+from bot.utils.nudge import (
     NUDGE_TARGETS,
     normalize_target,
     nudge,
@@ -82,7 +82,7 @@ from bot.utils.nudge import (  # noqa: E402
     reset_nudges,
     wait_for_nudge,
 )
-from bot.utils.webserver import (  # noqa: E402
+from bot.utils.webserver import (
     OAuthWebServer,
     authorize_internal,
     internal_token,

@@ -10,6 +10,7 @@
 # Giveaways live in a sibling cog (giveaway_cog.py) for clarity.
 from __future__ import annotations
 
+import contextlib
 import logging
 from datetime import UTC, datetime, timedelta
 
@@ -76,7 +77,7 @@ def build_poll_embed(
     for idx, opt in enumerate(options[: len(NUMBER_EMOJIS)]):
         c = counts.get(idx, 0)
         pct = (c / total * 100) if total else 0
-        filled = int(round(pct / 10))
+        filled = round(pct / 10)
         bar = "█" * filled + "░" * (10 - filled)
         emb.add_field(
             name=f"{NUMBER_EMOJIS[idx]} {sanitize_mentions(opt)}",
@@ -175,7 +176,7 @@ class UtilityCog(commands.Cog):
         moznosti="Options separated by semicolons ; (e.g. Yes; No; Maybe)",
     )
     async def poll_create(self, itx: Interaction, otazka: str, moznosti: str) -> None:
-        raw_opts = [p for p in moznosti.split(";")]
+        raw_opts = list(moznosti.split(";"))
         try:
             options = validate_poll_options(raw_opts)
         except ValueError as e:
@@ -266,10 +267,8 @@ class UtilityCog(commands.Cog):
         # Update the public message in place; confirm privately to the voter.
         try:
             await itx.response.edit_message(embed=emb, allowed_mentions=NO_MENTIONS)
-            try:
+            with contextlib.suppress(Exception):
                 await itx.followup.send(ack, ephemeral=True)
-            except Exception:
-                pass
         except Exception:
             # Couldn't edit (expired token etc.) — at least acknowledge once.
             if not itx.response.is_done():

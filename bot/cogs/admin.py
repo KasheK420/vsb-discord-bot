@@ -1,4 +1,5 @@
 # bot/cogs/admin.py
+import contextlib
 import json
 import logging
 
@@ -118,15 +119,14 @@ def _is_admin_or_mod(member: discord.Member, moderator_role_id: int = 0) -> bool
     source of truth so every command shares the same whitelist.
     """
     perms = getattr(member, "guild_permissions", None)
-    if perms is not None:
-        if (
-            perms.administrator
-            or perms.kick_members
-            or perms.ban_members
-            or perms.moderate_members
-            or perms.manage_messages
-        ):
-            return True
+    if perms is not None and (
+        perms.administrator
+        or perms.kick_members
+        or perms.ban_members
+        or perms.moderate_members
+        or perms.manage_messages
+    ):
+        return True
     if moderator_role_id:
         return any(r.id == moderator_role_id for r in getattr(member, "roles", []))
     return False
@@ -560,10 +560,8 @@ class AdminCog(commands.Cog):
         # Also clear in-memory warnings on the live service if present.
         mod = get_moderation()
         if mod:
-            try:
+            with contextlib.suppress(Exception):
                 await mod.clear_user_warnings(str(user.id))
-            except Exception:
-                pass
 
         await self._mod_log(
             action="CLEAR WARNINGS",
@@ -1048,12 +1046,10 @@ class AdminCog(commands.Cog):
                     "❌ You don't have permission to use this command.", ephemeral=True
                 )
             except Exception:
-                try:
+                with contextlib.suppress(Exception):
                     await interaction.followup.send(
                         "❌ You don't have permission to use this command.", ephemeral=True
                     )
-                except Exception:
-                    pass
         else:
             logger.exception("Slash command error")
             try:

@@ -25,15 +25,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import discord  # noqa: E402
+import discord
 
-from bot.cogs.messages_cog import MessagesCog, message_kwargs  # noqa: E402
-from bot.database.queries.scheduled_messages_queries import (  # noqa: E402
+from bot.cogs.messages_cog import MessagesCog, message_kwargs
+from bot.database.queries.scheduled_messages_queries import (
     ScheduledMessagesQueries,
     _decode,
 )
-from bot.utils.events_logic import prague_tz  # noqa: E402
-from bot.utils.messages_config import (  # noqa: E402
+from bot.utils.events_logic import prague_tz
+from bot.utils.messages_config import (
     MESSAGES_DEFAULTS,
     compile_keyword_rules,
     merge_legacy_autoroles,
@@ -43,7 +43,7 @@ from bot.utils.messages_config import (  # noqa: E402
     rule_matches,
     validate_message_payload,
 )
-from bot.utils.schedule_logic import (  # noqa: E402
+from bot.utils.schedule_logic import (
     MIN_INTERVAL_MIN,
     CronError,
     is_stale_once,
@@ -53,7 +53,7 @@ from bot.utils.schedule_logic import (  # noqa: E402
     parse_cron,
     plan_next_run,
 )
-from bot.utils.variables import (  # noqa: E402
+from bot.utils.variables import (
     SAMPLE_VALUES,
     build_context,
     has_variables,
@@ -1266,7 +1266,7 @@ def test_migration_survives_a_broken_database(monkeypatch):
 # Vlastní příkazy (§7)
 # --------------------------------------------------------------------------- #
 
-from bot.utils.messages_config import (  # noqa: E402
+from bot.utils.messages_config import (
     compile_command_rules,
     normalize_command_rule,
     parse_command_invocation,

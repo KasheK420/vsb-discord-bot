@@ -29,13 +29,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.auth_management_cog import (  # noqa: E402
+from bot.cogs.auth_management_cog import (
     AuthManagementCog,
     _clean_role_id_set,
     estimate_purge_minutes,
     user_is_active,
 )
-from bot.cogs.verification import VerificationCog, format_verify_status  # noqa: E402
+from bot.cogs.verification import VerificationCog, format_verify_status
 
 # --------------------------------------------------------------------------- #
 # _clean_role_id_set

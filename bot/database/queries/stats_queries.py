@@ -14,9 +14,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import UTC
-from datetime import date as _date
-from datetime import datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import asyncpg
@@ -135,8 +133,8 @@ class StatsQueries:
     @staticmethod
     async def flush_daily(
         pool: asyncpg.Pool | None,
-        guild_rows: list[tuple[_date, int, int, int]],
-        channel_rows: list[tuple[_date, int, int]],
+        guild_rows: list[tuple[date, int, int, int]],
+        channel_rows: list[tuple[date, int, int]],
     ) -> None:
         """Additively persist buffered daily + per-channel message counts.
 
@@ -176,7 +174,7 @@ class StatsQueries:
     @staticmethod
     async def flush_membership(
         pool: asyncpg.Pool | None,
-        rows: list[tuple[_date, int, int, int]],
+        rows: list[tuple[date, int, int, int]],
     ) -> None:
         """Additively persist buffered membership counts.
 
@@ -199,7 +197,7 @@ class StatsQueries:
     @staticmethod
     async def flush_voice(
         pool: asyncpg.Pool | None,
-        rows: list[tuple[_date, int, int]],
+        rows: list[tuple[date, int, int]],
     ) -> None:
         """Additively persist buffered voice seconds.
 

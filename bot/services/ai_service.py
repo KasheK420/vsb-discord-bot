@@ -2462,10 +2462,9 @@ Provide 3-5 actionable suggestions."""
             self.remember_turn(str(user_id), "assistant", reply, channel_id)
             # Dlouhodobá paměť se aktualizuje na pozadí — odpověď na ni nečeká.
             if not private_room:
-                try:
+                # žádný běžící loop (testy)
+                with suppress(RuntimeError):
                     spawn(self.maybe_update_user_memory(str(user_id), user_message, reply))
-                except RuntimeError:  # pragma: no cover - žádný běžící loop (testy)
-                    pass
 
         # IMPORTANT: no persona label or prefix added here
         return reply

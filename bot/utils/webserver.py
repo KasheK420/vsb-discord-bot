@@ -17,6 +17,7 @@ tested in tests/test_webserver.py.
 """
 
 import asyncio
+import contextlib
 import hmac
 import html
 import ipaddress
@@ -258,9 +259,7 @@ def valid_callback_params(ticket, state) -> bool:
     """
     if not isinstance(ticket, str) or not ticket.strip():
         return False
-    if not isinstance(state, str) or not state.strip():
-        return False
-    return True
+    return not (not isinstance(state, str) or not state.strip())
 
 
 class WebserverStats:
@@ -859,10 +858,8 @@ class OAuthWebServer:
         """Stop the web server (no Discord embed — routine lifecycle)."""
         if self._summary_task:
             self._summary_task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._summary_task
-            except (asyncio.CancelledError, Exception):
-                pass
             self._summary_task = None
         if self._runner:
             try:

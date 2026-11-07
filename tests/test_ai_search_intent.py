@@ -23,10 +23,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.ai import _has_intent_trigger  # noqa: E402
-from bot.services import search_service  # noqa: E402
-from bot.services.ai_service import AIService  # noqa: E402
-from bot.services.gif_service import GifClient as TenorClient  # noqa: E402
+from bot.cogs.ai import _has_intent_trigger
+from bot.services import search_service
+from bot.services.ai_service import AIService
+from bot.services.gif_service import GifClient as TenorClient
 
 
 @pytest.fixture

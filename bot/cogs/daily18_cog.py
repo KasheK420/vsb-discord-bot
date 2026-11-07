@@ -7,7 +7,7 @@ import io
 import logging
 import os
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, tzinfo
@@ -231,7 +231,7 @@ def _has_hidden_daily18_gif_embed(embeds: Iterable[object]) -> bool:
     return matches == 1
 
 
-def _rating_attachment_filename(image_url: object, attachments: list[object]) -> str | None:
+def _rating_attachment_filename(image_url: object, attachments: Sequence[object]) -> str | None:
     """Find exactly one trusted existing Daily18 attachment backing an embed image."""
     if type(image_url) is not str:
         return None
@@ -1843,6 +1843,8 @@ class Daily18Cog(commands.Cog):
             await interaction.followup.send(
                 "Algoritmus je dostupný jen v cílovém 18+ kanálu feedu.", ephemeral=True
             )
+            return
+        if interaction.guild_id is None:  # unreachable: the target check above needs a guild
             return
         guild_id = int(interaction.guild_id)
         failed = False

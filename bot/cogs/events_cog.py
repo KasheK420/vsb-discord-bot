@@ -435,7 +435,7 @@ class EventsCog(commands.Cog):
         for event in events:
             try:
                 start_at: datetime = event["start_at"]
-                fired = set(int(x) for x in (event.get("fired_offsets") or []))
+                fired = {int(x) for x in (event.get("fired_offsets") or [])}
                 offsets = (
                     tuple(int(x) for x in (event.get("reminder_offsets") or []))
                     or DEFAULT_REMINDER_OFFSETS_HOURS

@@ -33,7 +33,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.database.queries.shame_queries import ShameQueries  # noqa: E402
+from bot.database.queries.shame_queries import ShameQueries
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 

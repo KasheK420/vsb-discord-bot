@@ -457,10 +457,12 @@ class DiagnosticsCog(commands.Cog):
             import aiohttp
 
             timeout = aiohttp.ClientTimeout(total=4)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url) as resp:
-                    ok = resp.status == 200
-                    return (ok, f"GET {url} → HTTP {resp.status}")
+            async with (
+                aiohttp.ClientSession(timeout=timeout) as session,
+                session.get(url) as resp,
+            ):
+                ok = resp.status == 200
+                return (ok, f"GET {url} → HTTP {resp.status}")
         except Exception as e:
             return (False, f"{url} nedostupný: {e}")
 
