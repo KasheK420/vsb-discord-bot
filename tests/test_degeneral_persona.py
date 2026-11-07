@@ -1,6 +1,5 @@
 """Scoped persona data and bounded decisions to join an ongoing conversation."""
 
-import json
 from typing import Any
 
 import pytest
