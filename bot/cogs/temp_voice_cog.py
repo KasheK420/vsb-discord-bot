@@ -3,9 +3,9 @@
 # Temporary "join-to-create" voice channels (Discord-style temp VC).
 #
 # Flow:
-#   1. An admin sets a "hub" voice channel with /voicehub set <kanál>.
+#   1. An admin sets a "hub" voice channel with /voicehub set <channel>.
 #   2. When any member joins that hub, the cog creates a personal temp voice
-#      channel ("🔊 {jméno}") in the hub's category, moves the member into it,
+#      channel ("🔊 {name}") in the hub's category, moves the member into it,
 #      and records it in `temp_voice_channels`.
 #   3. The temp channel's owner can manage it via the /voice command group
 #      (rename, limit, lock/unlock, kick).
@@ -44,7 +44,7 @@ def _human_member_ids(channel: discord.VoiceChannel) -> list[int]:
 
 
 class TempVoiceCog(commands.Cog):
-    """Dočasné (join-to-create) hlasové kanály."""
+    """Temporary (join-to-create) voice channels."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
@@ -124,7 +124,6 @@ class TempVoiceCog(commands.Cog):
     ) -> None:
         if member.bot:
             return
-        pool = database_service.pool
 
         # 1) Joined the hub -> spawn a personal temp channel and move them in.
         if after.channel is not None and (

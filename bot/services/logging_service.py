@@ -35,9 +35,8 @@ def _env_flag(name: str, default: bool = True) -> bool:
 from bot.services.incident_service import IncidentQueries, IncidentTracker  # noqa: E402
 from bot.services.incident_service import fingerprint as incident_fingerprint  # noqa: E402
 
-# Samostatný logger pro události, které se do Discordu nepustí. Vlastní jméno
-# proto, aby je web uměl ve `bot_logs` odfiltrovat jako „to, co dřív chodilo
-# do Discordu“.
+# Separate logger for events that are not sent to Discord. It has its own name
+# so the web can filter them in `bot_logs` as "what used to go to Discord".
 _web_only_logger = logging.getLogger("bot.log.web_only")
 
 # Default TTL (seconds) for the dedup window.
@@ -100,34 +99,35 @@ class LogCategory(Enum):
 
 
 # --------------------------------------------------------------------------- #
-# Co patří do Discordu a co stačí na web
+# What belongs in Discord and what is enough on the web
 # --------------------------------------------------------------------------- #
 
-# Úrovně, které si žádají lidskou pozornost teď hned — ty jdou do Discordu vždy.
+# Levels that need human attention right now - these always go to Discord.
 ATTENTION_LEVELS = frozenset({"WARNING", "ERROR", "CRITICAL", "SECURITY"})
 
-# Kategorie, kde i informativní záznam patří lidem před oči: zásahy moderace,
-# správa ověření, bezpečnost a start bota. Objem je malý, hodnota vysoká.
+# Categories where even an informational record belongs in front of people:
+# moderation actions, verification management, security and bot startup.
+# Low volume, high value.
 ATTENTION_CATEGORIES = frozenset({"SECURITY", "MODERATION", "AUTH", "STARTUP", "ERROR"})
 
-# Profily. `full` = chování do 2026-08 (všechno do Discordu).
+# Profiles. `full` = behavior until 2026-08 (everything goes to Discord).
 LOG_PROFILES = ("full", "essential", "minimal")
 
 
 def discord_log_policy(category: "LogCategory", level: "LogLevel", profile: str) -> bool:
-    """Má tenhle záznam jít do Discordu? Čistá funkce, plně testovatelná.
+    """Should this record go to Discord? Pure function, fully testable.
 
-    Od doby, co web (`/administrace/logy`) čte `bot_logs` přímo z Postgresu, je
-    Discord druhotné úložiště — a to nejdražší, jaké máme: má rate limity a
-    dohledávat v něm cokoli je utrpení. Do Discordu proto patří jen to, na co
-    má někdo *reagovat*; historie a hledání patří na web.
+    Since the web (`/administrace/logy`) reads `bot_logs` directly from Postgres,
+    Discord is secondary storage - and the most expensive one we have: it has
+    rate limits and searching it is painful. So only what someone has to
+    *react to* belongs in Discord; history and search belong on the web.
 
-    * ``full``      — všechno (původní chování)
-    * ``essential`` — výchozí: varování a výš + kategorie vyžadující pozornost
-    * ``minimal``   — jen chyby a bezpečnost
+    * ``full``      - everything (original behavior)
+    * ``essential`` - default: warnings and above + categories needing attention
+    * ``minimal``   - only errors and security
 
-    Co se sem nedostane, není ztracené: volající to zaloguje přes ``logging``,
-    odkud to sink odveze do `bot_logs` a web ukáže.
+    Whatever does not get through is not lost: the caller logs it via
+    ``logging``, from where the sink carries it to `bot_logs` and the web shows it.
     """
     prof = (profile or "essential").strip().lower()
     if prof not in LOG_PROFILES:
@@ -191,7 +191,7 @@ def _normalize_fields(
 ) -> tuple[tuple[str, str], ...]:
     """Normalize fields into a sorted, hashable tuple of (name, value) pairs."""
     if not fields:
-        return tuple()
+        return ()
 
     pairs: list[tuple[str, str]] = []
     if isinstance(fields, dict):
@@ -313,10 +313,10 @@ class EmbedLogger:
 
         # ----------------------- EmbedLogger v2 state ----------------------- #
         # Whether to use per-category threads (graceful fallback to main chan).
-        # Vlákna vypnutá: třináct vláken znamenalo třináct míst, kam se musí
-        # koukat, a pět z nich bylo dva měsíce mrtvých. Po zpřísnění politiky
-        # zbývá ~45 zpráv denně, což se v jednom kanálu čte líp než rozdělené.
-        # Přepínač zůstává, kdyby se to mělo vrátit.
+        # Threads disabled: thirteen threads meant thirteen places to watch, and
+        # five of them had been dead for two months. After tightening the policy
+        # ~45 messages a day remain, which read better in one channel than split.
+        # The switch stays in case this should come back.
         self.use_threads: bool = _env_flag("LOG_USE_THREADS", default=False)
         # Cache of category -> Thread object (resolved lazily / on first use).
         self._threads: dict[LogCategory, discord.Thread] = {}
@@ -346,17 +346,17 @@ class EmbedLogger:
         self._flush_interval: float = float(os.getenv("LOG_FLUSH_INTERVAL", DEFAULT_FLUSH_INTERVAL))
         # Registered periodic flush jobs: list of (category, key, title).
         self._flush_jobs: list[tuple[LogCategory, str, str]] = []
-        # Kolik toho do Discordu pustíme — viz discord_log_policy.
+        # How much we let through to Discord - see discord_log_policy.
         self.log_profile: str = os.getenv("DISCORD_LOG_PROFILE", "essential")
-        # Stav panelu běhu — plní se během startu, jak služby naskakují.
+        # Run panel state - filled during startup as services come up.
         self._beh_stav: dict[str, Any] = {}
-        # Panel přehledu jde vypnout, kdyby překážel. Výchozí je zapnutý —
-        # je to náhrada za 1 670 zpráv denně, ne přídavek k nim.
+        # The overview panel can be turned off if it gets in the way. On by
+        # default - it replaces 1,670 messages a day, it does not add to them.
         self._panel_prehled: bool = _env_flag("LOG_PANEL_PREHLED", default=True)
-        # Jak často se překresluje panel přehledu. Zvlášť od `flush_interval`,
-        # protože ten je 15 min a panel má být svěžejší.
+        # How often the overview panel is redrawn. Separate from `flush_interval`,
+        # because that one is 15 min and the panel should be fresher.
         self._panel_interval: float = float(os.getenv("LOG_PANEL_INTERVAL", "300") or "300")
-        # Sledování opakovaných chyb → automatické incidenty.
+        # Tracking of repeated errors -> automatic incidents.
         self._incidents = IncidentTracker(
             threshold=int(os.getenv("INCIDENT_THRESHOLD", "5") or "5"),
             window_s=float(os.getenv("INCIDENT_WINDOW_S", "600") or "600"),
@@ -364,7 +364,7 @@ class EmbedLogger:
         )
 
     def _db_pool(self):
-        """Pool z database_service, nebo None. Import je líný kvůli cyklům."""
+        """Pool from database_service, or None. The import is lazy because of cycles."""
         try:
             from bot.database.database_service import database_service
 
@@ -396,10 +396,10 @@ class EmbedLogger:
             logger.debug("Incident %s se nezapsal: %s", fp, e)
 
     async def _raise_incident(self, fp: str, service: str, error_type: str, error_msg: str) -> None:
-        """Upozorní na opakovanou chybu — s pingem na adminy.
+        """Alert about a repeated error - with a ping to admins.
 
-        Volá se až po překročení prahu, takže ping není spam. Nikdy nevyhodí
-        výjimku: incident je diagnostika, ne funkce, kvůli které smí bot spadnout.
+        Called only after the threshold is exceeded, so the ping is not spam. Never
+        raises: an incident is diagnostics, not a feature the bot may crash over.
         """
         try:
             embed = self._create_base_embed(
@@ -441,11 +441,11 @@ class EmbedLogger:
     def _allowed_in_discord(
         self, category: LogCategory, level: LogLevel, title: str, description: str
     ) -> bool:
-        """Projde záznam do Discordu? Když ne, přesměruje ho do `bot_logs`.
+        """Does the record go to Discord? If not, redirect it to `bot_logs`.
 
-        Zahozený záznam se přepošle přes standardní ``logging``, odkud ho
-        ``bot_log_sink`` uloží do databáze a web ukáže. „Nejde do Discordu"
-        tedy nikdy neznamená „zmizelo".
+        A dropped record is forwarded via standard ``logging``, from where
+        ``bot_log_sink`` stores it in the database and the web shows it. "Not
+        going to Discord" therefore never means "gone".
         """
         if discord_log_policy(category, level, self.log_profile):
             return True
@@ -570,15 +570,16 @@ class EmbedLogger:
 
         return False
 
-    async def _safe_send(self, embed: Embed, content_hash: str = None) -> discord.Message | None:
+    async def _safe_send(
+        self, embed: Embed, content_hash: str | None = None
+    ) -> discord.Message | None:
         """
         Send embed if channel is ready and rate limiting allows.
         """
-        if not self._setup_done:
-            if self._setup_attempted and not self.admin_channel:
-                self.admin_channel = await self._resolve_channel()
-                if self.admin_channel:
-                    self._setup_done = True
+        if not self._setup_done and self._setup_attempted and not self.admin_channel:
+            self.admin_channel = await self._resolve_channel()
+            if self.admin_channel:
+                self._setup_done = True
 
         if not self.admin_channel:
             return None
@@ -1078,18 +1079,18 @@ class EmbedLogger:
         events never reached the per-category threads. Routing them through here
         fixes "logging into the threads stopped working".
 
-        Brána je tady, ne u volajících
-        ------------------------------
-        ``discord_log_policy`` se do 2026-08-04 uplatňovala jen ve dvou z osmnácti
-        vstupních bodů. Ostatní volaly ``_route`` nebo ``_safe_send_to`` rovnou
-        a nastavení ``DISCORD_LOG_PROFILE`` je míjelo. Nejhorší případ byl
-        ``ServerLogCog``, který sahá na tuhle privátní metodu zvenčí a posílal
-        784 zpráv denně v kategorii, kterou má profil zahazovat.
+        The gate is here, not at the callers
+        ------------------------------------
+        Until 2026-08-04 ``discord_log_policy`` was applied in only two of eighteen
+        entry points. The others called ``_route`` or ``_safe_send_to`` directly
+        and bypassed the ``DISCORD_LOG_PROFILE`` setting. The worst case was
+        ``ServerLogCog``, which reaches into this private method from outside and
+        sent 784 messages a day in a category the profile is meant to drop.
 
-        Kontrola proto sedí tady — na jediném místě, kudy prochází každé
-        odeslání. Kdo ji chce obejít, musí napsat ``vzdy=True``, což je vidět
-        při čtení kódu i v diffu. Dnes to platí pro chyby (ty jdou ven vždycky)
-        a pro panely, které se přepisují na místě.
+        So the check sits here - in the single place every send passes through.
+        Anyone who wants to bypass it has to write ``vzdy=True``, which is visible
+        when reading the code and in the diff. Today that applies to errors (they
+        always go out) and to panels that are rewritten in place.
         """
         if not vzdy and not self._allowed_in_discord(
             category, level, embed.title or dedup_title or "", embed.description or ""
@@ -1124,8 +1125,8 @@ class EmbedLogger:
 
         Returns the sent message, or None if it was deduped/dropped.
         """
-        # Brána tady není schválně — dělá to `_route`, aby existovala jen
-        # jedna a nešla obejít. Viz komentář u `_route`.
+        # The gate is deliberately not here - `_route` does it, so there is only
+        # one and it cannot be bypassed. See the comment at `_route`.
         embed = self._create_base_embed(title, description, level)
         self._add_fields_to_embed(embed, fields)
         embed.set_footer(text=f"{category.value} • Category Log")
@@ -1239,9 +1240,10 @@ class EmbedLogger:
     async def _flush_loop(self) -> None:
         """Periodically flush all registered aggregation jobs.
 
-        Smyčka spí po minutě a každou práci spustí, až je na řadě. Dřív spala
-        rovnou celý `flush_interval` (15 min), což by panelu přehledu vnutilo
-        stejnou periodu — a slíbených pět minut by se tiše změnilo na patnáct.
+        The loop sleeps one minute at a time and runs each job when it is due. It
+        used to sleep the whole `flush_interval` (15 min), which would force the
+        same period on the overview panel - the promised five minutes would
+        silently become fifteen.
         """
         posledni_flush = 0.0
         posledni_panel = 0.0
@@ -1270,10 +1272,10 @@ class EmbedLogger:
                         await self.flush_summary(category, key, title)
                     except Exception as e:
                         logger.debug(f"EmbedLogger: flush job {key} failed: {e}")
-                # Úklid otisků incidentů. `IncidentTracker.prune()` existoval
-                # přesně kvůli tomuhle, ale nikdo ho nevolal — každý unikátní
-                # otisk chyby by tak zůstal v paměti navždy. Pomalý, ale reálný
-                # únik paměti u procesu, který běží měsíce.
+                # Prune incident fingerprints. `IncidentTracker.prune()` existed
+                # exactly for this, but nobody called it - every unique error
+                # fingerprint would stay in memory forever. A slow but real
+                # memory leak in a process that runs for months.
                 try:
                     dropped = self._incidents.prune()
                     if dropped:
@@ -1284,10 +1286,8 @@ class EmbedLogger:
         except asyncio.CancelledError:
             # Final flush on shutdown (best effort).
             for category, key, title in list(self._flush_jobs):
-                try:
+                with contextlib.suppress(Exception):
                     await self.flush_summary(category, key, title)
-                except Exception:
-                    pass
             raise
 
     async def shutdown(self) -> None:
@@ -1296,10 +1296,8 @@ class EmbedLogger:
         self._flush_task = None
         if task is not None and not task.done():
             task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
-            except (asyncio.CancelledError, Exception):
-                pass
 
     def _create_base_embed(self, title: str, description: str, level: LogLevel) -> Embed:
         """Create base embed with consistent formatting"""
@@ -1361,14 +1359,14 @@ class EmbedLogger:
         old message is deleted (best effort) and the final embed is posted to
         the proper target instead. Never raises into the caller.
         """
-        # Klíč vždy jako řetězec. `log_auth_start` ho dostává jako `user_id`
-        # z jedné části auth flow a `log_auth_success` jako `discord_user_id`
-        # z druhé; stačí, aby jeden byl int, a hledání minulo — načež se místo
-        # přepsání čekajícího embedu pošle druhá zpráva. Navenek to vypadá jako
-        # „logger spamuje", ne jako neshoda typů.
+        # Key is always a string. `log_auth_start` gets it as `user_id` from one
+        # part of the auth flow and `log_auth_success` as `discord_user_id` from
+        # another; if just one of them is an int the lookup misses - and instead
+        # of rewriting the pending embed a second message is sent. From outside
+        # it looks like "the logger is spamming", not like a type mismatch.
         message = self.pending_embeds.get(str(user_id))
         if message is None:
-            # Restart mezi začátkem a koncem ověření — vazba je v databázi.
+            # Restart between the start and end of verification - the link is in the DB.
             with contextlib.suppress(Exception):
                 from bot.database.queries.log_panel_queries import LogPanelQueries
 
@@ -1386,10 +1384,8 @@ class EmbedLogger:
             msg_channel_id = getattr(getattr(message, "channel", None), "id", None)
             if target is not None and msg_channel_id != getattr(target, "id", None):
                 # Pending embed landed elsewhere -> repost in the right place.
-                try:
+                with contextlib.suppress(Exception):
                     await message.delete()
-                except Exception:
-                    pass
                 await self._safe_send_to(target, embed)
             else:
                 await message.edit(embed=embed)
@@ -1435,11 +1431,11 @@ class EmbedLogger:
         )
         if message:
             self.pending_embeds[str(user_id)] = message
-            # Do databáze taky. Ověření trvá desítky vteřin a nasazení může
-            # padnout přesně mezi začátek a konec — přesně to se 2026-08-04
-            # stalo (Started 22:38, restart 22:39, Successful 22:39). Vazba
-            # držená jen v paměti se tím ztratí a místo přepsání vznikne druhá
-            # zpráva; navenek to vypadá jako „logger zase spamuje".
+            # Into the database too. Verification takes tens of seconds and a
+            # deploy can land exactly between start and end - which is what
+            # happened on 2026-08-04 (Started 22:38, restart 22:39, Successful
+            # 22:39). A link kept only in memory is lost and a second message is
+            # created instead of a rewrite; it looks like "the logger is spamming again".
             with contextlib.suppress(Exception):
                 from bot.database.queries.log_panel_queries import LogPanelQueries
 
@@ -1646,10 +1642,10 @@ class EmbedLogger:
         error_type = type(error).__name__
         error_msg = str(error)[:1000]  # Limit error message length
 
-        # Otisk místo `hash()`: vestavěný hash je mezi procesy náhodný
-        # (PYTHONHASHSEED), takže stará „Error ID“ byla po každém restartu jiná
-        # a nešlo podle ní nic dohledat. Tohle ID je stabilní a je zároveň
-        # klíčem incidentu v `bot_incidents`.
+        # Fingerprint instead of `hash()`: the built-in hash is randomized per
+        # process (PYTHONHASHSEED), so the old "Error ID" differed after every
+        # restart and nothing could be traced by it. This ID is stable and is
+        # also the incident key in `bot_incidents`.
         fp = incident_fingerprint(service, error_type, str(error))
         alerted = self._incidents.record(fp)
 
@@ -1858,12 +1854,12 @@ class EmbedLogger:
         dedup). Behaviour ("something gets logged") and the signature are kept
         backwards compatible.
 
-        ``jen_web=True`` je pro **ladicí stopy**: záznamy, které mají smysl při
-        dohledávání „proč se tomuhle člověku nepodařilo ověřit", ale do kanálu
-        pro lidi nepatří. Typicky mezikroky přihlášení přes CAS — jedno
-        přihlášení jich vyrobí šest a výsledek stejně shrne jeden embed. Zápis
-        se pošle přes `bot.log.web_only`, takže skončí v `bot_logs` a web ho
-        ukáže; jen se o něm nikomu nezvoní.
+        ``jen_web=True`` is for **debug traces**: records that make sense when
+        investigating "why did this person fail to verify", but do not belong in
+        a channel for humans. Typically the intermediate steps of a CAS login -
+        one login produces six of them and one embed summarizes the result anyway.
+        The record is sent via `bot.log.web_only`, so it ends up in `bot_logs`
+        and the web shows it; it just does not ping anyone.
         """
         # Track service statistics (unchanged behaviour).
         if service not in self.stats["logs_by_service"]:
@@ -1888,8 +1884,8 @@ class EmbedLogger:
         self._add_fields_to_embed(embed, fields)
         embed.set_footer(text=footer or f"{service} Service Monitor")
 
-        # Přes `_route`, ne přes `_safe_send_to`: jinak by tahle cesta bránu
-        # obcházela stejně, jako to dělal ServerLogCog.
+        # Via `_route`, not `_safe_send_to`: otherwise this path would bypass
+        # the gate just like ServerLogCog used to.
         await self._route(
             category,
             embed,
@@ -2065,32 +2061,32 @@ class EmbedLogger:
             return False
 
     # ----------------------------------------------------------------- #
-    # Trvalé panely
+    # Persistent panels
     # ----------------------------------------------------------------- #
 
     async def panel(
         self, klic: str, embed: Embed, *, trvaly: bool = False, kanal_id: int | None = None
     ) -> discord.Message | None:
-        """Jedna zpráva na klíč, přepisovaná na místě. Nikdy nevyhazuje ven.
+        """One message per key, rewritten in place. Never raises.
 
-        ``trvaly=True`` uloží ID zprávy do databáze, takže ji najde i po
-        restartu. Bez toho by každé nasazení — a Watchtower jich dělá několik
-        denně — nechalo v kanálu další mrtvý panel.
+        ``trvaly=True`` stores the message ID in the database, so it is found
+        even after a restart. Without it every deploy - and Watchtower does
+        several a day - would leave another dead panel in the channel.
 
-        ``trvaly=False`` drží ID jen v paměti, což je správně pro panel běhu:
-        ten má po restartu vzniknout znovu, protože je to záznam „tenhle běh
-        začal tady".
+        ``trvaly=False`` keeps the ID only in memory, which is right for the run
+        panel: it should be created anew after a restart, because it is a record
+        of "this run started here".
 
-        Panely obcházejí bránu (``vzdy=True``) schválně. Nejsou to události,
-        na které se dá reagovat — jsou to okna do stavu a jejich hodnota je
-        v tom, že tam pořád jsou.
+        Panels bypass the gate (``vzdy=True``) on purpose. They are not events
+        to react to - they are windows into state, and their value lies in
+        always being there.
         """
         from bot.database.queries.log_panel_queries import LogPanelQueries
 
         pool = self._db_pool()
 
-        # `kanal_id` je pro panely mimo admin kanál — veřejný stav jde do
-        # informační místnosti, kterou čtou členové.
+        # `kanal_id` is for panels outside the admin channel - the public status
+        # goes to the info room that members read.
         if kanal_id:
             cil_kanal = self.bot.get_channel(kanal_id)
             if cil_kanal is None:
@@ -2103,7 +2099,7 @@ class EmbedLogger:
         if cil_kanal is None:
             return None
 
-        # 1) zapamatované v paměti (rychlá cesta i pro netrvalé panely)
+        # 1) remembered in memory (fast path, also for non-persistent panels)
         ulozene = self._status_messages.get(klic)
         if ulozene is not None:
             cil, message_id = ulozene
@@ -2114,7 +2110,7 @@ class EmbedLogger:
             except Exception:
                 self._status_messages.pop(klic, None)
 
-        # 2) zapamatované v databázi
+        # 2) remembered in the database
         if trvaly and pool is not None:
             with contextlib.suppress(Exception):
                 ulozene = await LogPanelQueries.nacti(pool, klic)
@@ -2128,10 +2124,10 @@ class EmbedLogger:
                             self._status_messages[klic] = (kanal, zprava.id)
                             return zprava
                         except discord.NotFound:
-                            # Panel někdo smazal — zapomenout a publikovat nový.
+                            # Someone deleted the panel - forget it and post a new one.
                             await LogPanelQueries.zapomen(pool, klic)
 
-        # 3) nový
+        # 3) new
         zprava = await self._safe_send_to(cil_kanal, embed)
         if zprava is None:
             return None
@@ -2142,7 +2138,7 @@ class EmbedLogger:
         return zprava
 
     async def obnov_prehled(self) -> discord.Message | None:
-        """Překreslí panel přehledu aktuálními čísly."""
+        """Redraw the overview panel with current numbers."""
         from bot.database.queries.log_panel_queries import LogPanelQueries
         from bot.utils.log_panels import PANEL_PREHLED, postav_prehled
 
@@ -2161,16 +2157,16 @@ class EmbedLogger:
         return await self.panel(PANEL_PREHLED, postav_prehled(data), trvaly=True)
 
     async def _stav_sluzeb(self) -> dict[str, bool]:
-        """Co běží a co ne. Nikdy nevyhazuje ven.
+        """What is running and what is not. Never raises.
 
-        Kontroluje se to, co má člen šanci poznat: že bot odpovídá, že jde
-        ověření, že web žije a že AI reaguje. Databáze mezi nimi schválně není
-        samostatně — členovi neřekne nic a projeví se stejně jako výpadek
-        ověřování.
+        It checks what a member can actually notice: that the bot responds, that
+        verification works, that the web is alive and that AI responds. The
+        database is deliberately not listed separately - it means nothing to a
+        member and shows up the same way as a verification outage.
         """
         stav = {"bot": True}
 
-        # Ověřování stojí na databázi a na webovém serveru s callbackem.
+        # Verification depends on the database and the web server with the callback.
         pool = self._db_pool()
         web = getattr(self.bot, "web_server", None)
         stav["overovani"] = pool is not None and web is not None
@@ -2181,8 +2177,8 @@ class EmbedLogger:
             except Exception:
                 stav["overovani"] = False
 
-        # Web: jeden dotaz na hlavní stránku. Krátký timeout — panel se kreslí
-        # každých pár minut a čekat na mrtvý web deset vteřin nemá smysl.
+        # Web: one request to the home page. Short timeout - the panel is drawn
+        # every few minutes and waiting ten seconds for a dead web is pointless.
         try:
             import aiohttp
 
@@ -2204,7 +2200,7 @@ class EmbedLogger:
         return stav
 
     async def obnov_verejny_stav(self) -> discord.Message | None:
-        """Překreslí veřejný panel v informační místnosti."""
+        """Redraw the public panel in the info room."""
         from bot.database.queries.log_panel_queries import LogPanelQueries
         from bot.utils.log_panels import PANEL_VEREJNY, postav_verejny_stav
 
@@ -2226,8 +2222,9 @@ class EmbedLogger:
             guild = next(iter(getattr(self.bot, "guilds", []) or []), None)
             if guild is not None:
                 data["clenu"] = guild.member_count
-                # Přítomnost ve voice jde zjistit i bez presence intentu —
-                # členy hlasových kanálů drží cache stavu hlasu, ne presence.
+                # Voice presence can be determined even without the presence
+                # intent - voice channel members are held by the voice state
+                # cache, not by presence.
                 data["ve_voice"] = sum(len(k.members) for k in guild.voice_channels)
                 if guild.icon:
                     data["ikona"] = guild.icon.url

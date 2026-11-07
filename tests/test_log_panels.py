@@ -1,10 +1,10 @@
 # tests/test_log_panels.py
 #
-# Trvalé panely v admin kanálu.
+# Persistent panels in the admin channel.
 #
-# Vznikly jako náhrada za ~1 670 zpráv denně, z nichž 93 % byly dvě kategorie,
-# které nikdo nečetl — protože je číst nešlo. Panel ukazuje stav, ne historii;
-# historie zůstává na webu, kde se v ní dá hledat.
+# They replaced ~1,670 messages a day, 93 % of which were two categories nobody
+# read, because they could not be read. A panel shows state, not history; the
+# history stays on the web, where it can be searched.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -14,7 +14,7 @@ import pytest
 from bot.utils.log_panels import PANEL_BEH, PANEL_PREHLED, formatuj_dobu, postav_beh, postav_prehled
 
 # --------------------------------------------------------------------------- #
-# Doba běhu
+# Uptime
 # --------------------------------------------------------------------------- #
 
 
@@ -33,12 +33,12 @@ def test_doba_behu(sekundy, ocekavano):
 
 
 def test_zaporna_doba_neni_nesmysl():
-    """Hodiny se můžou rozejít; panel kvůli tomu nemá ukazovat záporný čas."""
+    """Clocks can drift apart; the panel must not show negative time because of it."""
     assert formatuj_dobu(-500) == "0 min"
 
 
 # --------------------------------------------------------------------------- #
-# Panel přehledu
+# Overview panel
 # --------------------------------------------------------------------------- #
 
 
@@ -68,16 +68,16 @@ def test_prehled_ukazuje_vsechna_cisla():
 
 
 def test_tisice_se_oddeluji_mezerou():
-    """1 847 se čte na první pohled, 1847 ne."""
+    """1 847 reads at a glance, 1847 does not."""
     emb = postav_prehled(_data(overenych=1847))
     assert "1 847" in " ".join(f.value for f in emb.fields)
 
 
 def test_chybejici_hodnota_je_pomlcka_ne_nula():
     """
-    Nejdůležitější test panelu. „Nevím" a „nula" jsou různé věci — kdyby se
-    při výpadku databáze zobrazila nula, panel by tvrdil, že se dnes nikdo
-    neověřil a nikdo nezasáhl. To je horší než přiznat, že to neví.
+    The most important panel test. "Unknown" and "zero" are different things: if
+    a database outage showed zero, the panel would claim nobody verified today
+    and nobody took action. That is worse than admitting it does not know.
     """
     emb = postav_prehled(_data(overenych=None, zasahu_dnes=None, uptime_s=None))
     text = " ".join(f"{f.name} {f.value}" for f in emb.fields)
@@ -87,7 +87,7 @@ def test_chybejici_hodnota_je_pomlcka_ne_nula():
 
 
 def test_prehled_odkazuje_na_web():
-    """Panel ukazuje stav; kdo chce historii, musí vědět kam jít."""
+    """The panel shows state; whoever wants history must know where to go."""
     assert "administrace/logy" in postav_prehled(_data()).footer.text
 
 
@@ -98,7 +98,7 @@ def test_prehled_rika_kdy_byl_aktualizovan():
 
 
 # --------------------------------------------------------------------------- #
-# Panel běhu
+# Runtime panel
 # --------------------------------------------------------------------------- #
 
 
@@ -110,7 +110,7 @@ def test_beh_je_zeleny_kdyz_dobehl():
 
 
 def test_beh_zoranzovi_kdyz_neco_selhalo():
-    """Barva je první, čeho si člověk všimne — musí odpovídat skutečnosti."""
+    """Color is the first thing people notice; it must match reality."""
     import discord
 
     emb = postav_beh({"Phase": "Onboarding ready", "posledni chyba": "MessagesCog: boom"})
@@ -119,9 +119,10 @@ def test_beh_zoranzovi_kdyz_neco_selhalo():
 
 def test_beh_ukazuje_jen_podstatna_pole():
     """
-    Jádro předělávky. Startovní fáze nasype do slovníku dvacet klíčů — Bot ID,
-    Cached Users, Global Scope, Commands Synced. Panel má říct, jestli bot
-    naskočil a co nesedí; zbytek je jednou za rok při ladění a je v logu.
+    The core of the rework. The startup phase dumps twenty keys into the dict:
+    Bot ID, Cached Users, Global Scope, Commands Synced. The panel should say
+    whether the bot came up and what is off; the rest is needed once a year
+    when debugging and is in the log.
     """
     emb = postav_beh(
         {
@@ -144,13 +145,13 @@ def test_beh_ukazuje_jen_podstatna_pole():
 
 
 def test_beh_ukazuje_co_v_konfiguraci_chybi():
-    """Deset kanálů v pořádku nikoho nezajímá; ten jeden chybějící ano."""
+    """Nobody cares about ten channels that are fine; the one missing one matters."""
     emb = postav_beh({"konfigurace": "10 kanálů · 9 rolí\n⚠️ chybí: vsb_news_channel_id"})
     assert "vsb_news_channel_id" in " ".join(f.value for f in emb.fields)
 
 
 def test_beh_bez_dat_nespadne():
-    """Panel se kreslí i uprostřed startu, kdy se většina hodnot ještě neví."""
+    """The panel is drawn even mid-startup, when most values are not known yet."""
     emb = postav_beh({})
     assert emb.title
     assert emb.description
@@ -161,11 +162,12 @@ def test_klice_panelu_se_nepletou():
 
 
 # --------------------------------------------------------------------------- #
-# Veřejný panel stavu
+# Public status panel
 #
-# Jiné publikum než admin panel, tedy jiný obsah. Člověka, který se přijde
-# podívat do informací, zajímá jediné: jestli funguje ověřování, když se mu
-# nedaří, a jestli je problém na jeho straně.
+# A different audience than the admin panel, hence different content. Someone
+# who comes to look at the info channel cares about one thing only: whether
+# verification works when it fails for them, and whether the problem is on
+# their side.
 # --------------------------------------------------------------------------- #
 
 
@@ -191,8 +193,8 @@ def test_verejny_panel_zoranzovi_pri_vypadku():
 
 def test_pri_vypadku_rekne_lidem_co_delat():
     """
-    Barva sama o sobě nestačí — kdo přijde s tím, že se mu nedaří ověřit,
-    potřebuje větu, ne odstín.
+    Color alone is not enough: someone who comes because verification fails
+    for them needs a sentence, not a shade.
     """
     from bot.utils.log_panels import postav_verejny_stav
 
@@ -202,8 +204,8 @@ def test_pri_vypadku_rekne_lidem_co_delat():
 
 def test_verejny_panel_ma_co_cist():
     """
-    Čtyři zelené tečky si nikdo nepřijde přečíst podruhé. Panel má nést čísla
-    o serveru; stav služeb se u nich sveze.
+    Nobody comes back a second time to read four green dots. The panel should
+    carry numbers about the server; service status rides along with them.
     """
     from bot.utils.log_panels import postav_verejny_stav
 
@@ -228,9 +230,9 @@ def test_verejny_panel_ma_co_cist():
 
 def test_verejny_panel_neukazuje_interni_veci():
     """
-    Nejdůležitější test tohohle panelu. Počty chyb, chybějící konfigurace ani
-    interní ID členovi nic neřeknou a vypadá to hůř, než jak se to má. Ten
-    obsah patří do admin kanálu, ne do informací.
+    The most important test of this panel. Error counts, missing configuration
+    and internal IDs mean nothing to a member and look worse than things are.
+    That content belongs in the admin channel, not the info channel.
     """
     from bot.utils.log_panels import postav_verejny_stav
 

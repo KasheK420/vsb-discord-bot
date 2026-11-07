@@ -14,9 +14,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import UTC
-from datetime import date as _date
-from datetime import datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import asyncpg
@@ -27,11 +25,12 @@ import asyncpg
 
 
 def utc_today_iso() -> str:
-    """Dnešní datum v UTC jako ISO string (``YYYY-MM-DD``).
+    """Today's date in UTC as an ISO string (``YYYY-MM-DD``).
 
-    Sběr i čtení musí používat *stejnou* časovou zónu jako DB (`CURRENT_DATE`
-    běží v UTC), jinak se kolem půlnoci zprávy započítají do jiného dne, než
-    v jakém je pak agregace čte. Proto všude používáme UTC, ne lokální čas.
+    Both collection and reading must use the *same* time zone as the DB
+    (`CURRENT_DATE` runs in UTC); otherwise around midnight messages are counted
+    into a different day than the one the aggregation later reads. That is why
+    UTC is used everywhere, not local time.
     """
     return datetime.now(UTC).date().isoformat()
 
@@ -135,8 +134,8 @@ class StatsQueries:
     @staticmethod
     async def flush_daily(
         pool: asyncpg.Pool | None,
-        guild_rows: list[tuple[_date, int, int, int]],
-        channel_rows: list[tuple[_date, int, int]],
+        guild_rows: list[tuple[date, int, int, int]],
+        channel_rows: list[tuple[date, int, int]],
     ) -> None:
         """Additively persist buffered daily + per-channel message counts.
 
@@ -176,7 +175,7 @@ class StatsQueries:
     @staticmethod
     async def flush_membership(
         pool: asyncpg.Pool | None,
-        rows: list[tuple[_date, int, int, int]],
+        rows: list[tuple[date, int, int, int]],
     ) -> None:
         """Additively persist buffered membership counts.
 
@@ -199,7 +198,7 @@ class StatsQueries:
     @staticmethod
     async def flush_voice(
         pool: asyncpg.Pool | None,
-        rows: list[tuple[_date, int, int]],
+        rows: list[tuple[date, int, int]],
     ) -> None:
         """Additively persist buffered voice seconds.
 

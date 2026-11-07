@@ -17,6 +17,7 @@ FEATURES:
 """
 
 import asyncio
+import contextlib
 import copy
 import hashlib
 import json
@@ -27,6 +28,7 @@ import urllib.parse
 from collections import defaultdict, deque
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import ClassVar
 
 import discord
 
@@ -86,15 +88,15 @@ _DURATION_UNIT_SECONDS = {
 }
 
 
-# Unicode bloky, ve kterých skutečně leží emoji. Diakritika (Latin-1
-# Supplement, Latin Extended-A/B) do žádného z nich nespadá — a právě o to jde.
+# Unicode blocks where emoji actually live. Diacritics (Latin-1 Supplement,
+# Latin Extended-A/B) fall into none of them, and that is exactly the point.
 _EMOJI_RANGES: tuple[tuple[int, int], ...] = (
-    (0x1F300, 0x1FAFF),  # symboly a piktogramy, emotikony, doplňky
-    (0x1F000, 0x1F0FF),  # mahjong, karty
-    (0x2600, 0x27BF),  # různé symboly + dingbats
-    (0x2B00, 0x2BFF),  # šipky a geometrie
-    (0xFE0F, 0xFE0F),  # variation selector-16 (emoji prezentace)
-    (0x1F1E6, 0x1F1FF),  # regionální indikátory (vlajky)
+    (0x1F300, 0x1FAFF),  # symbols and pictographs, emoticons, supplements
+    (0x1F000, 0x1F0FF),  # mahjong, playing cards
+    (0x2600, 0x27BF),  # miscellaneous symbols + dingbats
+    (0x2B00, 0x2BFF),  # arrows and geometric shapes
+    (0xFE0F, 0xFE0F),  # variation selector-16 (emoji presentation)
+    (0x1F1E6, 0x1F1FF),  # regional indicators (flags)
 )
 
 
@@ -102,13 +104,14 @@ _CUSTOM_EMOJI_RE = re.compile(r"<a?:\w+:\d+>")
 
 
 def _count_emoji(content: str) -> int:
-    """Počet emoji v textu. Čistá funkce.
+    """Number of emoji in the text. Pure function.
 
-    Záměrně **ne** `ord(c) > 127`: to na českém serveru počítá jako emoji
-    každé á, č, ř, š, ž. Viz komentář u `emoji_spam` v `_analyze_message_content`.
+    Deliberately **not** `ord(c) > 127`: on a Czech server that counts every
+    á, č, ř, š, ž as an emoji. See the comment at `emoji_spam` in
+    `_analyze_message_content`.
 
-    Vlastní Discord emoji (`<:jmeno:123>`) se počítají zvlášť — v textu jsou to
-    ASCII znaky, takže by je žádný rozsah nezachytil.
+    Custom Discord emoji (`<:jmeno:123>`) are counted separately: in the text
+    they are ASCII characters, so no range would catch them.
     """
     count = sum(1 for ch in content for lo, hi in _EMOJI_RANGES if lo <= ord(ch) <= hi)
     return count + len(_CUSTOM_EMOJI_RE.findall(content))
@@ -246,10 +249,7 @@ def detect_pii(content: str) -> bool:
 
     # Strip IPv4 addresses so they are not mistaken for phone numbers.
     phone_text = _IPV4_RE.sub(" ", text)
-    if _PHONE_RE.search(phone_text):
-        return True
-
-    return False
+    return bool(_PHONE_RE.search(phone_text))
 
 
 def normalize_spam_content(content: str) -> str:
@@ -389,11 +389,7 @@ class SmartModerationService:
         # 2) normalized hard-term scan
         norm = self._normalize_for_slurs(text)
         hard = self.config.get("hard_terms", {}).get("hate_slurs", [])
-        for term in hard:
-            if term in norm:
-                return True
-
-        return False
+        return any(term in norm for term in hard)
 
     def analyze_text(self, text: str) -> tuple[int, list[str]]:
         """
@@ -468,13 +464,13 @@ class SmartModerationService:
         self.bot = bot
         self.embed_logger = embed_logger
 
-        # připojíme event listenery jistým způsobem
+        # attach the event listeners explicitly
         self.bot.add_listener(self.on_message, "on_message")
         self.bot.add_listener(self.on_message_edit, "on_message_edit")
         self.bot.add_listener(self.on_member_join, "on_member_join")
         self.bot.add_listener(self.on_reaction_add, "on_reaction_add")
 
-        # volitelně: předpočítej/načti config, napiš info do std logu
+        # optional: precompute/load the config, write info to the standard log
         logger.info(
             "[Moderation] Initialized: enabled=%s, hard_terms=%d, categories=%d",
             self.config.get("enabled", True),
@@ -624,16 +620,17 @@ class SmartModerationService:
             await self._handle_reaction_spam(user, reaction.message.channel)
 
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
-        """Editovaná zpráva projde moderací znovu.
+        """An edited message goes through moderation again.
 
-        Bez tohohle listeneru šlo celou pipeline obejít triviálně: poslat
-        neškodnou zprávu, počkat, až projde, a pak ji editací přepsat na cokoli.
-        Regex, hard-slur detekce, AI i eskalace se totiž spouštěly výhradně
-        z ``on_message``. Editovaný obsah tak nikdo nikdy neviděl.
+        Without this listener the whole pipeline could be bypassed trivially:
+        send a harmless message, wait for it to pass, then edit it into anything.
+        Regex, hard-slur detection, AI and escalation all ran exclusively from
+        ``on_message``, so nobody ever saw the edited content.
 
-        Kontroluje se jen skutečná změna textu — Discord posílá ``on_message_edit``
-        i při rozbalení náhledu odkazu nebo připnutí, kde se obsah nemění a
-        přeposlat to do moderace by znamenalo AI volání navíc za nic.
+        Only an actual text change is checked: Discord also sends
+        ``on_message_edit`` when a link preview unfurls or a message is pinned,
+        where the content does not change, and forwarding that to moderation
+        would mean an extra AI call for nothing.
         """
         try:
             if before.content == after.content:
@@ -929,7 +926,7 @@ class SmartModerationService:
         gate (dry-run / human-in-loop respected).
         """
         skip_reason = await self._enforcement_skip_reason(message)
-        all_violations = sorted(set(violations + ["hate_detected"]))
+        all_violations = sorted({*violations, "hate_detected"})
         warning = {
             "timestamp": datetime.now(UTC),
             "violations": all_violations,
@@ -1143,10 +1140,13 @@ class SmartModerationService:
         format_detectors = self.config.get("format_detectors", {})
         if "invite_regex" in format_detectors:
             invite_pattern = self.compiled_regex.get("format_invite_regex")
-            if invite_pattern and invite_pattern.search(content):
-                if not await self._is_invite_allowed(message):
-                    suspicion_score += weights.get("invite_link", 7)
-                    violations.append("invite_link")
+            if (
+                invite_pattern
+                and invite_pattern.search(content)
+                and not await self._is_invite_allowed(message)
+            ):
+                suspicion_score += weights.get("invite_link", 7)
+                violations.append("invite_link")
 
         if "url_regex" in format_detectors:
             url_pattern = self.compiled_regex.get("format_url_regex")
@@ -1199,13 +1199,13 @@ class SmartModerationService:
 
         # Emoji analysis
         #
-        # Dřív se počítalo `ord(c) > 127`, což je na ČESKÉM serveru vyloženě
-        # špatně: á(225), č(269), ř(345), š(353), ž(382) — všechna diakritika
-        # padne nad 127. Delší česká věta tak překročila limit 20 „emoji“,
-        # dostala skóre podezření, stala se kandidátem a **spálila jedno z 500
-        # denních AI volání**. Až rozpočet došel, skutečné přestupky už AI
-        # neposoudila a šly jen do fronty. Jazyk serveru tím degradoval
-        # moderaci.
+        # This used to count `ord(c) > 127`, which is plain wrong on a CZECH
+        # server: á(225), č(269), ř(345), š(353), ž(382); all diacritics land
+        # above 127. A longer Czech sentence thus exceeded the 20 "emoji" limit,
+        # got a suspicion score, became a candidate and **burned one of the 500
+        # daily AI calls**. Once the budget ran out, real offences were no
+        # longer judged by the AI and only went to the queue. The server's own
+        # language degraded moderation.
         emoji_count = _count_emoji(content)
         if emoji_count > limits.get("max_emojis_per_message", 20):
             violations.append("emoji_spam")
@@ -1249,10 +1249,9 @@ class SmartModerationService:
             # Check allowed domains
             allowed_domains = link_policy.get("allow_domains", [])
             if allowed_domains:
-                for allowed in allowed_domains:
-                    if domain.endswith(allowed.lower()):
-                        return False
-                return True  # Not in whitelist
+                return all(
+                    not domain.endswith(allowed.lower()) for allowed in allowed_domains
+                )  # Not in whitelist
 
             # Check URL shorteners
             if link_policy.get("block_url_shorteners", True):
@@ -1390,7 +1389,7 @@ class SmartModerationService:
         )
 
     # Default escalating timeout ladder (seconds): 10m -> 1h -> 6h -> 24h -> 3d -> 7d.
-    DEFAULT_ESCALATION_TIMEOUTS = [600, 3600, 21600, 86400, 259200, 604800]
+    DEFAULT_ESCALATION_TIMEOUTS: ClassVar[list[int]] = [600, 3600, 21600, 86400, 259200, 604800]
 
     @staticmethod
     def escalation_timeout_seconds(step: int, timeouts: list[int] | None = None) -> int:
@@ -1628,10 +1627,8 @@ class SmartModerationService:
             )
         ch = await self._get_mod_log_channel()
         if ch:
-            try:
+            with contextlib.suppress(Exception):
                 await ch.send(text)
-            except Exception:
-                pass
 
     async def _execute_action(self, message: discord.Message, action: str, warning: dict):
         """
@@ -2039,16 +2036,16 @@ class SmartModerationService:
             description=description,
             level=level,
             fields=fields,
-            # Zachycení, po kterém se nic nestalo, není událost k reakci.
+            # A detection that led to no action is not an event to react to.
             #
-            # `level` se počítá ze závažnosti dřív, než se ví, že je uživatel
-            # nebo kanál z automoderace vyňatý — „high" tak šlo do Discordu
-            # jako ERROR a prošlo každým profilem. Za deset minut se tím do log
-            # kanálu třikrát znovu vypsala tatáž nadávka, aniž by se s ní
-            # cokoli dělalo.
+            # `level` is computed from severity before we know the user or
+            # channel is exempt from automod, so "high" went to Discord as ERROR
+            # and passed every profile. Within ten minutes the same slur was
+            # posted to the log channel three more times without anything being
+            # done about it.
             #
-            # Výjimka z automoderace je záměrná konfigurace. Bot, který dělá,
-            # co mu bylo řečeno, není zpráva; na webu to dohledatelné zůstává.
+            # An automod exemption is intentional configuration. A bot doing
+            # what it was told is not news; it remains traceable on the web.
             jen_web=bool(skip_reason),
         )
 
@@ -2146,31 +2143,31 @@ class SmartModerationService:
 
     async def _handle_new_account(self, member: discord.Member, account_age_hours: float):
         """Handle new account detection"""
-        if account_age_hours < 1:  # Less than 1 hour old
-            # Consider auto-kick or flag for manual review
-            if self.embed_logger:
-                await self.embed_logger.log_custom(
-                    service="New Account Monitor",
-                    title="⚠️ Very New Account Joined",
-                    description="Extremely new account detected - potential risk",
-                    level=LogLevel.WARNING,
-                    fields={
-                        "User": f"{member.mention} ({member.id})",
-                        "Account Age": f"{account_age_hours:.1f} hours",
-                        "Username": member.name,
-                        "Suggested Action": "Monitor closely or consider manual verification",
-                        "Risk Level": "🔴 High" if account_age_hours < 0.5 else "🟡 Medium",
-                    },
-                )
+        # Less than 1 hour old
+        # Consider auto-kick or flag for manual review
+        if account_age_hours < 1 and self.embed_logger:
+            await self.embed_logger.log_custom(
+                service="New Account Monitor",
+                title="⚠️ Very New Account Joined",
+                description="Extremely new account detected - potential risk",
+                level=LogLevel.WARNING,
+                fields={
+                    "User": f"{member.mention} ({member.id})",
+                    "Account Age": f"{account_age_hours:.1f} hours",
+                    "Username": member.name,
+                    "Suggested Action": "Monitor closely or consider manual verification",
+                    "Risk Level": "🔴 High" if account_age_hours < 0.5 else "🟡 Medium",
+                },
+            )
 
     async def _handle_message_spam(self, message: discord.Message):
         """Handle message rate limit violation.
 
-        Dry-run gate tu chyběl. `MOD_DRY_RUN` má default ``True`` a
-        `/modconfig` hlásí `dry_run_effective=True`, ale tahle cesta — zdaleka
-        nejčastěji spouštěná — mazala zprávy a dávala skutečné pětiminutové
-        muty. Shadow mode tedy u rate-limitu nikdy neplatil a hlášený stav
-        neodpovídal tomu, co bot dělal.
+        The dry-run gate was missing here. `MOD_DRY_RUN` defaults to ``True`` and
+        `/modconfig` reports `dry_run_effective=True`, but this path (by far the
+        most frequently triggered) deleted messages and handed out real
+        five-minute mutes. So shadow mode never applied to the rate limit and the
+        reported state did not match what the bot was doing.
         """
         if self._is_dry_run():
             logger.info(
@@ -2191,10 +2188,8 @@ class SmartModerationService:
                 )
             return
 
-        try:
+        with contextlib.suppress(Exception):
             await message.delete()
-        except Exception:
-            pass
 
         # Timeout for spam
         try:
@@ -2235,20 +2230,16 @@ class SmartModerationService:
                     context=f"Message spam by {message.author.id}",
                 )
 
-        try:
-            warning_msg = await message.channel.send(
+        with contextlib.suppress(Exception):
+            await message.channel.send(
                 f"{message.author.mention} slow down! You're sending messages too quickly.",
                 delete_after=10,
             )
-        except Exception:
-            pass
 
     async def _handle_duplicate_spam(self, message: discord.Message):
         """Handle duplicate message spam"""
-        try:
+        with contextlib.suppress(Exception):
             await message.delete()
-        except Exception:
-            pass
 
         if self.embed_logger:
             await self.embed_logger.log_custom(
@@ -2264,12 +2255,10 @@ class SmartModerationService:
                 },
             )
 
-        try:
+        with contextlib.suppress(Exception):
             await message.channel.send(
                 f"{message.author.mention} please don't repeat the same message.", delete_after=15
             )
-        except Exception:
-            pass
 
     async def _handle_cross_channel_spam(self, message: discord.Message):
         """
@@ -2312,20 +2301,20 @@ class SmartModerationService:
     async def _handle_reaction_spam(self, user: discord.User, channel: discord.TextChannel):
         """Handle reaction spam.
 
-        Tahle cesta jako jediná v celé službě trestala bez výjimek a bez ohledu
-        na dry-run: `on_reaction_add` kontroloval jen `user.bot` a rovnou se
-        mutovalo. Admin nebo moderátor, který při hlasování odreaguje 25 zpráv
-        za minutu — což je běžné — dostal dvouminutový timeout, přestože je ze
-        všech ostatních částí pipeline vyňatý. A při zapnutém `/dryrun` se
-        trestalo doopravdy.
+        This was the only path in the whole service that punished without
+        exemptions and regardless of dry-run: `on_reaction_add` only checked
+        `user.bot` and muted straight away. An admin or moderator reacting to 25
+        messages a minute during a vote (which is common) got a two-minute
+        timeout, despite being exempt from every other part of the pipeline.
+        And with `/dryrun` on, the punishment was real.
         """
         try:
             member = channel.guild.get_member(user.id)
             if not member:
                 return
 
-            # Stejné výjimky jako u zpráv (`_should_moderate_message`): Discord
-            # admini, whitelistované role, důvěryhodní uživatelé.
+            # Same exemptions as for messages (`_should_moderate_message`):
+            # Discord admins, whitelisted roles, trusted users.
             perms = getattr(member, "guild_permissions", None)
             if (
                 (perms and perms.administrator)
@@ -2768,7 +2757,7 @@ class SmartModerationService:
                 del self.user_warnings[user_id]
 
         # Same decay rule applied to the RESTORED counters (contract section 4:
-        # "stávající pravidla úpadku zůstávají, jen stav přežije restart").
+        # "existing decay rules stay, only the state survives a restart").
         cleaned_items += self._decay_persisted_warnings(cutoff_time)
         try:
             await UserWarningStateQueries.purge_older_than(self._pool(), days=retention_days)

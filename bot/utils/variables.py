@@ -1,32 +1,34 @@
 # bot/utils/variables.py
 #
-# Dosazování proměnných do textů, které web napsal a bot posílá na Discord
-# (kontrakt docs/2026-07-28-db-kontrakt-web.md §6).
+# Variable substitution in texts that the web writes and the bot sends to Discord
+# (contract docs/2026-07-28-db-kontrakt-web.md §6).
 #
-# PROČ TO JE SAMOSTATNÝ, DISCORD-FREE MODUL
-# -----------------------------------------
-# Editor ve webu nabízí `{user}`, `{server}`, `{počet_členů}` a `{role}` a jeho
-# náhled je dosazuje ukázkovými hodnotami. Do téhle chvíle je bot NEDOSAZOVAL —
-# na Discord odešel doslovný text „{user}“. Tenhle modul tu díru zavírá a dělá
-# to na jediném místě, aby se uvítací zpráva, plánovaná zpráva, odpověď na
-# klíčové slovo i publikovaný panel chovaly stejně.
+# WHY THIS IS A SEPARATE, DISCORD-FREE MODULE
+# -------------------------------------------
+# The web editor offers `{user}`, `{server}`, `{počet_členů}` and `{role}` and its
+# preview fills them with sample values. Until now the bot did NOT substitute them:
+# the literal text "{user}" went out to Discord. This module closes that gap and
+# does it in one place, so the welcome message, scheduled message, keyword reply
+# and published panel all behave the same.
 #
-# TŘI PRAVIDLA, KTERÁ SE NESMÍ ZTRATIT
-# ------------------------------------
-#   1. NEZNÁMÁ PROMĚNNÁ ZŮSTÁVÁ DOSLOVA. `{tohle_neznám}` projde beze změny a
-#      bez výjimky. Padat kvůli překlepu v textu, který má za pět vteřin uvítat
-#      nového člena, je horší než poslat zprávu s viditelným zmetkem — a člověk
-#      ten zmetek na Discordu uvidí a opraví, kdežto výjimku v logu ne.
-#   2. `{{` a `}}` jsou literální `{` a `}`. Bez toho by nešlo napsat ukázku
-#      JSONu ani vysvětlit v uvítací zprávě, jak se proměnné píšou.
-#   3. Dosazení nikdy nesmí přetéct limit Discordu. Text se validuje PŘED
-#      dosazením (jinak by se limit počítal z „{server}“ místo z názvu serveru),
-#      takže se po dosazení ořezává — viz :func:`render_spec`.
+# THREE RULES THAT MUST NOT GET LOST
+# ----------------------------------
+#   1. AN UNKNOWN VARIABLE STAYS LITERAL. `{tohle_neznám}` passes through unchanged
+#      and without an exception. Crashing over a typo in a text that is supposed to
+#      welcome a new member in five seconds is worse than sending a message with a
+#      visible glitch: people see the glitch on Discord and fix it, but nobody sees
+#      an exception in the log.
+#   2. `{{` and `}}` are literal `{` and `}`. Without that you could not write a
+#      JSON example or explain in a welcome message how variables are written.
+#   3. Substitution must never overflow a Discord limit. Text is validated BEFORE
+#      substitution (otherwise the limit would be counted from "{server}" instead
+#      of the server name), so it is truncated after substitution; see
+#      :func:`render_spec`.
 #
-# Modul je čistý: žádné discord.py, žádná databáze. Jediné, co sem chodí
-# jinak než jako text, jsou role u :func:`highest_role_name` — a i ty jen
-# „utažené za kachní zobák“ (`.position`, `.name`, `.is_default()`), takže se
-# funkce testuje atrapou a modul dál nic neimportuje.
+# The module is pure: no discord.py, no database. The only non-text input is the
+# roles in :func:`highest_role_name`, and even those are only duck-typed
+# (`.position`, `.name`, `.is_default()`), so the function is tested with a stub
+# and the module imports nothing else.
 from __future__ import annotations
 
 import re
@@ -48,12 +50,12 @@ from .panel_payload import (
 )
 
 # --------------------------------------------------------------------------- #
-# Slovník proměnných
+# Variable dictionary
 # --------------------------------------------------------------------------- #
 
-#: (kanonický token, k čemu je, ukázková hodnota pro náhled ve webu).
-#: Web má stejný seznam v `src/app/administrace/panely/_payload.ts`; když se
-#: tenhle pohne, musí se pohnout i tam — proto je i v kontraktu.
+#: (canonical token, what it is for, sample value for the web preview).
+#: The web has the same list in `src/app/administrace/panely/_payload.ts`; when
+#: this one changes, that one must change too, which is why it is in the contract.
 VARIABLES: tuple[tuple[str, str, str], ...] = (
     ("user", "zmínka na člověka, kterého se zpráva týká", "@student.novak"),
     ("server", "název serveru", "VŠB-TUO Discord"),
@@ -61,29 +63,29 @@ VARIABLES: tuple[tuple[str, str, str], ...] = (
     ("role", "role, o kterou v daném místě jde", "Ověřený student"),
 )
 
-#: Jen názvy, pro rychlou kontrolu ve validacích a v testech.
+#: Names only, for quick checks in validation and tests.
 VARIABLE_NAMES: tuple[str, ...] = tuple(name for name, _, _ in VARIABLES)
 
-#: Ukázkové hodnoty — používá je náhled a `/zpravy test` v botovi.
+#: Sample values, used by the preview and by `/zpravy test` in the bot.
 SAMPLE_VALUES: dict[str, str] = {name: sample for name, _, sample in VARIABLES}
 
-# Jeden průchod textem: `{{`, `}}`, nebo `{jméno}`. Jméno nesmí obsahovat
-# složené závorky ani konec řádku a je omezené na 64 znaků — jinak by se za
-# proměnnou dal považovat i celý blok JSONu vlepený do popisu embedu.
+# A single pass over the text: `{{`, `}}`, or `{name}`. The name must not contain
+# braces or a line break and is capped at 64 characters; otherwise a whole JSON
+# block pasted into an embed description could be treated as a variable.
 _TOKEN_RE = re.compile(r"\{\{|\}\}|\{([^{}\r\n]{0,64})\}")
 
 
 def normalize_name(name: str) -> str:
     """
-    Klíč, pod kterým se proměnná hledá.
+    The key under which a variable is looked up.
 
-    Sjednocuje tři věci, na kterých by se jinak dosazení rozbilo: velikost
-    písmen (`{Server}`), mezery uvnitř závorek (`{ server }`) a diakritiku
-    (`{pocet_clenu}` vs `{počet_členů}`). Diakritika se odstraňuje rozkladem
-    NFKD, takže „počet_členů“ i „POCET_CLENU“ skončí na `pocet_clenu`.
+    Normalizes three things that would otherwise break substitution: letter case
+    (`{Server}`), spaces inside the braces (`{ server }`) and diacritics
+    (`{pocet_clenu}` vs `{počet_členů}`). Diacritics are stripped via NFKD
+    decomposition, so both "počet_členů" and "POCET_CLENU" end up as `pocet_clenu`.
 
-    Používá se na OBĚ strany — na token v textu i na klíč v kontextu — takže je
-    jedno, jak proměnnou napsal web a jak ji pojmenoval bot.
+    It is applied to BOTH sides (the token in the text and the key in the context),
+    so it does not matter how the web wrote the variable or how the bot named it.
     """
     text = unicodedata.normalize("NFKD", str(name or "").strip().casefold())
     return "".join(ch for ch in text if not unicodedata.combining(ch))
@@ -98,12 +100,13 @@ def build_context(
     extra: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """
-    Sestaví kontext dosazování; hodnoty `None` se VYNECHÁVAJÍ.
+    Build the substitution context; `None` values are OMITTED.
 
-    Vynechání není detail: proměnná bez hodnoty zůstane v textu doslova, takže
-    `{user}` v panelu (který nemá adresáta) zůstane vidět jako `{user}` a je
-    okamžitě jasné, že tam nepatří. Kdyby se místo toho dosadila prázdnota,
-    věta by se tiše rozpadla a nikdo by nevěděl proč.
+    The omission is not a detail: a variable without a value stays literal in
+    the text, so `{user}` in a panel (which has no recipient) remains visible as
+    `{user}` and it is immediately clear it does not belong there. Substituting
+    an empty value instead would silently break the sentence and nobody would
+    know why.
     """
     out: dict[str, str] = {}
     if user is not None:
@@ -111,8 +114,8 @@ def build_context(
     if server is not None:
         out["server"] = str(server)
     if member_count is not None:
-        # Tisíce se oddělují úzkou mezerou (U+00A0), jak je česky zvykem;
-        # „2 480“ se na Discordu nezalomí uprostřed čísla.
+        # Thousands are separated by a non-breaking space (U+00A0), as is usual
+        # in Czech; "2 480" does not wrap mid-number on Discord.
         try:
             out["počet_členů"] = f"{int(member_count):,}".replace(",", "\u00a0")
         except (TypeError, ValueError):
@@ -126,33 +129,33 @@ def build_context(
 
 
 # --------------------------------------------------------------------------- #
-# `{role}` — odkud se bere hodnota
+# `{role}`: where the value comes from
 # --------------------------------------------------------------------------- #
 #
-# `{role}` znamená „role, o kterou v daném místě jde“ a má PRÁVĚ DVA zdroje:
+# `{role}` means "the role relevant in this place" and has EXACTLY TWO sources:
 #
-#   1. u komponenty panelu roli, kterou to tlačítko / ta volba uděluje
-#      (:func:`render_spec` s ``role_names``) — tam je jednoznačná;
-#   2. u zprávy adresované konkrétnímu člověku jeho nejvyšší skutečnou roli
-#      (:func:`highest_role_name`) — „Ověřený student“, ne „@everyone“.
+#   1. for a panel component, the role that the button / option grants
+#      (:func:`render_spec` with ``role_names``); there it is unambiguous;
+#   2. for a message addressed to a specific person, their highest real role
+#      (:func:`highest_role_name`): "Ověřený student", not "@everyone".
 #
-# Kde ani jedno neplatí (společný text panelu, plánovaná zpráva), hodnotu
-# nikdo nedodá a token ZŮSTANE DOSLOVA. To je záměr: prázdný řetězec by z věty
-# „Vítej mezi {role}“ udělal „Vítej mezi “ a nikdo by nepoznal proč.
+# Where neither applies (shared panel text, scheduled message), nobody supplies
+# a value and the token STAYS LITERAL. That is intentional: an empty string would
+# turn "Vítej mezi {role}" into "Vítej mezi " and nobody would know why.
 
 
 def highest_role_name(roles: Any) -> str | None:
     """
-    Název nejvýš postavené skutečné role — hodnota `{role}` pro člověka.
+    Name of the highest real role: the value of `{role}` for a person.
 
-    ``roles`` je cokoli iterovatelného s `.position`, `.name` a `.is_default()`
-    (discord.py Role, ale i testovací atrapa). `@everyone` se vynechává: má ji
-    každý, takže by z proměnné nedělala žádnou informaci. Když člověk žádnou
-    jinou roli nemá, vrací se None -> token zůstane doslova.
+    ``roles`` is any iterable of objects with `.position`, `.name` and
+    `.is_default()` (a discord.py Role, or a test stub). `@everyone` is skipped:
+    everyone has it, so the variable would carry no information. When the person
+    has no other role, None is returned -> the token stays literal.
 
-    Vrací se JMÉNO, ne `<@&id>`: stejná hodnota se dosazuje i do popisků
-    tlačítek, kde Discord zmínku nevykreslí, a dvojí tvar téže proměnné by byl
-    horší než jednotný text.
+    The NAME is returned, not `<@&id>`: the same value is also substituted into
+    button labels, where Discord does not render mentions, and two forms of the
+    same variable would be worse than consistent text.
     """
     best = None
     best_position = None
@@ -162,7 +165,7 @@ def highest_role_name(roles: Any) -> str | None:
                 continue
             position = int(role.position)
             name = str(role.name)
-        except Exception:  # pragma: no cover - cizí objekt v seznamu
+        except Exception:  # pragma: no cover - foreign object in the list
             continue
         if not name:
             continue
@@ -173,11 +176,11 @@ def highest_role_name(roles: Any) -> str | None:
 
 def spec_role_ids(spec: dict[str, Any] | None) -> list[int]:
     """
-    Id rolí, na které se odkazují komponenty specu (v pořadí, bez duplicit).
+    Role IDs referenced by the spec's components (in order, without duplicates).
 
-    Cog si podle nich vyzvedne názvy z guildy a pošle je zpátky do
-    :func:`render_spec`. Rozdělení je schválně takhle: tenhle modul se nesmí
-    ptát Discordu a cog nesmí procházet tvar payloadu.
+    The cog uses them to fetch the names from the guild and passes them back to
+    :func:`render_spec`. The split is deliberate: this module must not query
+    Discord and the cog must not walk the payload shape.
     """
     out: list[int] = []
     seen: set[int] = set()
@@ -206,27 +209,28 @@ def spec_role_ids(spec: dict[str, Any] | None) -> list[int]:
 
 
 def _with_role(values: dict[str, Any] | None, role_name: Any) -> dict[str, Any] | None:
-    """``values`` + `{role}` té konkrétní komponenty (bez mutace vstupu)."""
+    """``values`` + `{role}` of that specific component (without mutating the input)."""
     if not role_name:
         return values
     return {**(values or {}), "role": str(role_name)}
 
 
 # --------------------------------------------------------------------------- #
-# Dosazení do textu
+# Substitution into text
 # --------------------------------------------------------------------------- #
 
 
 def render(text: Any, values: dict[str, Any] | None, *, limit: int | None = None) -> str:
     """
-    Dosadí proměnné do jednoho textu.
+    Substitute variables into a single text.
 
-    Nikdy nevyhazuje výjimku a nikdy nevrací `None`: cokoli, co není text, se
-    vrátí jako prázdný řetězec, protože volající tenhle výsledek rovnou strká
-    do embedu.
+    Never raises and never returns `None`: anything that is not text comes back
+    as an empty string, because the caller puts the result straight into an
+    embed.
 
-    ``limit`` ořízne VÝSLEDEK. Zdrojový text prošel validací před dosazením,
-    takže délka po dosazení je jediné místo, kde se limit ještě dá uhlídat.
+    ``limit`` truncates the RESULT. The source text was validated before
+    substitution, so the post-substitution length is the only place where the
+    limit can still be enforced.
     """
     if not isinstance(text, str) or not text:
         return ""
@@ -239,7 +243,7 @@ def render(text: Any, values: dict[str, Any] | None, *, limit: int | None = None
         if whole == "}}":
             return "}"
         name = normalize_name(m.group(1))
-        # Neznámá proměnná -> původní zápis beze změny (pravidlo 1).
+        # Unknown variable -> original text unchanged (rule 1).
         return table.get(name, whole)
 
     out = _TOKEN_RE.sub(swap, text)
@@ -249,7 +253,7 @@ def render(text: Any, values: dict[str, Any] | None, *, limit: int | None = None
 
 
 def has_variables(text: Any) -> bool:
-    """Je v textu aspoň jedna proměnná (i neznámá)? Escapované `{{` se nepočítá."""
+    """Does the text contain at least one variable (even unknown)? Escaped `{{` does not count."""
     if not isinstance(text, str) or not text:
         return False
     return any(m.group(1) is not None for m in _TOKEN_RE.finditer(text))
@@ -257,10 +261,11 @@ def has_variables(text: Any) -> bool:
 
 def unknown_names(text: Any, values: dict[str, Any] | None = None) -> list[str]:
     """
-    Proměnné, které v textu jsou, ale kontext (nebo slovník) je nezná.
+    Variables present in the text that the context (or the dictionary) does not know.
 
-    Slouží varování ve webu a v logu bota — ne k odmítnutí zprávy. Vrací je
-    v pořadí prvního výskytu, bez duplicit, v původním zápisu.
+    Used for warnings on the web and in the bot log, not for rejecting the
+    message. Returns them in order of first occurrence, without duplicates, as
+    originally written.
     """
     if not isinstance(text, str) or not text:
         return []
@@ -280,7 +285,7 @@ def unknown_names(text: Any, values: dict[str, Any] | None = None) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
-# Dosazení do celé zprávy
+# Substitution into a whole message
 # --------------------------------------------------------------------------- #
 
 
@@ -288,11 +293,12 @@ def render_embed(
     embed: dict[str, Any] | None, values: dict[str, Any] | None
 ) -> dict[str, Any] | None:
     """
-    Dosadí proměnné do všech TEXTŮ embedu (ne do adres).
+    Substitute variables into all TEXTS of an embed (not into URLs).
 
-    Adresy se schválně nedosazují: `{user}` uvnitř URL by po dosazení „@někdo“
-    přestala být platnou adresou a Discord by celý embed odmítl čtyřistovkou,
-    kterou nikdo nepřečte. Kdo chce proměnnou v odkazu, patří to do textu.
+    URLs are deliberately left alone: `{user}` inside a URL would, after
+    substitution to "@someone", stop being a valid URL and Discord would reject
+    the whole embed with a 400 that nobody reads. If you want a variable in a
+    link, put it in the text.
     """
     if not isinstance(embed, dict):
         return None
@@ -335,27 +341,28 @@ def render_spec(
     role_names: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """
-    Dosadí proměnné do zvalidovaného specu (výstup ``panel_payload.validate_payload``).
+    Substitute variables into a validated spec (output of ``panel_payload.validate_payload``).
 
-    Pořadí je dané a nedá se prohodit: NEJDŘÍV validace, POTOM dosazení. Kdyby
-    se dosazovalo dřív, počítal by se limit nadpisu z „{server}“ (osm znaků)
-    místo z názvu serveru a text by prošel validací, aby ho pak odmítl Discord.
-    Proto se tady všechno rovnou ořezává na limity z kontraktu.
+    The order is fixed and cannot be swapped: validation FIRST, substitution
+    AFTER. If substitution ran earlier, the title limit would be counted from
+    "{server}" (eight characters) instead of the server name, and the text would
+    pass validation only to be rejected by Discord. That is why everything here
+    is truncated to the contract limits right away.
 
-    ``role_names`` (id role -> název) dosazuje `{role}` **u každé komponenty
-    zvlášť** — tlačítko, které uděluje „Ověřený student“, dostane do popisku
-    právě tuhle roli. Ve společném textu panelu (content, embed) `{role}`
-    naopak hodnotu nemá a zůstane doslova: panel jich uděluje víc a vybrat
-    jednu z nich by byla lež.
+    ``role_names`` (role id -> name) substitutes `{role}` **per component**: a
+    button that grants "Ověřený student" gets exactly that role in its label. In
+    the shared panel text (content, embed), on the other hand, `{role}` has no
+    value and stays literal: the panel grants several roles and picking one of
+    them would be a lie.
 
-    Vrací NOVÝ spec; vstup se nemění, aby se stejný spec dal použít znovu
-    s jiným kontextem (třeba pro jiného člena).
+    Returns a NEW spec; the input is not modified, so the same spec can be reused
+    with a different context (e.g. for another member).
     """
     if not isinstance(spec, dict):
         return {}
     if not values and not role_names:
-        # Bez kontextu se nedá nic dosadit — vracíme vstup beze změny, ať se
-        # ani neplýtvá procházením řádků.
+        # Without a context there is nothing to substitute; return the input
+        # unchanged and do not waste time walking the rows.
         return spec
     role_names = role_names or {}
 

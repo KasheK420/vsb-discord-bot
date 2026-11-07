@@ -25,7 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.services.ai_service import AIService, RateLimitError  # noqa: E402
+from bot.services.ai_service import AIService, RateLimitError
 
 
 @pytest.fixture
@@ -299,8 +299,9 @@ class _FakePrefConn:
         if "INSERT INTO ai_user_prefs" in q:
             self.store[str(args[0])] = str(args[1])
         elif "SET language = NULL" in q:
-            # Od 2026-07-30 se jazyk cisti UPDATEm, ne DELETE - v radku bydli
-            # i dlouhodoba pamet chatu a ta smazani jazyka prezit MUSI.
+            # Since 2026-07-30 the language is cleared with UPDATE, not DELETE - the
+            # row also holds the long-term chat memory, which MUST survive clearing
+            # the language.
             if str(args[0]) in self.store:
                 self.store[str(args[0])] = None
         elif "DELETE FROM ai_user_prefs" in q:

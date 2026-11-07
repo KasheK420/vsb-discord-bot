@@ -1,12 +1,13 @@
 # bot/database/queries/shop_queries.py
 #
-# Nákup je JEDNA transakce: zamkni položku -> zamkni peněženku -> strhni body ->
-# sniž sklad -> zapiš objednávku. Dřív se body strhávaly zvlášť v cogu
-# (EconomyQueries.spend_points) a objednávka se zakládala druhým, nezávislým
-# příkazem; když ten druhý krok selhal (výpadek DB, restart bota), uživatel
-# přišel o body a nedostal nic — a kompenzační "refund" v cogu selhal ze stejného
-# důvodu jako krok, který měl napravit. Proto je odečet bodů tady, uvnitř
-# transakce, která už stejně drží zámek na položce.
+# A purchase is ONE transaction: lock the item -> lock the wallet -> deduct points
+# -> decrease stock -> write the order. Points used to be deducted separately in
+# the cog (EconomyQueries.spend_points) and the order was created by a second,
+# independent statement; when that second step failed (DB outage, bot restart),
+# the user lost the points and got nothing — and the compensating "refund" in the
+# cog failed for the same reason as the step it was meant to fix. That is why the
+# point deduction lives here, inside the transaction that already holds the lock
+# on the item.
 from __future__ import annotations
 
 from typing import Any
@@ -17,11 +18,11 @@ from bot.database.queries.economy_queries import EconomyQueries
 
 
 class ShopError(ValueError):
-    """Základ pro očekávaná (uživatelská) selhání nákupu.
+    """Base for expected (user-facing) purchase failures.
 
-    Dědí z ValueError, aby volající, kteří dosud chytali ValueError, fungovali
-    dál; konkrétní podtřídy umožňují cogu poslat srozumitelnou hlášku místo
-    generické chyby."""
+    Inherits from ValueError so callers that have been catching ValueError keep
+    working; the specific subclasses let the cog send a clear message instead of
+    a generic error."""
 
 
 class ItemNotFound(ShopError):
@@ -117,24 +118,26 @@ class ShopQueries:
         *,
         meta: str | None = None,
     ) -> dict[str, Any]:
-        """Atomicky zaplať body a založ objednávku — buď obojí, nebo nic.
+        """Atomically pay the points and create the order — either both or nothing.
 
-        V jedné transakci:
-          1. ``SELECT ... FOR UPDATE`` na položce — cena i sklad se čtou pod
-             zámkem, takže dva souběžní kupci nemůžou prodat stejný kus dvakrát
-             ani zaplatit podle mezitím změněné ceny,
-          2. ``SELECT points ... FOR UPDATE`` na peněžence — kontrola zůstatku a
-             jeho stržení se nedají proložit druhým nákupem (žádné double-spend),
-          3. odečet bodů + zápis do ``xp_events``,
-          4. snížení skladu a INSERT objednávky.
+        In a single transaction:
+          1. ``SELECT ... FOR UPDATE`` on the item — price and stock are read under
+             the lock, so two concurrent buyers cannot sell the same unit twice
+             or pay a price that changed in the meantime,
+          2. ``SELECT points ... FOR UPDATE`` on the wallet — the balance check and
+             the deduction cannot be interleaved with another purchase (no
+             double-spend),
+          3. point deduction + a row in ``xp_events``,
+          4. stock decrease and the order INSERT.
 
-        Zámky se berou vždy v pořadí položka -> peněženka, takže se dva souběžné
-        nákupy nemůžou zaklínit. Selže-li kterýkoli krok, transakce se vrátí zpět
-        a uživatel má body i sklad přesně jako před pokusem — není co refundovat.
+        Locks are always taken in the order item -> wallet, so two concurrent
+        purchases cannot deadlock. If any step fails, the transaction rolls back
+        and the user has exactly the same points and stock as before the attempt —
+        there is nothing to refund.
 
-        Vyhazuje ``ItemNotFound`` / ``InsufficientStock`` / ``InsufficientPoints``
-        (vše podtřídy ``ValueError``) pro očekávaná selhání, ``RuntimeError``
-        když DB není dostupná.
+        Raises ``ItemNotFound`` / ``InsufficientStock`` / ``InsufficientPoints``
+        (all subclasses of ``ValueError``) for expected failures, ``RuntimeError``
+        when the DB is unavailable.
         """
         if qty <= 0:
             raise ValueError("qty must be > 0")
@@ -150,7 +153,7 @@ class ShopQueries:
                 raise InsufficientStock("Insufficient stock")
             total = int(item["price"]) * qty
 
-            # --- platba (dřív samostatná transakce v cogu) ---
+            # --- payment (formerly a separate transaction in the cog) ---
             await EconomyQueries._ensure_row(conn, user_id)
             wallet = await conn.fetchrow(
                 "SELECT points FROM xp_stats WHERE user_id=$1 FOR UPDATE", user_id
@@ -173,7 +176,7 @@ class ShopQueries:
                 meta or f"shop:buy:item#{item_id}x{qty}",
             )
 
-            # --- zboží ---
+            # --- goods ---
             await conn.execute(
                 "UPDATE shop_items SET stock = stock - $2, updated_at=now() WHERE id=$1",
                 item_id,

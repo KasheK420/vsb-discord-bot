@@ -31,8 +31,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import bot.cogs.honeypot_cog as honeypot_cog  # noqa: E402
-from bot.cogs.honeypot_cog import (  # noqa: E402
+import bot.cogs.honeypot_cog as honeypot_cog
+from bot.cogs.honeypot_cog import (
     BULK_DELETE_CHUNK,
     ESCALATION_COOLDOWN_SECONDS,
     MUTE_DURATION_SECONDS,
@@ -47,7 +47,7 @@ from bot.cogs.honeypot_cog import (  # noqa: E402
     should_count_offense,
     truncate_archive,
 )
-from bot.services.message_index_service import DEFAULT_MAX_PER_USER  # noqa: E402
+from bot.services.message_index_service import DEFAULT_MAX_PER_USER
 
 # --------------------------------------------------------------------------- #
 # Escalation

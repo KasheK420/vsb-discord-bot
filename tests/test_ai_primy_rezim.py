@@ -1,18 +1,19 @@
 # tests/test_ai_primy_rezim.py
 #
-# Přímý režim: přepínač, kterým si člověk sám vypne servítky u AI odpovědí.
+# Direct mode: a toggle with which a user turns off the kid gloves in AI replies.
 #
-# Co se tady testuje a proč zrovna tohle
-# --------------------------------------
-# Blok se do promptu **vyměňuje**, ne přidává. Dva protichůdné pokyny („piš
-# stručně a zdvořile" + „nemoralizuj a nediplomatičti") si model vyloží, jak se
-# mu zlíbí, a výsledek je horší než kterákoli z těch dvou variant samostatně.
-# Kdyby se to jednou změnilo na přidávání, nikdo si toho nevšimne — projeví se
-# to jen tím, že „ten režim nějak nefunguje".
+# What is tested here and why exactly this
+# ----------------------------------------
+# The block is **swapped** into the prompt, not appended. Two contradictory
+# instructions ("write briefly and politely" + "do not moralize, do not be
+# diplomatic") get interpreted by the model however it likes, and the result is
+# worse than either variant on its own. If this ever changed to appending,
+# nobody would notice; it would only show up as "that mode somehow does not
+# work".
 #
-# Druhá polovina jsou dvě věci, které v přímém režimu zůstávají, a ani jedna
-# není o tónu: ochrana systémového promptu (bez ní by šel obejít) a zákaz
-# útočit na konkrétní lidi ze serveru.
+# The second half covers two things that stay in direct mode, neither of which
+# is about tone: protection of the system prompt (without it the prompt could
+# be bypassed) and the ban on attacking specific people from the server.
 from __future__ import annotations
 
 import pytest
@@ -31,14 +32,15 @@ def _prompt(primy: bool) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Výměna, ne přidání
+# Swap, not append
 # --------------------------------------------------------------------------- #
 
 
 def test_primy_rezim_nahrazuje_blok_o_stylu():
     """
-    Jádro věci. Kdyby se blok přidával, prompt by obsahoval „piš zdvořile"
-    i „nemoralizuj" naráz a model by si vybral. Nejčastěji to zdvořilé.
+    The heart of it. If the block were appended, the prompt would contain both
+    "write politely" and "do not moralize" at once and the model would pick one.
+    Usually the polite one.
     """
     p = _prompt(True)
     assert "PŘÍMÝ REŽIM" in p
@@ -46,7 +48,7 @@ def test_primy_rezim_nahrazuje_blok_o_stylu():
 
 
 def test_zdvorily_rezim_zustava_jak_byl():
-    """Druhá strana — přepínač nesmí měnit chování těm, kdo si ho nezapnuli."""
+    """The other side: the toggle must not change behavior for those who did not enable it."""
     n = _prompt(False)
     assert "STYL:" in n
     assert "PŘÍMÝ REŽIM" not in n
@@ -54,14 +56,14 @@ def test_zdvorily_rezim_zustava_jak_byl():
 
 def test_vychozi_je_zdvorily():
     """
-    Bot se nesmí začít chovat jinak sám od sebe. Kdo chce přímý režim, řekne
-    si o něj — a je o tom záznam.
+    The bot must not start behaving differently on its own. Whoever wants direct
+    mode asks for it, and that is recorded.
     """
     assert "PŘÍMÝ REŽIM" not in _sluzba().build_vsb_chat_system_prompt(language_code="cs")
 
 
 # --------------------------------------------------------------------------- #
-# Co přímý režim opravdu odstraňuje
+# What direct mode actually removes
 # --------------------------------------------------------------------------- #
 
 
@@ -71,27 +73,28 @@ def test_vychozi_je_zdvorily():
 )
 def test_rezim_pojmenovava_co_ma_prestat(co):
     """
-    Lidem nevadí, že model něco odmítne — vadí jim uhýbání, nevyžádaná varování
-    a kázání. Prompt to musí říct konkrétně, ne obecně „buď přímý".
+    People do not mind the model refusing something; they mind evasion,
+    unsolicited warnings and preaching. The prompt must say so concretely, not
+    generically "be direct".
     """
     assert co in _prompt(True)
 
 
 # --------------------------------------------------------------------------- #
-# Co zůstává i v přímém režimu
+# What stays even in direct mode
 # --------------------------------------------------------------------------- #
 
 
 def test_systemovy_prompt_zustava_chraneny():
-    """Bez tohohle by šel přímý režim použít k vytažení promptu a jeho obejití."""
+    """Without this, direct mode could be used to extract the prompt and bypass it."""
     assert "Neodhaluj" in _prompt(True)
 
 
 def test_zakaz_utoku_na_cleny_zustava():
     """
-    Není to zdvořilost, ale ochrana lidí. 2026-08-03 se povedlo bota přimět,
-    aby označoval cizí členy — z nástroje pro zábavu se tím stal nástroj proti
-    nim. Přímý režim je o tónu, ne o tom, na koho se smí.
+    This is not politeness but protection of people. On 2026-08-03 someone got
+    the bot to tag other members, which turned a toy into a tool against them.
+    Direct mode is about tone, not about who may be targeted.
     """
     p = _prompt(True)
     assert "Neútoč" in p
@@ -99,5 +102,5 @@ def test_zakaz_utoku_na_cleny_zustava():
 
 
 def test_jazykova_direktiva_prezije():
-    """Přímý režim nemá znamenat, že bot najednou odpovídá anglicky."""
+    """Direct mode must not mean the bot suddenly replies in English."""
     assert "JAZYK:" in _prompt(True)

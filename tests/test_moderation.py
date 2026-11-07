@@ -23,7 +23,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
-from bot.services.smart_moderation_service import (  # noqa: E402
+from bot.services.smart_moderation_service import (
     SmartModerationService,
     detect_cross_channel_spam,
     detect_pii,
@@ -519,9 +519,9 @@ class _CapturingLogger:
     def __init__(self):
         self.calls = []
 
-    # `**kwargs` schválně: `log_custom` dostalo `jen_web` a úzká náhrada by
-    # spadla na tom, že testovaný kód předal argument navíc — což s tím, co
-    # tyhle testy ověřují, nesouvisí.
+    # `**kwargs` on purpose: `log_custom` gained `jen_web`, and a narrow stub
+    # would fail because the code under test passed an extra argument, which is
+    # unrelated to what these tests check.
     async def log_custom(
         self, *, service, title, description, level=None, fields=None, footer=None, **kwargs
     ):
@@ -1266,13 +1266,13 @@ def test_prune_review_queue_caps_size_keeps_newest():
 
 def test_zachyceni_bez_akce_jde_jen_na_web(monkeypatch):
     """
-    Zachycení, po kterém se nic nestalo, se pořád audituje — ale ne do Discordu.
+    A detection with no follow-up action is still audited, but not to Discord.
 
-    Úroveň se počítá ze závažnosti dřív, než se ví, že je uživatel nebo kanál
-    z automoderace vyňatý. „High" tak šlo jako ERROR a prošlo každým profilem;
-    za deset minut se tím do log kanálu třikrát znovu vypsala tatáž nadávka,
-    aniž by se s ní cokoli dělalo. Výjimka je záměrná konfigurace — bot, který
-    dělá, co mu bylo řečeno, není zpráva.
+    The level is computed from severity before it is known that the user or
+    channel is exempt from automoderation. "High" therefore went out as ERROR and
+    passed every profile; within ten minutes the same slur was printed to the log
+    channel three more times without anything being done about it. An exemption
+    is deliberate configuration; a bot doing what it was told is not news.
     """
     import asyncio
 
@@ -1291,7 +1291,7 @@ def test_zachyceni_bez_akce_jde_jen_na_web(monkeypatch):
 
 
 def test_skutecny_zasah_do_discordu_chodi(monkeypatch):
-    """Druhá strana — když se opravdu zasáhne, moderátoři to vidět mají."""
+    """The other side: when action is actually taken, moderators should see it."""
     import asyncio
 
     _set_ai_verdict(monkeypatch, is_appropriate=False)

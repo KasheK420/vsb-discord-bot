@@ -1,14 +1,14 @@
 """
-Volba modelu podle vyčerpaného rozpočtu a hláška při osobním limitu.
+Model choice by spent budget, and the message shown at the personal limit.
 
-Ceny na typický chat (1 800 vstupních + 350 výstupních tokenů), změřeno
-z `MODEL_PRICING_USD_PER_MTOK`:
+Prices for a typical chat (1,800 input + 350 output tokens), measured from
+`MODEL_PRICING_USD_PER_MTOK`:
 
-    gpt-oss-120b    0,048 ct/volání  ->  25 000 volání za $12
-    gpt-oss-20b     0,024 ct/volání  ->  50 000 volání za $12
+    gpt-oss-120b    0.048 ct/call  ->  25,000 calls for $12
+    gpt-oss-20b     0.024 ct/call  ->  50,000 calls for $12
 
-Při provozu ~120 chatů měsíčně se k prahu nikdo nepřiblíží — je to pojistka
-pro případ, že se bot chytne, ne úspora pro dnešek.
+At ~120 chats a month nobody gets near the threshold; it is a safeguard in case
+the bot catches on, not a saving for today.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.services.ai_service import pick_chat_model  # noqa: E402
+from bot.services.ai_service import pick_chat_model
 
 PREMIUM = "premium-model"
 ECONOMY = "levny-model"
@@ -52,12 +52,12 @@ def test_nad_prahem_se_prepne_na_levnejsi(frac):
 
 @pytest.mark.parametrize("frac", [-1, float("nan"), None, "nesmysl"])
 def test_nesmyslna_hodnota_voli_opatrne(frac):
-    """U rozpočtu je bezpečnější chyba ta opatrná — tedy levnější model."""
+    """For a budget, the safer mistake is the cautious one, i.e. the cheaper model."""
     assert _pick(frac) == ECONOMY
 
 
 # --------------------------------------------------------------------------- #
-# Hláška při vyčerpaném osobním limitu
+# Message when the personal limit is exhausted
 # --------------------------------------------------------------------------- #
 
 
@@ -76,7 +76,7 @@ class _FakeService:
     [(45, "za chvilku"), (600, "za 10 min"), (7200, "za 2 h"), (0, "za chvíli")],
 )
 def test_hlaska_rika_konkretni_cas(sekundy, ocekavano):
-    """„Try again later" je k ničemu — člověk neví, jestli za minutu nebo za den."""
+    """A bare "Try again later" is useless: people cannot tell if it means a minute or a day."""
     from bot.cogs.ai import _limit_message
 
     text = _limit_message(_FakeService(sekundy), "1")
@@ -92,7 +92,7 @@ def test_hlaska_je_dvojjazycna():
 
 
 def test_hlaska_nespadne_kdyz_sluzba_zlobi():
-    """Hláška o limitu nesmí sama vyhodit výjimku — to by uživatel nedostal nic."""
+    """The limit message itself must not raise; otherwise the user would get nothing."""
     from bot.cogs.ai import _limit_message
 
     class Rozbita:

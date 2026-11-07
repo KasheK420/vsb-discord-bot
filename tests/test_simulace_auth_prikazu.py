@@ -1,19 +1,21 @@
 """
-Simulace staff příkazů `/auth` — celý průchod handlerem, bez Discordu.
+Simulation of the staff `/auth` commands — a full pass through the handler, without Discord.
 
-Proč tenhle soubor existuje: re-verifikace je jediná operace bota, která naráz
-sáhne na tisíce lidí, a v srpnu 2026 to dopadlo špatně. Unit testy pokrývají
-čisté funkce (`next_wave_action`, `sso_managed_role_ids`), ale **tělo**
-`purge_processor` a `campaign_control` nepokrývalo nic — a přesně tam byly
-chyby, které revize našla: pauza nezastavila rozpracovanou dávku a ukončení
-kampaně dokázalo spustit veřejné zmínky lidí v kanálu.
+Why this file exists: re-verification is the only bot operation that touches
+thousands of people at once, and in August 2026 it went badly. Unit tests cover
+the pure functions (`next_wave_action`, `sso_managed_role_ids`), but nothing
+covered the **body** of `purge_processor` and `campaign_control` — and that is
+exactly where the bugs found in review were: pausing did not stop the batch in
+progress, and ending the campaign could trigger public mentions of people in the
+channel.
 
-Tenhle soubor proto nespouští čisté funkce, ale **skutečné handlery** proti
-falešnému Discordu a falešnému poolu, a kontroluje, co by se reálně stalo:
-komu se odebraly role, kdo dostal zprávu, co se zapsalo do databáze.
+So this file does not run pure functions but the **real handlers** against a
+fake Discord and a fake pool, and checks what would actually happen: whose roles
+were removed, who got a message, what was written to the database.
 
-Není to náhrada za běh proti živému serveru — fake pool neověří SQL. Ověřuje
-řízení toku a vedlejší efekty, tedy přesně tu vrstvu, kde ty chyby byly.
+It is not a replacement for a run against a live server — the fake pool does not
+verify SQL. It verifies control flow and side effects, which is exactly the
+layer where those bugs were.
 """
 
 from __future__ import annotations
@@ -28,10 +30,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.auth_management_cog import AuthManagementCog  # noqa: E402
+from bot.cogs.auth_management_cog import AuthManagementCog
 
 # --------------------------------------------------------------------------- #
-# Falešný Discord
+# Fake Discord
 # --------------------------------------------------------------------------- #
 
 
@@ -40,7 +42,7 @@ class FakeRole:
         self.id = rid
         self.name = name
 
-    def __repr__(self) -> str:  # čitelnější výpis při selhání testu
+    def __repr__(self) -> str:  # more readable output when a test fails
         return f"<Role {self.name}#{self.id}>"
 
 
@@ -59,7 +61,7 @@ class FakeMember:
         self.removed: list[FakeRole] = []
         self.added: list[FakeRole] = []
         self.mention = f"<@{mid}>"
-        # Doplní `build_cog` — handlery čtou `member.guild` kvůli rolím.
+        # Filled in by `build_cog` — handlers read `member.guild` for roles.
         self.guild = None
 
     async def remove_roles(self, *roles, reason=None):
@@ -90,7 +92,7 @@ class FakeGuild:
 
 
 class FakeUser:
-    """Příjemce DM. `fail` simuluje zavřené soukromé zprávy."""
+    """DM recipient. `fail` simulates closed direct messages."""
 
     def __init__(self, uid: int, fail: bool = False):
         self.id = uid
@@ -161,16 +163,16 @@ class FakeConfig:
     student_role_id = 100
     teacher_role_id = 101
     admin_role_id = 200
-    moderator_role_id = 0  # jako v produkčním .env
+    moderator_role_id = 0  # as in the production .env
     host_role_id = 201
     absolvent_role_id = 202
-    vip_role_id = 0  # jako v produkčním .env
+    vip_role_id = 0  # as in the production .env
     verification_channel_id = 300
 
 
 class FakeConn:
-    """Spolkne SQL a zapamatuje si ho. SQL samotné neověřuje — na to jsou
-    integrační testy proti skutečnému Postgresu."""
+    """Swallows SQL and records it. It does not verify the SQL itself — that is
+    what the integration tests against a real Postgres are for."""
 
     def __init__(self, log: list[str]):
         self._log = log
@@ -200,7 +202,7 @@ class _Acquire:
 
 
 class FakePool:
-    """Minimální náhrada asyncpg poolu, ať projde celá cesta handlerem."""
+    """Minimal asyncpg pool stand-in so the whole handler path runs through."""
 
     def __init__(self):
         self.sql: list[str] = []
@@ -210,7 +212,7 @@ class FakePool:
 
 
 class RecordingLogger:
-    """Zachytává admin log, ať jde tvrdit, co se kam nahlásilo."""
+    """Captures the admin log so tests can assert what was reported where."""
 
     def __init__(self):
         self.entries: list[tuple[str, str]] = []
@@ -227,11 +229,11 @@ class RecordingLogger:
 
 @pytest.fixture(autouse=True)
 def _bez_cekani(monkeypatch):
-    """Vynuluje rozestup mezi DM.
+    """Zero the delay between DMs.
 
-    V produkci je 1,2 s kvůli rate limitům Discordu (0,5 s vyrobilo 112 chyb
-    429 za týden), ale v testu je to jen čekání — devět testů by trvalo přes
-    sedm sekund a nikdo by je nespouštěl.
+    In production it is 1.2 s because of Discord rate limits (0.5 s produced 112
+    429 errors in a week), but in a test it is just waiting — nine tests would take
+    over seven seconds and nobody would run them.
     """
     import bot.cogs.auth_management_cog as mod
 
@@ -239,7 +241,7 @@ def _bez_cekani(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# Sestavení cogu bez konstruktoru (ten spouští smyčky)
+# Building the cog without the constructor (it starts loops)
 # --------------------------------------------------------------------------- #
 
 
@@ -250,7 +252,7 @@ def build_cog(members: dict[int, FakeMember], users: dict[int, FakeUser], **stat
     cog = AuthManagementCog.__new__(AuthManagementCog)
     cog.bot = FakeBot(guild, users)
     cog.config = FakeConfig()
-    cog.db_pool = FakePool()  # zápisy se spolknou, tok projde celý
+    cog.db_pool = FakePool()  # writes are swallowed, the flow runs through
     cog.embed_logger = RecordingLogger()
     cog.campaign = "2026-08"
     cog.purge_in_progress = state.get("in_progress", True)
@@ -269,17 +271,17 @@ def student(mid: int) -> FakeMember:
 
 
 # --------------------------------------------------------------------------- #
-# /auth campaign — brzda musí opravdu brzdit
+# /auth campaign — the brake must actually brake
 # --------------------------------------------------------------------------- #
 
 
 def test_pozastaveni_zastavi_i_rozpracovanou_davku():
-    """Regrese: `pozastavit` musí zastavit i lidi uvnitř právě běžící dávky.
+    """Regression: `pozastavit` must also stop people inside the batch in progress.
 
-    `batch` je lokální seznam a smyčka obsahuje `await`, takže se slash příkaz
-    provede mezi dvěma uživateli. Dřív se kontrolovalo jen před dávkou — admin
-    dostal „nikomu dalšímu se nic neodebere" a zbylým až 100 lidem se ověření
-    stejně vzalo. Přesně to, co měl kontrolní bod znemožnit.
+    `batch` is a local list and the loop contains `await`, so the slash command
+    runs between two users. Previously it was checked only before the batch — the
+    admin got "nikomu dalšímu se nic neodebere" and the remaining up to 100 people
+    lost their verification anyway. Exactly what the checkpoint was meant to prevent.
     """
     ids = list(range(1000, 1010))
     members = {i: student(i) for i in ids}
@@ -287,7 +289,7 @@ def test_pozastaveni_zastavi_i_rozpracovanou_davku():
     cog, _ = build_cog(members, users, queue=ids, wave_remaining=10)
 
     async def scenar():
-        # Po třetím zpracovaném člověku admin kampaň pozastaví.
+        # After the third processed person the admin pauses the campaign.
         original = cog.notify_user
         zpracovano = {"n": 0}
 
@@ -306,18 +308,18 @@ def test_pozastaveni_zastavi_i_rozpracovanou_davku():
     odebrano = [m for m in members.values() if m.removed]
     assert zpracovano == 3, "smyčka měla po pauze skončit"
     assert len(odebrano) == 3, f"po pauze se sáhlo na {len(odebrano)} lidí místo 3"
-    # Nezpracovaní se musí vrátit do fronty, ne zmizet.
+    # Unprocessed people must go back to the queue, not disappear.
     assert len(cog.purge_queue) == 7, f"ve frontě zbylo {len(cog.purge_queue)} místo 7"
 
 
 def test_ukonceni_nespusti_verejne_zminky():
-    """Regrese: `ukoncit` vyprázdní frontu — a to se nesmí vyhodnotit jako
-    řádné dokončení kampaně.
+    """Regression: `ukoncit` empties the queue — and that must not be treated as
+    a proper completion of the campaign.
 
-    Dřív prázdná fronta znamenala „hotovo": do admin logu šlo „Re-verifikace
-    dokončena" hned vedle „ukončena" a hlavně se spustilo `announce_unreachable`,
-    tedy veřejné zmínky lidí ve verifikačním kanálu — ve chvíli, kdy chtěl admin
-    kampaň potichu zastavit kvůli podezření na problém.
+    Previously an empty queue meant "done": the admin log got "Re-verifikace
+    dokončena" right next to "ukončena", and above all `announce_unreachable` ran,
+    i.e. public mentions of people in the verification channel — at the moment the
+    admin wanted to quietly stop the campaign over a suspected problem.
     """
     ids = list(range(2000, 2005))
     members = {i: student(i) for i in ids}
@@ -336,7 +338,7 @@ def test_ukonceni_nespusti_verejne_zminky():
         original = cog.notify_user
 
         async def notify_a_pak_stop(uid, embed, campaign=None):
-            # Admin uprostřed dávky kampaň ukončí.
+            # The admin ends the campaign in the middle of a batch.
             cog.purge_in_progress = False
             cog.purge_queue = []
             return await original(uid, embed, campaign=campaign)
@@ -351,12 +353,12 @@ def test_ukonceni_nespusti_verejne_zminky():
 
 
 # --------------------------------------------------------------------------- #
-# Rozsah zásahu
+# Scope of the change
 # --------------------------------------------------------------------------- #
 
 
 def test_odebere_se_jen_studentska_role():
-    """Fakulta, ročník a herní role zůstávají — to je jádro srpnové opravy."""
+    """Faculty, year and game roles stay — that is the core of the August fix."""
     m = FakeMember(
         3000,
         roles=[FakeRole(100, "Student"), FakeRole(500, "FEI"), FakeRole(501, "18+")],
@@ -371,7 +373,7 @@ def test_odebere_se_jen_studentska_role():
 
 
 def test_staff_se_neodoveri():
-    """Moderátor bez nakonfigurované role i admin musí frontou projít bez újmy."""
+    """A moderator without a configured role and an admin must pass the queue unharmed."""
     mod = FakeMember(4000, roles=[FakeRole(100, "Student")], perms=FakePerms(ban_members=True))
     admin = FakeMember(4001, roles=[FakeRole(100, "Student")], perms=FakePerms(administrator=True))
     bezny = student(4002)
@@ -387,15 +389,15 @@ def test_staff_se_neodoveri():
 
 
 # --------------------------------------------------------------------------- #
-# Doručování
+# Delivery
 # --------------------------------------------------------------------------- #
 
 
 def test_nedorucitelny_dostane_zaznam_a_ne_mizejici_ping():
-    """Když DM neprojde, nesmí se to tvářit jako doručeno.
+    """When a DM fails, it must not pretend to be delivered.
 
-    Srpnová verze pingla člověka v kanálu a zprávu po 5 s smazala — 1 123 lidí
-    tak fakticky nedostalo nic, a nikde po tom nezůstala stopa.
+    The August version pinged the person in the channel and deleted the message
+    after 5 s — so 1,123 people effectively got nothing, and no trace remained.
     """
     m = student(5000)
     u = FakeUser(5000, fail=True)
@@ -419,17 +421,18 @@ def test_dm_se_doruci_a_ohlasi():
 
 
 # --------------------------------------------------------------------------- #
-# Pojistka proti špatné konfiguraci
+# Safeguard against bad configuration
 # --------------------------------------------------------------------------- #
 
 
 def test_davka_bez_jedineho_odebrani_kampan_pozastavi():
-    """Když se neodebere nikomu nic, je to skoro jistě špatné ID role.
+    """When nothing is removed from anyone, it is almost certainly a wrong role ID.
 
-    Bez téhle brzdy by kampaň tiše projela celou frontou „bez práce" a nikdo by
-    si nevšiml, že se nestalo nic — nebo hůř, že se dělo něco jiného, než mělo.
+    Without this brake the campaign would silently run through the whole queue
+    "with nothing to do" and nobody would notice that nothing happened — or worse,
+    that something other than intended was happening.
     """
-    # Nikdo nemá studentskou roli → není co odebírat.
+    # Nobody has the student role → nothing to remove.
     members = {i: FakeMember(i, roles=[FakeRole(500, "FEI")]) for i in range(6000, 6005)}
     users = {i: FakeUser(i) for i in members}
     cog, _ = build_cog(members, users, queue=list(members), wave_remaining=5)
@@ -441,18 +444,18 @@ def test_davka_bez_jedineho_odebrani_kampan_pozastavi():
 
 
 # --------------------------------------------------------------------------- #
-# Vracení rolí
+# Restoring roles
 # --------------------------------------------------------------------------- #
 
 
 @pytest.mark.parametrize("exclude_sso,ocekavane", [(False, {"Student"}), (True, set())])
 def test_host_absolvent_nedostane_studentskou_roli(exclude_sso, ocekavane):
-    """Kdo si vezme Host/Absolvent, dostane své role — ale ne studentskou."""
+    """Whoever picks Host/Absolvent gets their roles back — but not the student one."""
     m = FakeMember(7000, roles=[])
     cog, guild = build_cog({7000: m}, {7000: FakeUser(7000)})
 
     async def fake_pending(pool, uid):
-        return [100]  # jen studentská role
+        return [100]  # student role only
 
     async def fake_mark(pool, uid, via):
         return None

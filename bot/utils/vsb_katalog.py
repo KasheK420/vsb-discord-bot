@@ -1,23 +1,25 @@
 # bot/utils/vsb_katalog.py
 #
-# Groundování AI chatu daty z VŠB katalogu (schéma ``web``, plní ho samostatný
-# crawler py_vsb_crawler: ~2 700 předmětů se syllaby, 1 500 vyučujících).
+# Grounding the AI chat with data from the VŠB catalog (schema ``web``, filled by
+# the separate crawler py_vsb_crawler: ~2,700 subjects with syllabi, 1,500 teachers).
 #
-# HRANICE SCHÉMAT: schéma ``web`` patří webu a crawleru; bot do něj podle
-# dohody NEZAPISUJE. Tenhle modul dělá výhradně SELECT — je to zrcadlo téže
-# výjimky, kterou má web pro čtení botích tabulek (xp_stats, bot_logs…).
-# Kdyby odsud někdy měl vzejít zápis, patří do kontraktu, ne sem.
+# SCHEMA BOUNDARY: the ``web`` schema belongs to the web and the crawler; by
+# agreement the bot does NOT WRITE to it. This module does SELECT only - it mirrors
+# the same exception the web has for reading bot tables (xp_stats, bot_logs...).
+# If a write ever needs to come from here, it belongs in the contract, not here.
 #
-# PROČ TAKHLE, A NE „TRÉNINK"
-# ---------------------------
-# Dotrénovat model na katalog nejde levně a zastaralo by to s každým během
-# crawleru. Místo toho se z textu zprávy vytáhnou kandidáti (kód předmětu
-# ``470-2110``, zkratka ``MA1``), dohledají se v DB a pár faktů se vloží do
-# system promptu vedle KB („RELEVANTNÍ INFO ZE SERVERU"). Model pak odpovídá
-# nad čerstvými daty a nemá důvod si vymýšlet.
+# WHY THIS WAY AND NOT "TRAINING"
+# -------------------------------
+# Fine-tuning a model on the catalog is not cheap and would go stale with every
+# crawler run. Instead, candidates are extracted from the message text (subject
+# code ``470-2110``, abbreviation ``MA1``), looked up in the DB, and a few facts
+# are inserted into the system prompt next to the KB ("RELEVANTNÍ INFO ZE
+# SERVERU"). The model then answers over fresh data and has no reason to make
+# things up.
 #
-# TOKENOVÁ KÁZEŇ: nejvýš 2 předměty na zprávu, anotace ořezaná na ~600 znaků,
-# podmínky absolvování na ~350. Celý blok je tedy do ~300 tokenů.
+# TOKEN DISCIPLINE: at most 2 subjects per message, annotation trimmed to ~600
+# characters, completion requirements to ~350. The whole block stays under ~300
+# tokens.
 from __future__ import annotations
 
 import logging
@@ -26,18 +28,18 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-#: Kód předmětu — „470-2110". Nejjistější signál, jde vždycky do dotazu.
+#: Subject code - "470-2110". The most reliable signal, always goes into the query.
 _RE_CODE = re.compile(r"\b(\d{3}-\d{4})\b")
 
-#: Kandidát na zkratku předmětu. Dva tvary, oba jako celá slova:
-#:   - velkými písmeny (MA1, ZZD, UDBS) — akronymy se v běžné větě jinak nepíšou,
-#:   - malými, ale s číslicí (ma1, bps2) — tak zkratky píše student v chatu.
-#: Čistě malé slovo bez číslice (např. „ale") kandidát NENÍ — falešné shody
-#: s obecnými slovy by tahaly do promptu náhodné předměty.
+#: Subject abbreviation candidate. Two forms, both as whole words:
+#:   - uppercase (MA1, ZZD, UDBS) - acronyms are not otherwise written in a normal sentence,
+#:   - lowercase but with a digit (ma1, bps2) - how students write abbreviations in chat.
+#: A purely lowercase word without a digit (e.g. "ale") is NOT a candidate - false
+#: matches with common words would pull random subjects into the prompt.
 _RE_ABBR_UPPER = re.compile(r"\b([A-Z][A-Z0-9]{1,7})\b")
 _RE_ABBR_DIGIT = re.compile(r"\b([a-zA-Z][a-zA-Z0-9]{0,6}\d)\b")
 
-#: Zkratky, které jsou v chatu skoro vždycky něco jiného než předmět.
+#: Abbreviations that in chat almost always mean something other than a subject.
 _ABBR_STOPLIST = {"OK", "AI", "IT", "DIK", "BTW", "IMO", "LOL", "WTF", "OMG", "DM", "XP", "GG"}
 
 MAX_SUBJECTS = 2
@@ -46,7 +48,7 @@ MAX_PODMINKY = 350
 
 
 def extract_candidates(text: str) -> tuple[list[str], list[str]]:
-    """(kódy, zkratky) z textu zprávy. Čistá funkce kvůli testům."""
+    """(codes, abbreviations) from the message text. Pure function for testability."""
     if not isinstance(text, str) or not text:
         return [], []
     codes: list[str] = []
@@ -59,7 +61,8 @@ def extract_candidates(text: str) -> tuple[list[str], list[str]]:
             token = m.group(1).upper()
             if token in _ABBR_STOPLIST or token in abbrs:
                 continue
-            # Kód předmětu už chytla přesnější větev; „470" z něj není zkratka.
+            # The subject code was already caught by the more precise branch; "470"
+            # from it is not an abbreviation.
             if token.isdigit():
                 continue
             abbrs.append(token)
@@ -67,7 +70,7 @@ def extract_candidates(text: str) -> tuple[list[str], list[str]]:
 
 
 def _fact_line(row: dict[str, Any]) -> str:
-    """Jeden předmět → kompaktní blok faktů pro prompt."""
+    """One subject -> a compact block of facts for the prompt."""
     abbr = f" ({row['abbr']})" if row.get("abbr") else ""
     head = f"- Předmět {row['code']}{abbr} {row['name']}"
     bits: list[str] = []
@@ -92,18 +95,18 @@ def _fact_line(row: dict[str, Any]) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Lidé a studijní oddělení (web.people, web.study_office_hours — people crawler)
+# People and study office (web.people, web.study_office_hours - people crawler)
 # --------------------------------------------------------------------------- #
 
-#: Dotaz na člověka poznáme podle záměru, ne podle jména — jinak by se
-#: v každé zprávě hledalo cokoli s velkým písmenem.
+#: A query about a person is recognized by intent, not by name - otherwise
+#: anything capitalized would be looked up in every message.
 _RE_PERSON_INTENT = re.compile(
     r"kde\s+sed[ií]|kancelá[řr]|mail\s+na|e-?mail\s+na|kontakt\s+na|telefon\s+na|"
     r"číslo\s+na|cislo\s+na|jak\s+se\s+ozvat",
     re.IGNORECASE,
 )
 
-#: „studijko/studijní oddělení na FEI" → úřední hodiny.
+#: "studijko/studijní oddělení na FEI" -> office hours.
 _RE_OFFICE_INTENT = re.compile(r"studijk|studijn[ií]\s+odd[ěe]len[ií]", re.IGNORECASE)
 _RE_FACULTY = re.compile(r"\b(HGF|FMT|FS|EKF|FEI|FAST|FBI)\b", re.IGNORECASE)
 
@@ -111,11 +114,11 @@ _DNY = {1: "po", 2: "út", 3: "st", 4: "čt", 5: "pá"}
 
 
 def extract_person_query(text: str) -> str | None:
-    """Poslední slova s velkým písmenem po záměrové frázi ≈ hledané příjmení."""
+    """Last capitalized words after the intent phrase ≈ the surname being sought."""
     if not isinstance(text, str) or not _RE_PERSON_INTENT.search(text):
         return None
-    # slova s velkým počátečním písmenem mimo začátek věty, nebo slovo hned
-    # za záměrovou frází („mail na krátkého" píšou studenti i malými)
+    # capitalized words outside the start of a sentence, or the word right after
+    # the intent phrase (students also write "mail na krátkého" in lowercase)
     m = _RE_PERSON_INTENT.search(text)
     za = text[m.end() :].strip()
     kandidat = re.split(r"[\s,.?!]+", za, maxsplit=1)[0] if za else ""
@@ -127,11 +130,12 @@ def extract_person_query(text: str) -> str | None:
 
 async def people_grounding(pool, text: str) -> str | None:
     """
-    Kontakt na zaměstnance („kde sedí Gajdoš?", „mail na Krátkého?").
+    Staff contact ("kde sedí Gajdoš?", "mail na Krátkého?").
 
-    Fuzzy přes trigram — studenti píšou „kratky" bez diakritiky a ve 2. pádě
-    („na Krátkého"), proto similarity, ne rovnost. Bez čísla kanceláře se
-    odpovídá kontaktem, ne mlčením (má ho jen ~600 osob z 2 500).
+    Fuzzy via trigram - students write "kratky" without diacritics and in the
+    genitive case ("na Krátkého"), hence similarity, not equality. Without an
+    office number the answer is the contact, not silence (only ~600 of 2,500
+    people have one).
     """
     if pool is None:
         return None
@@ -178,7 +182,7 @@ async def people_grounding(pool, text: str) -> str | None:
 
 
 async def office_hours_grounding(pool, text: str) -> str | None:
-    """Úřední hodiny studijního oddělení („kdy má otevřeno studijko na FEI")."""
+    """Study office hours ("kdy má otevřeno studijko na FEI")."""
     if pool is None or not isinstance(text, str) or not _RE_OFFICE_INTENT.search(text):
         return None
     m = _RE_FACULTY.search(text)
@@ -210,9 +214,9 @@ async def office_hours_grounding(pool, text: str) -> str | None:
 
 async def subject_grounding(pool, text: str) -> str | None:
     """
-    Fakta o předmětech zmíněných ve zprávě, nebo None.
+    Facts about subjects mentioned in the message, or None.
 
-    Nikdy nevyhazuje — groundování je bonus a chyba DB nesmí položit chat.
+    Never raises - grounding is a bonus and a DB error must not take down the chat.
     """
     if pool is None:
         return None
@@ -234,7 +238,7 @@ async def subject_grounding(pool, text: str) -> str | None:
     try:
         async with pool.acquire() as conn:
             rows = await conn.fetch(sql, codes, abbrs, MAX_SUBJECTS)
-    except Exception as e:  # schéma web nemusí existovat (čerstvá DB bez crawleru)
+    except Exception as e:  # web schema may not exist (fresh DB without the crawler)
         logger.debug("subject_grounding failed (non-fatal): %s", e)
         return None
     if not rows:

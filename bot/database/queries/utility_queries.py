@@ -121,35 +121,37 @@ class PollVoteQueries:
         """
         if pool is None:
             return "added"
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                existing = await conn.fetchval(
-                    "SELECT option_idx FROM poll_votes WHERE message_id=$1 AND user_id=$2",
-                    message_id,
-                    user_id,
-                )
-                if existing is None:
-                    await conn.execute(
-                        "INSERT INTO poll_votes(message_id, user_id, option_idx) VALUES ($1,$2,$3)",
-                        message_id,
-                        user_id,
-                        option_idx,
-                    )
-                    return "added"
-                if int(existing) == option_idx:
-                    await conn.execute(
-                        "DELETE FROM poll_votes WHERE message_id=$1 AND user_id=$2",
-                        message_id,
-                        user_id,
-                    )
-                    return "removed"
+        async with (
+            pool.acquire() as conn,
+            conn.transaction(),
+        ):
+            existing = await conn.fetchval(
+                "SELECT option_idx FROM poll_votes WHERE message_id=$1 AND user_id=$2",
+                message_id,
+                user_id,
+            )
+            if existing is None:
                 await conn.execute(
-                    "UPDATE poll_votes SET option_idx=$3, voted_at=now() WHERE message_id=$1 AND user_id=$2",
+                    "INSERT INTO poll_votes(message_id, user_id, option_idx) VALUES ($1,$2,$3)",
                     message_id,
                     user_id,
                     option_idx,
                 )
-                return "changed"
+                return "added"
+            if int(existing) == option_idx:
+                await conn.execute(
+                    "DELETE FROM poll_votes WHERE message_id=$1 AND user_id=$2",
+                    message_id,
+                    user_id,
+                )
+                return "removed"
+            await conn.execute(
+                "UPDATE poll_votes SET option_idx=$3, voted_at=now() WHERE message_id=$1 AND user_id=$2",
+                message_id,
+                user_id,
+                option_idx,
+            )
+            return "changed"
 
     @staticmethod
     async def vote_counts(pool: asyncpg.Pool | None, message_id: int) -> dict[int, int]:

@@ -8,13 +8,13 @@ The bot seeds Monster (`/sleva/energeticky-napoj-monster-energy`) and Kofola
 (`/sleva/kofola`). The guild-scoped `price_watch` configuration is registered
 with BotConfigService and mirrored as `effective.price_watch` for the existing
 web control contract. Defaults: Ostrava (`9413950`), six-hour checks, general
-channel `631134273662877696`, Monster 0.5 l up to CZK27 or Kofola up to CZK12/l,
-OR a documented source discount of at least30%, OR a20% drop against observed
+channel `631134273662877696`, Monster 0.5 l up to CZK 27 or Kofola up to CZK 12/l,
+OR a documented source discount of at least 30%, OR a 20% drop against observed
 history. The two percentages and both prices are configurable independently.
 
 Advertised percentages without an actual reference price remain visible but
 do not independently trigger automatic alerts. History requires seven distinct
-prior days in the previous30days; only fresh, currently valid observations
+prior days in the previous 30 days; only fresh, currently valid observations
 count. Missing days are not backfilled, and this is observed promotional-price
 history, not a claim about all retail prices. Different variants, membership
 conditions, shops and packages are not conflated. Known assorted-flavour offers
@@ -52,13 +52,13 @@ time; inferred campaign starts are displayed as "valid until" only.
   lock and user watch lock protect quotas under concurrent commands, including
   rollback when a new private product would exceed the five-watch limit.
 - `/prices-admin settings`: admin config; specifying a role toggles that role in
-  the allowlist. A VIP role ID of0 grants nobody access.
+  the allowlist. A VIP role ID of 0 grants nobody access.
 - `/prices-admin share`: admin promotion of a custom product with public rules.
 - `/prices-admin delivery`: admin visibility into uncertain sends requiring review.
 
 No private subscription is exposed through autocomplete/listing or redirected
 to a public channel when DMs fail. Delivery checks current guild membership.
-The public digest is at most one message per refresh with up to8 offers and
+The public digest is at most one message per refresh with up to 8 offers and
 bounded total embed size; omitted offers remain eligible next time. All price
 messages explicitly disable mentions and preserve the existing channel guard.
 
@@ -112,23 +112,23 @@ client has a 2.5s limit and the caller a 3s outer deadline; price fields, cw
 recovery markers, mention policy and delivery state are unchanged.
 
 `price_deliveries` persists campaign minimum and per-recipient delivery state.
-A26→27→26→25 price sequence only announces26 and25 within the same campaign.
+A 26→27→26→25 price sequence only announces 26 and 25 within the same campaign.
 Unknown transport outcomes are retained as uncertain rather than resent.
 Expired claims are checked against a bounded recent Discord history using
 bot-authored delivery markers. Unverified sends remain in admin review; a
-rotating review timestamp prevents the oldest50 from starving newer records.
+rotating review timestamp prevents the oldest 50 from starving newer records.
 
 ## Claude and cost control
 
-See `.env.example` for environment names. Sonnet5.5/high is normal chat;
-Opus5.5/medium is an explicitly authorized complex request; Haiku5.5/high
+See `.env.example` for environment names. Sonnet 5.5/high is normal chat;
+Opus 5.5/medium is an explicitly authorized complex request; Haiku 5.5/high
 handles intent, short extraction, moderation assistance, memory, welcome and
 deal lines. Direct Anthropic Messages API; no third-party proxy.
 
-Shared cost envelope200USD: Claude190 and Groq10. Persistent atomic
+Shared cost envelope 200 USD: Claude 190 and Groq 10. Persistent atomic
 reservations include pending/uncertain attempts, token limits and cache costs.
 Provider errors never print credentials or full provider error bodies.
-Groq fallback uses the priced and account-validated GPT-OSS120B/20B allowlist.
+Groq fallback uses the priced and account-validated GPT-OSS 120B/20B allowlist.
 Never purchase/auto-reload credits. When the shared budget is unavailable or
 exhausted, paid inference stops; deterministic price watching continues.
 
@@ -156,12 +156,12 @@ PostgreSQL integration tests exercise real schema, concurrency, delivery claims
 and budget reservations. A local real-HTTP synthetic AI test covers Claude
 credit failure→Groq model validation→reservation→answer→settlement.
 Actual Kupi read-only smoke is separate from fixture tests. Real Anthropic
-account access, Discord delivery and Contabo activation must be verified in
+account access, Discord delivery and production activation must be verified in
 the deployment stage; this change does not deploy or publish messages.
 
 Before activation: record the running image digest/source revision, back up
 the relevant DB/config, install only this bot's candidate image, configure the
 new secret and verified credit cycle, inspect pending first price digests,
 then verify routes/commands/delivery/provider readback. Keep the previous image
-for rollback; schema additions are additive. No other Contabo service needs
+for rollback; schema additions are additive. No other service on the production host needs
 to be recreated or restarted.

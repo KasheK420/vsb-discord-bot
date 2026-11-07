@@ -21,16 +21,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.onboarding_extras_cog import (  # noqa: E402
+from bot.cogs.onboarding_extras_cog import (
     compute_expiry,
     format_member_ordinal,
     member_count_caption,
 )
-from bot.database.queries.onboarding_extras_queries import (  # noqa: E402
+from bot.database.queries.onboarding_extras_queries import (
     OnboardingExtrasQueries,
     parse_role_ids,
 )
-from bot.utils.utility_logic import DurationError  # noqa: E402
+from bot.utils.utility_logic import DurationError
 
 # --------------------------------------------------------------------------- #
 # compute_expiry
@@ -261,7 +261,7 @@ def test_welcomecard_group_guild_only_and_manage_guild_gated():
 
 
 # --------------------------------------------------------------------------- #
-# Automatické role: tenhle cog už je jen edituje, nerozdává (sjednocení 2026-07-28)
+# Automatic roles: this cog only edits them now, it no longer grants them (merged 2026-07-28)
 # --------------------------------------------------------------------------- #
 
 
@@ -293,13 +293,13 @@ def test_autorole_cfg_reads_the_shared_config_section():
     cfg = cog._autorole_cfg(service)
     assert cfg["role_ids"] == [5, 6]
     assert cfg["enabled"] is True
-    # Chybějící klíče jsou doplněné, takže příkaz může indexovat bez .get().
+    # Missing keys are filled in, so the command can index without .get().
     assert cfg["bot_role_ids"] == []
     assert cfg["skip_bots"] is True
 
 
 def test_the_join_handler_no_longer_grants_autoroles(monkeypatch):
-    """Rozdávání dělá MessagesCog; dva zdroje daly nováčkovi součet obou."""
+    """MessagesCog does the granting; two sources gave a newcomer the union of both."""
     import asyncio
     import inspect
 

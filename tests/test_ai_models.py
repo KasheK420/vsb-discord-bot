@@ -30,8 +30,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.services.ai_budget_service import reservation_micro_usd  # noqa: E402
-from bot.services.ai_service import (  # noqa: E402
+from bot.services.ai_budget_service import reservation_micro_usd
+from bot.services.ai_service import (
     DEFAULT_MODEL_KEY,
     FALLBACK_CHAIN,
     MODEL_REGISTRY,

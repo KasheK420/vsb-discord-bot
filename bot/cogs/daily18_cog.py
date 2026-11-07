@@ -1,4 +1,4 @@
-"""Bezpečně vybírané a atomicky zapisované denní příspěvky do 18+ kanálů."""
+"""Safely selected, atomically recorded daily posts to 18+ channels."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import io
 import logging
 import os
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, tzinfo
@@ -114,7 +114,7 @@ def _env_int(jmeno: str, vychozi: int) -> int:
 
 
 def _prague_tz() -> tzinfo:
-    """Europe/Prague z tzdata; bez tzdata (např. holý Windows) spadne na UTC."""
+    """Europe/Prague from tzdata; without tzdata (e.g. bare Windows) falls back to UTC."""
     try:
         return ZoneInfo("Europe/Prague")
     except ZoneInfoNotFoundError:
@@ -122,7 +122,7 @@ def _prague_tz() -> tzinfo:
         return UTC
 
 
-#: ``HODINA`` se vždy porovnává v pražském čase, ne v časové zóně kontejneru.
+#: ``HODINA`` is always compared in Prague time, not in the container's time zone.
 PLANOVACI_TZ = _prague_tz()
 
 
@@ -231,7 +231,7 @@ def _has_hidden_daily18_gif_embed(embeds: Iterable[object]) -> bool:
     return matches == 1
 
 
-def _rating_attachment_filename(image_url: object, attachments: list[object]) -> str | None:
+def _rating_attachment_filename(image_url: object, attachments: Sequence[object]) -> str | None:
     """Find exactly one trusted existing Daily18 attachment backing an embed image."""
     if type(image_url) is not str:
         return None
@@ -284,9 +284,9 @@ class Krmivo:
         self.nadpis = nadpis
 
 
-#: Aktivní místnosti. „kluk" a „sranda" byly zrušeny — jejich historické řádky
-#: v DB zůstávají (CHECK constrainty je dál povolují), ale nic se do nich
-#: neposílá a nikde se nenabízejí.
+#: Active rooms. "kluk" and "sranda" were removed - their historical rows stay
+#: in the DB (CHECK constraints still allow them), but nothing is sent to them
+#: and they are not offered anywhere.
 AKTIVNI_FEEDY = ("holka", "anime")
 
 
@@ -308,7 +308,7 @@ def _krmiva() -> list[Krmivo]:
 
 
 def _feed_choices() -> list[app_commands.Choice[str]]:
-    """Volby místností pro slash příkazy; jména jsou české názvy místností."""
+    """Room choices for slash commands; the names are the Czech room names."""
     return [
         app_commands.Choice(name="Holka dne", value="holka"),
         app_commands.Choice(name="Kočkoholka dne", value="anime"),
@@ -403,7 +403,7 @@ class Daily18Cog(commands.Cog):
         await self.service.close()
 
     async def _overeny_kanal(self, kanal_id: int) -> discord.TextChannel | None:
-        """Vrátí pouze aktuálně dostupný textový kanál označený 18+."""
+        """Return only a currently available text channel marked 18+."""
         kanal = self.bot.get_channel(kanal_id)
         if kanal is None:
             try:
@@ -507,7 +507,7 @@ class Daily18Cog(commands.Cog):
         *,
         profile: LearningProfile | None = None,
     ) -> PreparedDailyPost | None:
-        """Vybere médium a fakt bez DB zápisu a bez volání Discordu."""
+        """Select media and a fact without a DB write and without calling Discord."""
         if krmivo.druh == "anime":
             anime = await self.service.anime_obrazek(media_seen, profile=profile, rng=self._rng)
             if anime is None:
@@ -643,7 +643,7 @@ class Daily18Cog(commands.Cog):
         poradi: int,
         max_output_bytes: int,
     ) -> dict:
-        """Sestaví payload bez DB zápisu a bez odeslání na Discord."""
+        """Build the payload without a DB write and without sending to Discord."""
         cislo = f" #{poradi}" if poradi else ""
 
         if prepared.submission_attachment is not None:
@@ -914,7 +914,7 @@ class Daily18Cog(commands.Cog):
         state: _SendCommitState,
         admin_guard: Callable[[], bool] | None,
     ) -> str:
-        """Drží výběr, send i post-success commit pod jedním zámkem."""
+        """Hold selection, send and the post-success commit under one lock."""
         feed_lock = self._feed_locks.get(krmivo.klic)
         if feed_lock is None:
             return "neznámé krmivo"
@@ -1283,7 +1283,7 @@ class Daily18Cog(commands.Cog):
         source: QueueSource = QueueSource.AUTO,
         admin_guard: Callable[[], bool] | None = None,
     ) -> str:
-        """Sleduje celý posting task až po release zámků a bounded critical log."""
+        """Track the whole posting task up to lock release and a bounded critical log."""
         posting_task = asyncio.current_task()
         if posting_task is not None:
             self._inflight_posts.add(posting_task)
@@ -1389,8 +1389,8 @@ class Daily18Cog(commands.Cog):
     async def _pockej_na_submission_cleanup(self) -> None:
         await self.bot.wait_until_ready()
 
-    # Celá skupina je jen pro správce (manage_guild); Discord ji ostatním ani
-    # nezobrazí. Jediný uživatelský příkaz je samostatný /nsfw-submit níže.
+    # The whole group is admin-only (manage_guild); Discord does not even show it
+    # to others. The only user command is the standalone /nsfw-submit below.
     daily18 = app_commands.Group(
         name="daily18",
         description="Staff tools for the daily 18+ posts",
@@ -1843,6 +1843,8 @@ class Daily18Cog(commands.Cog):
             await interaction.followup.send(
                 "Algoritmus je dostupný jen v cílovém 18+ kanálu feedu.", ephemeral=True
             )
+            return
+        if interaction.guild_id is None:  # unreachable: the target check above needs a guild
             return
         guild_id = int(interaction.guild_id)
         failed = False

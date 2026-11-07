@@ -21,9 +21,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.hall_of_fame_cog import build_hof_caption, should_use_image  # noqa: E402
-from bot.database.queries.hof_queries import qualifies_for_fame  # noqa: E402
-from bot.database.queries.shame_queries import clamp_limit, normalize_metric  # noqa: E402
+from bot.cogs.hall_of_fame_cog import build_hof_caption, should_use_image
+from bot.database.queries.hof_queries import qualifies_for_fame
+from bot.database.queries.shame_queries import clamp_limit, normalize_metric
 
 # --------------------------------------------------------------------------- #
 # Hall of Shame: normalize_metric

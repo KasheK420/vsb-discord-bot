@@ -1,14 +1,14 @@
 """
-Unit testy dlouhodobé per-user paměti AI chatu a katalogového groundování.
+Unit tests for the AI chat's long-term per-user memory and catalog grounding.
 
-Čisté části bez Discordu a bez DB:
-  * parse_memory_json     — tolerantní čtení odpovědi levného modelu,
-  * format_user_memory    — blok do promptu (a kdy žádný),
-  * _MEMORY_CUES          — kdy se paměť aktualizuje hned,
-  * build_vsb_chat_system_prompt(user_profile=…) — vložení bloku,
-  * vsb_katalog.extract_candidates — kódy a zkratky předmětů z textu.
+Pure parts without Discord and without the DB:
+  * parse_memory_json     - tolerant parsing of the cheap model's response,
+  * format_user_memory    - the prompt block (and when there is none),
+  * _MEMORY_CUES          - when memory is updated immediately,
+  * build_vsb_chat_system_prompt(user_profile=…) - inserting the block,
+  * vsb_katalog.extract_candidates - subject codes and abbreviations from text.
 
-Spouštět z kořene repozitáře:
+Run from the repository root:
     .venv/Scripts/python.exe -m pytest tests/test_ai_memory.py -v
 """
 
@@ -19,8 +19,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.services.ai_service import AIService  # noqa: E402
-from bot.utils.vsb_katalog import _fact_line, extract_candidates  # noqa: E402
+from bot.services.ai_service import AIService
+from bot.utils.vsb_katalog import _fact_line, extract_candidates
 
 
 def _service() -> AIService:
@@ -46,7 +46,7 @@ def test_parse_memory_json_survives_garbage():
     assert AIService.parse_memory_json("nic tu neni") is None
     assert AIService.parse_memory_json('{"profil": 42}') is None
     assert AIService.parse_memory_json('{"spatny": "tvar"}') is None
-    # témata špatného typu → prázdná, profil se bere
+    # topics of the wrong type -> empty, the profile is kept
     assert AIService.parse_memory_json('{"profil": "x", "temata": "ne-seznam"}') == ("x", [])
 
 
@@ -140,7 +140,7 @@ def test_fact_line_compact_and_marks_discontinued():
     )
     assert "470-2110" in line and "MA1" in line
     assert "zrušený" in line
-    assert len(line) < 1200  # ořezy drží
+    assert len(line) < 1200  # truncation holds
 
 
 def test_extract_person_query_needs_intent():
@@ -149,7 +149,7 @@ def test_extract_person_query_needs_intent():
     assert extract_person_query("kde sedí Gajdoš?") == "Gajdoš"
     assert extract_person_query("mail na Krátkého prosím") == "Krátkého"
     assert extract_person_query("máš email na kratkeho?") == "kratkeho"
-    # bez záměru se jméno nehledá — jinak by grounding jel na každou zprávu
+    # without intent the name is not looked up - otherwise grounding would run on every message
     assert extract_person_query("Gajdoš je dobrej") is None
     assert extract_person_query("kde sedí?") is None
 

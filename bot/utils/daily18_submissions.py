@@ -104,7 +104,7 @@ class SubmissionValidation:
     reason: str | None
 
 
-# Jediná aktivní RedGIFs místnost; zrušené „kluk" a „sranda" už návrhy nepřijímají.
+# The only active RedGIFs room; the removed "kluk" and "sranda" no longer accept submissions.
 _REDGIFS_FEEDS = frozenset({"holka"})
 _ANIME_PATHS = {
     "danbooru.donmai.us": ("danbooru", ("posts",)),

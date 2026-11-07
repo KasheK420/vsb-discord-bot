@@ -116,8 +116,8 @@ VRATNY_CHANNELS = (
 
 # Written before the cleanup deletes anything.
 #
-# MUST live under /app/logs — that is the ONLY host bind mount
-# (/opt/VSB_BOT/var/log/discord-bot). An earlier version of this pointed at
+# MUST live under /app/logs - that is the ONLY host bind mount
+# in the production compose file. An earlier version of this pointed at
 # /app/var/log, which is the container's writable layer: the backup looked like
 # it had been written, and was destroyed by the next `docker compose up -d`.
 # A backup on ephemeral storage is worse than none, because it is trusted.

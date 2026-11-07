@@ -1,16 +1,16 @@
 # bot/database/queries/log_panel_queries.py
 #
-# Trvalé panely v admin kanálu: kde leží a čím je naplnit.
+# Persistent panels in the admin channel: where they live and what fills them.
 #
-# ID zprávy musí přežít restart. Bez toho by každé nasazení (a Watchtower jich
-# dělá několik denně) vyrobilo nový panel a v kanálu by se hromadily mrtvé
-# kopie — přesně to, čemu se panely mají vyhnout. `update_status` v EmbedLoggeru
-# drží ID jen v paměti, což je správně pro panel běhu (ten má po restartu vzniknout
-# znovu) a špatně pro přehled.
+# The message ID must survive a restart. Without it every deploy (and Watchtower
+# does several a day) would create a new panel and dead copies would pile up in
+# the channel - exactly what panels are meant to avoid. `update_status` in
+# EmbedLogger keeps the ID only in memory, which is right for the run panel (it
+# should be created anew after a restart) and wrong for the overview.
 #
-# Čísla do přehledu se čtou **z databáze, ne z počítadel v paměti**. Web ukazuje
-# tytéž tabulky, takže se ta dvě místa nemůžou rozejít — a nemusí se kvůli tomu
-# instrumentovat půlka kódu.
+# Overview numbers are read **from the database, not from in-memory counters**.
+# The web shows the same tables, so the two places cannot drift apart - and half
+# the code does not need to be instrumented for it.
 from __future__ import annotations
 
 import logging
@@ -37,7 +37,7 @@ class LogPanelQueries:
 
     @staticmethod
     async def nacti(pool: asyncpg.Pool | None, klic: str) -> tuple[int, int] | None:
-        """(channel_id, message_id) zapamatovaného panelu, nebo ``None``."""
+        """(channel_id, message_id) of the remembered panel, or ``None``."""
         if pool is None:
             return None
         async with pool.acquire() as conn:
@@ -68,7 +68,7 @@ class LogPanelQueries:
 
     @staticmethod
     async def zapomen(pool: asyncpg.Pool | None, klic: str) -> None:
-        """Panel někdo smazal — zapomenout, ať se příště publikuje nový."""
+        """Someone deleted the panel - forget it so a new one is posted next time."""
         if pool is None:
             return
         async with pool.acquire() as conn:
@@ -76,12 +76,12 @@ class LogPanelQueries:
 
     @staticmethod
     async def cisla(pool: asyncpg.Pool | None) -> dict:
-        """Čísla do přehledu. Jeden průchod, aby panel nezatěžoval DB.
+        """Numbers for the overview. One pass so the panel does not load the DB.
 
-        Chybějící hodnoty zůstávají ``None``, ne nula: panel je pak ukáže jako
-        pomlčku. Kdyby se „nevím" zobrazilo jako nula, tvrdil by při výpadku
-        databáze, že se dnes nikdo neověřil — a to je horší než přiznat, že to
-        neví.
+        Missing values stay ``None``, not zero: the panel then shows them as a
+        dash. If "unknown" were shown as zero, during a database outage it would
+        claim nobody verified today - which is worse than admitting it does not
+        know.
         """
         prazdno = {
             "overenych": None,
@@ -128,11 +128,11 @@ class LogPanelQueries:
 
     @staticmethod
     async def verejna_cisla(pool: asyncpg.Pool | None) -> dict:
-        """Čísla do veřejného panelu.
+        """Numbers for the public panel.
 
-        Jiná sada než `cisla()` schválně: sem patří jen to, co má pro člena
-        serveru smysl. Kolik je dnes chyb v logu ho nezajímá a vypadá to hůř,
-        než jak se to má.
+        A different set than `cisla()` on purpose: only what makes sense to a
+        server member belongs here. How many errors are in the log today does not
+        interest them and looks worse than things actually are.
         """
         prazdno = {"overenych": None, "zprav_celkem": None, "aktivnich_dnes": None}
         if pool is None:

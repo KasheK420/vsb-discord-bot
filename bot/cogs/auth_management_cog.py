@@ -1,24 +1,25 @@
 """
 bot/cogs/auth_management_cog.py
-Roční re-verifikační kampaň a vynucování ověření.
+Yearly re-verification campaign and verification enforcement.
 
-Přepsáno 2026-08-02 po vyhodnocení srpnové kampaně. Tři věci se ukázaly jako
-špatně a všechny tři jsou tu opravené:
+Rewritten 2026-08-02 after reviewing the August campaign. Three things turned
+out to be wrong, and all three are fixed here:
 
-1. **Rozsah.** Purge odebíral *všechny* role kromě chráněných, přestože ověření
-   uděluje jen Student/Teacher (`auth_service.assign_discord_role`). Lidé tak
-   přišli i o role, které si sami nastavili — fakulta, ročník, herní role, 18+.
-   Nově platí symetrie: **re-verifikace odebere přesně to, co ověření uděluje**
-   (viz `sso_managed_role_ids`).
+1. **Scope.** The purge removed *all* roles except protected ones, even though
+   verification only grants Student/Teacher (`auth_service.assign_discord_role`).
+   People also lost roles they had set themselves: faculty, year, gaming roles, 18+.
+   Symmetry now applies: **re-verification removes exactly what verification grants**
+   (see `sso_managed_role_ids`).
 
-2. **Perzistence.** Zálohy rolí a stav fronty žily v JSON souborech uvnitř
-   kontejneru, který nemá mountnutý `/app/data`. Jeden update přes Watchtower =
-   2 939 lidí bez rolí a bez možnosti je vrátit. Stav je nově v databázi
-   (`ReverificationQueries`), JSON se při startu jednorázově naimportuje.
+2. **Persistence.** Role backups and queue state lived in JSON files inside a
+   container without `/app/data` mounted. One Watchtower update =
+   2 939 people without roles and no way to restore them. State now lives in the
+   database (`ReverificationQueries`); the JSON is imported once at startup.
 
-3. **Doručování.** Když selhalo DM, bot pingnul člověka v kanálu a **zprávu po
-   pěti sekundách smazal** — 1 123 lidí tak fakticky nedostalo nic. Nově se
-   nedoručitelní evidují a dostanou jedno trvalé, dávkové oznámení.
+3. **Delivery.** When a DM failed, the bot pinged the person in a channel and
+   **deleted the message after five seconds**, so 1 123 people effectively got
+   nothing. Unreachable users are now recorded and get one persistent, batched
+   announcement.
 """
 
 import asyncio
@@ -36,40 +37,40 @@ from bot.services.logging_service import LogLevel
 
 logger = logging.getLogger(__name__)
 
-# Kolik lidí zpracovat v jedné dávce a jak často dávky jezdí. Tohle chrání
-# Discord API (rate limity), NE lidi — frontu to vyprázdní v kuse, jen pomaleji.
-# Blast radius řeší vlny níž.
+# How many people to process per batch and how often batches run. This protects
+# the Discord API (rate limits), NOT people: it still drains the whole queue, just slower.
+# Blast radius is handled by the waves below.
 BATCH_SIZE = 100
 BATCH_INTERVAL_MINUTES = 5
-# Rozestup mezi jednotlivými DM.
+# Delay between individual DMs.
 #
-# Historie téhle konstanty je poučná. Původních 0,5 s vyrobilo 112× HTTP 429.
-# Zvýšení na 1,2 s ty rate limity odstranilo — ale to byl jen ten menší
-# problém. Ten větší se ukázal až 2026-08-03: po zhruba 1 830 rozeslaných DM
-# **Discord bota zavřel do karantény za spam** (chyba 20026) a od 3. hodiny
-# ranní neprošla ani jedna zpráva. Rate limit se dá přečkat; flag za spam ne.
+# The history of this constant is instructive. The original 0.5 s produced 112x HTTP 429.
+# Raising it to 1.2 s removed the rate limits, but that was the smaller
+# problem. The bigger one showed up on 2026-08-03: after roughly 1 830 DMs sent,
+# **Discord quarantined the bot for spam** (error 20026) and from 3 a.m.
+# not a single message went through. A rate limit can be waited out; a spam flag cannot.
 #
-# 5 s tedy není opatrnost kvůli 429, ale kvůli tomu, aby bot vůbec směl psát.
-# Ve spojení s vlnou 100 lidí denně to znamená ~8 minut souvislého odesílání
-# za den — hluboko pod čímkoli, co vypadá jako hromadná rozesílka.
+# So 5 s is not caution about 429s, it is about the bot being allowed to send at all.
+# Combined with a wave of 100 people per day, that means ~8 minutes of continuous sending
+# per day, far below anything that looks like a mass mailing.
 DM_DELAY_S = float(os.getenv("REVERIFY_DM_DELAY_S", "5") or "5")
-# Kolik zmínek se vejde do jedné veřejné připomínky.
+# How many mentions fit into one public reminder.
 MENTIONS_PER_MESSAGE = 40
 
-# --- Vlny ------------------------------------------------------------------ #
-# Srpnová kampaň sebrala ověření 3 083 lidem během jedné noci. Než se ráno
-# přišlo na to, že bere i role, které ověření nikdy neudělilo, bylo hotovo.
-# Kampaň proto jede po vlnách s odstupem: mezi vlnami je čas si všimnout, že je
-# něco špatně, a zastavit to.
+# --- Waves ----------------------------------------------------------------- #
+# The August campaign removed verification from 3 083 people in one night. By the
+# time anyone noticed in the morning that it also took roles verification never
+# granted, it was done. The campaign therefore runs in spaced waves: between waves
+# there is time to notice that something is wrong and stop it.
 #
-# První vlna je **pilotní** a menší. Po ní se kampaň sama pozastaví a čeká na
-# `/auth campaign action:resume`. Z neodvolatelné akce se tím stane akce
-# s kontrolním bodem — a to je celý smysl.
-# Sníženo 2026-08-03 po karanténě od Discordu (viz DM_DELAY_S). Sto lidí denně
-# znamená, že kampaň nad 3 000 lidmi potrvá měsíc — což je u roční záležitosti
-# naprosto v pohodě a nestojí za riziko druhého flagu. Pilotní vlna je po
-# karanténě záměrně ještě menší: první, co po odblokování chceme vědět, je
-# jestli DM vůbec zase procházejí.
+# The first wave is a smaller **pilot**. After it, the campaign pauses itself and waits for
+# `/auth campaign action:resume`. This turns an irreversible action into one
+# with a checkpoint, which is the whole point.
+# Lowered 2026-08-03 after the Discord quarantine (see DM_DELAY_S). A hundred people a day
+# means a campaign over 3 000 people takes a month, which is perfectly fine for a yearly
+# task and not worth the risk of a second flag. After the quarantine the pilot wave is
+# deliberately even smaller: the first thing we want to know after unblocking is
+# whether DMs go through at all.
 WAVE_SIZE = int(os.getenv("REVERIFY_WAVE_SIZE", "100") or "100")
 PILOT_WAVE_SIZE = int(os.getenv("REVERIFY_PILOT_SIZE", "25") or "25")
 WAVE_INTERVAL_HOURS = float(os.getenv("REVERIFY_WAVE_INTERVAL_HOURS", "24") or "24")
@@ -78,10 +79,10 @@ WAVE_INTERVAL_HOURS = float(os.getenv("REVERIFY_WAVE_INTERVAL_HOURS", "24") or "
 def wave_size_for(
     wave_index: int, *, pilot_size: int = PILOT_WAVE_SIZE, size: int = WAVE_SIZE
 ) -> int:
-    """Kolik lidí má být v dané vlně. Čistá funkce.
+    """How many people belong in the given wave. Pure function.
 
-    Nultá vlna je pilotní a menší — když je něco špatně, doplatí na to padesát
-    lidí místo tří tisíc.
+    Wave zero is the smaller pilot: if something is wrong, fifty people pay
+    for it instead of three thousand.
     """
     return max(1, pilot_size if wave_index <= 0 else size)
 
@@ -95,14 +96,14 @@ def next_wave_action(
     wave_started_at: datetime | None,
     interval_hours: float = WAVE_INTERVAL_HOURS,
 ) -> str:
-    """Co má kampaň teď dělat. Čistá funkce, aby šla otestovat bez Discordu.
+    """What the campaign should do now. Pure function, so it can be tested without Discord.
 
-    Vrací:
-      * ``paused``    — někdo ji zastavil (nebo doběhla pilotní vlna)
-      * ``done``      — fronta je prázdná
-      * ``continue``  — běžící vlna má ještě lidi
-      * ``start``     — je čas na další vlnu
-      * ``wait``      — odstup mezi vlnami ještě neuplynul
+    Returns:
+      * ``paused``    — someone stopped it (or the pilot wave finished)
+      * ``done``      — the queue is empty
+      * ``continue``  — the running wave still has people
+      * ``start``     — time for the next wave
+      * ``wait``      — the gap between waves has not elapsed yet
     """
     if paused:
         return "paused"
@@ -117,11 +118,11 @@ def next_wave_action(
 
 
 def _clean_role_id_set(*role_ids) -> set[int]:
-    """Sestaví množinu platných ID rolí, zahodí ``None`` a ``0``.
+    """Build a set of valid role IDs, dropping ``None`` and ``0``.
 
-    ``0`` je sentinel pro nenastavenou volitelnou roli (moderator/vip mají
-    v configu default ``"0"``). Žádná reálná role nemá id 0, takže by v
-    množině byla přinejlepším mrtvá váha a přinejhorším by maskovala chybu.
+    ``0`` is the sentinel for an unset optional role (moderator/vip default to
+    ``"0"`` in the config). No real role has id 0, so in the set it would be
+    dead weight at best and would mask a bug at worst.
     """
     out: set[int] = set()
     for rid in role_ids:
@@ -137,15 +138,15 @@ def _clean_role_id_set(*role_ids) -> set[int]:
 
 
 def sso_managed_role_ids(config) -> set[int]:
-    """Role, které uděluje ověření — a jen ty tedy re-verifikace odebírá.
+    """Roles granted by verification, and therefore the only ones re-verification removes.
 
-    ``auth_service.assign_discord_role`` přiřazuje výhradně ``student_role_id``
-    nebo ``teacher_role_id``. Fakulty (FEI, EKF…), ročníky (1B, 2B…), studijní
-    forma i Erasmus jsou **self-role** z ``/selfrole_classes`` — ověření je
-    nikdy neudělilo, takže je nemá co brát.
+    ``auth_service.assign_discord_role`` assigns only ``student_role_id``
+    or ``teacher_role_id``. Faculties (FEI, EKF…), years (1B, 2B…), study
+    form and Erasmus are **self-roles** from ``/selfrole_classes``: verification
+    never granted them, so it has no business taking them.
 
-    ``REVERIFY_EXTRA_ROLE_IDS`` je únikový východ pro případ, že by se okruh
-    rolí navázaných na ověření někdy rozšířil, bez nutnosti měnit kód.
+    ``REVERIFY_EXTRA_ROLE_IDS`` is an escape hatch in case the set of roles tied
+    to verification ever grows, without having to change code.
     """
     ids = _clean_role_id_set(
         getattr(config, "student_role_id", None),
@@ -158,10 +159,10 @@ def sso_managed_role_ids(config) -> set[int]:
 
 
 def user_is_active(row) -> bool:
-    """Čistý helper: je řádek z ``users`` aktivní (ověřený) účet?
+    """Pure helper: is a ``users`` row an active (verified) account?
 
-    Snese ``None`` (uživatel není v DB) i mapping-like řádky. Používá to
-    ``claim_role`` a spol., aby šla brána testovat bez databáze.
+    Tolerates ``None`` (user not in the DB) and mapping-like rows. Used by
+    ``claim_role`` and friends so the gate can be tested without a database.
     """
     if not row:
         return False
@@ -174,7 +175,7 @@ def user_is_active(row) -> bool:
 def estimate_purge_minutes(
     queue_len: int, batch_size: int = BATCH_SIZE, interval_minutes: int = BATCH_INTERVAL_MINUTES
 ) -> float:
-    """Čistý helper: odhad zbývajícího času purge v minutách."""
+    """Pure helper: estimated remaining purge time in minutes."""
     if queue_len <= 0 or batch_size <= 0:
         return 0.0
     import math
@@ -184,15 +185,16 @@ def estimate_purge_minutes(
 
 
 def should_start_campaign(now: datetime, state: dict | None, campaign: str) -> bool:
-    """Má se dnes rozjet roční kampaň?
+    """Should the yearly campaign start today?
 
-    Čistá funkce, protože právě tady byla tichá chyba: původní kód se ptal jen
-    na ``not purge_in_progress``. Když bot 1. srpna spadl a nastartoval po
-    dokončení purge, ``daily_check`` se spustil hned po startu a **rozjel celou
-    kampaň znovu** — tentokrát proti lidem, kteří se to ráno zrovna ověřili.
+    A pure function, because this is exactly where a silent bug lived: the original
+    code only checked ``not purge_in_progress``. When the bot crashed on August 1st
+    and restarted after the purge had finished, ``daily_check`` ran right after startup
+    and **started the whole campaign again**, this time against people who had just
+    verified that morning.
 
-    Kampaň se proto pouští jen když pro daný ``campaign`` (YYYY-MM) ještě
-    neběžela ani neproběhla.
+    The campaign is therefore started only if it has neither run nor finished for
+    the given ``campaign`` (YYYY-MM).
     """
     if now.month != 8 or now.day != 1:
         return False
@@ -204,10 +206,10 @@ def should_start_campaign(now: datetime, state: dict | None, campaign: str) -> b
 
 
 class AuthManagementCog(commands.Cog):
-    """Spravuje roční re-verifikaci a vynucování ověření."""
+    """Manages the yearly re-verification and verification enforcement."""
 
-    # Staff skupina příkazů. Na úrovni třídy, aby ji discord.py zaregistroval
-    # při přidání cogu; centrální guild-only sync je v main._sync_app_commands.
+    # Staff command group. Defined at class level so discord.py registers it
+    # when the cog is added; the central guild-only sync is in main._sync_app_commands.
     auth = app_commands.Group(
         name="auth",
         description="Verification management (staff)",
@@ -221,14 +223,14 @@ class AuthManagementCog(commands.Cog):
         self.config = config
         self.embed_logger = embed_logger
 
-        # Poslední kopie dat z éry JSON souborů. Jednorázově se naimportuje do
-        # databáze a pak se na ni už nesahá (nemaže se — je to záložní kopie).
+        # Last copy of the data from the JSON-file era. It is imported into the
+        # database once and never touched again (not deleted: it is a backup copy).
         self.legacy_backup_file = Path("data/role_backups.json")
 
         self.purge_in_progress = False
         self.purge_queue: list[int] = []
         self.campaign: str = current_campaign()
-        # Stav vlny — viz next_wave_action / wave_size_for.
+        # Wave state; see next_wave_action / wave_size_for.
         self.wave_index: int = 0
         self.wave_remaining: int = 0
         self.wave_started_at: datetime | None = None
@@ -246,7 +248,7 @@ class AuthManagementCog(commands.Cog):
         self.purge_processor.cancel()
 
     def load_config(self):
-        """Načte chráněné role z configu (bez None a bez sentinelu 0)."""
+        """Load protected roles from the config (without None and the 0 sentinel)."""
         self.protected_roles = _clean_role_id_set(
             self.config.admin_role_id,
             getattr(self.config, "moderator_role_id", None),
@@ -256,14 +258,14 @@ class AuthManagementCog(commands.Cog):
         )
 
     # ------------------------------------------------------------------ #
-    # Stav (databáze)
+    # State (database)
     # ------------------------------------------------------------------ #
 
     async def ensure_ready(self) -> None:
-        """Založí schéma, naimportuje legacy JSON a načte stav fronty.
+        """Create the schema, import legacy JSON and load the queue state.
 
-        Volá se líně z obou smyček, aby konstruktor cogu nemusel být async a
-        aby výpadek databáze při startu neshodil celý bot.
+        Called lazily from both loops so the cog constructor does not have to be
+        async and a database outage at startup does not take down the whole bot.
         """
         if self._schema_ready or self.db_pool is None:
             return
@@ -273,7 +275,7 @@ class AuthManagementCog(commands.Cog):
             logger.error(f"ensure_ready: schéma se nepodařilo založit: {e}")
             return
 
-        # Jednorázový import ze souboru, který přežil jen shodou okolností.
+        # One-time import from a file that survived only by coincidence.
         try:
             if self.legacy_backup_file.exists():
                 already = await ReverificationQueries.pending_count(self.db_pool)
@@ -329,8 +331,8 @@ class AuthManagementCog(commands.Cog):
                 started=started,
                 finished=finished,
                 wave_started=wave_started,
-                # Sloupce vln se zapisují jen když o ně jde — běžný průběh
-                # dávky nemá co přepisovat pauzu nebo číslo vlny.
+                # Wave columns are written only when relevant: a normal batch
+                # run has no business overwriting the pause flag or wave number.
                 wave_index=self.wave_index if persist_wave else None,
                 wave_remaining=self.wave_remaining if persist_wave else None,
                 paused=self.paused if persist_wave else None,
@@ -345,7 +347,7 @@ class AuthManagementCog(commands.Cog):
         level: LogLevel = LogLevel.INFO,
         fields: dict[str, str] | None = None,
     ) -> None:
-        """Pošle stav kampaně do admin logu. Nikdy nevyhodí výjimku."""
+        """Send the campaign status to the admin log. Never raises."""
         if not self.embed_logger:
             return
         try:
@@ -366,13 +368,13 @@ class AuthManagementCog(commands.Cog):
     async def restore_user_roles(
         self, member: discord.Member, *, via: str = "sso", exclude_sso: bool = False
     ) -> list[str]:
-        """Vrátí zazálohované role. Vrací jména rolí, které opravdu přibyly.
+        """Restore backed-up roles. Returns the names of roles actually added.
 
-        ``exclude_sso=True`` vynechá role udělované ověřením — to je cesta pro
-        Host/Absolvent, kde člověk dostane zpět své vlastní role (herní, 18+,
-        fakulta), ale **ne** studentskou identitu, kterou si nepotvrdil.
+        ``exclude_sso=True`` skips roles granted by verification. This is the path
+        for Host/Absolvent, where the person gets back their own roles (gaming, 18+,
+        faculty) but **not** the student identity they have not confirmed.
 
-        Záloha se označí za vyřízenou v obou případech, takže druhé volání je
+        The backup is marked as resolved in both cases, so a second call is a
         no-op.
         """
         pending = await ReverificationQueries.get_pending(self.db_pool, member.id)
@@ -390,14 +392,14 @@ class AuthManagementCog(commands.Cog):
                 continue
             role = guild.get_role(role_id)
             if role is None:
-                # Roli se nepodařilo najít — buď byla smazána, nebo je cache
-                # studená. To druhé je dočasné a zálohu kvůli němu zavřít nesmíme.
+                # The role could not be found: either it was deleted or the cache is
+                # cold. The latter is temporary and must not close the backup.
                 unresolved.append(role_id)
                 continue
             if role not in member.roles:
                 to_add.append(role)
 
-        # Jedno volání API místo N — méně 429 a atomické z pohledu Discordu.
+        # One API call instead of N: fewer 429s and atomic from Discord's point of view.
         if to_add:
             try:
                 await member.add_roles(*to_add, reason="Obnova rolí po re-verifikaci")
@@ -424,14 +426,14 @@ class AuthManagementCog(commands.Cog):
         if restored:
             logger.info(f"Vráceny role uživateli {member.id}: {', '.join(restored)}")
 
-        # Zálohu zavřít jen když je opravdu vyřízená. Dřív se `mark_restored`
-        # volalo bezpodmínečně — takže když se roli nepodařilo dohledat
-        # (smazaná role, studený cache po restartu), záloha se natrvalo uzavřela
-        # a člověk už neměl jak role získat: `get_pending` vrací None a
-        # `/auth restore_roles` odpoví „žádná záloha neexistuje". U 2 938 lidí,
-        # kteří na vrácení pořád čekají, by to byla tichá a nevratná ztráta.
-        # Volá se to automaticky při každém SSO ověření, obalené `except`, který
-        # jen warnuje — nikdo by si toho nevšiml.
+        # Close the backup only when it is really resolved. `mark_restored` used to
+        # be called unconditionally, so when a role could not be found
+        # (deleted role, cold cache after a restart) the backup was closed for good
+        # and the person had no way to get the roles back: `get_pending` returns None
+        # and `/auth restore_roles` answers „žádná záloha neexistuje". For the 2 938
+        # people still waiting for a restore, that would be a silent, irreversible loss.
+        # This runs automatically on every SSO verification, wrapped in an `except`
+        # that only warns, so nobody would have noticed.
         if unresolved:
             logger.warning(
                 "Záloha pro %s zůstává otevřená — nedohledané role: %s",
@@ -452,13 +454,14 @@ class AuthManagementCog(commands.Cog):
         return restored
 
     async def remove_verification(self, member: discord.Member, backup_roles: bool = True) -> bool:
-        """Odebere ověření — tedy role, které ověření udělilo, a nic víc.
+        """Remove verification, i.e. the roles verification granted, and nothing more.
 
-        Vrací ``True`` jen když se odebrání opravdu povedlo. Dřív se selhání
-        (chybějící oprávnění, nedostupná databáze při ukládání zálohy) řešilo
-        tichým ``return`` a volající to bral jako úspěch: člověk, kterému role
-        ZŮSTALY, dostal DM „ověření vypršelo" a v admin logu se počítal jako
-        odbavený. Tedy přesně ta observabilita, kvůli které se to psalo, lhala.
+        Returns ``True`` only when the removal actually succeeded. Failures
+        (missing permissions, database unavailable while saving the backup) used to
+        be handled with a silent ``return`` and the caller treated it as success: a
+        person who KEPT their roles got the „ověření vypršelo" DM and was counted
+        as processed in the admin log. The very observability this was written for
+        was lying.
         """
         managed = sso_managed_role_ids(self.config)
         roles_to_remove = [
@@ -469,12 +472,12 @@ class AuthManagementCog(commands.Cog):
             and r != member.guild.default_role
         ]
 
-        # Nemá-li člověk žádnou roli z ověření, není co odebírat — a hlavně
-        # není co zálohovat. Zápis `activity = 0` bez zálohy je právě ta
-        # situace, před kterou se níž chráníme: kdyby byla STUDENT_ROLE_ID nebo
-        # TEACHER_ROLE_ID špatně, `roles_to_remove` by bylo prázdné u všech a
-        # kampaň by odověřila celou databázi, aniž by sáhla na jedinou roli —
-        # bez čehokoli, podle čeho to vrátit.
+        # If the person has no role from verification, there is nothing to remove and,
+        # more importantly, nothing to back up. Writing `activity = 0` without a backup
+        # is exactly the situation guarded against below: if STUDENT_ROLE_ID or
+        # TEACHER_ROLE_ID were wrong, `roles_to_remove` would be empty for everyone and
+        # the campaign would unverify the whole database without touching a single
+        # role, leaving nothing to restore from.
         if not roles_to_remove:
             logger.info(
                 "remove_verification: %s nemá žádnou roli z ověření, přeskočeno",
@@ -491,7 +494,7 @@ class AuthManagementCog(commands.Cog):
                     campaign=self.campaign,
                 )
             except Exception as e:
-                # Bez zálohy role neodebíráme — jinak není co vracet.
+                # No backup, no removal: otherwise there is nothing to restore.
                 logger.error(f"Záloha rolí pro {member.id} selhala, ověření ponecháno: {e}")
                 return False
 
@@ -525,36 +528,34 @@ class AuthManagementCog(commands.Cog):
         return True
 
     def is_protected(self, member: discord.Member) -> bool:
-        """Je člen chráněný před odebráním ověření?
+        """Is the member protected from having verification removed?
 
-        Fallback na Discord oprávnění `administrator` je tu podstatný:
-        `MODERATOR_ROLE_ID` i `VIP_ROLE_ID` mají v configu default ``"0"`` a
-        `_clean_role_id_set` nulu zahodí. Na serveru, kde ty role nejsou
-        nastavené — což je stav produkčního `.env` — tedy `protected_roles`
-        obsahuje jen admin/host/absolvent a **každý moderátor, VIP i admin bez
-        nakonfigurované role by skončil ve frontě na odebrání ověření**.
-        `is_admin` ten fallback má; sem se zapomněl přenést.
+        The fallback to the Discord `administrator` permission matters here:
+        `MODERATOR_ROLE_ID` and `VIP_ROLE_ID` default to ``"0"`` in the config and
+        `_clean_role_id_set` drops zero. On a server where those roles are not
+        set (which is the state of the production `.env`), `protected_roles`
+        contains only admin/host/absolvent, and **every moderator, VIP and admin
+        without a configured role would end up queued for verification removal**.
+        `is_admin` has that fallback; it was forgotten here.
         """
         if any(role.id in self.protected_roles for role in member.roles):
             return True
         perms = getattr(member, "guild_permissions", None)
-        if perms and (perms.administrator or perms.manage_guild or perms.ban_members):
-            return True
-        return False
+        return bool(perms and (perms.administrator or perms.manage_guild or perms.ban_members))
 
     def _admin_role_ids(self) -> set[int]:
-        """Role, které dávají přístup ke správě (admin + moderátor), bez 0."""
+        """Roles that grant management access (admin + moderator), without 0."""
         return _clean_role_id_set(
             self.config.admin_role_id,
             getattr(self.config, "moderator_role_id", None),
         )
 
     def is_admin(self, member: discord.Member) -> bool:
-        """Drží člen admin/mod roli, nebo má rovnou admin oprávnění?
+        """Does the member hold an admin/mod role, or have admin permission outright?
 
-        Fallback na Discord oprávnění ``administrator`` znamená, že čerstvě
-        nastavený server (nenastavená role moderátora, špatná ID) nezamkne
-        skutečné adminy venku.
+        The fallback to the Discord ``administrator`` permission means a freshly
+        set up server (unset moderator role, wrong IDs) does not lock real admins
+        out.
         """
         admin_ids = self._admin_role_ids()
         if any(r.id in admin_ids for r in getattr(member, "roles", [])):
@@ -563,11 +564,11 @@ class AuthManagementCog(commands.Cog):
         return bool(perms and perms.administrator)
 
     # ------------------------------------------------------------------ #
-    # Doručování výzev
+    # Delivering prompts
     # ------------------------------------------------------------------ #
 
     def _reverify_embed(self, *, forced_by_staff: bool = False) -> discord.Embed:
-        """Výzva k ověření, česky i anglicky."""
+        """Verification prompt, in Czech and English."""
         if forced_by_staff:
             title = "🔐 Vyžadováno nové ověření / Re-verification required"
             intro = (
@@ -623,10 +624,10 @@ class AuthManagementCog(commands.Cog):
         return embed
 
     def _reverify_view(self) -> discord.ui.View | None:
-        """Tlačítko rovnou do ověřovacího kanálu.
+        """Button leading straight to the verification channel.
 
-        Bez něj musí člověk kanál hledat sám. U zprávy, která jde tisícům lidí,
-        je jedno kliknutí navíc měřitelný rozdíl v tom, kolik se jich vrátí.
+        Without it, people have to find the channel themselves. For a message sent
+        to thousands, one extra click makes a measurable difference in how many return.
         """
         try:
             guild_id = int(self.config.guild_id)
@@ -650,13 +651,13 @@ class AuthManagementCog(commands.Cog):
     async def notify_user(
         self, user_id: int, embed: discord.Embed, *, campaign: str | None = None
     ) -> str:
-        """Pošle výzvu do DM. Vrací ``dm`` nebo ``unreachable``.
+        """Send the prompt via DM. Returns ``dm`` or ``unreachable``.
 
-        Oproti původní verzi tu **není** fallback, který pingne v kanálu a
-        zprávu po pěti sekundách smaže. Takový ping viděl jen ten, kdo se zrovna
-        koukal — 1 123 lidí tak fakticky nedostalo nic. Nedoručitelní se místo
-        toho zapíšou a dostanou jedno trvalé dávkové oznámení
-        (``announce_unreachable``).
+        Unlike the original version, there is **no** fallback that pings in a channel
+        and deletes the message after five seconds. Such a ping was seen only by
+        whoever happened to be looking, so 1 123 people effectively got nothing.
+        Unreachable users are recorded instead and get one persistent batched
+        announcement (``announce_unreachable``).
         """
         campaign = campaign or self.campaign
         method = "unreachable"
@@ -672,12 +673,12 @@ class AuthManagementCog(commands.Cog):
             err = "zavřené DM"
         except discord.HTTPException as e:
             err = f"HTTP {getattr(e, 'status', '?')}: {e}"
-            # Při 429 si počkáme, ať nezhoršujeme situaci pro zbytek dávky.
+            # On 429, wait so we do not make things worse for the rest of the batch.
             if getattr(e, "status", None) == 429:
                 retry = float(getattr(e, "retry_after", 5.0) or 5.0)
                 logger.warning(f"Rate limit při DM {user_id}, čekám {retry:.1f}s")
                 await asyncio.sleep(min(retry, 60.0))
-        except Exception as e:  # duvod chceme znat, ne spolknout
+        except Exception as e:  # we want to know the reason, not swallow it
             err = str(e)
 
         if err:
@@ -693,11 +694,11 @@ class AuthManagementCog(commands.Cog):
         return method
 
     async def announce_unreachable(self) -> int:
-        """Jedno trvalé oznámení pro ty, komu neprošlo DM.
+        """One persistent announcement for those whose DM did not go through.
 
-        Zmínky jdou po dávkách do verifikačního kanálu a **nemažou se**. Je to
-        jediný způsob, jak se k člověku se zavřenými DM dostat, a zároveň
-        nezahltit kanál tisícem samostatných zpráv.
+        Mentions are sent in batches to the verification channel and **are not
+        deleted**. It is the only way to reach someone with closed DMs without
+        flooding the channel with a thousand separate messages.
         """
         if self.db_pool is None:
             return 0
@@ -717,7 +718,7 @@ class AuthManagementCog(commands.Cog):
             logger.error("announce_unreachable: verifikační kanál nenalezen")
             return 0
 
-        # Jen ti, kdo na serveru pořád jsou.
+        # Only those still on the server.
         present = [uid for uid in ids if guild.get_member(uid) is not None]
         if not present:
             return 0
@@ -752,12 +753,12 @@ class AuthManagementCog(commands.Cog):
         return sent
 
     # ------------------------------------------------------------------ #
-    # Smyčky
+    # Loops
     # ------------------------------------------------------------------ #
 
     @tasks.loop(hours=24)
     async def daily_check(self):
-        """Denní kontrola: srpnová kampaň a předstih upozornění."""
+        """Daily check: the August campaign and the advance warning."""
         if self.db_pool is None:
             return
         await self.ensure_ready()
@@ -779,7 +780,7 @@ class AuthManagementCog(commands.Cog):
             await self.send_reverification_warnings()
 
     async def _begin_wave(self) -> None:
-        """Otevře další vlnu a ohlásí to."""
+        """Open the next wave and announce it."""
         size = wave_size_for(self.wave_index)
         self.wave_remaining = min(size, len(self.purge_queue))
         self.wave_started_at = datetime.now(UTC)
@@ -808,11 +809,12 @@ class AuthManagementCog(commands.Cog):
         )
 
     async def _finish_wave(self) -> None:
-        """Uzavře vlnu. Po pilotní vlně kampaň pozastaví.
+        """Close the wave. After the pilot wave, pause the campaign.
 
-        Tohle je celý smysl vln: mezi vlnami je čas si všimnout, že je něco
-        špatně. V srpnu 2026 se na chybu přišlo ráno, kdy už bylo odbaveno
-        3 083 lidí — s pilotní vlnou by jich bylo padesát.
+        This is the whole point of waves: between them there is time to notice that
+        something is wrong. In August 2026 the bug was discovered in the morning,
+        after 3 083 people had already been processed; with a pilot wave it would
+        have been fifty.
         """
         pilot = self.wave_index == 0
         stats = await ReverificationQueries.notice_stats(self.db_pool, self.campaign)
@@ -849,7 +851,7 @@ class AuthManagementCog(commands.Cog):
 
     @tasks.loop(minutes=BATCH_INTERVAL_MINUTES)
     async def purge_processor(self):
-        """Zpracovává frontu po dávkách, v rámci právě běžící vlny."""
+        """Process the queue in batches, within the currently running wave."""
         if self.db_pool is None:
             return
         await self.ensure_ready()
@@ -873,7 +875,7 @@ class AuthManagementCog(commands.Cog):
         if action == "start":
             await self._begin_wave()
 
-        # V rámci vlny se jede po dávkách kvůli rate limitům.
+        # Within a wave, work in batches because of rate limits.
         take = min(BATCH_SIZE, self.wave_remaining, len(self.purge_queue))
         if take <= 0:
             return
@@ -886,14 +888,14 @@ class AuthManagementCog(commands.Cog):
         stats = {"removed": 0, "dm": 0, "unreachable": 0, "skipped": 0, "failed": 0}
 
         for idx, user_id in enumerate(batch):
-            # Brzda uvnitř dávky. Bez téhle kontroly `/auth campaign
-            # action:pause` ani `action:stop` nezastaví rozpracovanou dávku:
-            # `batch` je lokální seznam a smyčka obsahuje `await`, takže se
-            # slash příkaz provede mezi dvěma uživateli, ohlásí „nikomu dalšímu
-            # se nic neodebere" — a zbylým až 100 lidem se ověření stejně vezme.
-            # Přesně to, co měl kontrolní bod znemožnit.
+            # Brake inside the batch. Without this check, neither `/auth campaign
+            # action:pause` nor `action:stop` stops a batch in progress:
+            # `batch` is a local list and the loop contains `await`, so the
+            # slash command runs between two users, announces „nikomu dalšímu
+            # se nic neodebere", and the remaining up to 100 people lose verification
+            # anyway. Exactly what the checkpoint was supposed to prevent.
             if self.paused or not self.purge_in_progress:
-                # Nezpracované vrátíme na začátek fronty, ať o ně nepřijdeme.
+                # Put the unprocessed users back at the head of the queue so we keep them.
                 if self.purge_in_progress:
                     self.purge_queue = list(batch[idx:]) + self.purge_queue
                     self.wave_remaining += len(batch) - idx
@@ -912,10 +914,10 @@ class AuthManagementCog(commands.Cog):
                     stats["skipped"] += 1
                     continue
                 if not await self.remove_verification(member):
-                    # Odebrání selhalo (chybí práva, nešla uložit záloha).
-                    # Role uživateli ZŮSTALY, takže mu nesmíme poslat výzvu
-                    # „ověření vypršelo" ani ho počítat jako odbaveného —
-                    # jinak dostane matoucí DM a statistika lže.
+                    # Removal failed (missing permissions, backup could not be saved).
+                    # The user KEPT their roles, so we must not send the
+                    # „ověření vypršelo" prompt or count them as processed,
+                    # otherwise they get a confusing DM and the stats lie.
                     stats["failed"] += 1
                     continue
                 stats["removed"] += 1
@@ -926,12 +928,12 @@ class AuthManagementCog(commands.Cog):
                 stats["failed"] += 1
                 logger.error(f"Chyba při zpracování {user_id}: {e}")
 
-        # Pojistka proti špatné konfiguraci rolí. Když celá dávka neodebrala
-        # ověření vůbec nikomu, není to normální provoz — nejpravděpodobnější
-        # příčina je špatné STUDENT_ROLE_ID / TEACHER_ROLE_ID, kdy
-        # `roles_to_remove` vyjde prázdné úplně u všech. Bez téhle brzdy by
-        # kampaň tiše projela celou frontou „bez práce" a nikdo by si nevšiml,
-        # že se nestalo nic — nebo hůř, že se dělo něco jiného, než mělo.
+        # Safeguard against a wrong role configuration. When a whole batch removed
+        # verification from nobody at all, that is not normal operation: the most likely
+        # cause is a wrong STUDENT_ROLE_ID / TEACHER_ROLE_ID, where
+        # `roles_to_remove` comes out empty for everyone. Without this brake the
+        # campaign would silently run through the whole queue "with nothing to do" and
+        # nobody would notice that nothing happened, or worse, that something else did.
         if stats["removed"] == 0 and (stats["failed"] + stats["skipped"]) == len(batch) and batch:
             self.paused = True
             await self._persist_state(persist_wave=True)
@@ -953,7 +955,7 @@ class AuthManagementCog(commands.Cog):
 
         await self._persist_state(persist_wave=True)
 
-        # Průběh do admin logu — dřív tam nešlo nic mezi startem a koncem.
+        # Progress to the admin log: previously nothing was logged between start and end.
         await self._log_admin(
             "Re-verifikace: dávka zpracována",
             f"Vlna {self.wave_index + 1}: ve vlně zbývá **{self.wave_remaining}**, "
@@ -970,16 +972,16 @@ class AuthManagementCog(commands.Cog):
             },
         )
 
-        # Konec vlny (fronta ještě není prázdná) — shrnutí a případná pauza.
+        # End of wave (queue not empty yet): summary and pause if applicable.
         if self.wave_remaining <= 0 and self.purge_queue and not self.paused:
             await self._finish_wave()
 
-        # `purge_in_progress` v podmínce je podstatné: `/auth campaign
-        # action:stop` vyprázdní frontu, a bez téhle kontroly by to doběhnutá
-        # dávka vyhodnotila jako řádné dokončení kampaně — poslala by do admin
-        # logu „Re-verifikace dokončena" hned vedle „Re-verifikace ukončena"
-        # a hlavně spustila `announce_unreachable()`, tedy veřejné zmínky lidí
-        # v kanálu. Přesně ve chvíli, kdy chtěl admin kampaň potichu zastavit.
+        # `purge_in_progress` in the condition matters: `/auth campaign
+        # action:stop` empties the queue, and without this check the finishing
+        # batch would treat it as a proper campaign completion: it would post
+        # „Re-verifikace dokončena" to the admin log right next to „Re-verifikace ukončena"
+        # and, worse, run `announce_unreachable()`, i.e. public mentions of people
+        # in the channel. Exactly when the admin wanted to stop the campaign quietly.
         if not self.purge_queue and self.purge_in_progress:
             self.purge_in_progress = False
             await self._persist_state(finished=True)
@@ -1009,11 +1011,11 @@ class AuthManagementCog(commands.Cog):
         await self.bot.wait_until_ready()
 
     # ------------------------------------------------------------------ #
-    # Kampaň
+    # Campaign
     # ------------------------------------------------------------------ #
 
     async def start_yearly_purge(self):
-        """Sestaví frontu a rozjede kampaň."""
+        """Build the queue and start the campaign."""
         logger.info("Spouštím roční re-verifikační kampaň")
         await self.ensure_ready()
 
@@ -1039,7 +1041,7 @@ class AuthManagementCog(commands.Cog):
                 self.purge_queue.append(int(row["id"]))
 
         self.purge_in_progress = True
-        # Nová kampaň začíná vždy pilotní vlnou a bez zděděné pauzy.
+        # A new campaign always starts with a pilot wave and no inherited pause.
         self.wave_index = 0
         self.wave_remaining = 0
         self.wave_started_at = None
@@ -1079,7 +1081,7 @@ class AuthManagementCog(commands.Cog):
         )
 
     async def send_reverification_warnings(self):
-        """Upozornění 30 dní předem."""
+        """Warning 30 days in advance."""
         await self.ensure_ready()
         if self.db_pool is None:
             logger.warning("send_reverification_warnings: db_pool je None, přeskočeno")
@@ -1089,7 +1091,7 @@ class AuthManagementCog(commands.Cog):
         if not guild:
             return
 
-        cutoff = datetime.now(UTC) - timedelta(days=335)  # ~11 měsíců
+        cutoff = datetime.now(UTC) - timedelta(days=335)  # ~11 months
 
         try:
             async with self.db_pool.acquire() as conn:
@@ -1136,7 +1138,7 @@ class AuthManagementCog(commands.Cog):
         )
 
     # ------------------------------------------------------------------ #
-    # Slash příkazy
+    # Slash commands
     # ------------------------------------------------------------------ #
 
     @auth.command(name="force_reverify", description="Require a user to verify again")
@@ -1188,10 +1190,10 @@ class AuthManagementCog(commands.Cog):
                 return
 
             if not await self.remove_verification(user):
-                # Rozlišit dva zcela různé důvody, proč vyšlo False. Dřív se
-                # v obou případech tvrdilo „role mu zůstaly, zkontroluj
-                # hierarchii" — což u člověka, který žádnou SSO roli nemá,
-                # posílalo admina řešit problém, který neexistuje.
+                # Distinguish two completely different reasons for False. Both cases
+                # used to claim „role mu zůstaly, zkontroluj hierarchii", which for
+                # someone with no SSO role at all sent the admin off to fix a
+                # problem that did not exist.
                 managed = sso_managed_role_ids(self.config)
                 nema_co_odebrat = not any(r.id in managed for r in user.roles)
                 await interaction.followup.send(
@@ -1294,7 +1296,7 @@ class AuthManagementCog(commands.Cog):
                 name="Ověřeno", value=verified_at.strftime("%Y-%m-%d %H:%M UTC"), inline=True
             )
 
-        # Čeká na vrácení rolí?
+        # Waiting for roles to be restored?
         try:
             pending = await ReverificationQueries.get_pending(self.db_pool, user.id)
             if pending:
@@ -1350,11 +1352,11 @@ class AuthManagementCog(commands.Cog):
 
         restored = await self.restore_user_roles(user, via="staff")
 
-        # Když staff vrátil i roli udělovanou ověřením, musí se srovnat i
-        # databáze. Jinak vznikne trvalý rozpor: člověk má roli Student, ale
-        # `activity = 0` — takže mu `/verify status` ukáže ❌ a hlavně ho
-        # **příští kampaň nikdy nezařadí do fronty** (`WHERE activity = 1`),
-        # takže si tu roli nechá napořád, mimo jakoukoli kontrolu.
+        # If staff also restored a role granted by verification, the database must be
+        # brought in line too. Otherwise a permanent mismatch appears: the person has the
+        # Student role but `activity = 0`, so `/verify status` shows ❌ and, worse,
+        # **the next campaign never queues them** (`WHERE activity = 1`), so they
+        # keep the role forever, outside any control.
         managed = sso_managed_role_ids(self.config)
         vratil_sso_roli = any(r.id in managed for r in user.roles)
         if vratil_sso_roli and self.db_pool is not None:
@@ -1477,10 +1479,10 @@ class AuthManagementCog(commands.Cog):
         ]
     )
     async def campaign_control(self, interaction: discord.Interaction, akce: str):
-        """Ovládání běžící kampaně.
+        """Control the running campaign.
 
-        Existuje kvůli tomu, že re-verifikace je jediná operace bota, která
-        naráz sáhne na tisíce lidí. Bez brzdy je to neodvolatelná akce.
+        Exists because re-verification is the only bot operation that touches
+        thousands of people at once. Without a brake it is an irreversible action.
         """
         if not self.is_admin(interaction.user):
             await interaction.response.send_message(
@@ -1508,7 +1510,7 @@ class AuthManagementCog(commands.Cog):
 
         elif akce == "resume":
             self.paused = False
-            # Odstup se počítá od poslední vlny; ruční pokračování ho přeskočí.
+            # The gap is measured from the last wave; a manual resume skips it.
             self.wave_started_at = None
             await self._persist_state(persist_wave=True)
             msg = (
@@ -1548,11 +1550,11 @@ class AuthManagementCog(commands.Cog):
         description="Publicly remind users whose DM could not be delivered",
     )
     async def remind_unreachable(self, interaction: discord.Interaction):
-        """Ruční spuštění veřejné připomínky.
+        """Manually trigger the public reminder.
 
-        Existuje kvůli srpnu 2026: kampaň proběhla se starým doručováním a
-        1 123 lidí nedostalo nic. Tohle je způsob, jak je oslovit zpětně,
-        aniž by se musela kampaň spouštět znovu.
+        Exists because of August 2026: the campaign ran with the old delivery and
+        1 123 people got nothing. This is a way to reach them retroactively
+        without rerunning the campaign.
         """
         if not self.is_admin(interaction.user):
             await interaction.response.send_message(
@@ -1577,7 +1579,7 @@ class AuthManagementCog(commands.Cog):
         description="Post the verification message with the VŠB SSO button",
     )
     async def setup_verification(self, interaction: discord.Interaction):
-        """Vyvěsí SSO ověřovací zprávu (staff)."""
+        """Post the SSO verification message (staff)."""
         from bot.services.service_loader import get_onboarding
 
         onboarding = get_onboarding()
@@ -1620,13 +1622,13 @@ class AuthManagementCog(commands.Cog):
 
 
 async def setup(bot):
-    """Vstupní bod rozšíření — záměrně nic nedělá.
+    """Extension entry point; intentionally does nothing.
 
-    ``AuthManagementCog`` potřebuje ``db_pool``, ``config`` a ``embed_logger``,
-    které přes holý ``load_extension(bot)`` nejsou k dispozici. Cog se proto
-    vytváří explicitně v ``service_loader.py``. Tenhle stub existuje jen aby
-    ``load_extension`` nevyhodil „no setup function"; cog **nepřidává** (to by
-    zdvojilo registraci příkazů).
+    ``AuthManagementCog`` needs ``db_pool``, ``config`` and ``embed_logger``,
+    which are not available through a bare ``load_extension(bot)``. The cog is
+    therefore created explicitly in ``service_loader.py``. This stub exists only so
+    ``load_extension`` does not raise "no setup function"; it **does not add** the
+    cog (that would register the commands twice).
     """
     logger.debug(
         "auth_management_cog.setup() zavolán přes load_extension; cog se načítá "

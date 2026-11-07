@@ -1,36 +1,36 @@
 # bot/utils/schedule_logic.py
 #
-# Plánování zpráv: parser cronu a výpočet dalšího spuštění
-# (kontrakt docs/2026-07-28-db-kontrakt-web.md §7, tabulka `scheduled_messages`).
+# Message scheduling: cron parser and next-run computation
+# (contract docs/2026-07-28-db-kontrakt-web.md §7, table `scheduled_messages`).
 #
-# PROČ VLASTNÍ PARSER A ŽÁDNÁ KNIHOVNA
-# ------------------------------------
-# `croniter` i `APScheduler` umí mnohem víc, než tenhle bot potřebuje, a obojí
-# by přibylo do `requirements.txt` kvůli jedné funkci, která se vejde na dvě
-# obrazovky. Bot běží v produkci na 3000členném serveru; každá další závislost
-# je další věc, která se může rozbít při buildu image. Podmnožina cronu níž je
-# schválně malá a celá otestovaná.
+# WHY A CUSTOM PARSER AND NO LIBRARY
+# ----------------------------------
+# `croniter` and `APScheduler` both do far more than this bot needs, and either
+# would be added to `requirements.txt` for a single function that fits on two
+# screens. The bot runs in production on a 3000-member server; every extra
+# dependency is one more thing that can break during the image build. The cron
+# subset below is deliberately small and fully tested.
 #
-# CO PARSER UMÍ (a co ne)
-# -----------------------
-# Pět polí oddělených mezerami: ``minuta hodina den měsíc den_v_týdnu``.
-#   * ``*``          — cokoli
-#   * ``5``          — konkrétní hodnota
-#   * ``1,5,9``      — seznam
-#   * ``1-5``        — rozsah (potřebný pro krok, viz níž)
-#   * ``*/15``       — krok přes celý rozsah
-#   * ``0-30/10``    — krok v rozsahu
-# Neumí: jména měsíců a dnů (``MON``, ``JAN``), ``@daily``, ``L``, ``W``, ``#``,
-# vteřiny ani roky. Neplatný výraz = :class:`CronError` s českou větou, kterou
-# web ukáže u pole — nikdy ne pád smyčky.
+# WHAT THE PARSER SUPPORTS (and what not)
+# ---------------------------------------
+# Five space-separated fields: ``minute hour day month day_of_week``.
+#   * ``*``          — anything
+#   * ``5``          — a specific value
+#   * ``1,5,9``      — a list
+#   * ``1-5``        — a range (needed for steps, see below)
+#   * ``*/15``       — a step over the whole range
+#   * ``0-30/10``    — a step within a range
+# Not supported: month and day names (``MON``, ``JAN``), ``@daily``, ``L``, ``W``,
+# ``#``, seconds or years. An invalid expression = :class:`CronError` with a Czech
+# sentence that the web shows next to the field — never a crash of the loop.
 #
-# ČASOVÉ PÁSMO
-# ------------
-# Cron se počítá v LOKÁLNÍM čase (Europe/Prague), protože „každý den v 9:00“
-# znamená devět ráno v Ostravě, ne v UTC. Výsledek je vždycky tz-aware datetime;
-# do databáze jde jako `timestamptz`, takže se uloží správný okamžik. Přechod
-# letního času řeší zóna sama: hodina, která v dané noci neexistuje, se posune,
-# hodina, která je dvakrát, se použije jednou (fold=0).
+# TIME ZONE
+# ---------
+# Cron is evaluated in LOCAL time (Europe/Prague), because "every day at 9:00"
+# means nine in the morning in Ostrava, not UTC. The result is always a tz-aware
+# datetime; it goes to the database as `timestamptz`, so the correct instant is
+# stored. The zone handles DST transitions itself: an hour that does not exist on
+# a given night is shifted, an hour that occurs twice is used once (fold=0).
 from __future__ import annotations
 
 import re
@@ -41,13 +41,14 @@ from zoneinfo import ZoneInfo
 
 from .events_logic import prague_tz
 
-# Kolik dní dopředu se smí hledat, než se hledání vzdá. Kalendářně nemožný
-# výraz (``0 0 31 2 *`` — 31. února) jinak roztočí nekonečnou smyčku uvnitř
-# smyčky bota. Pět let stačí i na „29. února“, které přijde nejvýš po čtyřech.
+# How many days ahead the search may look before giving up. A calendar-impossible
+# expression (``0 0 31 2 *`` — 31 February) would otherwise spin an infinite loop
+# inside the bot's loop. Five years is enough even for "29 February", which comes
+# at most every four.
 MAX_SEARCH_DAYS = 5 * 366
 
-#: Meze intervalu v minutách. Spodní hranice není kosmetická: zpráva každou
-#: minutu je spam a zároveň nejrychlejší cesta k rate limitu.
+#: Interval limits in minutes. The lower bound is not cosmetic: a message every
+#: minute is spam and also the fastest way to hit the rate limit.
 MIN_INTERVAL_MIN = 5
 MAX_INTERVAL_MIN = 60 * 24 * 31
 
@@ -61,31 +62,31 @@ _RANGE_RE = re.compile(r"^(\d{1,2})-(\d{1,2})$")
 
 
 class CronError(ValueError):
-    """Neplatný cron výraz. Text je česky a míří na konkrétní pole."""
+    """Invalid cron expression. The text is in Czech and points at a specific field."""
 
 
 @dataclass(frozen=True)
 class CronSpec:
-    """Rozparsovaný cron: pět množin povolených hodnot + dva příznaky."""
+    """Parsed cron: five sets of allowed values + two flags."""
 
     minutes: frozenset[int]
     hours: frozenset[int]
     days: frozenset[int]
     months: frozenset[int]
     weekdays: frozenset[int]
-    #: Bylo pole „den v měsíci“ omezené (tj. není to `*`)?
+    #: Was the "day of month" field restricted (i.e. not `*`)?
     day_restricted: bool
-    #: Bylo pole „den v týdnu“ omezené?
+    #: Was the "day of week" field restricted?
     weekday_restricted: bool
 
 
 # --------------------------------------------------------------------------- #
-# Parsování
+# Parsing
 # --------------------------------------------------------------------------- #
 
 
 def _parse_field(raw: str, index: int) -> frozenset[int]:
-    """Jedno pole cronu na množinu hodnot. Vyhazuje :class:`CronError`."""
+    """One cron field to a set of values. Raises :class:`CronError`."""
     lo, hi = _FIELD_RANGES[index]
     name = _FIELD_NAMES[index]
     text = raw.strip()
@@ -133,8 +134,8 @@ def parse_cron(expr: Any) -> CronSpec:
     """
     ``"0 9 * * 1-5"`` -> :class:`CronSpec`.
 
-    Neděle je 0 i 7, jak je u cronu zvykem; 7 se převede na 0, aby se
-    ``0,7`` nepočítalo jako dva různé dny.
+    Sunday is both 0 and 7, as is customary for cron; 7 is converted to 0 so that
+    ``0,7`` does not count as two different days.
     """
     if not isinstance(expr, str) or not expr.strip():
         raise CronError("Cron výraz je prázdný.")
@@ -145,7 +146,7 @@ def parse_cron(expr: Any) -> CronSpec:
             f"tenhle jich má {len(fields)}."
         )
 
-    # Neděle jako 7 se musí srovnat před kontrolou rozsahu 0-6.
+    # Sunday as 7 has to be normalized before the 0-6 range check.
     weekday_raw = fields[4].replace("7", "0") if fields[4].strip() != "*" else fields[4]
 
     minutes = _parse_field(fields[0], 0)
@@ -166,7 +167,7 @@ def parse_cron(expr: Any) -> CronSpec:
 
 
 def is_valid_cron(expr: Any) -> bool:
-    """Rychlá otázka bez výjimky — pro validace, které jen ano/ne."""
+    """Quick check without an exception — for validations that only need yes/no."""
     try:
         parse_cron(expr)
         return True
@@ -175,23 +176,23 @@ def is_valid_cron(expr: Any) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# Vyhodnocení
+# Evaluation
 # --------------------------------------------------------------------------- #
 
 
 def _weekday(dt: datetime) -> int:
-    """Cronový den v týdnu: 0 = neděle (Python má 0 = pondělí)."""
+    """Cron day of week: 0 = Sunday (Python has 0 = Monday)."""
     return (dt.weekday() + 1) % 7
 
 
 def _day_matches(spec: CronSpec, dt: datetime) -> bool:
     """
-    Den podle klasické (Vixie) sémantiky cronu.
+    Day match according to classic (Vixie) cron semantics.
 
-    Když jsou omezená OBĚ pole (den v měsíci i den v týdnu), platí SJEDNOCENÍ —
-    ``0 0 13 * 5`` znamená „třináctého a k tomu každý pátek“, ne „pátek
-    třináctého“. Je to překvapivé, ale je to to, co dělá cron všude jinde, a
-    rozcházet se s ním by bylo horší.
+    When BOTH fields are restricted (day of month and day of week), the UNION
+    applies — ``0 0 13 * 5`` means "the thirteenth and also every Friday", not
+    "Friday the thirteenth". It is surprising, but it is what cron does everywhere
+    else, and diverging from it would be worse.
     """
     if dt.month not in spec.months:
         return False
@@ -209,19 +210,21 @@ def next_cron_run(
     tz: ZoneInfo | timezone | None = None,
 ) -> datetime | None:
     """
-    První okamžik po ``after``, který výrazu vyhovuje. ``None`` = kalendářně nikdy.
+    The first instant after ``after`` that matches the expression. ``None`` = never
+    (calendar-wise).
 
-    Hledá se po dnech, ne po minutách: den se zamítne jedním testem a teprve
-    ve vyhovujícím dni se prochází setříděné hodiny a minuty. Pět let dopředu
-    je tak nejvýš ~1800 iterací vnějšího cyklu místo dvou a půl milionu.
+    The search goes by days, not minutes: a day is rejected with a single test and
+    only within a matching day are the sorted hours and minutes walked. Five years
+    ahead is thus at most ~1800 iterations of the outer loop instead of two and a
+    half million.
 
-    ``after`` se bere jako VÝLUČNÁ hranice: když je právě 9:00 a cron je „v 9:00“,
-    vrátí se zítřejších devět. Jinak by se stejná zpráva poslala dvakrát za
-    minutu, ve které smyčka běží dvakrát.
+    ``after`` is an EXCLUSIVE bound: when it is exactly 9:00 and the cron says
+    "at 9:00", tomorrow's nine is returned. Otherwise the same message would be
+    sent twice in a minute in which the loop runs twice.
     """
     zone = tz if tz is not None else prague_tz()
     local = after.astimezone(zone) if after.tzinfo else after.replace(tzinfo=zone)
-    # Začínáme následující celou minutou — vteřiny a mikrosekundy cron nezná.
+    # Start at the next whole minute — cron knows no seconds or microseconds.
     cursor = local.replace(second=0, microsecond=0) + timedelta(minutes=1)
 
     hours = sorted(spec.hours)
@@ -230,9 +233,9 @@ def next_cron_run(
     day = cursor.date()
     for offset in range(MAX_SEARCH_DAYS):
         probe = datetime(day.year, day.month, day.day, tzinfo=zone) + timedelta(days=offset)
-        # Aritmetika s timedelta na aware datetime v zóně počítá absolutně,
-        # takže po přechodu času se den může „posunout“ o hodinu; normalizujeme
-        # zpět na půlnoc daného kalendářního dne.
+        # timedelta arithmetic on an aware datetime in a zone is absolute, so
+        # after a DST transition the day can "shift" by an hour; normalize back
+        # to midnight of the given calendar day.
         probe = datetime(probe.year, probe.month, probe.day, tzinfo=zone)
         if not _day_matches(spec, probe):
             continue
@@ -251,12 +254,12 @@ def next_interval_run(
     last_run_at: datetime | None,
 ) -> datetime:
     """
-    Další běh opakované zprávy.
+    Next run of a recurring message.
 
-    Zmeškané časy se PŘESKAKUJÍ. Když byl bot čtyři hodiny dole a interval je
-    deset minut, nikdo nechce dvacet čtyři zpráv naráz — chce další zprávu za
-    deset minut. Proto se posouvá po celých intervalech, dokud se výsledek
-    nedostane před současnost.
+    Missed times are SKIPPED. When the bot was down for four hours and the
+    interval is ten minutes, nobody wants twenty-four messages at once — they want
+    the next message in ten minutes. So the time advances by whole intervals until
+    the result is past the present.
     """
     step = timedelta(minutes=max(MIN_INTERVAL_MIN, min(MAX_INTERVAL_MIN, int(interval_min))))
     if last_run_at is None:
@@ -264,7 +267,7 @@ def next_interval_run(
     nxt = last_run_at + step
     if nxt > now:
         return nxt
-    # Kolik celých kroků od posledního běhu uplynulo (bez cyklu, ať to je O(1)).
+    # How many whole steps have passed since the last run (no loop, so it is O(1)).
     missed = int((now - last_run_at).total_seconds() // step.total_seconds()) + 1
     return last_run_at + step * missed
 
@@ -280,14 +283,15 @@ def plan_next_run(
     tz: ZoneInfo | timezone | None = None,
 ) -> tuple[datetime | None, str | None]:
     """
-    Jednotný výpočet `next_run_at` pro všechny tři druhy plánu.
+    Unified computation of `next_run_at` for all three schedule kinds.
 
-    Vrací ``(kdy, chyba)`` — právě jedno z nich je vyplněné. Chyba je česká věta,
-    která se zapíše do `scheduled_messages.last_error`, aby ji web ukázal
-    u řádku; plán se tím zároveň považuje za neproveditelný a bot ho vypne.
+    Returns ``(when, error)`` — exactly one of them is set. The error is a Czech
+    sentence written to `scheduled_messages.last_error` so the web shows it next
+    to the row; the schedule is then also considered unrunnable and the bot
+    disables it.
 
-    ``once`` po odeslání (`last_run_at` vyplněné) vrací ``(None, None)``: je
-    hotové, není co plánovat.
+    ``once`` after sending (`last_run_at` set) returns ``(None, None)``: it is
+    done, there is nothing to schedule.
     """
     kind = str(kind or "").lower()
     if kind == "once":
@@ -332,11 +336,12 @@ def is_stale_once(
     tolerance_h: int = 24,
 ) -> bool:
     """
-    Propásla jednorázová zpráva svůj termín natolik, že už se posílat nemá?
+    Has a one-off message missed its time by so much that it should no longer be sent?
 
-    Bez tohohle by zpráva „v pátek v 18:00“, kterou bot kvůli výpadku minul,
-    dorazila v pondělí ráno — a přesně tahle zpráva je typicky pozvánka na
-    něco, co už bylo. Po uplynutí tolerance se plán vypne s vysvětlením.
+    Without this, a "Friday at 18:00" message that the bot missed due to an outage
+    would arrive on Monday morning — and that kind of message is typically an
+    invitation to something that has already happened. Once the tolerance passes,
+    the schedule is disabled with an explanation.
     """
     if str(kind or "").lower() != "once" or last_run_at is not None or run_at is None:
         return False

@@ -1,12 +1,12 @@
 """
-Unit testy pro čisté (Discord/DB-free) stavební bloky diagnostických cogů:
+Unit tests for the pure (Discord/DB-free) building blocks of the diagnostic cogs:
 
   * status_icon / format_component_line / build_selftest_report
-    — skládání self-test reportu z dílčích bool výsledků,
-  * summarize_moderation — sloučení rule + AI verdiktu (náhled, žádná akce),
+    — assembling the self-test report from individual bool results,
+  * summarize_moderation — merging the rule + AI verdict (preview, no action),
   * server_log helpers — redact_links, account_age_days, diff_roles, truncate.
 
-Spuštění z kořene repa:
+Run from the repo root:
     .venv/Scripts/python.exe -m pytest tests/test_diagnostics.py -v
 """
 
@@ -18,9 +18,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from discord import app_commands  # noqa: E402
+from discord import app_commands
 
-from bot.cogs.diagnostics_cog import (  # noqa: E402
+from bot.cogs.diagnostics_cog import (
     REQUIRED_COGS,
     SELFTEST_COMPONENTS,
     DiagnosticsCog,
@@ -30,7 +30,7 @@ from bot.cogs.diagnostics_cog import (  # noqa: E402
     status_icon,
     summarize_moderation,
 )
-from bot.cogs.server_log_cog import (  # noqa: E402
+from bot.cogs.server_log_cog import (
     account_age_days,
     diff_roles,
     redact_links,
@@ -75,7 +75,7 @@ def test_build_report_all_ok():
     results = dict.fromkeys(SELFTEST_COMPONENTS, (True, "ok"))
     text, all_ok = build_selftest_report(results)
     assert all_ok is True
-    # všechny komponenty jsou na výstupu
+    # every component is in the output
     assert text.count("✅") == len(SELFTEST_COMPONENTS)
     assert "❌" not in text
 
@@ -97,12 +97,12 @@ def test_build_report_none_is_not_failure():
         "webserver": (None, "neběží"),
     }
     text, all_ok = build_selftest_report(results)
-    assert all_ok is True  # None se nepočítá jako selhání
+    assert all_ok is True  # None does not count as a failure
     assert "⚠️" in text
 
 
 def test_build_report_respects_fixed_order():
-    # zamíchaný vstup -> výstup v pořadí SELFTEST_COMPONENTS
+    # shuffled input -> output in SELFTEST_COMPONENTS order
     results = {
         "slash_commands": (True, ""),
         "database": (True, ""),
@@ -110,7 +110,7 @@ def test_build_report_respects_fixed_order():
     }
     text, _ = build_selftest_report(results)
     lines = text.splitlines()
-    # database musí být před cogs a slash_commands
+    # database must come before cogs and slash_commands
     idx_db = next(i for i, l in enumerate(lines) if "Databáze" in l)
     idx_cogs = next(i for i, l in enumerate(lines) if "cogy" in l.lower())
     idx_slash = next(i for i, l in enumerate(lines) if "Slash" in l)
@@ -184,7 +184,7 @@ def test_summarize_ai_below_threshold_does_not_act_on_ai_alone():
         dry_run=True,
         ai_threshold=0.85,
     )
-    # AI pod prahem a žádný rule hit -> žádná akce
+    # AI below the threshold and no rule hit -> no action
     assert s["would_act"] is False
     assert s["action"] == "žádná akce"
 
@@ -207,7 +207,7 @@ def test_summarize_merges_rule_and_ai_categories():
 
 
 def test_summarize_non_numeric_confidence_is_safe_zero():
-    # AI vrátí nečíselnou confidence -> nesmí spadnout, bere se 0.0
+    # AI returns a non-numeric confidence -> must not crash, 0.0 is used
     s = summarize_moderation(
         suspicion_score=0,
         violations=[],
@@ -216,7 +216,7 @@ def test_summarize_non_numeric_confidence_is_safe_zero():
         ai_threshold=0.85,
     )
     assert s["confidence"] == 0.0
-    assert s["would_act"] is False  # pod prahem (0.0) a žádný rule hit
+    assert s["would_act"] is False  # below the threshold (0.0) and no rule hit
 
 
 def test_summarize_none_confidence_is_safe_zero():
@@ -249,7 +249,7 @@ def test_evaluate_required_cogs_reports_missing():
 
 
 def test_evaluate_required_cogs_ignores_extra_loaded():
-    loaded = REQUIRED_COGS + ["EconomyCog", "TicketCog"]
+    loaded = [*REQUIRED_COGS, "EconomyCog", "TicketCog"]
     ok, _ = evaluate_required_cogs(loaded)
     assert ok is True
 
@@ -270,12 +270,12 @@ def test_key_cogs_in_selftest_components():
 
 
 # --------------------------------------------------------------------------- #
-# /diag skupina — registrační politika (class-level group, staff-only)
+# /diag group — registration policy (class-level group, staff-only)
 # --------------------------------------------------------------------------- #
 
 
 def test_diag_is_class_level_group():
-    # Skupina musí být class-level (sdílená přes třídu), ne instanční.
+    # The group must be class-level (shared via the class), not per instance.
     assert isinstance(DiagnosticsCog.diag, app_commands.Group)
     assert DiagnosticsCog.diag.name == "diag"
 
@@ -283,7 +283,7 @@ def test_diag_is_class_level_group():
 def test_diag_group_is_guild_only_and_staff_gated():
     grp = DiagnosticsCog.diag
     assert grp.guild_only is True
-    # default_permissions = Manage Server (staff/tester gate na úrovni Discordu)
+    # default_permissions = Manage Server (staff/tester gate at the Discord level)
     assert grp.default_permissions is not None
     assert grp.default_permissions.manage_guild is True
 
@@ -294,22 +294,22 @@ def test_diag_group_has_all_slash_subcommands():
 
 
 def test_diagnostics_cog_no_flat_app_commands():
-    # Po refactoru nesmí na cogu zůstat ploché (top-level) @app_commands.command —
-    # všechny slash příkazy patří pod skupinu /diag (mají parent == diag).
+    # After the refactor no flat (top-level) @app_commands.command may remain on
+    # the cog; all slash commands belong under the /diag group (parent == diag).
     flat = [
         m
         for m in vars(DiagnosticsCog).values()
         if isinstance(m, app_commands.Command) and m.parent is None
     ]
     assert flat == []
-    # a všechny Command objekty v namespace mají jako parent skupinu diag
+    # and every Command object in the namespace has the diag group as parent
     in_group = [m for m in vars(DiagnosticsCog).values() if isinstance(m, app_commands.Command)]
     assert in_group, "očekávané slash subkomandy v namespace"
     assert all(m.parent is DiagnosticsCog.diag for m in in_group)
 
 
 def test_diagnostics_cog_keeps_prefix_commands():
-    # Prefix `!` varianty zůstávají pro pohodlí.
+    # The `!` prefix variants remain for convenience.
     cmd_names = {c.name for c in DiagnosticsCog.__cog_commands__}
     for expected in ("selftest", "modtest", "authtest", "aitest", "functest"):
         assert expected in cmd_names

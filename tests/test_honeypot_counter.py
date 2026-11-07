@@ -1,14 +1,14 @@
 # tests/test_honeypot_counter.py
 #
-# Dvě věci, které honeypot přidal a které se dají pokazit potichu:
+# Two things the honeypot added that can break silently:
 #
-#   1. čítač ve varovném panelu — nesmí posílat novou zprávu (kanál musí zůstat
-#      prázdný) a nesmí tvrdit „zatím nikoho“, když jen spadla databáze,
-#   2. záznam v Síni hanby — nesmí znít jako obvinění člověka, jehož účet někdo
-#      ukradl.
+#   1. the counter in the warning panel: it must not send a new message (the channel
+#      must stay empty) and must not claim "nobody yet" when the database merely went down,
+#   2. the Hall of Shame record: it must not sound like an accusation of a person whose
+#      account was stolen.
 #
-# Obojí je text a chování na okrajích, tedy přesně to, co po pár refaktorech
-# nikdo neověří ručně.
+# Both are text and edge-case behaviour, exactly what nobody checks by hand
+# after a few refactors.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -36,17 +36,17 @@ def _stats(**kw):
 
 
 # --------------------------------------------------------------------------- #
-# Čítač: text
+# Counter: text
 # --------------------------------------------------------------------------- #
 
 
 def test_nedostupna_db_ceka_radsi_nic_nez_nulu():
     """
-    Nejdůležitější test celého čítače.
+    The most important test of the whole counter.
 
-    „Zatím nikoho“ a „nevíme“ jsou různé stavy. Kdyby se spletly, panel by
-    v okamžiku výpadku Postgresu tvrdil, že past nikdy nic nechytila — a přesně
-    tehdy si ho někdo přečte.
+    "Nobody yet" and "we don't know" are different states. If they got mixed up,
+    the panel would claim during a Postgres outage that the trap never caught
+    anything, and that is exactly when someone reads it.
     """
     assert format_counter_value(None) is None
     assert format_counter_value({"ok": False, "users": 0}) is None
@@ -64,7 +64,7 @@ def test_prazdna_past_se_hlasi_jako_dobra_zprava():
     [(1, "1 účet"), (2, "2 účty"), (4, "4 účty"), (5, "5 účtů"), (12, "12 účtů")],
 )
 def test_ceske_sklonovani_uctu(pocet, ocekavano):
-    """„1 účtů“ přečte každý jako chybu a přestane textu věřit."""
+    """Everyone reads „1 účtů“ as a bug and stops trusting the text."""
     text = format_counter_value(_stats(users=pocet, offenses=pocet))
     assert ocekavano in text
 
@@ -72,7 +72,7 @@ def test_ceske_sklonovani_uctu(pocet, ocekavano):
 def test_citac_nikoho_neobvinuje():
     text = format_counter_value(_stats(users=7, offenses=9))
     assert "napadený účet" in text
-    # Žádné slovo, které by z chycených dělalo viníky.
+    # No word that would turn those caught into culprits.
     for slovo in ("viník", "provinil", "porušil", "zaslouž"):
         assert slovo not in text.lower()
 
@@ -85,18 +85,18 @@ def test_okno_30_dni_se_ukaze_jen_kdyz_neco_obsahuje():
 def test_posledni_zachyceni_je_relativni_cas():
     kdy = datetime.now(UTC) - timedelta(days=3)
     text = format_counter_value(_stats(users=1, offenses=1, last_seen=kdy))
-    # discord.utils.format_dt vyrábí <t:…:R>; přesnou hodnotu netestujeme,
-    # jen že se čas do textu vůbec dostal jako relativní razítko.
+    # discord.utils.format_dt produces <t:…:R>; we do not test the exact value,
+    # only that the time made it into the text as a relative timestamp.
     assert "<t:" in text and ":R>" in text
 
 
 # --------------------------------------------------------------------------- #
-# Čítač: panel
+# Counter: panel
 # --------------------------------------------------------------------------- #
 
 
 def test_panel_bez_statistik_je_porad_platne_varovani():
-    """Čítač je ozdoba. Když čísla nejsou, varování se publikuje bez nich."""
+    """The counter is decoration. Without numbers the warning is published without them."""
     embed = build_warning_embed(None)
     assert "PAST" in embed.title.upper() or "PAST" in (embed.description or "").upper()
     assert embed.footer.text == WARNING_MARKER
@@ -112,14 +112,15 @@ def test_panel_se_statistikami_ma_pole_citace():
 
 def test_marker_v_pate_prezije_pridani_citace():
     """
-    Panel se po restartu dohledává podle markeru v patičce. Kdyby ho čítač
-    přepsal, bot by svou vlastní zprávu nepoznal a poslal do pasti druhou.
+    After a restart the panel is found by the marker in its footer. If the counter
+    overwrote it, the bot would not recognise its own message and would post a second
+    one into the trap.
     """
     assert build_warning_embed(_stats(users=99, offenses=200)).footer.text == WARNING_MARKER
 
 
 # --------------------------------------------------------------------------- #
-# Čítač: překreslení
+# Counter: redraw
 # --------------------------------------------------------------------------- #
 
 
@@ -169,9 +170,9 @@ def _cog_s_panelem(msg):
 @pytest.mark.asyncio
 async def test_prekresleni_edituje_a_nikdy_neposila():
     """
-    Podstata celé funkce: kanál musí zůstat prázdný až na jedno varování.
-    Kdyby čítač posílal novou zprávu, po roce provozu je past plná řádků od
-    bota a nikdo v ní nepozná skutečný zásah.
+    The essence of the function: the channel must stay empty apart from one warning.
+    If the counter sent a new message, after a year of operation the trap would be
+    full of bot lines and nobody could spot a real hit in it.
     """
     msg = _FakePanelMessage()
     cog, channel = _cog_s_panelem(msg)
@@ -183,7 +184,7 @@ async def test_prekresleni_edituje_a_nikdy_neposila():
 
 @pytest.mark.asyncio
 async def test_prekresleni_ma_prodlevu():
-    """Napadený účet pošle deset zpráv za vteřinu; deset editů Discord odmítne."""
+    """A compromised account sends ten messages a second; Discord rejects ten edits."""
     msg = _FakePanelMessage()
     cog, _ = _cog_s_panelem(msg)
 
@@ -196,8 +197,8 @@ async def test_prekresleni_ma_prodlevu():
 @pytest.mark.asyncio
 async def test_bez_znameho_panelu_se_nic_nedeje():
     """
-    Po restartu, než doběhne on_ready, ID panelu neznáme. Dohledávat ho přes
-    history při každém zásahu by ze spamové vlny udělalo desítky dotazů.
+    After a restart, before on_ready finishes, we do not know the panel ID. Looking it
+    up via history on every hit would turn a spam wave into dozens of requests.
     """
     msg = _FakePanelMessage()
     cog, channel = _cog_s_panelem(msg)
@@ -223,7 +224,7 @@ async def test_smazany_panel_zapomene_id():
 
 
 # --------------------------------------------------------------------------- #
-# Síň hanby: přeformulování
+# Hall of Shame: rewording
 # --------------------------------------------------------------------------- #
 
 
@@ -252,7 +253,7 @@ def _udalost(**kw):
 
 
 def test_bezny_zasah_zustava_jak_byl():
-    """Přeformulování se nesmí rozlézt na běžnou moderaci."""
+    """The rewording must not spread to regular moderation."""
     embed = build_embed(_udalost(likely_compromised=False))
     assert "zásah moderace" in embed.author.name
     assert any(f.name == "Pravidlo" for f in embed.fields)
@@ -277,7 +278,7 @@ def test_honeypot_zaznam_neobvinuje():
 
 
 def test_honeypot_zaznam_rika_ostatnim_co_delat():
-    """Záznam má pro čtenáře nějakou hodnotu, ne jen jméno k prohlédnutí."""
+    """The record has some value for the reader, not just a name to gawk at."""
     embed = build_embed(_udalost(likely_compromised=True))
     poucka = next(f for f in embed.fields if f.name.startswith("💡"))
     assert "neklikej" in poucka.value.lower()
@@ -285,14 +286,14 @@ def test_honeypot_zaznam_rika_ostatnim_co_delat():
 
 def test_honeypot_zaznam_stale_cituje_obsah():
     """
-    Citace je jediná věc, podle které ostatní poznají stejný podvod u sebe ve
-    schránce. Ohleduplnost k oběti ji nesmí odstranit.
+    The quote is the only thing that lets others recognise the same scam in their own
+    inbox. Consideration for the victim must not remove it.
     """
     embed = build_embed(_udalost(likely_compromised=True))
     assert "discrod.gift" in (embed.description or "")
 
 
 def test_honeypot_zaznam_je_oranzovy_i_pri_banu():
-    """Červená v tomhle kanálu znamená „tenhle to zavinil“. Tady o vinu nejde."""
+    """Red in this channel means "this one is to blame". Blame is not the point here."""
     embed = build_embed(_udalost(likely_compromised=True, severity="block"))
     assert embed.color.value == 0xF0B232

@@ -1,32 +1,34 @@
 # bot/services/daily18_service.py
 #
-# Zdroje obsahu pro denní příspěvky do 18+ místností.
+# Content sources for the daily posts in the 18+ rooms.
 #
-# Tenhle soubor jen shání data. **Rozhodování o tom, co smí ven, tady není** —
-# je v `bot/utils/daily18_logic.py`, protože to je jediná část, která se dá
-# otestovat bez sítě, a taky jediná, u které by chyba měla skutečné následky.
-# Služba filtr volá, ale nezná jeho pravidla a nemůže je obejít.
+# This file only fetches data. **Deciding what may go out does not happen
+# here**: it lives in `bot/utils/daily18_logic.py`, because that is the only part
+# that can be tested without the network, and also the only one where a bug
+# would have real consequences. The service calls the filter, but does not know
+# its rules and cannot bypass them.
 #
-# Co bylo změřeno 2026-08-03 na produkčním serveru
-# ------------------------------------------------
-# Většina návodů na „free NSFW API" odkazuje na služby, které už nejedou.
-# Ověřeno curl dotazem z HomePL:
+# What was measured on 2026-08-03 on the production server
+# --------------------------------------------------------
+# Most guides to "free NSFW APIs" point to services that no longer work.
+# Verified with curl from the production host:
 #
-#   danbooru.donmai.us   200, bez klíče, vrací kompletní tagy   ← hlavní zdroj
-#   konachan.com         200, bez klíče                         ← záloha
-#   yande.re             200, bez klíče                         ← záloha
-#   rule34.xxx           „Missing authentication" — nutný klíč
-#   gelbooru.com         401 — nutný klíč
-#   waifu.pics           doména nerozřešitelná
+#   danbooru.donmai.us   200, no key, returns complete tags     ← main source
+#   konachan.com         200, no key                            ← fallback
+#   yande.re             200, no key                            ← fallback
+#   rule34.xxx           "Missing authentication": key required
+#   gelbooru.com         401: key required
+#   waifu.pics           domain does not resolve
 #   waifu.im             Cloudflare 403 (JS challenge)
 #   nekos.life           500
 #
-# Proto tři booru zdroje a rotace mezi nimi: když jeden vypadne nebo zpřísní
-# podmínky (což se očividně děje), zbydou dva.
+# Hence three booru sources and rotation between them: when one goes down or
+# tightens its terms (which evidently happens), two remain.
 #
-# Danbooru má ještě jednu vlastnost, kvůli které je první v pořadí: nepřihlášeným
-# zamlčuje `file_url` asi u 4 % příspěvků (naměřeno na vzorku 300). To není
-# chyba, jen to znamená, že se občas musí zkusit další příspěvek — viz `POKUSU`.
+# Danbooru has one more property that matters for its place in the order: for
+# anonymous users it hides `file_url` on about 4 % of posts (measured on a
+# sample of 300). That is not a bug, it just means another post sometimes has to
+# be tried; see `POKUSU`.
 from __future__ import annotations
 
 import asyncio
@@ -45,6 +47,7 @@ from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import aiohttp
+from aiohttp.abc import ResolveResult
 
 from bot.utils.daily18_facts import DailyFact, vyber_wikimedia_fakt
 from bot.utils.daily18_logic import dedup_klic, je_pouzitelny
@@ -68,8 +71,8 @@ from bot.utils.daily18_submissions import (
 logger = logging.getLogger(__name__)
 
 
-#: Booru weby chtějí vidět, kdo se ptá. Bez rozumného User-Agent některé
-#: odpovídají 403 a jiné rate-limitují mnohem dřív.
+#: Booru sites want to see who is asking. Without a sensible User-Agent some
+#: answer 403 and others rate-limit much sooner.
 USER_AGENT = "VSBDiscordBot/1.0 (https://vsb-discord.cz; Discord bot pro VSB-TUO)"
 
 HTTP_TIMEOUT_S = 20
@@ -91,23 +94,25 @@ class _ResolvedRedgifsTarget:
 
 
 class _PinnedResolver(aiohttp.abc.AbstractResolver):
-    """Resolver, který konektoru vrátí pouze předem ověřené veřejné IP."""
+    """Resolver that returns only pre-validated public IPs to the connector."""
 
     def __init__(self, target: _ResolvedRedgifsTarget):
         self._target = target
 
-    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET) -> list[dict]:
+    async def resolve(
+        self, host: str, port: int = 0, family: int = socket.AF_INET
+    ) -> list[ResolveResult]:
         if host.casefold().rstrip(".") != self._target.hostname:
             raise OSError("pinned resolver odmítl jiný hostname")
         return [
-            {
-                "hostname": host,
-                "host": address,
-                "port": port or self._target.port,
-                "family": address_family,
-                "proto": socket.IPPROTO_TCP,
-                "flags": socket.AI_NUMERICHOST,
-            }
+            ResolveResult(
+                hostname=host,
+                host=address,
+                port=port or self._target.port,
+                family=address_family,
+                proto=socket.IPPROTO_TCP,
+                flags=socket.AI_NUMERICHOST,
+            )
             for address_family, address in self._target.addresses
         ]
 
@@ -115,21 +120,21 @@ class _PinnedResolver(aiohttp.abc.AbstractResolver):
         return None
 
 
-#: Kolikrát zkusit jiný příspěvek, než to na dané kolo vzdáme.
+#: How many times to try another post before giving up for this round.
 #:
-#: Důvodů k zahození je víc (chybí soubor, zakázaný tag, už jsme ho posílali)
-#: a každý sám o sobě je vzácný, dohromady ale ne. Deset pokusů je pod
-#: rozlišovací schopností rate limitu a stačí i na sérii smůly.
+#: There are several reasons to discard one (missing file, forbidden tag, already
+#: sent) and each is rare on its own, but not combined. Ten attempts stay below
+#: what the rate limit notices and are enough even for a streak of bad luck.
 POKUSU = 10
 
-#: Kolik prošlých kandidátů nejvýš posbírat pro výběr podle naučených afinit.
-#: Každá stránka má 40 položek; posuzuje se jich nejvýš ``ANIME_KONTROLA``.
+#: Maximum number of accepted candidates to collect for selection by learned
+#: affinities. Each page has 40 items; at most ``ANIME_KONTROLA`` are evaluated.
 ANIME_MAX_KANDIDATU = 20
 ANIME_KONTROLA = 40
 
 
 class BooruZdroj:
-    """Jeden booru web. Rozdíly mezi nimi jsou jen v URL a jménech polí."""
+    """One booru site. They differ only in URLs and field names."""
 
     def __init__(self, jmeno: str, url: str, mapovani: dict[str, str], web: str):
         self.jmeno = jmeno
@@ -138,7 +143,7 @@ class BooruZdroj:
         self.web = web
 
     def prelozit(self, syrovy: dict[str, Any]) -> dict[str, Any]:
-        """Odpověď webu → jednotný tvar, kterému rozumí zbytek bota."""
+        """Site response → a uniform shape the rest of the bot understands."""
         m = self.mapovani
         return {
             "zdroj": self.jmeno,
@@ -152,13 +157,14 @@ class BooruZdroj:
         }
 
 
-#: Pořadí je záměrné: Danbooru první, protože jeho moderace je z těch tří
-#: nejpřísnější a tagy nejúplnější — a na tazích celý filtr stojí.
+#: The order is deliberate: Danbooru first, because its moderation is the
+#: strictest of the three and its tags the most complete, and the whole filter
+#: rests on tags.
 #:
-#: „Kočkoholka dne" opravdu chce kočkoholky: Danbooru nepřihlášeným povolí
-#: jen dva tagy, proto `rating:explicit cat_girl`; Konachan a yande.re tag
-#: `cat_girl` nemají a používají `nekomimi`. Po stažení se to ještě jednou
-#: ověřuje přes ``KOCKOHOLKA_TAGY`` (viz ``je_pouzitelny``).
+#: "Kočkoholka dne" (catgirl of the day) really wants catgirls: Danbooru allows
+#: anonymous users only two tags, hence `rating:explicit cat_girl`; Konachan and
+#: yande.re lack the `cat_girl` tag and use `nekomimi`. After download it is
+#: checked once more via ``KOCKOHOLKA_TAGY`` (see ``je_pouzitelny``).
 ZDROJE = [
     BooruZdroj(
         "danbooru",
@@ -189,12 +195,12 @@ ZDROJE = [
 
 
 def anime_tagy(tag_string: object) -> tuple[str, ...]:
-    """Normalizované booru tagy — stejný tvar, jaký se ukládá k postu do DB."""
+    """Normalized booru tags, in the same shape stored with the post in the DB."""
     return tuple(sorted({tag.strip().casefold() for tag in str(tag_string or "").split() if tag}))
 
 
 def anime_skore(kandidat: Mapping[str, Any], profile: LearningProfile | None) -> float:
-    """Součet naučených afinit allowlistovaných tagů; bez aktivního profilu 0."""
+    """Sum of learned affinities of allowlisted tags; 0 without an active profile."""
     if profile is None or not profile.is_active_for("anime"):
         return 0.0
     return profile.tag_bonus(anime_tagy(kandidat.get("tagy")))
@@ -205,7 +211,7 @@ def vyber_anime_kandidata(
     profile: LearningProfile | None,
     rng: random.Random,
 ) -> dict[str, Any]:
-    """Náhodně mezi kandidáty do 1.0 od nejlepšího skóre (vzor z RedGIFs)."""
+    """Random pick among candidates within 1.0 of the best score (RedGIFs pattern)."""
     if not kandidati:
         raise ValueError("výběr anime kandidáta potřebuje aspoň jednoho kandidáta")
     skore = [anime_skore(kandidat, profile) for kandidat in kandidati]
@@ -219,7 +225,7 @@ def vyber_anime_kandidata(
 
 
 class Daily18Service:
-    """Shání obrázky a videa pro denní příspěvky. Nikdy nevyhazuje ven."""
+    """Fetches images and videos for the daily posts. Never raises."""
 
     def __init__(self) -> None:
         self._session: aiohttp.ClientSession | None = None
@@ -241,10 +247,10 @@ class Daily18Service:
     # ----------------------------------------------------------------- #
 
     async def _stahni_stranku(self, zdroj: BooruZdroj) -> list[dict[str, Any]]:
-        """Jedna náhodná stránka z jednoho webu. Prázdný seznam při jakékoli potíži."""
-        # Náhodná stránka, ne první: jinak by kanál dostával pořád to samé
-        # dokola, protože booru řadí od nejnovějšího a za den přibude pár
-        # desítek příspěvků.
+        """One random page from one site. Empty list on any problem."""
+        # A random page, not the first: otherwise the channel would get the same
+        # thing over and over, because booru sorts newest first and only a few
+        # dozen posts are added per day.
         page = random.randint(1, 25)
         try:
             sess = await self._sess()
@@ -265,17 +271,18 @@ class Daily18Service:
         profile: LearningProfile | None = None,
         rng: random.Random | None = None,
     ) -> dict[str, Any] | None:
-        """Jeden použitelný anime obrázek (kočkoholka), nebo ``None``.
+        """One usable anime image (catgirl), or ``None``.
 
-        ``None`` znamená „dnes nic" a je to legitimní výsledek. Radši nic než
-        něco neprověřeného — v tomhle kanálu je mlčení levnější než omyl.
+        ``None`` means "nothing today" and is a legitimate result. Better nothing
+        than something unvetted: in this channel silence is cheaper than a mistake.
 
-        Z první stránky, která něco použitelného vrátí, se posbírá až
-        ``ANIME_MAX_KANDIDATU`` prošlých kandidátů. Každý dostane skóre jako
-        součet naučených tagových afinit (``profile.tag_bonus``) a vybere se
-        náhodně mezi těmi, kdo jsou do 1.0 od nejlepšího — stejný vzor jako
-        u RedGIFs. Bez aktivního profilu je skóre všude 0, tedy čistě náhodný
-        výběr. Afinita jen řadí kandidáty, kteří už prošli všemi filtry.
+        From the first page that returns anything usable, up to
+        ``ANIME_MAX_KANDIDATU`` accepted candidates are collected. Each gets a
+        score equal to the sum of learned tag affinities (``profile.tag_bonus``)
+        and the pick is random among those within 1.0 of the best, the same
+        pattern as for RedGIFs. Without an active profile every score is 0, i.e.
+        a purely random pick. Affinity only ranks candidates that already passed
+        every filter.
         """
         nahoda = rng if rng is not None else random.Random()
         poradi = ZDROJE[:]
@@ -315,28 +322,30 @@ class Daily18Service:
         return None
 
     # ----------------------------------------------------------------- #
-    # Skuteční lidé (RedGifs)
+    # Real people (RedGifs)
     # ----------------------------------------------------------------- #
     #
-    # Proč ne Reddit, ke kterému to původně mířilo
-    # --------------------------------------------
-    # Reddit od 2026 pouští k API přes ruční schvalování (Responsible Builder
-    # Policy): registrace aplikace sama o sobě přístup nedává, jedna appka na
-    # účet, žádná lhůta na vyřízení a osobní projekty jsou podle jejich vlastní
-    # dokumentace nejčastěji zamítaná kategorie. Bez schválení vrací
-    # `oauth.reddit.com` i obyčejné `.json` endpointy 403 (ověřeno 2026-08-03).
+    # Why not Reddit, which was the original target
+    # ---------------------------------------------
+    # Since 2026 Reddit grants API access only through manual approval
+    # (Responsible Builder Policy): registering an app does not grant access by
+    # itself, one app per account, no deadline for a decision, and per their own
+    # documentation personal projects are the most frequently rejected category.
+    # Without approval, `oauth.reddit.com` and even plain `.json` endpoints
+    # return 403 (verified 2026-08-03).
     #
-    # RedGifs je pro tenhle účel lepší i nezávisle na tom, že Reddit nejde:
-    # NSFW subreddity na něj stejně jen odkazují, takže je to původní zdroj,
-    # a hlavně u každého příspěvku hlásí `verified` — odznak, na který RedGifs
-    # vyžaduje ověření totožnosti tvůrce. To je jediný signál souhlasu, který
-    # je u obsahu se skutečnými lidmi vůbec k dispozici, a Reddit nic
-    # srovnatelného nenabízí.
+    # RedGifs is better for this purpose regardless of Reddit being unavailable:
+    # NSFW subreddits just link to it anyway, so it is the original source, and
+    # above all it reports `verified` for each post, a badge for which RedGifs
+    # requires verification of the creator's identity. That is the only consent
+    # signal available at all for content with real people, and Reddit offers
+    # nothing comparable.
     #
-    # Past, na kterou se dá naletět: `/v2/gifs/search` **ignoruje** parametry,
-    # když v dotazu chybí `type=g`. Bez něj vrací generický trending feed a
-    # vypadá to, jako by filtrování neexistovalo — dotazy `tags=Gay` a
-    # `tags=Lesbian` vrátí bajt po bajtu totéž. S `type=g` funguje normálně.
+    # A trap that is easy to fall into: `/v2/gifs/search` **ignores** parameters
+    # when `type=g` is missing from the query. Without it, it returns a generic
+    # trending feed and it looks as if filtering did not exist: the queries
+    # `tags=Gay` and `tags=Lesbian` return byte-for-byte the same thing. With
+    # `type=g` it works normally.
 
     async def _exact_redgifs(self, source: SubmissionSource) -> dict[str, Any] | None:
         token = await self._redgifs_token()
@@ -488,7 +497,7 @@ class Daily18Service:
         )
 
     async def _redgifs_token(self) -> str | None:
-        """Dočasný token. Žádná registrace ani klíč — stačí si o něj říct."""
+        """Temporary token. No registration or key needed; just ask for one."""
         try:
             sess = await self._sess()
             async with sess.get("https://api.redgifs.com/v2/auth/temporary") as r:
@@ -586,7 +595,7 @@ class Daily18Service:
         return None, diagnostics
 
     # ----------------------------------------------------------------- #
-    # Zajímavost k příspěvku
+    # Fun fact for the post
     # ----------------------------------------------------------------- #
     #
     async def fakt(
@@ -619,36 +628,38 @@ class Daily18Service:
     # Video → GIF
     # ----------------------------------------------------------------- #
     #
-    # Proč vůbec převádět, když máme video
-    # ------------------------------------
-    # Discord **nedovolí botovi vložit video do embedu**. Není to o hledání
-    # správného pole — server ho zahodí: embed odeslaný s vyplněným `video`
-    # se vrátí zpátky jen s `title`, `color` a `type` (ověřeno 2026-08-03).
+    # Why convert at all when we have a video
+    # ---------------------------------------
+    # Discord **does not let a bot put a video into an embed**. It is not about
+    # finding the right field: the server drops it. An embed sent with `video`
+    # filled in comes back with only `title`, `color` and `type` (verified
+    # 2026-08-03).
     #
-    # Cesty jsou tedy jen dvě: buď Discordí vlastní embed z odkazu (video hraje,
-    # ale nejde do něj nic dopsat), nebo vlastní embed s **obrázkem** — a GIF je
-    # obrázek, který se hýbe. Odtud tenhle převod.
+    # So there are only two options: either Discord's own embed from a link (the
+    # video plays, but nothing can be added to it), or a custom embed with an
+    # **image**, and a GIF is an image that moves. Hence this conversion.
     #
-    # Platí se za to kvalitou: GIF má 256 barev, žádný zvuk a jen prvních pár
-    # vteřin. Za to se dá do rámečku s číslem, kategorií, tvůrcem a zajímavostí.
+    # The price is quality: a GIF has 256 colors, no sound and only the first few
+    # seconds. In exchange it fits into a frame with a number, category, creator
+    # and fun fact.
 
-    #: Postupně horší nastavení. Zkouší se odshora, dokud se výsledek nevejde.
+    #: Progressively worse settings. Tried from the top until the result fits.
     #:
-    #: Naměřeno na skutečném třináctimegovém videu: 6 s / 400 px / 12 fps dá
-    #: 9,5 MB, 6 s / 320 px / 10 fps dá 5,2 MB. Delší GIF nemá smysl — deset
-    #: vteřin už bylo přes 15 MB a pro pointu stačí začátek.
+    #: Measured on a real 13 MB video: 6 s / 400 px / 12 fps gives 9.5 MB,
+    #: 6 s / 320 px / 10 fps gives 5.2 MB. A longer GIF makes no sense: ten
+    #: seconds was already over 15 MB, and the start is enough for the point.
     GIF_VARIANTY = (
         (6, 400, 12),
         (6, 320, 10),
         (4, 280, 10),
     )
 
-    #: Strop pro hotový GIF. Server unese 100 MB, ale desetimegový GIF se na
-    #: mobilu načítá nepříjemně dlouho a kvalitu už to nevrátí.
+    #: Cap for the finished GIF. The server accepts 100 MB, but a 10 MB GIF loads
+    #: unpleasantly slowly on mobile, and the size does not buy back quality.
     GIF_MAX_MB = 9.0
 
     async def _resolve_redgifs_target(self, url: str) -> _ResolvedRedgifsTarget | None:
-        """Časově omezeně ověří URL a vrátí IP určené pro stejný request."""
+        """Validate the URL with a timeout and return the IPs pinned for that request."""
         if not is_allowed_redgifs_media_url(url):
             return None
         hostname = urlparse(url).hostname
@@ -689,7 +700,7 @@ class Daily18Service:
         return _ResolvedRedgifsTarget(hostname, 443, pinned)
 
     async def _redgifs_url_is_safe(self, url: str) -> bool:
-        """Kompatibilní boolean brána pro samostatné validační callery."""
+        """Backward-compatible boolean gate for standalone validation callers."""
         return await self._resolve_redgifs_target(url) is not None
 
     @staticmethod
@@ -840,7 +851,7 @@ class Daily18Service:
             yield session
 
     async def stahni_redgifs(self, url: str, *, max_bytes: int) -> bytes | None:
-        """Stáhne omezené RedGIFs video bez automatických redirectů."""
+        """Download a size-limited RedGIFs video without automatic redirects."""
         if max_bytes <= 0:
             return None
         current = url
@@ -891,11 +902,12 @@ class Daily18Service:
             return None
 
     async def stahni(self, url: str, limit_mb: float = 40.0) -> bytes | None:
-        """Stáhne soubor do paměti. ``None``, když se to nepovede nebo je moc velký.
+        """Download a file into memory. ``None`` if it fails or is too large.
 
-        Čte se po kusech, ne přes ``content.read(n)``: ta metoda vrací **až** n
-        bajtů, ne přesně n, a při prvním pokusu takhle z devatenáctimegového
-        videa přišlo 20 kB. Nic nespadlo, jen by se výsledek nedal přehrát.
+        It is read in chunks, not via ``content.read(n)``: that method returns
+        **up to** n bytes, not exactly n, and on the first attempt a 19 MB video
+        came back as 20 kB that way. Nothing crashed, the result just would not
+        play.
         """
         limit_b = int(limit_mb * 1024 * 1024)
         try:
@@ -926,7 +938,7 @@ class Daily18Service:
         fps: int,
         max_output_bytes: int,
     ) -> bytes | None:
-        """Jedno kolo převodu. Blokující — volá se přes vlákno."""
+        """One conversion round. Blocking; called via a thread."""
         import subprocess
 
         class _ImageioFfmpeg(Protocol):
@@ -935,9 +947,9 @@ class Daily18Service:
         imageio_ffmpeg = cast(_ImageioFfmpeg, import_module("imageio_ffmpeg"))
 
         gif = mp4.with_suffix(f".{sirka}.gif")
-        # Dvouprůchodová paleta: bez `palettegen`/`paletteuse` vypadá GIF
-        # z barevného videa jako z devadesátek. Stojí to jeden průchod navíc,
-        # což u dvou příspěvků denně nikoho netrápí.
+        # Two-pass palette: without `palettegen`/`paletteuse` a GIF from a color
+        # video looks like it is from the nineties. It costs one extra pass,
+        # which nobody minds at two posts a day.
         filtr = (
             f"fps={fps},scale={sirka}:-1:flags=lanczos,"
             "split[a][b];[a]palettegen[p];[b][p]paletteuse"
@@ -977,14 +989,15 @@ class Daily18Service:
             gif.unlink(missing_ok=True)
 
     async def video_na_gif(self, mp4_data: bytes, *, max_output_bytes: int) -> bytes | None:
-        """Video → animovaný GIF, nebo ``None``.
+        """Video → animated GIF, or ``None``.
 
-        Zkouší postupně horší nastavení, dokud se výsledek nevejde do
-        ``GIF_MAX_MB``. Když se nevejde ani to nejmenší, vrací ``None`` a
-        volající pošle statický náhled — pořád je to hezký embed, jen se nehýbe.
+        Tries progressively worse settings until the result fits into
+        ``GIF_MAX_MB``. If even the smallest does not fit, returns ``None`` and
+        the caller sends a static preview: still a nice embed, it just does not
+        move.
 
-        ffmpeg je blokující proces, takže běží ve vlákně. Bez toho by se na dobu
-        převodu zastavil celý bot včetně moderace.
+        ffmpeg is a blocking process, so it runs in a thread. Otherwise the whole
+        bot, moderation included, would stall for the duration of the conversion.
         """
         import tempfile
 

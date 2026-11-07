@@ -1,23 +1,25 @@
 # bot/utils/messages_config.py
 #
-# Sekce ``messages`` v `bot_config` (kontrakt docs/2026-07-28-db-kontrakt-web.md
-# §3.2): uvítací a rozlučkové zprávy, automatické role při vstupu a reakce na
-# klíčová slova.
+# The ``messages`` section in `bot_config` (contract docs/2026-07-28-db-kontrakt-web.md
+# §3.2): welcome and goodbye messages, automatic roles on join and keyword
+# reactions.
 #
-# STEJNÝ VZOREC JAKO `economy`
-# ---------------------------
-# Cog si sekci zaregistruje přes ``BotConfigService.register_defaults``, čímž se
-# klíč dostane do whitelistu overlay a zároveň do zrcadla `effective.*`, takže
-# web vidí, co bot doopravdy používá. Tenhle modul je čistá část: bere, co web
-# zapsal, a vrací úplnou a bezpečnou konfiguraci. Nikdy nevyhazuje výjimku a
-# nikdy nevrací poloviční slovník — volající ho může indexovat bez `.get()`.
+# SAME PATTERN AS `economy`
+# -------------------------
+# The cog registers the section via ``BotConfigService.register_defaults``, which
+# puts the key on the overlay whitelist and also into the `effective.*` mirror, so
+# the web sees what the bot actually uses. This module is the pure part: it takes
+# whatever the web wrote and returns a complete, safe configuration. It never
+# raises and never returns a half-filled dict, so callers can index it without
+# `.get()`.
 #
-# DEFAULTY = VŠECHNO VYPNUTÉ
-# --------------------------
-# Bot běží v produkci a tahle sekce umí posílat zprávy do veřejných kanálů a
-# rozdávat role. Kdyby cokoli bylo zapnuté „rozumně“ hned po nasazení, změnilo
-# by se chování serveru bez toho, aby o tom kdokoli rozhodl. Každý vypínač je
-# proto ``false`` a každý seznam prázdný; teprve web to zapne.
+# DEFAULTS = EVERYTHING OFF
+# -------------------------
+# The bot runs in production and this section can post messages to public
+# channels and hand out roles. If anything were "sensibly" enabled right after
+# deployment, the server's behaviour would change without anyone deciding so.
+# Every switch is therefore ``false`` and every list empty; only the web turns
+# them on.
 from __future__ import annotations
 
 import re
@@ -26,17 +28,17 @@ from typing import Any
 from .panel_payload import describe_errors, validate_payload
 
 # --------------------------------------------------------------------------- #
-# Defaulty
+# Defaults
 # --------------------------------------------------------------------------- #
 
 MESSAGES_DEFAULTS: dict[str, Any] = {
     "welcome": {
         "enabled": False,
-        "channel_id": 0,  # 0 = nenastaveno; bez kanálu se nic neposílá
-        "ping_user": True,  # zmínka v `content`, aby přišla notifikace
-        "replaces_poem": True,  # zapnutá vlastní uvítačka umlčí AI básničku
-        "dm": False,  # poslat i do soukromé zprávy
-        "payload": {},  # tvar podle §5.1 (bez `components`)
+        "channel_id": 0,  # 0 = not set; nothing is sent without a channel
+        "ping_user": True,  # mention in `content` so a notification arrives
+        "replaces_poem": True,  # an enabled custom welcome silences the AI poem
+        "dm": False,  # also send as a direct message
+        "payload": {},  # shape per §5.1 (without `components`)
     },
     "goodbye": {
         "enabled": False,
@@ -47,26 +49,27 @@ MESSAGES_DEFAULTS: dict[str, Any] = {
     "autorole": {
         "enabled": False,
         "role_ids": [],
-        # Role pro nově příchozí BOTY. Dřív žily ve vlastní tabulce
-        # `autorole_config.bot_role_ids` a rozdával je jiný cog; od sjednocení
-        # (viz `merge_legacy_autoroles`) je zdroj pravdy jenom tenhle.
+        # Roles for newly joined BOTS. They used to live in their own table
+        # `autorole_config.bot_role_ids` and a different cog handed them out; since
+        # the unification (see `merge_legacy_autoroles`) this is the only source of truth.
         "bot_role_ids": [],
-        # true = role se nedávají při vstupu, ale až když člověk získá některou
-        # z ověřovacích rolí. Prázdný `verified_role_ids` znamená „ty, které
-        # bot zná z konfigurace ověřování“.
+        # true = roles are not given on join but only once the person gets one
+        # of the verification roles. An empty `verified_role_ids` means "the ones
+        # the bot knows from the verification config".
         "verified_only": False,
         "verified_role_ids": [],
-        "delay_sec": 0,  # 0 = hned; jinak počkat (proti join-and-leave vlnám)
-        "skip_bots": True,  # true = nově příchozí boti nedostanou nic
+        "delay_sec": 0,  # 0 = immediately; otherwise wait (against join-and-leave waves)
+        "skip_bots": True,  # true = newly joined bots get nothing
     },
     "keywords": {
         "enabled": False,
         "rules": [],
     },
-    # Vlastní textové příkazy („!odkazy" -> předpřipravená odpověď). Prefixové,
-    # ne slash: slash příkazy se registrují u Discordu s ratelimitem na sync,
-    # takže by se změna z webu projevovala až za hodinu a rozbitá registrace
-    # by shodila VŠECHNY příkazy bota. Prefix čte on_message okamžitě.
+    # Custom text commands ("!odkazy" -> a prepared reply). Prefix-based, not
+    # slash: slash commands are registered with Discord under a sync rate limit,
+    # so a change from the web would take up to an hour to show and a broken
+    # registration would take down ALL of the bot's commands. on_message reads
+    # the prefix immediately.
     "commands": {
         "enabled": False,
         "prefix": "!",
@@ -74,58 +77,58 @@ MESSAGES_DEFAULTS: dict[str, Any] = {
     },
 }
 
-#: Tvar jednoho pravidla pro klíčová slova — dokumentace i výchozí hodnoty.
+#: Shape of one keyword rule — documentation and default values.
 KEYWORD_RULE_DEFAULTS: dict[str, Any] = {
     "id": "",
     "enabled": True,
     "match": "contains",  # contains | word | regex
     "pattern": "",
     "case_sensitive": False,
-    "cooldown_sec": 60,  # per (pravidlo, kanál)
-    "channels": [],  # prázdné = všude
+    "cooldown_sec": 60,  # per (rule, channel)
+    "channels": [],  # empty = everywhere
     "ignore_channels": [],
-    "reply": {},  # payload podle §5.1 (bez `components`)
-    "reaction": "",  # unicode emoji nebo <:name:id>
+    "reply": {},  # payload per §5.1 (without `components`)
+    "reaction": "",  # unicode emoji or <:name:id>
     "delete_message": False,
     "ignore_bots": True,
 }
 
-#: Tvar jednoho vlastního příkazu — dokumentace i výchozí hodnoty.
+#: Shape of one custom command — documentation and default values.
 COMMAND_RULE_DEFAULTS: dict[str, Any] = {
     "id": "",
     "enabled": True,
-    "name": "",  # slovo za prefixem; prázdné = použije se `id`
-    "reply": {},  # payload podle §5.1 (bez `components`) — povinný
-    "dm": False,  # odpověď do soukromé zprávy místo kanálu
-    "delete_invocation": False,  # smazat zprávu s příkazem
-    "channels": [],  # prázdné = všude
+    "name": "",  # word after the prefix; empty = `id` is used
+    "reply": {},  # payload per §5.1 (without `components`) — required
+    "dm": False,  # reply in a direct message instead of the channel
+    "delete_invocation": False,  # delete the message with the command
+    "channels": [],  # empty = everywhere
     "ignore_channels": [],
-    "cooldown_sec": 5,  # per (příkaz, kanál)
+    "cooldown_sec": 5,  # per (command, channel)
     "ignore_bots": True,
 }
 
 MATCH_KINDS = ("contains", "word", "regex")
 
-# Meze — špatná hodnota z webu se ořízne, nikdy neshodí bota.
+# Limits — a bad value from the web is clamped, it never takes the bot down.
 MAX_ROLE_IDS = 25
 MAX_RULES = 50
 MAX_CHANNELS = 50
 MAX_PATTERN = 500
 MAX_COOLDOWN_SEC = 86_400
 MAX_DELAY_SEC = 3_600
-#: Ochrana proti katastrofickému backtrackingu: regex se pouští na text zprávy
-#: omezený tímhle počtem znaků.
+#: Protection against catastrophic backtracking: the regex runs on message text
+#: truncated to this many characters.
 MAX_SCAN_CHARS = 4_000
 
 _RE_RULE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
-#: Jméno příkazu: to, co člověk píše za prefix. Krátké a bez divočiny —
+#: Command name: what people type after the prefix. Short and nothing wild —
 #: `!odkazy`, `!wifi`, `!zkousky-2026`.
 _RE_COMMAND_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 MAX_COMMAND_PREFIX = 3
 
 
 # --------------------------------------------------------------------------- #
-# Koerce
+# Coercion
 # --------------------------------------------------------------------------- #
 
 
@@ -154,7 +157,7 @@ def _as_int(value: Any, default: int, *, lo: int, hi: int) -> int:
 
 
 def _as_snowflake(value: Any) -> int | None:
-    """Discord id z čísla i z textu (JSON přesnost). 0 a záporné = nenastaveno."""
+    """Discord id from a number or from text (JSON precision). 0 and negative = not set."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -166,7 +169,7 @@ def _as_snowflake(value: Any) -> int | None:
 
 
 def _id_list(value: Any, limit: int) -> list[int]:
-    """Seznam Discord id; nesmysly se tiše zahazují, pořadí a unikátnost se drží."""
+    """List of Discord ids; junk is silently dropped, order and uniqueness are kept."""
     if not isinstance(value, list):
         return []
     out: list[int] = []
@@ -188,22 +191,23 @@ def _section(raw: Any, key: str) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
-# Payload zprávy
+# Message payload
 # --------------------------------------------------------------------------- #
 
 
 def validate_message_payload(raw: Any, *, where: str) -> tuple[dict[str, Any] | None, list[str]]:
     """
-    Zvaliduje payload zprávy stejnými pravidly jako panely (§5.1).
+    Validate a message payload with the same rules as panels (§5.1).
 
-    Dvě odchylky proti panelu, obě záměrné:
+    Two deviations from panels, both intentional:
 
-      * ``panel_id`` se nezadává — dosadí se ``where`` (např. ``msg-welcome``),
-        aby se nemusel vymýšlet a nemohl se srazit s panely;
-      * ``components`` se ODMÍTAJÍ. Tlačítko na uvítací zprávě by potřebovalo
-        persistent view a to má vlastní život v `web_panels_cog`. Role panel se
-        publikuje editorem panelů, ne uvítačkou; předstírat opak by znamenalo
-        tlačítka, která po restartu bota přestanou reagovat.
+      * ``panel_id`` is not supplied — ``where`` is used instead (e.g. ``msg-welcome``),
+        so nobody has to invent one and it cannot collide with panels;
+      * ``components`` are REJECTED. A button on a welcome message would need a
+        persistent view, and those live their own life in `web_panels_cog`. A role
+        panel is published with the panel editor, not the welcome message;
+        pretending otherwise would mean buttons that stop responding after a bot
+        restart.
     """
     if not isinstance(raw, dict) or not raw:
         return None, [f"{where}: zpráva není vyplněná."]
@@ -217,17 +221,17 @@ def validate_message_payload(raw: Any, *, where: str) -> tuple[dict[str, Any] | 
 
 
 # --------------------------------------------------------------------------- #
-# Pravidla na klíčová slova
+# Keyword rules
 # --------------------------------------------------------------------------- #
 
 
 def normalize_keyword_rule(raw: Any, index: int) -> tuple[dict[str, Any] | None, str | None]:
     """
-    Jedno pravidlo -> (normalizované pravidlo, chyba).
+    One rule -> (normalized rule, error).
 
-    Chyba je česká věta do logu; pravidlo se v tom případě přeskočí a ZBYTEK
-    pravidel běží dál. Jedno zkomolené pravidlo nesmí vypnout celou funkci —
-    to je přesně ten druh selhání, který se pozná až za týden.
+    The error is a Czech sentence for the log; in that case the rule is skipped
+    and the REST of the rules keep running. One mangled rule must not disable the
+    whole feature — that is exactly the kind of failure nobody notices for a week.
     """
     where = f"klíčová slova, pravidlo #{index + 1}"
     if not isinstance(raw, dict):
@@ -278,15 +282,16 @@ def normalize_keyword_rule(raw: Any, index: int) -> tuple[dict[str, Any] | None,
 
 def compile_pattern(rule: dict[str, Any]) -> tuple[re.Pattern[str] | None, str | None]:
     """
-    Vzor -> zkompilovaný regulární výraz (nebo chyba).
+    Pattern -> compiled regular expression (or an error).
 
-    Tři typy shody, všechny nakonec regexem, aby měl běh jedno místo:
+    Three match types, all ending up as a regex so matching has a single code path:
 
-      * ``contains`` — vzor se escapuje, hledá se kdekoli v textu;
-      * ``word``     — jako contains, ale ohraničené `\\b`, takže „ban“
-        nechytne „banán“ (a hlavně: „kokos“ nechytne to, co si každý domyslí);
-      * ``regex``    — vzor jak je. Chybný regex = přeskočené pravidlo a řádek
-        v logu, ne pád smyčky nad každou zprávou na serveru.
+      * ``contains`` — the pattern is escaped and searched anywhere in the text;
+      * ``word``     — like contains, but bounded by `\\b`, so "ban" does not
+        match "banán" (and more importantly: "kokos" does not match what
+        everyone has in mind);
+      * ``regex``    — the pattern as is. An invalid regex = a skipped rule and a
+        log line, not a crash of the loop that runs over every message on the server.
     """
     flags = 0 if rule.get("case_sensitive") else re.IGNORECASE
     pattern = str(rule.get("pattern") or "")
@@ -304,10 +309,10 @@ def compile_pattern(rule: dict[str, Any]) -> tuple[re.Pattern[str] | None, str |
 
 def compile_keyword_rules(rules: Any) -> tuple[list[dict[str, Any]], list[str]]:
     """
-    Seznam pravidel -> (použitelná pravidla se zkompilovaným vzorem, chyby).
+    List of rules -> (usable rules with a compiled pattern, errors).
 
-    Volá se při každém přenačtení konfigurace, ne při každé zprávě: kompilace
-    regexu je drahá a zpráv chodí tisíce denně.
+    Called on every config reload, not on every message: compiling a regex is
+    expensive and thousands of messages arrive every day.
     """
     out: list[dict[str, Any]] = []
     problems: list[str] = []
@@ -336,7 +341,7 @@ def compile_keyword_rules(rules: Any) -> tuple[list[dict[str, Any]], list[str]]:
 
 
 def rule_applies(rule: dict[str, Any], *, channel_id: int, author_is_bot: bool) -> bool:
-    """Platí pravidlo v tomhle kanálu a pro tohohle autora? (čistá funkce)"""
+    """Does the rule apply in this channel and for this author? (pure function)"""
     if not rule.get("enabled", True):
         return False
     if author_is_bot and rule.get("ignore_bots", True):
@@ -349,11 +354,11 @@ def rule_applies(rule: dict[str, Any], *, channel_id: int, author_is_bot: bool) 
 
 def rule_matches(rule: dict[str, Any], content: str) -> bool:
     """
-    Sedí pravidlo na text zprávy?
+    Does the rule match the message text?
 
-    Text se ořezává na :data:`MAX_SCAN_CHARS`. Regex z webu může být napsaný
-    tak, že na dlouhém vstupu běží exponenciálně dlouho; strop dělá z „bot se
-    zasekne“ nejhůř „konec dlouhé zprávy se neprohledá“.
+    The text is truncated to :data:`MAX_SCAN_CHARS`. A regex from the web may be
+    written so that it runs exponentially long on long input; the cap turns "the
+    bot hangs" into, at worst, "the end of a long message is not searched".
     """
     regex = rule.get("regex")
     if regex is None or not isinstance(content, str) or not content:
@@ -365,15 +370,16 @@ def rule_matches(rule: dict[str, Any], content: str) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# Vlastní příkazy
+# Custom commands
 # --------------------------------------------------------------------------- #
 
 
 def sanitize_command_prefix(raw: Any) -> str:
     """
-    Prefix příkazů: 1–3 znaky, žádné mezery a žádné `@`/`#` (zmínka nebo kanál
-    na začátku zprávy nesmí být příkaz). Cokoli nepoužitelného spadne na `!` —
-    prázdný prefix by znamenal, že KAŽDÁ zpráva na serveru je pokus o příkaz.
+    Command prefix: 1–3 characters, no spaces and no `@`/`#` (a mention or channel
+    at the start of a message must not be a command). Anything unusable falls back
+    to `!` — an empty prefix would mean EVERY message on the server is a command
+    attempt.
     """
     text = str(raw or "").strip()
     if not text or len(text) > MAX_COMMAND_PREFIX:
@@ -385,9 +391,9 @@ def sanitize_command_prefix(raw: Any) -> str:
 
 def normalize_command_rule(raw: Any, index: int) -> tuple[dict[str, Any] | None, str | None]:
     """
-    Jeden příkaz -> (normalizovaný příkaz, chyba). Stejná politika jako
-    u klíčových slov: vadný příkaz se přeskočí s českou větou do logu, zbytek
-    seznamu běží dál.
+    One command -> (normalized command, error). Same policy as for keywords:
+    a broken command is skipped with a Czech sentence in the log, the rest of the
+    list keeps running.
     """
     where = f"vlastní příkazy, příkaz #{index + 1}"
     if not isinstance(raw, dict):
@@ -427,12 +433,12 @@ def normalize_command_rule(raw: Any, index: int) -> tuple[dict[str, Any] | None,
 
 def compile_command_rules(rules: Any) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """
-    Seznam příkazů -> (mapa jméno -> příkaz, chyby).
+    List of commands -> (map name -> command, errors).
 
-    Mapa, ne seznam: příkaz se hledá podle prvního slova zprávy, a to se má
-    stát O(1) — on_message běží nad každou zprávou na serveru. Duplicitní
-    jméno vyhrává první výskyt; druhý by jinak tiše přebíjel první a nikdo by
-    nevěděl, který z nich vlastně odpovídá.
+    A map, not a list: the command is looked up by the first word of the message,
+    and that has to be O(1) — on_message runs over every message on the server.
+    For a duplicate name the first occurrence wins; otherwise the second would
+    silently override the first and nobody would know which one actually replies.
     """
     out: dict[str, dict[str, Any]] = {}
     problems: list[str] = []
@@ -464,11 +470,11 @@ def compile_command_rules(rules: Any) -> tuple[dict[str, dict[str, Any]], list[s
 
 def parse_command_invocation(content: Any, prefix: str) -> tuple[str, str] | None:
     """
-    Text zprávy -> (jméno příkazu, argumenty), nebo None.
+    Message text -> (command name, arguments), or None.
 
-    Čistá funkce kvůli testům: tady se rozhoduje, co JE pokus o příkaz.
-    Argumenty jsou zbytek zprávy za jménem, s ořezanými okraji — do odpovědi
-    se dosazují jako `{args}`.
+    A pure function for the sake of tests: this decides what IS a command attempt.
+    The arguments are the rest of the message after the name, stripped — they are
+    substituted into the reply as `{args}`.
     """
     if not isinstance(content, str) or not prefix:
         return None
@@ -486,40 +492,42 @@ def parse_command_invocation(content: Any, prefix: str) -> tuple[str, str] | Non
 
 
 # --------------------------------------------------------------------------- #
-# Automatické role — sjednocení dvou zdrojů
+# Automatic roles — unifying two sources
 # --------------------------------------------------------------------------- #
 #
-# PROČ TAHLE FUNKCE VŮBEC EXISTUJE
-# --------------------------------
-# Automatické role měly dva NEZÁVISLÉ zdroje, které běžely vedle sebe:
-# tabulka `autorole_config` (spravovaná přes `/autorole add`) a sekce
-# `messages.autorole` (spravovaná z webu). Nový člen dostal SOUČET obou.
-# Admin, který jeden ze seznamů upravil, si tedy myslel, že mění všechno —
-# a druhý seznam mu roli dál rozdával. To je přesně ten druh chyby, na kterou
-# se přijde až za měsíc a nikdo netuší proč.
+# WHY THIS FUNCTION EXISTS AT ALL
+# -------------------------------
+# Automatic roles had two INDEPENDENT sources running side by side: the
+# `autorole_config` table (managed via `/autorole add`) and the
+# `messages.autorole` section (managed from the web). A new member got the UNION
+# of both. An admin who edited one of the lists therefore thought they were
+# changing everything — while the other list kept handing out the role. That is
+# exactly the kind of bug that surfaces a month later with nobody knowing why.
 #
-# Zdrojem pravdy je od teď konfigurace (umí odklad, „až po ověření“ i vypínač).
-# Stará tabulka se při startu jednou vysype do konfigurace a vyprázdní —
-# prázdná tabulka je zároveň důkaz, že migrace proběhla, takže není potřeba
-# žádný další příznak, který by šel omylem přepsat z webu.
+# From now on the config is the source of truth (it supports a delay,
+# "only after verification" and an on/off switch). On startup the old table is
+# dumped into the config once and emptied — an empty table is also proof that the
+# migration ran, so no extra flag is needed that could be overwritten from the
+# web by mistake.
 
 
 def merge_legacy_autoroles(
     current: Any, *, legacy_human: Any, legacy_bot: Any
 ) -> dict[str, Any] | None:
     """
-    Stará tabulka + současná konfigurace -> patch pro ``messages.autorole``.
+    Old table + current config -> patch for ``messages.autorole``.
 
-    Vrací ``None``, když není co migrovat (stará tabulka je prázdná). Jinak
-    vrací JEN klíče, které se mají zapsat.
+    Returns ``None`` when there is nothing to migrate (the old table is empty).
+    Otherwise returns ONLY the keys that should be written.
 
-    Sjednocení je SOUČET, ne náhrada: dneska se rozdávají role z obou zdrojů,
-    takže cokoli jiného než sjednocení by při prvním startu někomu tiše vzalo
-    roli, kterou dosud dostával. Ze stejného důvodu se sekce zapíná
-    (``enabled: true``) — stará cesta žádný vypínač neměla, role prostě
-    padaly. Nechat ji vypnutou by znamenalo přestat je rozdávat.
+    The merge is a UNION, not a replacement: today roles are handed out from both
+    sources, so anything other than a union would silently take away, on the first
+    start, a role someone has been getting so far. For the same reason the section
+    is switched on (``enabled: true``) — the old path had no switch, roles were
+    simply handed out. Leaving it off would mean they stop being handed out.
 
-    Pořadí se drží: nejdřív to, co už je v konfiguraci, pak dooplněné z tabulky.
+    Order is kept: first what is already in the config, then what is added from
+    the table.
     """
     cfg = normalize_messages_config(current if isinstance(current, dict) else {})["autorole"]
     human = _id_list(legacy_human, MAX_ROLE_IDS)
@@ -533,24 +541,25 @@ def merge_legacy_autoroles(
         "enabled": True,
     }
     if bots:
-        # Boti roli dosud dostávali; `skip_bots` by je o ni po migraci připravil.
+        # Bots have been getting the role so far; `skip_bots` would take it away
+        # after the migration.
         patch["skip_bots"] = False
     return patch
 
 
 # --------------------------------------------------------------------------- #
-# Celá sekce
+# Whole section
 # --------------------------------------------------------------------------- #
 
 
 def normalize_messages_config(raw: Any) -> dict[str, Any]:
     """
-    Cokoli, co web zapsal -> úplná a bezpečná sekce ``messages``.
+    Whatever the web wrote -> a complete and safe ``messages`` section.
 
-    Payloady zpráv se tady NEVALIDUJÍ na spec — jen se prochází dál jako data.
-    Validace se dělá až v okamžiku odeslání, protože do té doby se payload smí
-    rozepisovat: rozdělaná uvítačka uložená z webu nesmí shodit načtení
-    konfigurace pro všechno ostatní.
+    Message payloads are NOT validated against the spec here — they are just
+    passed along as data. Validation happens only at send time, because until
+    then the payload may be a work in progress: a half-written welcome message
+    saved from the web must not break config loading for everything else.
     """
     d = MESSAGES_DEFAULTS
     raw = raw if isinstance(raw, dict) else {}

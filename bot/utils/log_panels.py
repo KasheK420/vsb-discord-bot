@@ -1,35 +1,37 @@
 # bot/utils/log_panels.py
 #
-# Podoba trvalých panelů v admin kanálu. Čisté funkce — bez sítě, bez databáze,
-# bez Discordu kromě sestavení embedu, takže se dají otestovat.
+# Layout of the persistent panels in the admin channel. Pure functions — no network,
+# no database, no Discord apart from building the embed, so they can be tested.
 #
-# Proč panely místo proudu zpráv
-# ------------------------------
-# Do 2026-08-04 chodilo do admin kanálu ~1 670 zpráv denně a 93 % z nich byly
-# dvě kategorie: změny členů a mezikroky přihlašování. Nikdo to nečetl, protože
-# to číst nešlo. Panel dělá opak: **jedna zpráva, která se přepisuje na místě**
-# a ukazuje stav, ne historii. Historie je na webu, kde se v ní dá hledat.
+# Why panels instead of a message stream
+# --------------------------------------
+# Until 2026-08-04 the admin channel received ~1,670 messages a day and 93% of them
+# were two categories: member changes and intermediate login steps. Nobody read it
+# because it could not be read. A panel does the opposite: **one message that is
+# rewritten in place** and shows state, not history. History is on the web, where
+# it can be searched.
 #
-# Dva panely a každý má jiný životní cyklus:
+# Two panels, each with a different lifecycle:
 #
-#   přehled  — trvalý, ID zprávy v databázi. Restart ho nesmí zdvojit, protože
-#              by se v kanálu hromadily mrtvé panely po každém nasazení
-#              (Watchtower jich dělá několik denně).
-#   běh      — jeden na spuštění bota. Tady je nová zpráva po restartu žádoucí:
-#              je to záznam „tenhle běh začal tady" a starý zůstane nad ním.
+#   overview — persistent, message ID in the database. A restart must not duplicate
+#              it, otherwise dead panels would pile up in the channel after every
+#              deploy (Watchtower does several a day).
+#   run      — one per bot start. Here a new message after a restart is desirable:
+#              it is a record that "this run started here" and the old one stays
+#              above it.
 from __future__ import annotations
 
 from datetime import UTC, datetime
 
 import discord
 
-#: Klíče panelů. Řetězec je zároveň primární klíč v `log_panels`.
+#: Panel keys. The string is also the primary key in `log_panels`.
 PANEL_PREHLED = "prehled"
 PANEL_BEH = "beh"
 
 
 def formatuj_dobu(sekundy: float) -> str:
-    """Doba běhu lidsky. Dny se ukazují až když nějaké jsou."""
+    """Human-readable uptime. Days are shown only when there are any."""
     sekundy = max(int(sekundy), 0)
     dny, zbytek = divmod(sekundy, 86400)
     hodiny, zbytek = divmod(zbytek, 3600)
@@ -42,21 +44,21 @@ def formatuj_dobu(sekundy: float) -> str:
 
 
 def _cislo(n: int | None) -> str:
-    """Tisíce s mezerou — 1 847 se čte líp než 1847."""
+    """Thousands separated by a space — 1 847 reads better than 1847."""
     if n is None:
         return "—"
     return f"{n:,}".replace(",", " ")
 
 
 def postav_prehled(data: dict, *, ted: datetime | None = None) -> discord.Embed:
-    """Panel přehledu.
+    """The overview panel.
 
-    Pole jsou schválně stručná a v pevném pořadí: panel se čte očima po
-    sloupci, ne po řádku, a to jde jen když se rozvržení nemění.
+    The fields are deliberately terse and in a fixed order: the eye reads the
+    panel by column, not by row, and that only works when the layout never changes.
 
-    Chybějící hodnota se ukáže jako pomlčka, ne jako nula. „Nevím" a „nula"
-    jsou různé věci a splést je znamená tvrdit něco, co nevíme — třeba když
-    zrovna spadne databáze.
+    A missing value is shown as a dash, not as zero. "Don't know" and "zero" are
+    different things, and mixing them up means claiming something we do not know
+    — for example when the database happens to be down.
     """
     ted = ted or datetime.now(UTC)
     embed = discord.Embed(title="📊  Přehled serveru", color=discord.Color.blurple())
@@ -97,12 +99,13 @@ def postav_prehled(data: dict, *, ted: datetime | None = None) -> discord.Embed:
     return embed
 
 
-#: Pole panelu běhu v pořadí, v jakém se mají číst, a jak se jmenují lidsky.
+#: Fields of the run panel in reading order, with their human-readable names.
 #:
-#: Bílá listina, ne černá: co v ní není, se neukáže. Startovní fáze plní slovník
-#: desítkami klíčů (Bot ID, Cached Users, Global Scope, Commands Synced…) a
-#: většina z nich je zajímavá tak jednou za rok při ladění. Panel má říct, jestli
-#: bot naskočil a co nesedí — zbytek je v aplikačním logu.
+#: An allowlist, not a blocklist: anything not in it is not shown. The startup
+#: phases fill the dict with dozens of keys (Bot ID, Cached Users, Global Scope,
+#: Commands Synced…) and most of them are interesting about once a year while
+#: debugging. The panel should say whether the bot came up and what is wrong — the
+#: rest is in the application log.
 BEH_POLE = (
     ("rozsireni", "Rozšíření"),
     ("konfigurace", "Konfigurace"),
@@ -114,14 +117,14 @@ BEH_POLE = (
 
 
 def postav_beh(data: dict) -> discord.Embed:
-    """Panel jednoho běhu bota.
+    """The panel for one bot run.
 
-    Nahrazuje tři embedy, které start vysypal do kanálu: vlastní stavový embed
-    s dvaceti poli, výpis ověření konfigurace se všemi kanály a rolemi, a
-    (krátce) třetí panel, který jsem omylem přidal navíc.
+    Replaces three embeds that startup dumped into the channel: its own status
+    embed with twenty fields, a config verification listing with every channel
+    and role, and (briefly) a third panel I added by mistake.
 
-    Vypisovat deset kanálů, které jsou v pořádku, nemá cenu — v pořádku být
-    mají. Zajímavé je, co chybí, a to se vejde na řádek.
+    Listing ten channels that are fine is pointless — they are supposed to be
+    fine. What is interesting is what is missing, and that fits on one line.
     """
     chyba = data.get("posledni chyba") or data.get("posledni_chyba")
     faze = str(data.get("Phase") or data.get("faze") or "")
@@ -152,20 +155,21 @@ def postav_beh(data: dict) -> discord.Embed:
     return embed
 
 
-#: Veřejný panel stavu v informační místnosti.
+#: Public status panel in the information channel.
 PANEL_VEREJNY = "verejny_stav"
 
 
 def postav_verejny_stav(data: dict, *, ted: datetime | None = None) -> discord.Embed:
-    """Panel „jak na tom server je" pro členy.
+    """The "how is the server doing" panel for members.
 
-    Jiné publikum než admin panel, tedy jiný obsah. Počty chyb, chybějící
-    konfigurace ani interní ID sem nepatří — nic členovi neřeknou a vypadá to
-    hůř, než jak se to má.
+    A different audience than the admin panel, hence different content. Error
+    counts, missing configuration and internal IDs do not belong here — they tell
+    a member nothing and make things look worse than they are.
 
-    Zároveň to nemá být jen semafor. Čtyři zelené tečky si nikdo nepřijde
-    přečíst podruhé; čísla o serveru ano, a stav služeb se u nich sveze. Když
-    něco spadne, panel to řekne nahoře a barvou.
+    At the same time it should not be just a traffic light. Nobody comes back to
+    read four green dots a second time; server numbers they do, and the service
+    status rides along. When something goes down, the panel says so at the top
+    and with its color.
     """
     ted = ted or datetime.now(UTC)
     sluzby = data.get("sluzby") or {}

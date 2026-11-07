@@ -1,16 +1,17 @@
 """
-Konvence pojmenování příkazů: jména anglicky, popisy česky.
+Command naming convention: names in English, descriptions in Czech.
 
-Změřeno na repu 2026-08-03:
+Measured on the repo on 2026-08-03:
 
-    jména příkazů:   172 anglicky, 1 česky  (`pamet` — jediná výjimka)
-    popisy příkazů:   41 anglicky, 132 česky
+    command names:          172 English, 1 Czech  (`pamet`, the only exception)
+    command descriptions:    41 English, 132 Czech
 
-Konvence tedy je: **jméno je identifikátor, popis je text pro člověka.**
-`/warn` → „Varovat uživatele", `/ban` → „Zabanovat uživatele". Jediné české
-jméno bylo `pamet`, přejmenováno na `memory`.
+So the convention is: **the name is an identifier, the description is text for people.**
+`/warn` → "Varovat uživatele", `/ban` → "Zabanovat uživatele". The only Czech
+name was `pamet`, renamed to `memory`.
 
-Test hlídá jména, ne popisy — u popisů je čeština správně a záměrně.
+The test guards names, not descriptions; Czech in descriptions is correct and
+intentional.
 """
 
 from __future__ import annotations
@@ -52,16 +53,16 @@ def _vsechna_jmena() -> list[str]:
 
 
 def test_zadne_jmeno_prikazu_nema_diakritiku():
-    """Jméno příkazu je identifikátor — píše ho člověk do Discordu a musí
-    fungovat i bez české klávesnice."""
+    """A command name is an identifier: people type it into Discord and it must
+    work without a Czech keyboard."""
     spatna = [j for j in _vsechna_jmena() if set(j) & DIAKRITIKA]
     assert not spatna, f"příkazy s diakritikou v názvu: {spatna}"
 
 
 @pytest.mark.parametrize("ceske", ["pamet", "zpravy", "overeni", "prikazy", "uzivatele"])
 def test_ceska_jmena_bez_diakritiky_se_nepouzivaji_v_ai(ceske):
-    """Regrese na `/ai pamet`: čeština bez diakritiky projde testem výš,
-    ale je to pořád české slovo mezi 172 anglickými."""
+    """Regression for `/ai pamet`: Czech without diacritics passes the test above,
+    but it is still a Czech word among 172 English ones."""
     import bot.cogs.ai as ai_mod
 
     jmena = {c.name for c in ai_mod.AICog.ai.commands}
@@ -69,8 +70,8 @@ def test_ceska_jmena_bez_diakritiky_se_nepouzivaji_v_ai(ceske):
 
 
 def test_admin_prikaz_na_pamet_existuje_a_je_chraneny():
-    """Náhled do cizí paměti smí jen admin — a musí to hlídat dekorátor,
-    ne jen `default_permissions` (to je pouze viditelnost)."""
+    """Only an admin may view someone else's memory, and a decorator must enforce
+    it, not just `default_permissions` (that only controls visibility)."""
     import bot.cogs.ai as ai_mod
 
     prikaz = next(c for c in ai_mod.AICog.ai_admin.commands if c.name == "memory-of")

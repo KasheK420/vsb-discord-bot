@@ -1,7 +1,8 @@
 # bot/cogs/ai.py
+import contextlib
 import logging
 import random
-from typing import Any
+from typing import Any, ClassVar
 
 import discord
 from discord import Interaction, app_commands
@@ -136,18 +137,18 @@ _SERIOUS_KEYWORDS = (
 # Cheap heuristic gate: only run the (paid) intent classifier when the message
 # contains one of these trigger words. Anything else goes straight to normal
 # chat with no extra AI call. Matched as substrings on the lowercased text.
-# Slova, po kterých má smysl utratit jedno levné AI volání na rozpoznání
-# záměru. Brána je schválně **širší než seznam přesných frází**: propustit
-# zprávu navíc stojí zlomek centu (klasifikace jede na llama-3.1-8b, za srpen
-# stálo všech 17 volání $0,0003), zatímco nepropustit ji znamená, že člověk
-# GIF prostě nedostane a myslí si, že to nefunguje.
+# Words worth spending one cheap AI call on intent recognition. The gate is
+# deliberately **wider than a list of exact phrases**: letting an extra message
+# through costs a fraction of a cent (classification runs on llama-3.1-8b; all
+# 17 calls in August cost $0.0003), while not letting it through means the
+# person simply gets no GIF and thinks it does not work.
 #
-# Rozšířeno 2026-08-03: původní seznam vyžadoval doslova slovo „gif“, takže
-# „pošli něco vtipnýho“, „meme prosím“ ani „hoď sem nějakou reakci“ se
-# k rozpoznání záměru vůbec nedostaly. Bot GIFy uměl celou dobu — jen ho o ně
-# skoro nikdo nedokázal požádat.
+# Widened 2026-08-03: the original list required the literal word "gif", so
+# "pošli něco vtipnýho", "meme prosím" and "hoď sem nějakou reakci" never
+# reached intent recognition. The bot could do GIFs all along; almost nobody
+# managed to ask it for one.
 _INTENT_TRIGGERS = (
-    # GIF / obrázek — česky
+    # GIF / image, Czech
     "gif",
     "meme",
     "mem ",
@@ -161,18 +162,18 @@ _INTENT_TRIGGERS = (
     "animaci",
     "reakce",
     "reakci",
-    "vtipn",  # vtipný/vtipnou/vtipnýho/vtipné
+    "vtipn",  # matches vtipný/vtipnou/vtipnýho/vtipné
     "srandovn",
     "sranda",
     "nálepka",
     "nalepka",
-    # GIF / obrázek — anglicky
+    # GIF / image, English
     "sticker",
     "funny",
     "picture",
     "image",
     "reaction",
-    # vyhledávání
+    # search
     "najdi",
     "najít",
     "najit",
@@ -188,10 +189,11 @@ _INTENT_TRIGGERS = (
 
 
 def _limit_message(ai_service, user_id: str) -> str:
-    """Hláška při vyčerpaném osobním limitu — česky a s konkrétním časem.
+    """Message for an exhausted personal limit, in Czech and with a concrete time.
 
-    „Try again later" je k ničemu: člověk neví, jestli za minutu nebo za den,
-    tak to zkouší dokola. Okna jsou klouzavá, takže přesný čas spočítat jde.
+    "Try again later" is useless: people cannot tell if it means a minute or a
+    day, so they keep retrying. The windows are sliding, so the exact time can
+    be computed.
     """
     try:
         za = ai_service.seconds_until_slot_free(str(user_id))
@@ -482,7 +484,7 @@ class AICog(commands.Cog):
     # One style switch instead of the former /ai styl + /ai mode pair, which
     # people mixed up. "direct" is the persisted no-hedging mode; the others are
     # session-only reply styles.
-    _STYLE_LABELS = {
+    _STYLE_LABELS: ClassVar[dict[str, str]] = {
         "auto": "Automaticky",
         "classmate": "Spolužák",
         "dry": "Suchý humor",
@@ -559,10 +561,8 @@ class AICog(commands.Cog):
         for attr in ("serious_channel_ids", "ai_serious_channel_ids", "info_channel_ids"):
             vals = getattr(cfg, attr, None) if cfg else None
             if vals:
-                try:
+                with contextlib.suppress(Exception):
                     ids.update(int(v) for v in vals)
-                except Exception:
-                    pass
         return ids
 
     def _channel_is_serious(self, channel: discord.abc.GuildChannel) -> bool:
@@ -669,14 +669,12 @@ class AICog(commands.Cog):
             return True
 
         # No GIF found (or Tenor disabled): friendly Czech message.
-        try:
+        with contextlib.suppress(Exception):
             await message.channel.send(
                 content=f"😅 Nenašel jsem žádný GIF pro **{query[:100]}**.",
                 reference=ref,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        except Exception:
-            pass
         return True
 
     async def _handle_web_intent(self, message: discord.Message, query: str) -> bool:
@@ -702,14 +700,12 @@ class AICog(commands.Cog):
 
         ref = message.to_reference(fail_if_not_exists=False)
         if not result or not result.get("summary"):
-            try:
+            with contextlib.suppress(Exception):
                 await message.channel.send(
                     content=f"🔍 K dotazu **{query[:100]}** jsem nic nenašel.",
                     reference=ref,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
-            except Exception:
-                pass
             return True
 
         title = (result.get("title") or query)[:256]
@@ -920,10 +916,8 @@ class AICog(commands.Cog):
     async def cog_unload(self) -> None:
         for menu in (self.ctx_reply, self.ctx_reply_post, self.ctx_summarize):
             for guild in (discord.Object(id=self.bot.config.guild_id), None):
-                try:
+                with contextlib.suppress(Exception):
                     self.bot.tree.remove_command(menu.name, type=menu.type, guild=guild)
-                except Exception:
-                    pass
 
     # Context menu command handlers
     async def _ctx_ai_reply_post(self, interaction: Interaction, message: discord.Message):
@@ -1024,8 +1018,8 @@ class AICog(commands.Cog):
                 )
             return await interaction.followup.send(f"❌ AI failed: {e}", ephemeral=True)
 
-        # I tady platí zákaz psaní do pasti. Kontextové menu se dá vyvolat na
-        # jakoukoli zprávu, tedy i na tu, kterou někdo napsal do honeypotu.
+        # The ban on writing into the trap applies here too. The context menu
+        # can be invoked on any message, including one written in the honeypot.
         if refuse_and_log(
             getattr(message.channel, "id", None),
             getattr(self.bot, "config", None),
@@ -1532,8 +1526,9 @@ class AICog(commands.Cog):
     @app_commands.describe(smazat="Delete your whole stored AI memory and conversation")
     async def ai_memory(self, interaction: Interaction, smazat: bool = False):
         """
-        Průhlednost paměti: každý vidí přesně to, co se vkládá do jeho promptu,
-        a jedním klikem to smaže. Ephemeral — je to jeho paměť, ne kanálu.
+        Memory transparency: everyone sees exactly what goes into their prompt
+        and can delete it with one click. Ephemeral: it is their memory, not the
+        channel's.
         """
         ai_service = get_ai_service()
         if not ai_service:
@@ -1543,9 +1538,10 @@ class AICog(commands.Cog):
         uid = str(interaction.user.id)
         if smazat:
             await ai_service.clear_user_memory(uid)
-            # Konkrétně, co zmizelo a co ne. „Smazáno" bez upřesnění je slib,
-            # který nejde ověřit — a jazyková předvolba je vědomá volba
-            # uživatele, ne něco, co si o něm bot odvodil.
+            # Say concretely what was removed and what was not. "Smazáno" without
+            # details is a promise that cannot be verified, and the language
+            # preference is the user's deliberate choice, not something the bot
+            # inferred about them.
             return await interaction.response.send_message(
                 "🧹 **Smazáno.**\n"
                 "Zmizel dlouhodobý profil, uložená témata i rozjetá konverzace "
@@ -1564,8 +1560,9 @@ class AICog(commands.Cog):
                 "z instrukcí typu „odteď mi tykej“ a z témat, která spolu řešíme.",
                 ephemeral=True,
             )
-        # Kolik rozjetých konverzací se ještě drží v krátkodobé paměti — člověk
-        # má vidět i to, co zmizí samo za 30 minut, ne jen trvalý profil.
+        # How many ongoing conversations are still held in short-term memory:
+        # people should also see what disappears by itself within 30 minutes,
+        # not just the persistent profile.
         try:
             rozjete = sum(1 for k in ai_service.chat_memory if k[0] == uid)
         except Exception:
@@ -1596,14 +1593,15 @@ class AICog(commands.Cog):
     async def ai_memory_of(
         self, interaction: Interaction, user: discord.Member, smazat: bool = False
     ):
-        """Náhled do paměti jiného uživatele — pro podporu a pro mazání na žádost.
+        """View another user's memory, for support and for deletion on request.
 
-        Ten profil o člověku **napsala AI** a je to text o konkrétní osobě, ne
-        provozní údaj. Admin se k němu přes databázi dostane tak jako tak, ale
-        příkaz z toho dělá běžnou věc — a proto se každé nahlédnutí zapisuje do
-        admin logu. Ne aby se to komplikovalo, ale aby po tom zůstala stopa.
+        That profile was **written by the AI** and is text about a specific
+        person, not operational data. An admin can reach it through the database
+        anyway, but the command makes it routine, so every look is written to
+        the admin log. Not to make it harder, but to leave a trace.
 
-        Odpověď je ephemeral: cizí profil nemá co viset v kanálu.
+        The reply is ephemeral: someone else's profile has no business sitting
+        in a channel.
         """
         ai_service = get_ai_service()
         if not ai_service:
@@ -1932,20 +1930,18 @@ class AICog(commands.Cog):
             # Empty mention with no reply context: nudge the user instead of
             # feeding the model a bare mention (which produced "dumb" replies).
             if not clean_text and not (replied_to and replied_to.content):
-                try:
+                with contextlib.suppress(Exception):
                     await message.reply(
                         content="Ahoj! Napiš mi za zmínku i otázku 🙂 (např. `@bot jak na rekurzi v Pythonu?`)",
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
-                except Exception:
-                    pass
                 return
 
             # --- USAGE LIMIT GUARD ---
-            # Nástražná místnost: bot tam nesmí napsat ani když ho někdo tagne.
-            # Přesně tohle se stalo — lidi ho v honeypotu zmínili a on odpověděl,
-            # čímž do pasti přinesl šum, ve kterém se skutečné zásahy ztrácejí.
+            # Honeypot channel: the bot must not post there even when tagged.
+            # Exactly that happened: people mentioned it in the honeypot and it
+            # replied, bringing noise into the trap in which real hits get lost.
             if refuse_and_log(
                 getattr(message.channel, "id", None),
                 getattr(self.bot, "config", None),
@@ -1968,23 +1964,21 @@ class AICog(commands.Cog):
                             "Channel": f"{message.channel.mention}",
                         },
                     )
-                # Dosud se tady jen `return`-lo: člověk botovi napsal a nedostal
-                # NIC. Jediný, kdo se o limitu dozvěděl, byl admin log.
+                # This used to just `return`: the person wrote to the bot and got
+                # NOTHING. The only one who learned about the limit was the admin log.
                 #
-                # Ephemeral odpověď u obyčejné zprávy neexistuje (je jen
-                # u interakcí) a DM jsou kvůli karanténě od Discordu zablokované,
-                # takže zbývá krátká odpověď, která po chvíli zmizí. Člověk se
-                # na obrazovku dívá — právě něco napsal — takže ji uvidí,
-                # a kanál po sobě neušpiní.
-                try:
+                # An ephemeral reply does not exist for a plain message (only for
+                # interactions) and DMs are blocked due to Discord's quarantine,
+                # so what is left is a short reply that disappears after a while.
+                # The person is looking at the screen (they just wrote something),
+                # so they will see it, and the channel stays clean.
+                with contextlib.suppress(Exception):
                     await message.reply(
                         content=_limit_message(ai_service, message.author.id),
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions.none(),
                         delete_after=25,
                     )
-                except Exception:
-                    pass
                 return
 
             # Build the effective query: the user's text, or (if they only pinged
@@ -2109,10 +2103,11 @@ class AICog(commands.Cog):
             # Optional KB grounding: pull a couple of relevant server facts.
             kb_facts = await self._kb_grounding(effective_query)
 
-            # Katalogové groundování: zmínka kódu (470-2110) nebo zkratky (MA1)
-            # předmětu, dotaz na kontakt zaměstnance („kde sedí Gajdoš") nebo
-            # na studijko přitáhne fakta z VŠB crawleru (schéma web, read-only).
-            # Sdílí blok s KB — model dostane jedny „fakta ze serveru".
+            # Catalog grounding: mentioning a course code (470-2110) or course
+            # abbreviation (MA1), asking for a staff contact ("kde sedí Gajdoš")
+            # or about the study office pulls facts from the VŠB crawler (schema
+            # web, read-only). Shares the block with the KB, so the model gets a
+            # single set of "facts from the server".
             try:
                 from bot.database.database_service import database_service
                 from bot.utils.vsb_katalog import (
@@ -2160,14 +2155,12 @@ class AICog(commands.Cog):
                 # NEVER silent: tell the user the budget is exhausted.
                 # No reply was produced → give the burned usage slot back.
                 ai_service.rollback_user_count(str(message.author.id))
-                try:
+                with contextlib.suppress(Exception):
                     await message.reply(
                         content=f"⚠️ {e}",
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
-                except Exception:
-                    pass
                 if self.embed_logger:
                     await self.embed_logger.log_warning(
                         title="AI Budget Exhausted (mention)",
@@ -2178,14 +2171,12 @@ class AICog(commands.Cog):
             except RateLimitError as e:
                 # NEVER silent: short "zkus to za chvilku" instead of nothing.
                 ai_service.rollback_user_count(str(message.author.id))
-                try:
+                with contextlib.suppress(Exception):
                     await message.reply(
                         content=f"⏳ {e}",
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
-                except Exception:
-                    pass
                 if self.embed_logger:
                     await self.embed_logger.log_warning(
                         title="AI Rate Limited (mention)",
@@ -2204,16 +2195,16 @@ class AICog(commands.Cog):
                     )
                 return
 
-            # Prázdná odpověď od modelu není chyba Discordu, ale naše.
+            # An empty reply from the model is not Discord's error, it is ours.
             #
-            # `generate_chat_reply` může vrátit prázdný řetězec, aniž by cokoli
-            # vyhodila — model prostě nic nenapíše (stane se to u divných vstupů
-            # nebo když se odpověď celá vyfiltruje). Poslat to dál znamenalo
-            # `400 (50006): Cannot send an empty message`: člověk botovi napsal
-            # a **nedostal vůbec nic**, a v admin logu se to tvářilo jako chyba
-            # Discordu. Dnes 10 výskytů mezi 14:31 a 16:46.
+            # `generate_chat_reply` can return an empty string without raising:
+            # the model simply writes nothing (happens on odd inputs or when the
+            # whole reply gets filtered). Passing it on meant
+            # `400 (50006): Cannot send an empty message`: the person wrote to
+            # the bot and **got nothing at all**, and the admin log showed it as
+            # a Discord error. 10 occurrences that day between 14:31 and 16:46.
             #
-            # Slot se vrací zpátky — uživatel za nulovou odpověď platit nemá.
+            # The slot is refunded: the user should not pay for an empty reply.
             if not (reply_text or "").strip():
                 ai_service.rollback_user_count(str(message.author.id))
                 logger.info(
@@ -2221,7 +2212,7 @@ class AICog(commands.Cog):
                     getattr(message.channel, "id", "?"),
                     message.author.id,
                 )
-                try:
+                with contextlib.suppress(Exception):
                     await message.reply(
                         content=(
                             "Na tohle mi nic rozumného nevyšlo. Zkus to prosím "
@@ -2231,8 +2222,6 @@ class AICog(commands.Cog):
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
-                except Exception:
-                    pass
                 return
 
             # Post publicly as a reply. Use a reference with fail_if_not_exists=False
@@ -2373,7 +2362,7 @@ class AICog(commands.Cog):
             )
 
         # Visual budget bar (10 segments).
-        filled = max(0, min(10, int(round(pct / 10.0))))
+        filled = max(0, min(10, round(pct / 10.0)))
         bar = "█" * filled + "░" * (10 - filled)
         em.add_field(name="Vyčerpáno", value=f"`{bar}` {pct:.1f}%", inline=False)
 

@@ -65,7 +65,7 @@ class HealthCog(commands.Cog):
             return
 
         if action.value == "snapshot":
-            # On-demand snímek — nikam nezasahuje, jen pošle embed jen tobě.
+            # On-demand snapshot - changes nothing, just sends the embed to you only.
             await interaction.response.defer(ephemeral=True, thinking=True)
             try:
                 embed = await self.health.build_snapshot_embed()

@@ -1,19 +1,20 @@
 # bot/utils/daily18_logic.py
 #
-# Čistá logika denních příspěvků do 18+ místností. Bez sítě, bez Discordu,
-# bez databáze — všechno tady jde otestovat a taky se to testuje.
+# Pure logic for the daily posts in the 18+ channels. No network, no Discord,
+# no database — everything here can be tested, and it is.
 #
-# Nejdůležitější věc v tomhle souboru je `je_zakazany`. Zbytek jsou drobnosti
-# kolem plánování a deduplikace; tohle jediné rozhoduje o tom, jestli bot pošle
-# na univerzitní server něco, co tam nesmí být ani omylem.
+# The most important thing in this file is `je_zakazany`. The rest is minor
+# scheduling and deduplication; this alone decides whether the bot posts
+# something to a university server that must never appear there, not even by mistake.
 #
-# Proč se filtruje až po stažení, a ne dotazem
-# --------------------------------------------
-# Danbooru nepřihlášeným povoluje **dva tagy na dotaz** (ověřeno 2026-08-03,
-# tříslovný dotaz vrátí prázdno). Vyloučit celý blocklist přes URL tedy nejde
-# ani teoreticky. Odpověď ale nese kompletní `tag_string`, takže se filtruje
-# tady — což je lepší i nezávisle na tom limitu: seznam je ve verzovaném kódu
-# a ne v URL, kterou někdo omylem zkrátí, a platí stejně pro všechny zdroje.
+# Why filtering happens after the download and not in the query
+# --------------------------------------------------------------
+# Danbooru allows anonymous users **two tags per query** (verified 2026-08-03,
+# a three-tag query returns nothing). Excluding the whole blocklist via the URL is
+# therefore impossible even in theory. The response does carry the full `tag_string`,
+# so filtering happens here — which is better regardless of that limit: the list
+# lives in versioned code, not in a URL someone might accidentally truncate, and it
+# applies equally to all sources.
 from __future__ import annotations
 
 import re
@@ -21,22 +22,23 @@ import unicodedata
 from datetime import date, datetime
 
 # --------------------------------------------------------------------------- #
-# Zakázaný obsah
+# Forbidden content
 # --------------------------------------------------------------------------- #
 
-#: Tagy, po kterých se příspěvek zahodí bez dalšího zkoumání.
+#: Tags that cause a post to be dropped without further inspection.
 #:
-#: První skupina je právní, ne otázka vkusu. Booru zdroje včetně Danbooru
-#: hostují kreslený obsah tagovaný `loli`/`shota` a **v ČR spadá i kreslená
-#: dětská pornografie pod §192 trestního zákoníku** — na rozdíl od Japonska
-#: nebo části USA, odkud ty weby a návody k nim pocházejí. Automat bez tohohle
-#: filtru takový obrázek dřív nebo později pošle, a to na server, který je přes
-#: SSO navázaný na VŠB.
+#: The first group is legal, not a matter of taste. Booru sources including Danbooru
+#: host drawn content tagged `loli`/`shota`, and **in the Czech Republic even drawn
+#: child pornography falls under §192 of the Criminal Code** — unlike Japan or parts
+#: of the USA, where those sites and the guides for them come from. Without this
+#: filter an automated poster would sooner or later send such an image, and to a
+#: server that is tied to VŠB via SSO.
 #:
-#: Druhá skupina je zvěrstva a třetí vkus. Ty jdou klidně upravit; první ne.
+#: The second group is atrocities and the third is taste. Those can be adjusted
+#: freely; the first one cannot.
 ZAKAZANE_TAGY = frozenset(
     {
-        # --- právní: nedotýkat se ---
+        # --- legal: do not touch ---
         "loli",
         "lolicon",
         "loli_dominance",
@@ -56,7 +58,7 @@ ZAKAZANE_TAGY = frozenset(
         "kindergarten",
         "elementary_school",
         "elementary_school_student",
-        # --- zvěrstva ---
+        # --- atrocities ---
         "bestiality",
         "zoophilia",
         "necrophilia",
@@ -65,7 +67,7 @@ ZAKAZANE_TAGY = frozenset(
         "snuff",
         "amputee",
         "cannibalism",
-        # --- vkus, tohle si klidně uprav ---
+        # --- taste, feel free to adjust ---
         "scat",
         "coprophagia",
         "vomit",
@@ -75,23 +77,23 @@ ZAKAZANE_TAGY = frozenset(
     }
 )
 
-#: Kořeny, kterými zakázaný tag začíná.
+#: Roots that a forbidden tag starts with.
 #:
-#: Přesná shoda podle množiny výš nestačí — tagy se skládají (`loli_dominance`,
-#: `shotacon`, `aged_down_female`) a ty tvary by minula. Hledat kořen jako
-#: podřetězec kdekoli je ale zas moc: **`hololive` obsahuje `loli`**, a protože
-#: je to jedna z nejčastějších značek vůbec, sonda na 300 skutečných příspěvcích
-#: (2026-08-03) kvůli tomu zahodila 17 z nich.
+#: An exact match against the set above is not enough — tags are compound
+#: (`loli_dominance`, `shotacon`, `aged_down_female`) and it would miss those forms.
+#: Searching for the root as a substring anywhere is too much, though: **`hololive`
+#: contains `loli`**, and since it is one of the most common tags of all, a probe on
+#: 300 real posts (2026-08-03) dropped 17 of them because of it.
 #:
-#: Správně je něco mezi: tag je zakázaný, když **celý tag nebo některá jeho
-#: část oddělená podtržítkem začíná** jedním z těchhle kořenů. Booru tagy jsou
-#: slova spojená podtržítkem, takže „začíná na" odpovídá tomu, jak vznikají.
+#: The right answer is in between: a tag is forbidden when **the whole tag or one of
+#: its underscore-separated parts starts with** one of these roots. Booru tags are
+#: words joined by underscores, so "starts with" matches how they are formed.
 #:
-#:   shotacon        → část „shotacon" začíná na „shota"     → zakázáno
-#:   loli_dominance  → část „loli"                            → zakázáno
-#:   aged_down_face  → celý tag začíná na „aged_down"         → zakázáno
-#:   hololive        → část „hololive" na „loli" nezačíná     → projde
-#:   lollipop        → „loll" ≠ „loli"                        → projde
+#:   shotacon        → part "shotacon" starts with "shota"    → forbidden
+#:   loli_dominance  → part "loli"                            → forbidden
+#:   aged_down_face  → whole tag starts with "aged_down"      → forbidden
+#:   hololive        → part "hololive" does not start "loli"  → passes
+#:   lollipop        → "loll" ≠ "loli"                        → passes
 ZAKAZANE_KORENY = (
     "loli",
     "shota",
@@ -109,7 +111,7 @@ ZAKAZANE_KORENY = (
 
 
 def _tokeny(tag_string: str) -> list[str]:
-    """Rozseká tag string na jednotlivé tagy. Booru zdroje je dělí mezerami."""
+    """Split a tag string into individual tags. Booru sources separate them by spaces."""
     return [t for t in re.split(r"[\s,]+", (tag_string or "").lower()) if t]
 
 
@@ -126,11 +128,11 @@ def je_zakazany_tag(tag: str) -> str | None:
 
 
 def _tag_je_zakazany(tag: str) -> str | None:
-    """Kořen, kterým tag (nebo jeho část) začíná, nebo ``None``."""
+    """The root the tag (or one of its parts) starts with, or ``None``."""
     if tag in ZAKAZANE_TAGY:
         return tag
-    # Závorky odděluji taky — Danbooru dává do jmen autorů tvary jako
-    # `kuri_(neko_shota_ten)` a bez toho by „shota" uvnitř závorky uteklo.
+    # Parentheses are separators too — Danbooru puts forms like `kuri_(neko_shota_ten)`
+    # into artist names, and without this "shota" inside the parentheses would slip through.
     casti = [tag, *re.split(r"[_()]+", tag)]
     for cast in casti:
         for koren in ZAKAZANE_KORENY:
@@ -140,14 +142,14 @@ def _tag_je_zakazany(tag: str) -> str | None:
 
 
 def je_zakazany(tag_string: str) -> str | None:
-    """Vrátí tag, kvůli kterému se příspěvek zahodí, nebo ``None``.
+    """Return the tag that causes the post to be dropped, or ``None``.
 
-    Vrací důvod a ne jen ``bool`` schválně: jde do logu, takže při falešném
-    poplachu je vidět, který tag zabral, místo aby se hádalo, proč se dnes nic
-    neposlalo.
+    It returns a reason rather than just a ``bool`` on purpose: the reason goes to
+    the log, so on a false positive you can see which tag matched instead of
+    guessing why nothing was posted today.
 
-    Prázdný vstup je **zakázaný**. Příspěvek bez tagů je příspěvek, o kterém
-    nic nevíme, a u tohohle obsahu je „nevím" totéž co „ne".
+    Empty input is **forbidden**. A post without tags is a post we know nothing
+    about, and for this kind of content "don't know" means "no".
     """
     tokeny = _tokeny(tag_string)
     if not tokeny:
@@ -160,15 +162,15 @@ def je_zakazany(tag_string: str) -> str | None:
     return None
 
 
-#: Tagy, ze kterých je poznat kočkoholka. „Kočkoholka dne" musí mít aspoň jeden
-#: z nich — booru dotaz (`cat_girl` / `nekomimi`) sám nestačí, protože tagování
-#: bývá nepřesné. Danbooru používá `cat_girl`, Konachan a yande.re `nekomimi`;
-#: ostatní jsou společné.
+#: Tags that identify a catgirl. The "Kočkoholka dne" (catgirl of the day) must have
+#: at least one of them — the booru query (`cat_girl` / `nekomimi`) alone is not
+#: enough because tagging tends to be imprecise. Danbooru uses `cat_girl`, Konachan
+#: and yande.re use `nekomimi`; the others are shared.
 KOCKOHOLKA_TAGY = frozenset({"cat_girl", "cat_ears", "nekomimi", "cat_tail", "animal_ear_fluff"})
 
 
 def je_kockoholka(tag_string: str) -> bool:
-    """Má příspěvek aspoň jeden tag, ze kterého je vidět kočičí uši/ocas?"""
+    """Does the post have at least one tag indicating cat ears/tail?"""
     return bool(KOCKOHOLKA_TAGY.intersection(_tokeny(tag_string)))
 
 
@@ -181,13 +183,13 @@ def je_pouzitelny(
     deleted: bool = False,
     vyzaduj_kockoholku: bool = False,
 ) -> str | None:
-    """Celkové posouzení jednoho příspěvku. ``None`` = smí ven.
+    """Overall assessment of a single post. ``None`` = may be posted.
 
-    Kromě tagů kontroluje i to, co booru zdroje hlásí samy: smazané a zabanované
-    příspěvky se přes API pořád vracejí, jen bez použitelného souboru — a `banned`
-    tam bývá právě u toho, co moderace shodila jako problémové.
+    Besides tags it also checks what the booru sources report themselves: deleted
+    and banned posts are still returned by the API, just without a usable file —
+    and `banned` is typically set on exactly what moderation took down as problematic.
 
-    Chybějící rating je **zamítnutý**: o příspěvku bez ratingu nic nevíme.
+    A missing rating is **rejected**: we know nothing about a post without a rating.
     """
     if banned:
         return "příspěvek je na zdroji zabanovaný"
@@ -208,7 +210,7 @@ def je_pouzitelny(
 
 
 # --------------------------------------------------------------------------- #
-# Plánování
+# Scheduling
 # --------------------------------------------------------------------------- #
 
 
@@ -218,13 +220,13 @@ def ma_se_poslat(
     hodina: int,
     posledni: date | None,
 ) -> bool:
-    """Je čas na dnešní příspěvek?
+    """Is it time for today's post?
 
-    Rozhoduje se podle **data posledního odeslání**, ne podle uplynulého času.
-    Kdyby se počítalo „24 hodin od minula", každý restart nebo zpoždění by se
-    do dalšího dne nasčítalo a příspěvek by se každý den posouval o kus dál.
-    Takhle se pošle první běh po dané hodině, a když bot půl dne stál, dožene
-    to hned — ale právě jednou.
+    The decision is based on the **date of the last post**, not on elapsed time.
+    Counting "24 hours since last time" would let every restart or delay accumulate
+    into the next day, and the post would drift a bit later every day. This way it
+    goes out on the first run after the given hour, and if the bot was down for half
+    a day it catches up immediately — but exactly once.
     """
     if ted.hour < hodina:
         return False
@@ -232,29 +234,30 @@ def ma_se_poslat(
 
 
 def dedup_klic(zdroj: str, ident: str | int) -> str:
-    """Klíč pro zapamatování, co už bylo posláno.
+    """Key for remembering what has already been posted.
 
-    Prefix zdroje je tam proto, že ID se mezi weby překrývají — Danbooru
-    a Konachan mají oba post číslo 12345 a bez prefixu by jeden zablokoval
-    druhý.
+    The source prefix is there because IDs overlap between sites — Danbooru and
+    Konachan both have a post number 12345, and without the prefix one would block
+    the other.
     """
     return f"{zdroj}:{ident}"
 
 
 # --------------------------------------------------------------------------- #
-# Zajímavost pod příspěvkem
+# Fun fact under the post
 # --------------------------------------------------------------------------- #
 
-#: Témata, která se do zábavného kanálu nehodí.
+#: Topics that do not fit a fun channel.
 #:
-#: API na „zajímavosti" vrací i věci jako „98 % vražd a znásilnění spáchá blízký
-#: člen rodiny" — vedle vtipného porna nevkusné až urážlivé (a přesně tohle
-#: přišlo při první ostré zkoušce 2026-08-03). Zajímavost je ozdoba, takže když
-#: se netrefí, prostě se zkusí jiná; zahodit jich devět z deseti nic nestojí.
+#: The "fun facts" API also returns things like "98% of murders and rapes are
+#: committed by a close family member" — next to funny porn that is tasteless or even
+#: offensive (and exactly this came up in the first live test on 2026-08-03). The
+#: fact is decoration, so if one misses, another is tried; dropping nine out of ten
+#: costs nothing.
 #:
-#: Dvě skupiny, protože jedno pravidlo na obojí nestačí. Slova níž jsou krátká
-#: a schovávají se v neškodných výrazech — `dead` v `deadline`, `war` v `warm`,
-#: `kill` v `skill`. Ta se hledají jako **celé slovo**.
+#: Two groups, because one rule is not enough for both. The words below are short
+#: and hide inside harmless words — `dead` in `deadline`, `war` in `warm`, `kill`
+#: in `skill`. They are matched as a **whole word**.
 POCHMURNA_SLOVA = frozenset(
     {
         "kill",
@@ -290,8 +293,8 @@ POCHMURNA_SLOVA = frozenset(
     }
 )
 
-#: Tyhle jsou naopak jednoznačné — nic neškodného jimi nezačíná, takže stačí
-#: shoda na začátku slova a pokryje se tím i množné číslo a odvozeniny.
+#: These, by contrast, are unambiguous — nothing harmless starts with them, so a
+#: match at the start of a word is enough, and it also covers plurals and derivatives.
 POCHMURNE_PREFIXY = (
     "murder",
     "rape",
@@ -314,11 +317,11 @@ POCHMURNE_PREFIXY = (
 
 
 def je_fakt_vhodny(text: str) -> bool:
-    """Hodí se tahle zajímavost pod zábavný příspěvek?
+    """Is this fun fact suitable for a fun post?
 
-    Hledá se v angličtině, protože filtr běží **před** překladem — v tu chvíli
-    je text ještě v originále a filtrovat až překlad by přidalo další způsob,
-    jak se minout.
+    Matching is done in English because the filter runs **before** translation — at
+    that point the text is still in the original, and filtering the translation would
+    add another way to miss.
     """
     if not text or not text.strip():
         return False

@@ -1,13 +1,13 @@
 """
-Unit testy pro čisté (Discord/DB-free) stavební bloky Health monitoru:
+Unit tests for the pure (Discord/DB-free) building blocks of the Health monitor:
 
-  * _bytes_h         — human-readable velikost,
-  * _format_duration — d/h/m/s formátování uptime,
-  * _status_emoji / _fmt_bool — mapování ok/None na ikony a text,
-  * latency guard    — ověření, že inf/NaN latence se promítne jako N/A
-                       (regresní test na dřívější crash/„inf ms“).
+  * _bytes_h         — human-readable size,
+  * _format_duration — d/h/m/s formatting of uptime,
+  * _status_emoji / _fmt_bool — mapping ok/None to icons and text,
+  * latency guard    — checks that inf/NaN latency is shown as N/A
+                       (regression test for the earlier crash / "inf ms").
 
-Spuštění z kořene repa:
+Run from the repo root:
     .venv/Scripts/python.exe -m pytest tests/test_health.py -v
 """
 
@@ -19,8 +19,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.health_cog import HealthCog  # noqa: E402
-from bot.services.health_service import (  # noqa: E402
+from bot.cogs.health_cog import HealthCog
+from bot.services.health_service import (
     _bytes_h,
     _fmt_bool,
     _format_duration,
@@ -72,7 +72,7 @@ def test_format_duration_full():
 
 
 def test_format_duration_skips_zero_middle_units():
-    # přesně 1 hodina -> "1h" (žádné "0m 0s")
+    # exactly 1 hour -> "1h" (no "0m 0s")
     assert _format_duration(3600) == "1h"
 
 
@@ -94,12 +94,12 @@ def test_fmt_bool():
 
 
 # --------------------------------------------------------------------------- #
-# latency guard (regrese: inf/NaN se nesmí dostat do embedu jako číslo)
+# latency guard (regression: inf/NaN must not reach the embed as a number)
 # --------------------------------------------------------------------------- #
 
 
 def _guard_latency(_lat):
-    """Replikuje guard z HealthMonitorService._collect_bot_info."""
+    """Replicates the guard from HealthMonitorService._collect_bot_info."""
     return (
         int(_lat * 1000)
         if isinstance(_lat, (int, float))
@@ -127,12 +127,12 @@ def test_latency_guard_none_is_none():
 
 
 def test_latency_guard_matches_math_isnan():
-    # sanity: NaN != NaN je základ guardu
+    # sanity: NaN != NaN is the basis of the guard
     assert math.isnan(float("nan"))
 
 
 # --------------------------------------------------------------------------- #
-# /health — registrační politika (staff-only, guild-only)
+# /health — registration policy (staff-only, guild-only)
 # --------------------------------------------------------------------------- #
 
 

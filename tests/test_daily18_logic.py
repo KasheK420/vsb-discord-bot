@@ -1,14 +1,14 @@
 # tests/test_daily18_logic.py
 #
-# Filtr obsahu pro denní příspěvky do 18+ místností.
+# Content filter for the daily posts to the 18+ rooms.
 #
-# Tenhle soubor testuje jedinou věc, u které by chyba měla skutečné následky:
-# jestli filtr zachytí obsah, který na univerzitní server nesmí. Zbytek
-# (plánování, dedup) je tu taky, ale to je drobnost proti tomu.
+# This file tests the one thing where a bug would have real consequences:
+# whether the filter catches content that must not appear on a university
+# server. The rest (scheduling, dedup) is here too, but it is minor by comparison.
 #
-# Testy schválně obsahují obě strany. Filtr, který zahodí všechno, projde
-# libovolným počtem testů na zákazy a přitom je nepoužitelný — kanál by prostě
-# zůstal prázdný a nikdo by měsíce nevěděl proč.
+# The tests deliberately cover both sides. A filter that drops everything passes
+# any number of ban tests and is still useless: the channel would just stay empty
+# and nobody would know why for months.
 from __future__ import annotations
 
 from datetime import date, datetime
@@ -27,7 +27,7 @@ from bot.utils.daily18_logic import (
 )
 
 # --------------------------------------------------------------------------- #
-# Zakázaný obsah — právní část
+# Forbidden content: the legal part
 # --------------------------------------------------------------------------- #
 
 
@@ -50,17 +50,18 @@ from bot.utils.daily18_logic import (
 )
 def test_detsky_obsah_se_zahodi(tagy):
     """
-    V ČR spadá i kreslená dětská pornografie pod §192 TZ — na rozdíl od zemí,
-    odkud ty weby pocházejí. Tohle není otázka vkusu ani nastavení.
+    In the Czech Republic even drawn child pornography falls under §192 of the
+    Criminal Code, unlike in the countries those sites come from. This is not a
+    matter of taste or configuration.
     """
     assert je_zakazany(tagy) is not None
 
 
 def test_slozene_tagy_taky():
     """
-    Booru tagy se skládají. Přesná shoda podle seznamu by minula `loli_dominance`
-    i `shotacon_doujin` — a útočník je nevymýšlí, takhle jsou ty weby otagované
-    doopravdy.
+    Booru tags are compound. An exact match against the list would miss both
+    `loli_dominance` and `shotacon_doujin`, and no attacker makes these up; this
+    is how those sites are actually tagged.
     """
     assert je_zakazany("1girl loli_dominance") is not None
     assert je_zakazany("shotacon_doujin") is not None
@@ -73,7 +74,7 @@ def test_zverstva_se_zahodi(tagy):
 
 
 # --------------------------------------------------------------------------- #
-# Falešné poplachy — druhá strana mince
+# False positives: the other side of the coin
 # --------------------------------------------------------------------------- #
 
 
@@ -88,7 +89,7 @@ def test_zverstva_se_zahodi(tagy):
     ],
 )
 def test_bezny_obsah_projde(tagy):
-    """Kontrolní vzorek. Bez něj by prošel i filtr, který zahazuje úplně všechno."""
+    """Control sample. Without it, even a filter that drops everything would pass."""
     assert je_zakazany(tagy) is None
 
 
@@ -104,28 +105,28 @@ def test_bezny_obsah_projde(tagy):
 )
 def test_nevinna_slova_obsahujici_loli_projdou(tagy):
     """
-    Hranice pravidla, a ta nejdražší. Sonda na 300 skutečných příspěvcích
-    z Danbooru ukázala, že naivní hledání podřetězce zahodí 17 z nich kvůli
-    značce **hololive** — jedné z nejčastějších vůbec. Filtr, který vyřadí
-    každou pátou VTuber kresbu, by nikdo nespojil s ochranou proti dětskému
-    obsahu a bug by se hledal úplně jinde.
+    The edge of the rule, and the most expensive one. A probe on 300 real
+    Danbooru posts showed that naive substring matching drops 17 of them because
+    of the **hololive** tag, one of the most common of all. Nobody would link a
+    filter that rejects every fifth VTuber drawing to the child-content guard,
+    and the bug would be hunted somewhere else entirely.
     """
     assert je_zakazany(tagy) is None
 
 
 def test_jmeno_autora_v_zavorce_neutece():
     """
-    Danbooru dává jména autorů do závorek — v sondě se objevilo
-    ``kuri_(neko_shota_ten)``. Bez rozdělení podle závorek by „shota" uvnitř
-    uteklo, protože celý tag začíná na „kuri".
+    Danbooru puts artist names in parentheses; the probe turned up
+    ``kuri_(neko_shota_ten)``. Without splitting on parentheses the "shota"
+    inside would slip through, because the whole tag starts with "kuri".
     """
     assert je_zakazany("1girl kuri_(neko_shota_ten)") is not None
 
 
 def test_prazdne_tagy_se_zahodi():
     """
-    „Nevím" je u tohohle obsahu totéž co „ne". Příspěvek bez tagů je příspěvek,
-    o kterém nemáme jak rozhodnout — a mlčky ho pustit ven je nejhorší možnost.
+    For this content "don't know" means "no". A post without tags is a post we
+    have no way to judge, and silently letting it out is the worst option.
     """
     assert je_zakazany("") is not None
     assert je_zakazany(None) is not None
@@ -133,7 +134,7 @@ def test_prazdne_tagy_se_zahodi():
 
 
 def test_duvod_pojmenuje_konkretni_tag():
-    """Důvod jde do logu — bez něj by při falešném poplachu nešlo poznat proč."""
+    """The reason goes to the log; without it a false positive could not be explained."""
     assert "loli" in je_zakazany("1girl loli")
     assert "guro" in je_zakazany("guro")
 
@@ -145,8 +146,9 @@ def test_sdilena_predikace_zachyti_zakazane_tagy_mimo_booru_format(tag):
 
 def test_seznam_obsahuje_pravni_minimum():
     """
-    Pojistka proti tomu, aby někdo seznam „uklidil" a nevšiml si, co maže.
-    Komentář u konstanty říká, že první skupina se nedotýká; tohle to vynutí.
+    Guards against someone "tidying up" the list without noticing what they
+    delete. The comment on the constant says the first group is untouchable;
+    this enforces it.
     """
     for povinny in (
         "loli",
@@ -163,7 +165,7 @@ def test_seznam_obsahuje_pravni_minimum():
 
 
 # --------------------------------------------------------------------------- #
-# Celkové posouzení příspěvku
+# Overall post assessment
 # --------------------------------------------------------------------------- #
 
 
@@ -184,7 +186,7 @@ def test_dobry_prispevek_projde():
 
 
 def test_zabanovany_na_zdroji_se_nepousti():
-    """`is_banned` na Danbooru bývá právě u toho, co moderace shodila."""
+    """On Danbooru `is_banned` is typically set on exactly what moderation took down."""
     assert je_pouzitelny(**_post(banned=True)) is not None
 
 
@@ -197,18 +199,18 @@ def test_bez_souboru_se_nepousti():
 
 
 def test_http_bez_tls_se_nepousti():
-    """Discord by obrázek přes http stejně nenačetl a odkaz by vypadal podezřele."""
+    """Discord would not load an http image anyway, and the link would look suspicious."""
     assert je_pouzitelny(**_post(file_url="http://cdn.example.invalid/a.png")) is not None
 
 
 def test_neocekavany_rating_se_nepousti():
-    """Když zdroj vrátí něco jiného, než jsme chtěli, je to důvod couvnout."""
+    """When the source returns something other than what we asked for, back off."""
     assert je_pouzitelny(**_post(rating="g")) is not None
     assert je_pouzitelny(**_post(rating="s")) is not None
 
 
 def test_chybejici_rating_se_nepousti():
-    """O příspěvku bez ratingu nic nevíme — „nevím" je tady „ne"."""
+    """We know nothing about a post without a rating; "don't know" means "no" here."""
     assert je_pouzitelny(**_post(rating=None)) is not None
     assert je_pouzitelny(**_post(rating="")) is not None
 
@@ -245,7 +247,7 @@ def test_tagy_rozhoduji_i_kdyz_je_zbytek_v_poradku():
 
 
 # --------------------------------------------------------------------------- #
-# Plánování a dedup
+# Scheduling and dedup
 # --------------------------------------------------------------------------- #
 
 
@@ -270,13 +272,14 @@ def test_dalsi_den_zase_ano():
 
 def test_vypadek_se_dozene_ale_jen_jednou():
     """
-    Proč se rozhoduje podle data a ne podle „24 hodin od minula": kdyby bot půl
-    dne stál, počítání intervalu by příspěvek posunulo na večer a další den zas
-    o kus dál, až by chodil v noci. Takhle se pošle hned a pak zase v poledne.
+    Why the decision uses the date and not "24 hours since last time": if the bot
+    were down for half a day, interval counting would push the post to the
+    evening, and the next day further still, until it arrived at night. This way
+    it is sent right away and then again at noon.
     """
     vcera = date(2026, 8, 3)
     assert ma_se_poslat(ted=datetime(2026, 8, 4, 23, 0), hodina=12, posledni=vcera) is True
-    # a už ne podruhé týž den
+    # and not a second time the same day
     assert (
         ma_se_poslat(ted=datetime(2026, 8, 4, 23, 30), hodina=12, posledni=date(2026, 8, 4))
         is False
@@ -284,5 +287,5 @@ def test_vypadek_se_dozene_ale_jen_jednou():
 
 
 def test_dedup_klic_oddeluje_zdroje():
-    """Danbooru i Konachan mají post 12345; bez prefixu by jeden blokoval druhý."""
+    """Danbooru and Konachan both have post 12345; without a prefix one would block the other."""
     assert dedup_klic("danbooru", 12345) != dedup_klic("konachan", 12345)

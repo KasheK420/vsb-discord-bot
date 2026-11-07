@@ -29,13 +29,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.auth_management_cog import (  # noqa: E402
+from bot.cogs.auth_management_cog import (
     AuthManagementCog,
     _clean_role_id_set,
     estimate_purge_minutes,
     user_is_active,
 )
-from bot.cogs.verification import VerificationCog, format_verify_status  # noqa: E402
+from bot.cogs.verification import VerificationCog, format_verify_status
 
 # --------------------------------------------------------------------------- #
 # _clean_role_id_set
@@ -204,7 +204,7 @@ def test_format_status_verified_at_non_datetime():
 
 
 def test_auth_is_class_level_group():
-    # Class-level (sdílená přes třídu), ne instanční.
+    # Class-level (shared across the class), not per instance.
     assert isinstance(AuthManagementCog.auth, app_commands.Group)
     assert AuthManagementCog.auth.name == "auth"
 
@@ -212,7 +212,7 @@ def test_auth_is_class_level_group():
 def test_auth_group_is_guild_only_and_staff_gated():
     grp = AuthManagementCog.auth
     assert grp.guild_only is True
-    # default_permissions = Manage Server (staff gate na úrovni Discordu)
+    # default_permissions = Manage Server (staff gate at the Discord level)
     assert grp.default_permissions == Permissions(manage_guild=True)
     assert grp.default_permissions.manage_guild is True
 
@@ -238,7 +238,7 @@ def test_verify_is_class_level_group():
 def test_verify_group_is_guild_only_no_default_permissions():
     grp = VerificationCog.verify
     assert grp.guild_only is True
-    # USER group — kdokoli ověřený; ŽÁDNÉ default_permissions.
+    # USER group: anyone verified; NO default_permissions.
     assert grp.default_permissions is None
 
 
@@ -248,7 +248,7 @@ def test_verify_group_has_all_user_subcommands():
 
 
 def test_auth_cog_has_no_flat_app_commands():
-    # Po refactoru nesmí na auth cogu zůstat ploché (top-level) @app_commands.command.
+    # After the refactor, no flat (top-level) @app_commands.command may remain on the auth cog.
     flat = [
         m
         for m in vars(AuthManagementCog).values()

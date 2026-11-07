@@ -22,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.ticket_cog import diagnose_permissions  # noqa: E402
+from bot.cogs.ticket_cog import diagnose_permissions
 
 
 def _perms(**overrides):

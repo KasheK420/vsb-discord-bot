@@ -2,8 +2,11 @@ name: Format Check (black + isort)
 
 on:
   push:
-    branches: [ main, master, dev, develop, stage* ]
+    branches: [ main ]
   pull_request:
+
+permissions:
+  contents: read
 
 concurrency:
   group: format-${{ github.ref }}
@@ -15,16 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.11'
 
-      - name: Install formatters
-        run: pip install "black>=26.3.1" "isort>=5.13.2"
+      - name: Install formatters (versions from requirements-dev.txt)
+        run: pip install $(grep -E '^(black|isort)==' requirements-dev.txt)
 
       - name: isort (check-only)
-        run: isort . --check-only --diff
+        run: isort --check-only --diff bot tests scripts
 
       - name: black (check)
-        run: black . --check --diff
+        run: black --check --diff bot tests scripts

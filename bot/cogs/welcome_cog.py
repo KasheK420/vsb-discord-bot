@@ -15,7 +15,7 @@ from bot.utils.ai_helper import get_ai_service  # uses your shared AIService acc
 
 logger = logging.getLogger(__name__)
 
-# Jednotná paleta embedů (sdílená konvence napříč cogy).
+# Unified embed palette (a convention shared across cogs).
 CLR_SUCCESS = 0x2ECC71
 CLR_WARNING = 0xF1C40F
 CLR_ERROR = 0xE74C3C
@@ -419,14 +419,14 @@ class WelcomeCog(commands.Cog):
 
     def _custom_message_active(self, kind: str) -> bool:
         """
-        Má vlastní uvítačka/rozlučka z webu (sekce ``messages``) přebít básničku?
+        Should the custom welcome/goodbye from the web (``messages`` section) override the poem?
 
-        Bez tohohle by po zapnutí vlastní zprávy chodily do kanálu dvě uvítání
-        naráz — AI básnička odsud a nastavený embed z `messages_cog`. Přepínač
-        ``replaces_poem`` je ve výchozím stavu zapnutý, takže „zapnul jsem si
-        vlastní uvítačku“ znamená přesně jednu zprávu. Cokoli se pokazí
-        (chybějící konfigurační služba, výpadek DB) = False, tedy dnešní
-        chování; básnička je bezpečnější výchozí stav než ticho.
+        Without this, enabling a custom message would send two welcomes to the
+        channel at once — the AI poem from here and the configured embed from
+        `messages_cog`. The ``replaces_poem`` switch is on by default, so "I enabled
+        my own welcome" means exactly one message. Anything that goes wrong
+        (missing config service, DB outage) = False, i.e. the current behavior;
+        the poem is a safer default than silence.
         """
         try:
             from bot.services.bot_config_service import get_config_service

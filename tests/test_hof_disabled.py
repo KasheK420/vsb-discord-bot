@@ -10,17 +10,17 @@ from bot.database.database_service import database_service
 
 
 def _config(**overrides):
-    base = dict(
-        hall_of_fame_enabled=False,
-        hall_of_fame_channel_id=321,
-        hall_of_fame_proposal_channel_id=654,
-        hall_of_shame_channel_id=987,
-        fame_star_threshold=5,
-        fame_proposal_threshold=5,
-        fame_max_age_days=7,
-        guild_id=1,
-        hall_of_fame_excluded_channel_ids=[690424189173235763],
-    )
+    base = {
+        "hall_of_fame_enabled": False,
+        "hall_of_fame_channel_id": 321,
+        "hall_of_fame_proposal_channel_id": 654,
+        "hall_of_shame_channel_id": 987,
+        "fame_star_threshold": 5,
+        "fame_proposal_threshold": 5,
+        "fame_max_age_days": 7,
+        "guild_id": 1,
+        "hall_of_fame_excluded_channel_ids": [690424189173235763],
+    }
     base.update(overrides)
     return SimpleNamespace(**base)
 
@@ -32,7 +32,12 @@ def cog(monkeypatch):
 
 
 def _payload(**kw):
-    base = dict(guild_id=1, channel_id=10, message_id=123, member=SimpleNamespace(bot=False))
+    base = {
+        "guild_id": 1,
+        "channel_id": 10,
+        "message_id": 123,
+        "member": SimpleNamespace(bot=False),
+    }
     base.update(kw)
     return SimpleNamespace(**base)
 

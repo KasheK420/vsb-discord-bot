@@ -1,18 +1,18 @@
 # bot/database/queries/scheduled_messages_queries.py
 #
-# Perzistence pro `scheduled_messages` — plánované a opakované zprávy
-# (kontrakt docs/2026-07-28-db-kontrakt-web.md §7).
+# Persistence for `scheduled_messages`: scheduled and recurring messages
+# (contract docs/2026-07-28-db-kontrakt-web.md §7).
 #
-# Rozdělení vlastnictví (stejný vzorec jako `panel_publish_queue`):
-#   * WEB píše ZADÁNÍ: name, channel_id, payload, schedule_kind, run_at,
-#     cron_expr, interval_min, enabled, created_by — a při každé změně plánu
-#     nuluje `next_run_at`, čímž řekne „přepočítej“;
-#   * BOT píše VÝSLEDEK: next_run_at, last_run_at, run_count, last_error a
-#     (jen u jednorázových a u neproveditelných plánů) `enabled = false`.
+# Ownership split (same pattern as `panel_publish_queue`):
+#   * the WEB writes the SPEC: name, channel_id, payload, schedule_kind, run_at,
+#     cron_expr, interval_min, enabled, created_by, and on every schedule change
+#     it nulls `next_run_at`, which means "recompute";
+#   * the BOT writes the RESULT: next_run_at, last_run_at, run_count, last_error
+#     and (only for one-off and unschedulable plans) `enabled = false`.
 #
-# Řádky se nemažou samy — smazat plánovanou zprávu smí jen člověk z webu.
-# Každá metoda snese ``pool is None``, takže výpadek databáze znamená „nic se
-# neodešle“, ne pád bota.
+# Rows are never deleted automatically; only a person on the web may delete a
+# scheduled message. Every method tolerates ``pool is None``, so a database
+# outage means "nothing is sent", not a bot crash.
 from __future__ import annotations
 
 import json
@@ -27,7 +27,7 @@ VALID_KINDS = ("once", "cron", "interval")
 class ScheduledMessagesQueries:
     @staticmethod
     async def ensure_schema(pool: asyncpg.Pool | None) -> None:
-        """Vytvoří tabulku a indexy. Idempotentní, běží při startu bota."""
+        """Create the table and indexes. Idempotent, runs at bot startup."""
         if pool is None:
             return
         async with pool.acquire() as conn:
@@ -52,8 +52,8 @@ class ScheduledMessagesQueries:
                 created_by    BIGINT
             );
             """)
-            # Splatné řádky se hledají jen mezi zapnutými — částečný index je
-            # přesně to, co tenhle dotaz potřebuje.
+            # Due rows are only searched among enabled ones; a partial index is
+            # exactly what this query needs.
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS sched_msg_due_idx "
                 "ON scheduled_messages (next_run_at) WHERE enabled;"
@@ -66,11 +66,11 @@ class ScheduledMessagesQueries:
     @staticmethod
     async def fetch_active(pool: asyncpg.Pool | None, *, limit: int = 200) -> list[dict[str, Any]]:
         """
-        Zapnuté plány — buď splatné, nebo bez vypočítaného `next_run_at`.
+        Enabled schedules that are either due or have no computed `next_run_at`.
 
-        Druhá podmínka je způsob, jak web říká „změnil jsem plán“: nastaví
-        `next_run_at = NULL` a bot ho při nejbližším průchodu dopočítá. Žádný
-        další signál mezi webem a botem tak není potřeba.
+        The second condition is how the web says "I changed the schedule": it
+        sets `next_run_at = NULL` and the bot recomputes it on the next pass. No
+        other signal between the web and the bot is needed.
         """
         if pool is None:
             return []
@@ -95,7 +95,7 @@ class ScheduledMessagesQueries:
         *,
         error: str | None = None,
     ) -> None:
-        """Zapíše přepočítaný termín (a případně důvod, proč žádný není)."""
+        """Store the recomputed run time (and, if any, the reason there is none)."""
         if pool is None:
             return
         async with pool.acquire() as conn:
@@ -120,10 +120,11 @@ class ScheduledMessagesQueries:
         disable: bool = False,
     ) -> None:
         """
-        Odesláno: posune `last_run_at`, počítadlo a termín dalšího běhu.
+        Sent: advance `last_run_at`, the counter and the next run time.
 
-        ``disable`` je pro jednorázové zprávy — po odeslání se plán vypne, aby
-        se nedal omylem spustit znovu tím, že někdo sáhne na `next_run_at`.
+        ``disable`` is for one-off messages: after sending, the schedule is
+        disabled so it cannot be re-run by accident when someone touches
+        `next_run_at`.
         """
         if pool is None:
             return
@@ -154,11 +155,11 @@ class ScheduledMessagesQueries:
         disable: bool = False,
     ) -> None:
         """
-        Nepovedlo se: uloží český důvod k řádku.
+        Failed: store a Czech reason on the row.
 
-        `next_run_at` se posouvá i při chybě. Neposouvat ho by znamenalo, že
-        plán se splatným termínem a smazaným kanálem se zkusí každých třicet
-        vteřin donekonečna — a zaplní log.
+        `next_run_at` advances even on error. Not advancing it would mean a due
+        schedule with a deleted channel is retried every thirty seconds forever,
+        flooding the log.
         """
         if pool is None:
             return
@@ -191,7 +192,7 @@ class ScheduledMessagesQueries:
         enabled: bool = False,
         created_by: int | None = None,
     ) -> int | None:
-        """INSERT (pomocník pro bota a testy; web si píše SQL sám)."""
+        """INSERT (helper for the bot and tests; the web writes its own SQL)."""
         kind = str(schedule_kind).lower()
         if kind not in VALID_KINDS:
             raise ValueError(f"invalid schedule_kind: {schedule_kind!r}")
@@ -220,7 +221,7 @@ class ScheduledMessagesQueries:
 
     @staticmethod
     async def counts(pool: asyncpg.Pool | None) -> dict[str, int]:
-        """{'celkem', 'zapnuto', 'chybne'} — pro /diag a zdravotní přehled."""
+        """{'celkem', 'zapnuto', 'chybne'}: for /diag and the health overview."""
         if pool is None:
             return {}
         async with pool.acquire() as conn:
@@ -240,7 +241,7 @@ class ScheduledMessagesQueries:
 
 
 def _decode(row: Any) -> dict[str, Any]:
-    """Řádek -> dict s `payload` zaručeně jako dict (asyncpg vrací jsonb textem)."""
+    """Row -> dict with `payload` guaranteed to be a dict (asyncpg returns jsonb as text)."""
     out = dict(row)
     payload = out.get("payload")
     if isinstance(payload, str):

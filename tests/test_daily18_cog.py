@@ -157,6 +157,16 @@ class _FakeInteraction:
         self.last_embed = embed
 
 
+async def _eventually(predicate, timeout: float = 2.0) -> None:
+    """Wait for a coalesced background edit instead of a fixed sleep (flaky under load)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate() and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+    # Let anything scheduled right after the edit settle too.
+    await asyncio.sleep(0.06)
+
+
 def _cog(channel_or_channels):
     return Daily18Cog(_FakeBot(channel_or_channels))
 
@@ -938,13 +948,13 @@ def test_prazsky_cas_rozhoduje_o_hodine():
 
     try:
         praha = ZoneInfo("Europe/Prague")
-    except Exception:  # pragma: no cover - holý Windows bez tzdata
+    except Exception:  # pragma: no cover - bare Windows without tzdata
         pytest.skip("tzdata není k dispozici")
-    # 06:30 UTC v létě je 08:30 v Praze: s HODINA=8 se má poslat.
+    # 06:30 UTC in summer is 08:30 in Prague: with HODINA=8 it should be sent.
     utc = datetime(2026, 8, 4, 6, 30, tzinfo=UTC)
     assert modul.ma_se_poslat(ted=utc.astimezone(praha), hodina=8, posledni=None) is True
     assert modul.ma_se_poslat(ted=utc, hodina=8, posledni=None) is False
-    # 23:30 UTC je už další den v Praze — datum posledního postu se bere pražské.
+    # 23:30 UTC is already the next day in Prague - the last post date is taken in Prague time.
     pozde = datetime(2026, 8, 4, 23, 30, tzinfo=UTC).astimezone(praha)
     assert pozde.date() == date(2026, 8, 5)
     assert modul.ma_se_poslat(ted=pozde, hodina=0, posledni=date(2026, 8, 4)) is True
@@ -2026,7 +2036,7 @@ async def test_hydrated_gif_attachment_obnovi_hodnoceni_pouze_pres_view():
     )
 
     cog._schedule_rating_edit(message.id, message, VoteSummary(3, 1))
-    await asyncio.sleep(0.1)
+    await _eventually(lambda: message.edit.await_count)
 
     message.edit.assert_awaited_once()
     assert set(message.edit.await_args.kwargs) == {"view"}
@@ -2070,7 +2080,7 @@ async def test_hydrated_discord_gif_bez_visible_attachmentu_obnovi_pouze_view():
     ]
 
     cog._schedule_rating_edit(message.id, message, VoteSummary(1, 0))
-    await asyncio.sleep(0.1)
+    await _eventually(lambda: message.edit.await_count)
 
     message.edit.assert_awaited_once()
     assert set(message.edit.await_args.kwargs) == {"view"}
@@ -2125,7 +2135,7 @@ async def test_attachment_gif_obnovi_hodnoceni_pouze_pres_view():
     message.attachments = [attachment]
 
     cog._schedule_rating_edit(message.id, message, VoteSummary(2, 0))
-    await asyncio.sleep(0.1)
+    await _eventually(lambda: message.edit.await_count)
 
     message.edit.assert_awaited_once()
     assert set(message.edit.await_args.kwargs) == {"view"}
@@ -2147,7 +2157,7 @@ async def test_ambiguous_gif_attachments_obnovi_hodnoceni_pouze_pres_view():
     message.attachments = attachments
 
     cog._schedule_rating_edit(message.id, message, VoteSummary(2, 1))
-    await asyncio.sleep(0.1)
+    await _eventually(lambda: message.edit.await_count)
 
     message.edit.assert_awaited_once()
     assert set(message.edit.await_args.kwargs) == {"view"}
@@ -2170,7 +2180,7 @@ async def test_jpg_attachment_obnovi_embed_a_zachova_prilohu():
     message.embeds[0].set_image(url="attachment://holka.jpg")
 
     cog._schedule_rating_edit(message.id, message, VoteSummary(2, 1))
-    await asyncio.sleep(0.1)
+    await _eventually(lambda: message.edit.await_count)
 
     message.edit.assert_awaited_once()
     assert set(message.edit.await_args.kwargs) == {"embed", "attachments"}
@@ -2243,7 +2253,7 @@ async def test_nebezpecne_nebo_nejednoznacne_jpg_obrazky_nevazi_na_prilohu(image
     message.embeds[0].set_image(url=image_url)
 
     cog._schedule_rating_edit(message.id, message, VoteSummary(2, 1))
-    await asyncio.sleep(0.1)
+    await _eventually(lambda: message.edit.await_count)
 
     message.edit.assert_awaited_once()
     assert set(message.edit.await_args.kwargs) == {"embed"}
@@ -2259,7 +2269,7 @@ async def test_external_image_obnovi_pouze_embed():
     message.embeds[0].set_image(url=image_url)
 
     cog._schedule_rating_edit(message.id, message, VoteSummary(0, 1))
-    await asyncio.sleep(0.1)
+    await _eventually(lambda: message.edit.await_count)
 
     message.edit.assert_awaited_once()
     assert set(message.edit.await_args.kwargs) == {"embed"}
@@ -2288,7 +2298,7 @@ async def test_transient_view_se_zastavi_kdyz_discord_edit_selhne(monkeypatch):
     monkeypatch.setattr(modul.logger, "error", log_error)
 
     cog._schedule_rating_edit(message.id, message, VoteSummary(1, 0))
-    await asyncio.sleep(0.1)
+    await _eventually(lambda: message.received_kwargs is not None)
 
     assert set(message.received_kwargs) == {"view"}
     assert message.received_view is not None
@@ -2361,7 +2371,7 @@ async def test_transient_view_nezanecha_message_route_v_realnem_view_store():
     message = StoreEditMessage()
 
     cog._schedule_rating_edit(message.id, message, VoteSummary(4, 2))
-    await asyncio.sleep(0.1)
+    await _eventually(lambda: message.received_view is not None)
 
     assert message.received_view is not None
     assert message.received_view.is_finished()

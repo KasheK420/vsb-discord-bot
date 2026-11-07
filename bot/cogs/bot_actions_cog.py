@@ -178,9 +178,10 @@ class BotActionsCog(commands.Cog):
                 logger.warning("[BotActions] cannot close row %s: %s", row_id, e)
                 continue
             self._count(outcome)
-            # Až po úspěšném uzavření řádku: kdyby se logovalo dřív, řádek, který
-            # se nepodařilo uzavřít, by se provedl znovu a v admin kanálu by byl
-            # dvakrát. Selhání logování naopak nesmí sáhnout na stav řádku.
+            # Only after the row is successfully closed: if we logged earlier, a
+            # row that failed to close would run again and show up twice in the
+            # admin channel. Conversely, a logging failure must not touch the
+            # row state.
             await self.announce(row, outcome)
             handled += 1
         return handled

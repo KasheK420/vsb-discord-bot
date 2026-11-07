@@ -1,4 +1,5 @@
 # bot/cogs/verification.py
+import contextlib
 import logging
 
 import discord
@@ -187,15 +188,16 @@ class VerificationCog(commands.Cog):
             )
             return
 
-        # Dřív tu byla podmínka `user_is_active(row)`, tedy `activity == 1`.
-        # Zablokovala příkaz přesně těm, pro které je určený: po re-verifikační
-        # kampani má člověk `activity = 0`, takže si roli Host/Absolvent nemohl
-        # vzít — a to je jediná zbývající cesta pro někoho, kdo už nestuduje.
-        # Po srpnu 2026 se to týkalo 3 063 lidí. Tlačítko ve verifikačním kanálu
-        # tu podmínku nikdy nemělo, takže se to dalo obejít — jen o tom nikdo
-        # nevěděl. Dvě cesty k téže věci se musí chovat stejně.
+        # There used to be a `user_is_active(row)` condition here, i.e.
+        # `activity == 1`. It blocked the command for exactly the people it is
+        # meant for: after the re-verification campaign a person has
+        # `activity = 0`, so they could not take the Host/Absolvent role, and that
+        # is the only remaining path for someone who no longer studies. After
+        # August 2026 this affected 3,063 people. The button in the verification
+        # channel never had that condition, so it could be bypassed; nobody just
+        # knew. Two paths to the same thing must behave the same.
         #
-        # `row` se dál používá jen k tomu, aby se rozlišilo, komu se co napíše.
+        # `row` is still used only to decide which message to send to whom.
         byl_overen = user_is_active(row)
 
         # Resolve the requested role
@@ -229,11 +231,11 @@ class VerificationCog(commands.Cog):
             return
 
         if role in interaction.user.roles:
-            # Roli sice má, ale může mu pořád chybět zbytek jeho rolí — kampaň
-            # mu je vzala a on si Host vzal dřív, než obnova existovala.
-            # Dřív se tady jen odpovědělo „už ji máš" a skončilo, takže se
-            # k vlastním rolím neměl jak dostat. Tlačítko to obcházelo dvěma
-            # kliky (odebrat, přidat), což vypadalo jako chyba, ne jako řešení.
+            # They have the role, but may still be missing the rest of their roles:
+            # the campaign took them and they took Host before restoring existed.
+            # This used to just reply "you already have it" and stop, so they had
+            # no way to get their own roles back. The button worked around it
+            # with two clicks (remove, add), which looked like a bug, not a fix.
             auth_cog_ = self.bot.get_cog(AuthManagementCog.__name__)
             dodatecne: list[str] = []
             if auth_cog_ is not None:
@@ -272,10 +274,10 @@ class VerificationCog(commands.Cog):
             )
             return
 
-        # Vrátit vlastní role, o které člověk přišel při re-verifikaci — ale
-        # NE role udělované ověřením (Student/Teacher). Kdo si bere Host nebo
-        # Absolvent, tím říká, že studentem už není; vrátit mu studentskou
-        # roli by z re-verifikace udělalo formalitu.
+        # Restore the person's own roles lost during re-verification, but NOT
+        # the roles granted by verification (Student/Teacher). Taking Host or
+        # Absolvent says they are no longer a student; giving the student role
+        # back would turn re-verification into a formality.
         auth_cog = self.bot.get_cog(AuthManagementCog.__name__)
         restored: list[str] = []
         if auth_cog is not None:
@@ -304,8 +306,9 @@ class VerificationCog(commands.Cog):
                 f"You have been assigned the **{role_name}** role."
             )
         else:
-            # Neověřený člověk si bere Host/Absolvent — typicky někdo, komu
-            # kampaň sebrala ověření a už nestuduje. Ať ví, že se dá vrátit.
+            # An unverified person takes Host/Absolvent: typically someone whose
+            # verification the campaign revoked and who no longer studies. Let
+            # them know they can come back.
             msg = (
                 f"✅ Byla ti přiřazena role **{role_name}**.\n"
                 "Kdyby ses někdy chtěl ověřit znovu jako student, stačí "
@@ -346,12 +349,10 @@ class VerificationCog(commands.Cog):
                     "❌ You don't have permission to use this command.", ephemeral=True
                 )
             except Exception:
-                try:
+                with contextlib.suppress(Exception):
                     await interaction.followup.send(
                         "❌ You don't have permission to use this command.", ephemeral=True
                     )
-                except Exception:
-                    pass
         else:
             try:
                 if interaction.response.is_done():

@@ -24,7 +24,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.services.ip_ban_service import (  # noqa: E402
+from bot.services.ip_ban_service import (
     format_ban_line,
     is_bannable,
     normalize_ip,

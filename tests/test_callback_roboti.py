@@ -1,18 +1,18 @@
 """
-Roboti nesmí uživateli sebrat ověření.
+Bots must not take a user's verification away.
 
-CAS callback je jednorázový — kdo ho načte první, spálí ticket. Naměřeno na
-produkci 2026-08-02: **Google Read Aloud** (služba, která na Androidu předčítá
-stránky) si adresu callbacku stáhne pár vteřin po uživateli.
+The CAS callback is single-use - whoever loads it first burns the ticket. Measured
+in production on 2026-08-02: **Google Read Aloud** (an Android service that reads
+pages aloud) fetches the callback URL a few seconds after the user.
 
-    87 požadavků z Google-Read-Aloud
-     └─ 86× odpověď 500 (ticket už byl použit)
-     └─  1× odpověď 200  ← robot stihl být PRVNÍ a ticket spotřeboval
+    87 requests from Google-Read-Aloud
+     └─ 86× response 500 (ticket already used)
+     └─  1× response 200  ← the bot managed to be FIRST and consumed the ticket
 
-Ten jeden případ znamená, že se člověk ověřil, ale ve svém prohlížeči uviděl
-„Authentication Failed". Zbylých 86 vyrobilo červený poplach v admin logu za
-něco, co byla jen fungující ochrana proti replay — a naučilo tím adminy
-červené hlášky přehlížet.
+That one case means the person got verified but saw "Authentication Failed" in
+their browser. The other 86 raised a red alarm in the admin log for something that
+was just the replay protection working - and thereby taught admins to ignore red
+alerts.
 """
 
 from __future__ import annotations
@@ -26,16 +26,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.utils.webserver import is_bot_user_agent  # noqa: E402
+from bot.utils.webserver import is_bot_user_agent
 
-# Skutečný User-Agent z produkčního logu, který ticket spotřeboval.
+# Real User-Agent from the production log that consumed the ticket.
 GOOGLE_READ_ALOUD = (
     "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/138.0.0.0 Mobile Safari/537.36 (compatible; Google-Read-Aloud; "
     "+https://support.google.com/webmasters/answer/1061943)"
 )
 
-# Skutečné prohlížeče — tyhle MUSÍ projít, jinak lidem sebereme ověření my.
+# Real browsers - these MUST pass, otherwise we take verification away from people.
 PROHLIZECE = [
     "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/138.0.0.0 Mobile Safari/537.36",
@@ -50,14 +50,14 @@ PROHLIZECE = [
 
 
 def test_google_read_aloud_je_robot():
-    """Regrese na konkrétní případ z produkce."""
+    """Regression for a specific production case."""
     assert is_bot_user_agent(GOOGLE_READ_ALOUD) is True
 
 
 @pytest.mark.parametrize("ua", PROHLIZECE)
 def test_skutecny_prohlizec_neni_robot(ua):
-    """Falešně pozitivní detekce = uživatel se nemůže ověřit. To je horší
-    než pustit robota, takže tenhle test je důležitější než ten nad ním."""
+    """A false positive = the user cannot verify. That is worse than letting a
+    bot through, so this test matters more than the one above it."""
     assert is_bot_user_agent(ua) is False, f"prohlížeč označen za robota: {ua[:60]}"
 
 
@@ -79,16 +79,16 @@ def test_ostatni_roboti(ua):
 
 
 def test_prazdny_user_agent_je_robot():
-    """Prohlížeč se vždy představí. Prázdno u callbacku je skript."""
+    """A browser always identifies itself. An empty value on the callback is a script."""
     assert is_bot_user_agent("") is True
     assert is_bot_user_agent(None) is True
 
 
 def test_handler_roboty_odmita_pred_zpracovanim():
-    """Kontrola musí být PŘED voláním auth service, ne až za ním.
+    """The check must come BEFORE the auth service call, not after it.
 
-    Kdyby byla za, robot by ticket stihl spotřebovat a kontrola by přišla
-    pozdě — což je přesně ta chyba, kterou test hlídá.
+    If it came after, the bot would manage to consume the ticket and the check
+    would be too late - which is exactly the bug this test guards against.
     """
     import inspect
 
@@ -103,16 +103,17 @@ def test_handler_roboty_odmita_pred_zpracovanim():
 
 
 # --------------------------------------------------------------------------- #
-# Rozlišení příčin selhání + kód pro moderátory
+# Distinguishing failure causes + code for moderators
 # --------------------------------------------------------------------------- #
 
 
 def test_znovupouzity_ticket_neni_chyba_serveru():
-    """400, ne 500 — a hlavně: řekni člověku, že možná ověřený JE.
+    """400, not 500 - and above all: tell the person they may already BE verified.
 
-    Dřív dostal HTTP 500 a větu „Authentication could not be completed",
-    ačkoli se často jen podruhé načetla stránka po úspěšném ověření.
-    500 navíc riskuje, že Cloudflare podstrčí vlastní chybovou stránku.
+    They used to get HTTP 500 and the sentence "Authentication could not be
+    completed", even though often the page was just loaded a second time after a
+    successful verification. A 500 also risks Cloudflare substituting its own
+    error page.
     """
     from bot.utils.webserver import classify_callback_failure
 
@@ -146,11 +147,12 @@ def test_neznama_chyba_je_500_a_neobvinuje_uzivatele():
 
 
 def test_zadna_stranka_netvrdi_ze_je_spatne_heslo():
-    """Regrese na konkrétní lež.
+    """Regression for a specific lie.
 
-    Stará stránka nabízela jako příčinu „Your VSB account credentials are
-    invalid". To nemůže nikdy nastat — špatné heslo řeší CAS na svojí straně
-    a ticket by vůbec nevydal. Posílali jsme lidi kontrolovat správné heslo.
+    The old page offered "Your VSB account credentials are invalid" as a cause.
+    That can never happen - a wrong password is handled by CAS on its side and it
+    would not issue a ticket at all. We were sending people to check a correct
+    password.
     """
     from bot.utils.webserver import classify_callback_failure
 
@@ -170,12 +172,12 @@ def test_kod_pro_moderatory_jde_oznacit_jednim_kliknutim():
 
     blok = _failure_reference_block("VSB-ABC123")
     assert "VSB-ABC123" in blok
-    # `user-select: all` je rozdíl mezi „zkopíruju" a „přepíšu s překlepem".
+    # `user-select: all` is the difference between "I copy it" and "I retype it with a typo".
     assert "user-select:all" in blok
 
 
 def test_kod_je_citelny_i_prepsany_z_mobilu():
-    """Bez znaků, které jdou splést: 0/O, 1/I/l."""
+    """No characters that can be confused: 0/O, 1/I/l."""
     from bot.services.auth_service import failure_ref
 
     for _ in range(200):

@@ -5,6 +5,8 @@ Queries for discord_user_stats
 
 from __future__ import annotations
 
+from contextlib import suppress
+
 import asyncpg
 
 from ..models.discord_user_stats import DiscordUserStats
@@ -90,8 +92,6 @@ class DiscordStatsQueries:
             voice_minutes = COALESCE(discord_user_stats.voice_minutes, 0) + EXCLUDED.voice_minutes
         """
         async with self.pool.acquire() as conn:
-            try:
+            # Column not present in schema; skip silently
+            with suppress(asyncpg.UndefinedColumnError):
                 await conn.execute(sql, discord_id, minutes)
-            except asyncpg.UndefinedColumnError:
-                # Column not present in schema; skip silently
-                pass

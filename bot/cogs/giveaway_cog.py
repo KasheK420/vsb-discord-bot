@@ -25,9 +25,9 @@ logger = logging.getLogger(__name__)
 
 JOIN_CUSTOM_ID = "giveaway:join"
 
-# Jednotná paleta embedů (sdílená konvence napříč cogy).
-CLR_WARNING = 0xF1C40F  # aktivní giveaway (zlatavá)
-CLR_NEUTRAL = 0x95A5A6  # ukončený giveaway
+# Unified embed palette (a shared convention across cogs).
+CLR_WARNING = 0xF1C40F  # active giveaway (golden)
+CLR_NEUTRAL = 0x95A5A6  # finished giveaway
 
 # Upper bound on winners so a typo (e.g. 1000000) can't ask to draw absurd counts.
 MAX_WINNERS = 50
@@ -93,7 +93,7 @@ class GiveawayJoinView(discord.ui.View):
 
 
 class GiveawayCog(commands.Cog):
-    """Giveaways: /giveaway start (admin), automatické losování výherců."""
+    """Giveaways: /giveaway start (admin), automatic winner draw."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot

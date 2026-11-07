@@ -22,13 +22,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.reaction_roles_cog import (  # noqa: E402
+from bot.cogs.reaction_roles_cog import (
     MAX_ROLES_PER_PANEL,
     build_custom_id,
     is_role_assignable,
     parse_custom_id,
 )
-from bot.database.queries.reaction_roles_queries import parse_roles  # noqa: E402
+from bot.database.queries.reaction_roles_queries import parse_roles
 
 # --------------------------------------------------------------------------- #
 # custom_id round-trip

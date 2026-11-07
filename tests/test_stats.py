@@ -22,10 +22,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from datetime import UTC, datetime  # noqa: E402
+from datetime import UTC, datetime
 
-from bot.cogs.stats_cog import _fmt_duration  # noqa: E402
-from bot.database.queries.stats_queries import (  # noqa: E402
+from bot.cogs.stats_cog import _fmt_duration
+from bot.database.queries.stats_queries import (
     clamp_days,
     compute_growth,
     merge_message_buffer,

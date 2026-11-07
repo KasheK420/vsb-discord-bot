@@ -30,8 +30,8 @@ if ROOT not in sys.path:
 
 from datetime import UTC
 
-from bot.cogs.economy_cog import _cooldown_ok  # noqa: E402
-from bot.database.queries.economy_queries import (  # noqa: E402
+from bot.cogs.economy_cog import _cooldown_ok
+from bot.database.queries.economy_queries import (
     XP_PER_LEVEL_UNIT,
     EconomyQueries,
     level_to_xp,
@@ -425,18 +425,19 @@ def test_mines_multiplier_monotonic_and_edged():
     v.bet = 100
     v.mines = 3
 
-    # První odhalení je ZADARMO: miny se rozmisťují až po prvním kliknutí a
-    # kliknuté pole vynechávají (`pick`), takže tam mina být nemůže. Násobitel
-    # za něj proto musí zůstat 1.0 — jinak jde o výhru bez rizika.
+    # The first reveal is FREE: mines are placed only after the first click and
+    # skip the clicked tile (`pick`), so there cannot be a mine there. The
+    # multiplier for it must therefore stay 1.0; otherwise it is a risk-free win.
     #
-    # Tenhle test dřív tvrdil opak: požadoval (1-edge) * 25/22 už pro první
-    # pole, tedy přesně ten exploit. Při 8 minách vycházel násobitel 1,41 a hráč
-    # mohl vsadit 1 000, jednou kliknout a vybrat 1 411 — opakovatelně.
+    # This test used to assert the opposite: it required (1-edge) * 25/22 already
+    # for the first tile, i.e. exactly that exploit. With 8 mines the multiplier
+    # came out at 1.41 and a player could bet 1,000, click once and cash out
+    # 1,411, repeatedly.
     for k in (0, 1):
         v.safe_count = k
         assert v._multiplier() == 1.0
 
-    # Od druhého pole riziko začíná a násobitel roste.
+    # From the second tile on, risk starts and the multiplier grows.
     prev = 1.0
     for k in range(2, 10):
         v.safe_count = k
@@ -444,8 +445,8 @@ def test_mines_multiplier_monotonic_and_edged():
         assert m > prev
         prev = m
 
-    # Marže kasina: po prvním rizikovém odhalení je férový násobitel 24/21
-    # (z 24 neznámých polí je 21 bezpečných), náš musí být (1-edge) krát tolik.
+    # House edge: after the first risky reveal the fair multiplier is 24/21
+    # (21 of the 24 unknown tiles are safe); ours must be (1-edge) times that.
     v.safe_count = 2
     fair = 24 / 21
     assert abs(v._multiplier() - (1 - CRASH_HOUSE_EDGE) * fair) < 1e-9

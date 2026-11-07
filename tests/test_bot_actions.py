@@ -32,17 +32,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import discord  # noqa: E402
-from multidict import CIMultiDict  # noqa: E402
+import discord
+from multidict import CIMultiDict
 
-import bot.utils.webserver as webserver  # noqa: E402
-from bot.cogs.bot_actions_cog import BotActionsCog, _is_timed_out  # noqa: E402
-from bot.database.queries.bot_actions_queries import (  # noqa: E402
+import bot.utils.webserver as webserver
+from bot.cogs.bot_actions_cog import BotActionsCog, _is_timed_out
+from bot.database.queries.bot_actions_queries import (
     VALID_STATUS,
     BotActionsQueries,
     _decode,
 )
-from bot.utils.bot_actions import (  # noqa: E402
+from bot.utils.bot_actions import (
     ADMIN_KINDS,
     AUDIT_REASON_LIMIT,
     DRY_RUN_EXEMPT_KINDS,
@@ -74,7 +74,7 @@ from bot.utils.bot_actions import (  # noqa: E402
     web_log_entry,
     web_log_level,
 )
-from bot.utils.nudge import (  # noqa: E402
+from bot.utils.nudge import (
     NUDGE_TARGETS,
     normalize_target,
     nudge,
@@ -82,7 +82,7 @@ from bot.utils.nudge import (  # noqa: E402
     reset_nudges,
     wait_for_nudge,
 )
-from bot.utils.webserver import (  # noqa: E402
+from bot.utils.webserver import (
     OAuthWebServer,
     authorize_internal,
     internal_token,
@@ -1489,13 +1489,13 @@ def test_webserver_module_exposes_the_contract_names():
 
 
 # --------------------------------------------------------------------------- #
-# Admin log — zásah z webu musí být vidět i na Discordu
+# Admin log: a web action must be visible on Discord too
 # --------------------------------------------------------------------------- #
 def test_web_log_level_separates_a_refusal_from_an_outage():
-    # Odmítnutí je odpověď (jantarově), selhání je porucha (červeně).
+    # A refusal is an answer (amber), a failure is a fault (red).
     assert web_log_level("refused", "ban") == "WARNING"
     assert web_log_level("failed", "ban") == "ERROR"
-    # Provedený trest zůstává oranžový, ať se v kanálu nepřehlédne.
+    # An executed punishment stays orange so it is not overlooked in the channel.
     assert web_log_level("done", "ban") == "WARNING"
     assert web_log_level("done", "reload_config") == "SUCCESS"
 
@@ -1524,11 +1524,11 @@ def test_web_log_entry_lands_in_the_same_service_as_the_slash_commands():
         reason="spam v #general",
         result={"banned": True, "delete_days": 1},
     )
-    # Stejná služba jako `admin.py::_mod_log` -> stejné vlákno admin kanálu.
+    # Same service as `admin.py::_mod_log` -> same admin channel thread.
     assert entry["service"] == WEB_LOG_SERVICE
     assert entry["level"] == "WARNING"
-    # Číslo požadavku je v nadpisu i proto, že logger dedupuje podle nadpisu:
-    # dva bany do 30 s by se jinak slily v jeden.
+    # The request number is in the title also because the logger dedupes by title:
+    # two bans within 30 s would otherwise merge into one.
     assert "#42" in entry["title"]
     assert "web" in entry["fields"]["Zdroj"]
     assert entry["fields"]["Moderátor"] == f"<@{ACTOR_ID}> (Ka$heK)"
@@ -1591,7 +1591,7 @@ def test_process_once_announces_every_finished_row(monkeypatch):
     cog = make_cog(FakeGuild(FakeMember()))
     cog.bot.embed_logger = FakeEmbedLogger()
     assert asyncio.run(cog.process_once()) == 2
-    # Odmítnutí se hlásí taky — ticho by z „bot to odmítl“ udělalo „nic se nestalo“.
+    # Refusals are reported too: silence would turn "the bot refused" into "nothing happened".
     assert len(cog.bot.embed_logger.calls) == 2
     assert {c["service"] for c in cog.bot.embed_logger.calls} == {WEB_LOG_SERVICE}
 
@@ -1636,7 +1636,7 @@ def test_a_row_that_could_not_be_closed_is_not_announced(monkeypatch):
 
     cog = make_cog(FakeGuild(FakeMember(timed_out=True)))
     cog.bot.embed_logger = FakeEmbedLogger()
-    # Řádek zůstává pending a provede se znovu — hlásit ho teď by znamenalo
-    # dva embedy o jednom zásahu.
+    # The row stays pending and runs again; announcing it now would mean
+    # two embeds for one action.
     assert asyncio.run(cog.process_once()) == 0
     assert cog.bot.embed_logger.calls == []

@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 class ShopCog(commands.Cog):
-    """Jednoduchý shop: /shop list, /shop buy (odečte body), oznámí do kanálu s @ADMIN."""
+    """Simple shop: /shop list, /shop buy (deducts points), announces to a channel with @ADMIN."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -66,10 +66,11 @@ class ShopCog(commands.Cog):
         if qty <= 0:
             return await itx.followup.send("Množství musí být kladné.", ephemeral=True)
 
-        # Jeden atomický krok: platba i objednávka jsou v jedné transakci uvnitř
-        # ShopQueries.purchase. Žádný refund tu proto není — když cokoli selže,
-        # transakce se vrátí zpět a body se vůbec nestrhly. (Kompenzační refund
-        # byl dřív pastí: selhal-li nákup kvůli výpadku DB, selhal i refund.)
+        # One atomic step: payment and order are in one transaction inside
+        # ShopQueries.purchase. So there is no refund here - if anything fails, the
+        # transaction rolls back and the points are never deducted. (The
+        # compensating refund used to be a trap: if the purchase failed due to a DB
+        # outage, the refund failed too.)
         try:
             order = await ShopQueries.purchase(
                 database_service.pool,
@@ -116,10 +117,10 @@ class ShopCog(commands.Cog):
             )
             emb.add_field(name="Cena", value=f"{total} bodů", inline=True)
             emb.add_field(name="Objednávka", value=f"#{order['order_id']}", inline=True)
-            # Ping role musí být napsaný, ne odvozený: bot má od 2026-08-03
-            # zmínky rolí ve výchozím stavu zakázané (bot/utils/mention_guard.py),
-            # takže bez tohohle by objednávka adminům přišla bez upozornění a
-            # nikdo by si toho nevšiml — zpráva by dorazila, jen by tiše nepingla.
+            # The role ping must be explicit, not inferred: since 2026-08-03 the bot
+            # disables role mentions by default (bot/utils/mention_guard.py), so
+            # without this the order would reach admins without a notification and
+            # nobody would notice - the message would arrive, it just would not ping.
             await ch.send(
                 content=admin_ping,
                 embed=emb,

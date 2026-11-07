@@ -1,18 +1,19 @@
 """
-Brána pro rozpoznání záměru — kdy má smysl utratit AI volání.
+Gate for intent recognition: when it is worth spending an AI call.
 
-Kontext: uživatelé hlásili, že bot GIFy neumí. Neumí je ale hledat až od
-brány — samotné KLIPY API i odesílání fungovaly celou dobu (ověřeno živým
-dotazem a záznamy „GIF Reply Posted" v logu).
+Context: users reported that the bot cannot do GIFs. The failure, however,
+started at the gate: the KLIPY API itself and the sending worked the whole time
+(verified with a live query and "GIF Reply Posted" entries in the log).
 
-Problém byl, že brána propouštěla jen zprávy obsahující **doslova slovo
-„gif"**. Věty jako „pošli něco vtipnýho", „meme prosím" nebo „hoď sem nějakou
-reakci" se k rozpoznání záměru vůbec nedostaly, takže bot odpověděl textem
-a člověk si myslel, že to nefunguje.
+The problem was that the gate only let through messages containing **literally
+the word "gif"**. Sentences like "pošli něco vtipnýho", "meme prosím" or "hoď sem
+nějakou reakci" never reached intent recognition, so the bot replied with text
+and the person thought it did not work.
 
-Brána je schválně širší než seznam přesných frází: propustit zprávu navíc
-stojí zlomek centu (klasifikace jede na nejlevnějším modelu), nepropustit ji
-stojí uživatelský dojem, že je bot rozbitý.
+The gate is deliberately broader than a list of exact phrases: letting an extra
+message through costs a fraction of a cent (classification runs on the cheapest
+model); not letting it through costs the user's impression that the bot is
+broken.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.ai import _has_intent_trigger  # noqa: E402
+from bot.cogs.ai import _has_intent_trigger
 
 
 @pytest.mark.parametrize(
@@ -36,7 +37,7 @@ from bot.cogs.ai import _has_intent_trigger  # noqa: E402
         "hoď gif",
         "gif na pátek",
         "najdi gif s pandou",
-        # tyhle před 2026-08-03 neprošly a byl to celý ten problém
+        # these did not pass before 2026-08-03, and that was the whole problem
         "dej sem nějakou animaci",
         "máš nějaký vtipný obrázek?",
         "pošli mi něco vtipnýho",
@@ -65,7 +66,7 @@ def test_zadost_o_gif_projde(veta):
     ],
 )
 def test_bezna_konverzace_neprojde(veta):
-    """Brána nesmí propustit všechno — pak by každá zpráva stála AI volání."""
+    """The gate must not let everything through, or every message would cost an AI call."""
     assert _has_intent_trigger(veta) is False, f"zbytečně projde: {veta!r}"
 
 

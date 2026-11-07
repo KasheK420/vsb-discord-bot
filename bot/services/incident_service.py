@@ -1,19 +1,19 @@
 # bot/services/incident_service.py
 #
-# Automatické incidenty z opakovaných chyb.
+# Automatic incidents from repeated errors.
 #
-# Motivace: `EmbedLogger.log_error` označuje každou chybu jako CRITICAL, takže
-# „upozorni na critical“ by znamenalo upozornit na cokoli. Zajímavá není jedna
-# chyba — ta se stane — ale **stejná chyba, která se opakuje**. Teprve to je
-# rozbitá věc, kterou má někdo jít spravit.
+# Motivation: `EmbedLogger.log_error` marks every error as CRITICAL, so
+# "alert on critical" would mean alerting on anything. A single error is not
+# interesting (it happens), but **the same error repeating** is. Only that is
+# a broken thing someone should go and fix.
 #
-# Incident se proto zakládá, až když stejný otisk (služba + typ výjimky +
-# normalizovaná zpráva) překročí práh výskytů v časovém okně. Pak se jednou
-# upozorní a nastoupí cooldown, aby se z upozornění nestal ten samý spam, před
-# kterým má chránit.
+# An incident is therefore opened only when the same fingerprint (service +
+# exception type + normalised message) exceeds an occurrence threshold within a
+# time window. Then one alert goes out and a cooldown starts, so the alerts do not
+# become the very spam they are meant to protect against.
 #
-# Stav je v paměti (okno výskytů) i v databázi (historie pro web). Výpadek
-# databáze znamená „nezapíše se historie“, ne ztrátu upozornění.
+# State lives in memory (occurrence window) and in the database (history for the
+# web). A database outage means "history is not written", not a lost alert.
 from __future__ import annotations
 
 import hashlib
@@ -26,30 +26,30 @@ import asyncpg
 
 logger = logging.getLogger(__name__)
 
-# Kolik výskytů ve `WINDOW_S` založí incident.
+# How many occurrences within `WINDOW_S` open an incident.
 DEFAULT_THRESHOLD = 5
-# Okno, ve kterém se výskyty počítají.
+# Window in which occurrences are counted.
 DEFAULT_WINDOW_S = 600.0
-# Jak dlouho po upozornění mlčet o stejném otisku.
+# How long to stay silent about the same fingerprint after an alert.
 DEFAULT_COOLDOWN_S = 3600.0
-# Jak dlouho čekat na spojení z poolu při zápisu incidentu. Viz komentář
-# v `IncidentQueries.touch` — tohle běží při každé chybě, tedy i tehdy, když je
-# databáze zrovna to, co je rozbité.
+# How long to wait for a pool connection when writing an incident. See the comment
+# in `IncidentQueries.touch`: this runs on every error, including when the
+# database is the very thing that is broken.
 ACQUIRE_TIMEOUT_S = 2.0
 
-# Čísla, hexy a UUID ve zprávách jsou skoro vždy proměnlivá část (ID uživatele,
-# port, timestamp). Bez jejich setření by každý výskyt měl jiný otisk a práh by
-# se nikdy nepřekročil.
+# Numbers, hex strings and UUIDs in messages are almost always the variable part
+# (user ID, port, timestamp). Without blanking them out every occurrence would have
+# a different fingerprint and the threshold would never be reached.
 _DIGITS = re.compile(r"\d+")
 _HEX = re.compile(r"\b[0-9a-f]{8,}\b", re.IGNORECASE)
 
 
 def fingerprint(service: str, error_type: str, message: str) -> str:
-    """Stabilní otisk chyby. Čistá funkce.
+    """Stable error fingerprint. Pure function.
 
-    Záměrně **není** postavená na ``hash()`` — ten je v Pythonu mezi procesy
-    nedeterministický (PYTHONHASHSEED), takže by stejná chyba měla po každém
-    restartu jiné ID a nešla by dohledat. Používá se md5, zkrácené na 12 znaků.
+    Deliberately **not** based on ``hash()``: in Python that is non-deterministic
+    across processes (PYTHONHASHSEED), so the same error would get a different ID
+    after every restart and could not be traced. Uses md5, truncated to 12 characters.
     """
     norm = _HEX.sub("<hex>", message or "")
     norm = _DIGITS.sub("<n>", norm)
@@ -60,14 +60,14 @@ def fingerprint(service: str, error_type: str, message: str) -> str:
 
 @dataclass
 class _Window:
-    """Výskyty jednoho otisku v čase + kdy se o něm naposled upozornilo."""
+    """Occurrences of one fingerprint over time + when it was last alerted on."""
 
     hits: list[float] = field(default_factory=list)
     last_alert: float = 0.0
 
 
 class IncidentTracker:
-    """Počítá opakování chyb a rozhoduje, kdy je čas někoho vzbudit."""
+    """Counts repeated errors and decides when it is time to wake someone up."""
 
     def __init__(
         self,
@@ -82,10 +82,10 @@ class IncidentTracker:
         self._windows: dict[str, _Window] = {}
 
     def record(self, fp: str, *, now: float | None = None) -> bool:
-        """Zaznamená výskyt. Vrací ``True``, když se má založit incident.
+        """Record an occurrence. Returns ``True`` when an incident should be opened.
 
-        ``now`` je vstřikovatelný kvůli testům — jinak by test na okno musel
-        reálně čekat.
+        ``now`` is injectable for tests; otherwise a window test would have to
+        actually wait.
         """
         ts = now if now is not None else time.time()
         win = self._windows.setdefault(fp, _Window())
@@ -100,13 +100,13 @@ class IncidentTracker:
             return False
 
         win.last_alert = ts
-        # Okno se po upozornění nuluje, aby další incident potřeboval znovu
-        # plný počet výskytů, ne jen jeden nad prahem.
+        # The window is reset after an alert so the next incident needs the full
+        # number of occurrences again, not just one more above the threshold.
         win.hits = []
         return True
 
     def prune(self, *, now: float | None = None) -> int:
-        """Zahodí otisky, o kterých už dlouho nikdo neslyšel. Vrací počet."""
+        """Drop fingerprints nobody has heard of in a long time. Returns the count."""
         ts = now if now is not None else time.time()
         horizon = ts - max(self.window_s, self.cooldown_s) * 2
         dead = [
@@ -120,7 +120,7 @@ class IncidentTracker:
 
 
 class IncidentQueries:
-    """Historie incidentů pro web."""
+    """Incident history for the web."""
 
     @staticmethod
     async def ensure_schema(pool: asyncpg.Pool | None) -> None:
@@ -157,16 +157,16 @@ class IncidentQueries:
         context: str | None,
         alerted: bool,
     ) -> None:
-        """Zapíše výskyt. Znovuotevře incident, který se vrátil po uzavření."""
+        """Record an occurrence. Reopens an incident that came back after being closed."""
         if pool is None:
             return
         try:
-            # Timeout na acquire je tu podstatný. Tohle běží při KAŽDÉ chybě
-            # bota, a chyby přicházejí ve vlnách právě když je databáze
-            # přetížená nebo je vyčerpaný pool. `acquire()` bez timeoutu čeká
-            # neomezeně, takže by diagnostika visela v okamžiku, který má
-            # diagnostikovat, a blokovala by volajícího uvnitř `log_error`.
-            # Nezapsaný incident je přijatelná ztráta; zaseknutý bot ne.
+            # The acquire timeout matters here. This runs on EVERY bot error,
+            # and errors arrive in waves precisely when the database is
+            # overloaded or the pool is exhausted. `acquire()` without a timeout waits
+            # indefinitely, so diagnostics would hang at the very moment they are
+            # meant to diagnose, and block the caller inside `log_error`.
+            # An unwritten incident is an acceptable loss; a stuck bot is not.
             async with pool.acquire(timeout=ACQUIRE_TIMEOUT_S) as conn:
                 await conn.execute(
                     """

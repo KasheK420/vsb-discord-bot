@@ -56,13 +56,14 @@ ECONOMY_DEFAULTS: dict[str, Any] = {
     },
     # 0 = unlimited. Today: 500 XP/day, enforced against xp_stats.daily_xp.
     "daily_cap_xp": 500,
-    # `/xp daily` — dosud tři konstanty zadrátované v cogu (TODO(config) tam
-    # stálo od první vlny). Jsou to čísla jako každá jiná v téhle sekci, takže
-    # patří sem: admin je změní z webu a nemusí kvůli tomu nasazovat bota.
+    # `/xp daily` — until now three constants hardcoded in the cog (a TODO(config)
+    # had been there since the first wave). They are numbers like any other in this
+    # section, so they belong here: an admin changes them from the web without
+    # having to redeploy the bot.
     "daily": {
-        "base": 100,  # základní odměna v bodech
-        "streak_bonus": 25,  # přírůstek za každý den série
-        "cooldown_hours": 24,  # jak často se dá vybrat
+        "base": 100,  # base reward in points
+        "streak_bonus": 25,  # increment for each day of the streak
+        "cooldown_hours": 24,  # how often it can be claimed
     },
     "diminishing": {
         "enabled": False,
@@ -93,7 +94,7 @@ _MAX_WINDOW_MIN = 1440
 _MAX_STEPS = 10
 _MAX_MIN_CHARS = 4000
 _MAX_DAILY_REWARD = 100_000
-_MAX_DAILY_COOLDOWN_H = 8760  # rok
+_MAX_DAILY_COOLDOWN_H = 8760  # one year
 
 
 # --------------------------------------------------------------------------- #
@@ -227,8 +228,8 @@ def normalize_economy_config(raw: Any) -> dict[str, Any]:
             "streak_bonus": _as_int(
                 daily.get("streak_bonus"), d["daily"]["streak_bonus"], lo=0, hi=_MAX_DAILY_REWARD
             ),
-            # Nula by znamenala „vyber si kolikrát chceš“ — z denní odměny by
-            # bylo tlačítko na nekonečno bodů, takže minimum je hodina.
+            # Zero would mean "claim as often as you like" — the daily reward would
+            # become a button for infinite points, so the minimum is one hour.
             "cooldown_hours": _as_int(
                 daily.get("cooldown_hours"),
                 d["daily"]["cooldown_hours"],

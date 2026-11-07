@@ -24,7 +24,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.cogs.diagnostics_cog import (  # noqa: E402
+from bot.cogs.diagnostics_cog import (
     FUNCTEST_CHECKS,
     FUNCTEST_LABELS,
     CheckResult,
@@ -32,9 +32,9 @@ from bot.cogs.diagnostics_cog import (  # noqa: E402
     build_functest_report,
     summarize_functest,
 )
-from bot.database.queries.economy_queries import xp_to_level  # noqa: E402
-from bot.services.groq_usage_service import estimate_cost  # noqa: E402
-from bot.services.smart_moderation_service import detect_pii  # noqa: E402
+from bot.database.queries.economy_queries import xp_to_level
+from bot.services.groq_usage_service import estimate_cost
+from bot.services.smart_moderation_service import detect_pii
 
 # --------------------------------------------------------------------------- #
 # FunctestRun accumulator + cleanup tracking

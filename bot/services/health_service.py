@@ -15,6 +15,8 @@ try:
 except Exception:
     psutil = None  # optional; handled gracefully
 
+import contextlib
+
 from ..database.database_service import database_service
 
 logger = logging.getLogger(__name__)
@@ -75,10 +77,8 @@ class HealthMonitorService:
         # Prime psutil's cpu_percent so the first real reading isn't a bogus 0.0%.
         # psutil.cpu_percent(interval=None) needs a prior call to establish a delta.
         if psutil:
-            try:
+            with contextlib.suppress(Exception):
                 psutil.cpu_percent(interval=None)
-            except Exception:
-                pass
 
     # ---------- Public API ----------
 
@@ -122,10 +122,9 @@ class HealthMonitorService:
         """
         old = self._message
         if old is not None:
-            try:
+            # already gone / no perms — orphan it, nothing fatal
+            with contextlib.suppress(Exception):
                 await old.delete()
-            except Exception:
-                pass  # already gone / no perms — orphan it, nothing fatal
         self._message = None
         self._store_message_id(0)
         await self._ensure_message()
@@ -168,11 +167,11 @@ class HealthMonitorService:
             try:
                 chan = await self.bot.fetch_channel(self.channel_id)
             except except_channel_gone:
-                # Kanál opravdu neexistuje nebo do něj nesmíme — to je
-                # konfigurační chyba, ne přechodný stav. Opakovat ji každou
-                # minutu znamená utopit skutečné chyby v šumu (5 400 identických
-                # ERROR za týden). Řekneme to jednou a službu vypneme; napraví
-                # se restartem po opravě configu.
+                # The channel really does not exist or we are not allowed in it.
+                # That is a configuration error, not a transient state. Repeating
+                # it every minute drowns real errors in noise (5,400 identical
+                # ERRORs a week). Report it once and disable the service; a
+                # restart after fixing the config brings it back.
                 if not getattr(self, "_channel_missing_reported", False):
                     self._channel_missing_reported = True
                     logger.error(
@@ -183,10 +182,10 @@ class HealthMonitorService:
                 self.channel_id = 0
                 return
             except Exception as e:
-                # Rate limit, 5xx, výpadek sítě — přechodné. Vypnout se kvůli
-                # nim natrvalo by znamenalo, že nástroj na hlášení výpadků sám
-                # umlkne při prvním výpadku sítě a do restartu bota se
-                # neprobere. Zkusíme to zas za tik.
+                # Rate limit, 5xx, network outage: transient. Disabling for good
+                # because of them would mean the outage-reporting tool goes
+                # silent at the first network outage and stays down until the
+                # bot restarts. Try again on the next tick.
                 logger.warning(
                     "[Health] Kanál %s se teď nepodařilo načíst (%s) — zkusím znovu.",
                     self.channel_id,
@@ -210,11 +209,10 @@ class HealthMonitorService:
         if bot_user_id is not None:
             try:
                 async for m in chan.history(limit=50):
-                    if m.author.id == bot_user_id and m.embeds:
-                        if m.embeds[0].title == fingerprint:
-                            self._message = m
-                            self._store_message_id(m.id)
-                            return
+                    if m.author.id == bot_user_id and m.embeds and m.embeds[0].title == fingerprint:
+                        self._message = m
+                        self._store_message_id(m.id)
+                        return
             except Exception:
                 pass
 

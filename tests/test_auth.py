@@ -26,7 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from bot.services.auth_service import (  # noqa: E402
+from bot.services.auth_service import (
     CAS_STATE_TTL_MINUTES,
     MAX_PENDING_AUTHS,
     MAX_USED_TICKETS,
@@ -307,9 +307,9 @@ def test_prune_default_cap_constant():
 
 
 # ---------------------------------------------------------------------------
-# _locale_str — discord.Locale enum nesmí dotéct do asyncpg (2026-07-29:
-# pád upsertu discord_profiles strhl FK pod verification_audit i
-# discord_user_stats; tři varování, jedna příčina).
+# _locale_str — the discord.Locale enum must not reach asyncpg (2026-07-29: the
+# failing discord_profiles upsert took down the FK under both verification_audit
+# and discord_user_stats; three warnings, one cause).
 # ---------------------------------------------------------------------------
 
 
@@ -331,7 +331,7 @@ def test_locale_str_converts_enum_and_keeps_none():
 
 
 def test_discord_locale_enum_itself_converts():
-    """Přímo discord.Locale — kdyby knihovna změnila __str__, má to prasknout tady."""
+    """discord.Locale itself — if the library changed __str__, this should break here."""
     import discord
 
     from bot.services.auth_service import _locale_str

@@ -246,7 +246,7 @@ class OnboardingService:
                 #     )
                 #     return
 
-                # ✅ ponech jen obsluhu role_* tlačítek:
+                # ✅ keep only the role_* button handling:
                 role_info = self._parse_role_custom_id(custom_id)
                 if role_info is None:
                     return
@@ -401,17 +401,17 @@ class OnboardingService:
     async def _restore_after_optout(
         self, bot: Any, member: discord.Member, role_type: str
     ) -> list[str]:
-        """Vrátí vlastní role člověku, který místo ověření zvolil Host/Absolvent.
+        """Restore a person's own roles when they picked Host/Absolvent instead of verifying.
 
-        Srpnová kampaň 2026 odebrala i role, které ověření nikdy neudělilo —
-        herní role, 18+, fakultu, ročník. Kdo se rozhodl znovu neověřovat a vzal
-        si Host nebo Absolvent, neměl se k nim jak dostat: obnovu volala jen SSO
-        cesta. Tady se mu proto vrátí všechno **kromě** rolí navázaných na
-        ověření (Student/Teacher) — ty si musí zasloužit ověřením.
+        The August 2026 campaign also removed roles that verification never granted —
+        game roles, 18+, faculty, year. Anyone who decided not to re-verify and took
+        Host or Absolvent had no way to get them back: only the SSO path called the
+        restore. So here they get everything back **except** the roles tied to
+        verification (Student/Teacher) — those have to be earned by verifying.
 
-        Zároveň se rozhodnutí zapíše, aby bylo v reportu vidět, kolik lidí
-        kampaň takhle „opustilo“. Nikdy nevyhodí výjimku — přiřazení role
-        Host/Absolvent musí projít i při výpadku databáze.
+        The decision is also recorded, so the report shows how many people "left"
+        the campaign this way. Never raises — assigning the Host/Absolvent role must
+        succeed even during a database outage.
         """
         try:
             from bot.cogs.auth_management_cog import AuthManagementCog
@@ -490,7 +490,7 @@ class OnboardingService:
             f"Account age: {account_age_days:.1f} days - Risk: {risk_level}"
         )
 
-    async def handle_user_leave(self, member: discord.Member, was_verified: bool = None):
+    async def handle_user_leave(self, member: discord.Member, was_verified: bool | None = None):
         """Handle user leaving the server with logging."""
         verification_status = (
             "✅ Verified"

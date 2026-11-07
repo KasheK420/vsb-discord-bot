@@ -29,22 +29,22 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
-from bot.database.queries.bot_config_queries import BotConfigQueries  # noqa: E402
-from bot.database.queries.bot_logs_queries import parse_delete_count  # noqa: E402
-from bot.database.queries.moderation_queue_queries import (  # noqa: E402
+from bot.database.queries.bot_config_queries import BotConfigQueries
+from bot.database.queries.bot_logs_queries import parse_delete_count
+from bot.database.queries.moderation_queue_queries import (
     ModerationQueueQueries,
     is_stale_pending,
     normalize_severity,
     severity_from_score,
 )
-from bot.services.bot_config_service import (  # noqa: E402
+from bot.services.bot_config_service import (
     BotConfigService,
     build_effective,
     deep_merge,
     filter_overlay,
 )
-from bot.services.bot_log_sink import COLLAPSE_WINDOW_S, DBLogHandler, level_name  # noqa: E402
-from bot.services.smart_moderation_service import SmartModerationService  # noqa: E402
+from bot.services.bot_log_sink import COLLAPSE_WINDOW_S, DBLogHandler, level_name
+from bot.services.smart_moderation_service import SmartModerationService
 
 # --------------------------------------------------------------------------- #
 # helpers
@@ -406,7 +406,7 @@ def test_section_returns_an_empty_dict_for_unknown_or_scalar_keys():
 
 
 def test_patch_section_merges_into_the_overlay_row_not_over_it(monkeypatch):
-    """Slash příkaz i web píšou do stejného řádku — jeden nesmí smazat druhého."""
+    """The slash command and the web write to the same row; neither may wipe the other."""
     stored = {"messages": {"welcome": {"enabled": True}, "autorole": {"role_ids": [1]}}}
     written = {}
 
@@ -429,7 +429,7 @@ def test_patch_section_merges_into_the_overlay_row_not_over_it(monkeypatch):
     assert ok is True
     assert written["key"] == "messages"
     assert written["by"] == "discord:7"
-    # Sourozenecké klíče přežily; změnil se jen ten poslaný.
+    # Sibling keys survived; only the one sent changed.
     assert written["value"]["welcome"] == {"enabled": True}
     assert written["value"]["autorole"]["role_ids"] == [1, 2]
 
@@ -444,7 +444,7 @@ def test_patch_section_refuses_nonsense_and_survives_a_dead_database(monkeypatch
         raise RuntimeError("db down")
 
     monkeypatch.setattr(BotConfigQueries, "get_overlay", boom)
-    # Výpadek databáze nesmí shodit slash příkaz, natož bota.
+    # A database outage must not crash the slash command, let alone the bot.
     assert asyncio.run(svc.patch_section("messages", {"autorole": {}})) is False
 
 

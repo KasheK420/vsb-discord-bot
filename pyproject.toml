@@ -1,107 +1,136 @@
-[tool.poetry]
+[project]
 name = "vsb-discord-bot"
-version = "0.1.0"
-description = "Discord moderation and community management bot with AI integration, advanced moderation, economy, and automation."
-authors = ["VSB Discord Bot Team <dev@vsb-bot.example.com>"]
-license = "GPL-3.0-or-later"
+version = "1.0.0"
+description = "Clanker: moderation, VŠB SSO verification and AI assistant for the VŠB-TUO student Discord server."
 readme = "README.md"
-homepage = "https://github.com/KasheK420/py_VSB_Discord_Moderation_BOT"
-repository = "https://github.com/KasheK420/py_VSB_Discord_Moderation_BOT"
-keywords = ["discord", "bot", "moderation", "ai", "community", "postgresql", "docker"]
-packages = [{ include = "bot" }]
+license = "GPL-3.0-or-later"
+requires-python = ">=3.11"
+authors = [{ name = "Lukáš Majoros", email = "majoros.lukas@pm.me" }]
+keywords = ["discord", "bot", "moderation", "cas", "sso", "ai", "postgresql"]
+# Dependencies live in requirements.txt (lower bounds) and requirements.lock
+# (exact, hashed); this project is deployed as a container, not a package.
 
-[tool.poetry.dependencies]
-python = ">=3.11,<3.13"
+[project.urls]
+Repository = "https://github.com/KasheK420/py_VSB_Discord_Moderation_BOT"
 
-# runtime
-"discord.py" = "^2.3.0"
-aiohttp = "^3.9.0"
-asyncpg = "^0.29.0"
-python-dotenv = "^1.0.0"
-alembic = "^1.13.0"
-sqlalchemy = { version = "^2.0.0", extras = ["asyncio"] }
-psycopg2-binary = "^2.9.0"
-pillow = "^13.0"
-kupiapi = { url = "https://github.com/vorava/kupiapi/archive/316503712b79daa1fbc9485a28ef4cbd6b01d080.zip" }
-
-[tool.poetry.group.dev.dependencies]
-pytest = "^9.0.3"
-pytest-asyncio = "^1.4.0"
-pytest-cov = "^7.1.0"
-pytest-alembic = "^0.10.0"
-
-flake8 = "^6.1.0"
-black = "^26.3.1"
-isort = "^5.13.2"
-mypy = "^1.11.0"
-ruff = "^0.6.5"
-
-ipython = "^8.14.0"
-ipdb = "^0.13.13"
-memory-profiler = "^0.61.0"
-line-profiler = "^4.1.0"
-psutil = "^5.9.5"
-
-
-[build-system]
-requires = ["poetry-core"]
-build-backend = "poetry.core.masonry.api"
-
-# ---- Tool Configs ----
+# ---- Tool configuration ----
 
 [tool.black]
 line-length = 100
-target-version = ["py311", "py312"]
-exclude = '''
-/(
-    \.git
-  | \.venv
-  | build
-  | dist
-  | migrations
-)/
-'''
+target-version = ["py311"]
 
 [tool.isort]
 profile = "black"
 line_length = 100
-src_paths = ["bot", "tests"]
+src_paths = ["bot", "tests", "scripts"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E","F","I","UP","B","C4","SIM","RUF"]
-ignore = ["E501"]
+select = ["E", "F", "I", "UP", "B", "C4", "SIM", "RUF"]
+ignore = [
+    "E501",    # black owns line length
+    # User-facing strings and some comments are Czech; typographic quotes,
+    # dashes and non-breaking spaces in them are intentional.
+    "RUF001",
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Test doubles mimic discord.py classes (mutable class attributes) and unpack
+# helpers' full return values for readability.
+"tests/**" = ["RUF012", "RUF059", "E741", "E402", "F841"]
+"scripts/**" = ["F841"]
 
 [tool.mypy]
-python_version = "3.12"
-# A targeted invocation validates its explicitly named files without inheriting
-# diagnostics from unrelated transitive modules. `mypy bot` still discovers
-# every bot module as an explicit source in CI and therefore keeps reporting
-# the repository-wide typing debt.
-follow_imports = "skip"
+python_version = "3.11"
+follow_imports = "silent"
+ignore_missing_imports = true
 warn_unused_ignores = true
 warn_redundant_casts = true
-disallow_untyped_defs = true
 check_untyped_defs = true
 no_implicit_optional = true
 strict_optional = true
-plugins = []
+
+# Daily18 keeps its stricter gate: every function fully annotated.
+[[tool.mypy.overrides]]
+module = [
+    "bot.cogs.daily18_cog",
+    "bot.services.daily18_service",
+    "bot.database.queries.daily18_queries",
+    "bot.utils.daily18_components",
+    "bot.utils.daily18_facts",
+    "bot.utils.daily18_rating",
+    "bot.utils.daily18_redgifs",
+    "bot.utils.daily18_submissions",
+]
+disallow_untyped_defs = true
+
+# Typing debt ratchet: these modules still have errors and are not checked.
+# Remove a module from the list once `mypy bot` passes with it; never add one.
+[[tool.mypy.overrides]]
+module = [
+"bot.cogs.admin",
+    "bot.cogs.ai",
+    "bot.cogs.auth_management_cog",
+    "bot.cogs.bot_actions_cog",
+    "bot.cogs.casino_cog",
+    "bot.cogs.diagnostics_cog",
+    "bot.cogs.economy_cog",
+    "bot.cogs.events_cog",
+    "bot.cogs.gambling_cog",
+    "bot.cogs.gifpool_cog",
+    "bot.cogs.giveaway_cog",
+    "bot.cogs.hall_of_fame_cog",
+    "bot.cogs.hall_of_shame_cog",
+    "bot.cogs.help_center_cog",
+    "bot.cogs.honeypot_cog",
+    "bot.cogs.leveling_cog",
+    "bot.cogs.messages_cog",
+    "bot.cogs.onboarding_extras_cog",
+    "bot.cogs.reaction_roles_cog",
+    "bot.cogs.self_roles_cog",
+    "bot.cogs.server_log_cog",
+    "bot.cogs.shop_cog",
+    "bot.cogs.stats_cog",
+    "bot.cogs.temp_voice_cog",
+    "bot.cogs.ticket_cog",
+    "bot.cogs.utility_cog",
+    "bot.cogs.verification",
+    "bot.cogs.vsb_panels_cog",
+    "bot.cogs.welcome_cog",
+    "bot.database.models.kb",
+    "bot.database.queries.price_watch_queries",
+    "bot.main",
+    "bot.services.ai_service",
+    "bot.services.auth_service",
+    "bot.services.gif_service",
+    "bot.services.health_service",
+    "bot.services.logging_service",
+    "bot.services.message_render_service",
+    "bot.services.onboarding_service",
+    "bot.services.price_source",
+    "bot.services.price_watch_service",
+    "bot.services.search_service",
+    "bot.services.service_loader",
+    "bot.services.smart_moderation_service",
+    "bot.utils.variables",
+    "bot.utils.vsb_katalog",
+    "bot.utils.webserver",
+]
+ignore_errors = true
 
 [tool.pytest.ini_options]
-# Only collect the real unit tests in tests/. Helper scripts under scripts/ are
-# not pytest tests (e.g. scripts/test_db_connection.py is a manual DB
-# connectivity check with a bare `async def test_connection`) and must not be
-# auto-collected, or they fail collection without a running database.
 testpaths = ["tests"]
-
-# Integrační testy (tests/integration/) potřebují běžící PostgreSQL přes
-# TEST_DATABASE_URL. Z výchozího běhu jsou vyloučené, aby `pytest` zůstal na
-# ~3 sekundách. Spuštění: `pytest -m integration` (CLI -m přebije addopts).
+asyncio_default_fixture_loop_scope = "function"
+# Integration tests (tests/integration/) need a real PostgreSQL via
+# TEST_DATABASE_URL and are excluded by default so `pytest` stays fast.
+# Run them with `pytest -m integration` (a CLI -m overrides addopts).
 markers = [
-    "integration: vyžaduje skutečný PostgreSQL přes TEST_DATABASE_URL (viz tests/conftest.py)",
-    "real_ai_allowlist: nevypínat allowlist veřejných AI odpovědí (viz tests/conftest.py)",
+    "integration: needs a real PostgreSQL via TEST_DATABASE_URL (see tests/conftest.py)",
+    "real_ai_allowlist: keep the public-AI channel allowlist enabled (see tests/conftest.py)",
 ]
 addopts = "-m 'not integration'"

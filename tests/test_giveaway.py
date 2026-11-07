@@ -39,9 +39,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import bot.cogs.giveaway_cog as gw_mod  # noqa: E402
-from bot.cogs.giveaway_cog import MAX_WINNERS, GiveawayCog, GiveawayJoinView  # noqa: E402
-from bot.utils.utility_logic import draw_winners  # noqa: E402
+import bot.cogs.giveaway_cog as gw_mod
+from bot.cogs.giveaway_cog import MAX_WINNERS, GiveawayCog, GiveawayJoinView
+from bot.utils.utility_logic import draw_winners
 
 # --------------------------------------------------------------------------- #
 # Draw fairness (the helper itself is covered in tests/test_utility.py)

@@ -25,10 +25,10 @@ class AIPrefsQueries:
     async def ensure_schema(pool: asyncpg.Pool | None) -> None:
         """Create/upgrade the ai_user_prefs table. No-op without a pool.
 
-        2026-07-30: tabulka nese i dlouhodobou per-user paměť AI chatu
-        (``profile`` = trvalé instrukce a preference, ``topics`` = poslední
-        témata). ``language`` proto přestává být NOT NULL — řádek může vzniknout
-        kvůli paměti dřív, než si člověk nastaví jazyk.
+        2026-07-30: the table also holds the long-term per-user AI chat memory
+        (``profile`` = persistent instructions and preferences, ``topics`` = recent
+        topics). ``language`` is therefore no longer NOT NULL — a row can be
+        created for the memory before the person sets a language.
         """
         if pool is None:
             return
@@ -52,7 +52,7 @@ class AIPrefsQueries:
                 "ALTER TABLE ai_user_prefs "
                 "ADD COLUMN IF NOT EXISTS profile_updated_at TIMESTAMPTZ;"
             )
-            # Přímý režim, který si člověk zapíná sám (viz /ai mode).
+            # Direct mode ("přímý režim"), which people turn on themselves (see /ai mode).
             await conn.execute(
                 "ALTER TABLE ai_user_prefs "
                 "ADD COLUMN IF NOT EXISTS primy_rezim BOOLEAN NOT NULL DEFAULT FALSE;"
@@ -90,8 +90,8 @@ class AIPrefsQueries:
     async def delete_language(pool: asyncpg.Pool | None, user_id: str) -> None:
         """Clear a user's language preference (back to auto/config default).
 
-        UPDATE, ne DELETE: v řádku od 2026-07-30 bydlí i paměť chatu a smazání
-        jazyka ji nesmí vzít s sebou.
+        UPDATE, not DELETE: since 2026-07-30 the row also holds the chat memory,
+        and clearing the language must not take it along.
         """
         if pool is None:
             return
@@ -100,11 +100,11 @@ class AIPrefsQueries:
                 "UPDATE ai_user_prefs SET language = NULL WHERE user_id=$1", str(user_id)
             )
 
-    # ---- dlouhodobá paměť chatu (profil + témata) ----
+    # ---- long-term chat memory (profile + topics) ----
 
     @staticmethod
     async def get_memory(pool: asyncpg.Pool | None, user_id: str) -> tuple[str, list[str]]:
-        """(profil, témata) uživatele; prázdné hodnoty, když nic není."""
+        """The user's (profile, topics); empty values when there is nothing."""
         if pool is None:
             return "", []
         async with pool.acquire() as conn:
@@ -130,7 +130,7 @@ class AIPrefsQueries:
     async def upsert_memory(
         pool: asyncpg.Pool | None, user_id: str, profile: str, topics: list[str]
     ) -> None:
-        """Zapíše profil a témata; jazyk řádku nechává být."""
+        """Write the profile and topics; leaves the row's language alone."""
         if pool is None:
             return
         import json
@@ -152,7 +152,7 @@ class AIPrefsQueries:
 
     @staticmethod
     async def delete_memory(pool: asyncpg.Pool | None, user_id: str) -> None:
-        """Vymaže paměť (profil i témata); jazykovou preferenci nechává."""
+        """Clear the memory (profile and topics); keeps the language preference."""
         if pool is None:
             return
         async with pool.acquire() as conn:
@@ -164,10 +164,11 @@ class AIPrefsQueries:
 
     @staticmethod
     async def get_primy_rezim(pool: asyncpg.Pool | None, user_id: str) -> bool:
-        """Má tenhle člověk zapnutý přímý režim?
+        """Does this person have direct mode turned on?
 
-        Bez databáze se vrací False. Výchozí stav je zdvořilý asistent — kdo
-        chce jiný, řekne si o něj sám a je o tom záznam.
+        Without a database this returns False. The default is a polite assistant —
+        anyone who wants something else asks for it themselves and there is a
+        record of it.
         """
         if pool is None:
             return False

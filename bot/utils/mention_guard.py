@@ -1,81 +1,83 @@
 # bot/utils/mention_guard.py
 #
-# Aby bot nikdy nikoho neoznačil, kdo si to nezaslouží — a hlavně nikdy
-# nepingnul @everyone ani roli.
+# Makes sure the bot never mentions anyone who does not deserve it, and above
+# all never pings @everyone or a role.
 #
-# Proč to vzniklo
+# Why this exists
 # ---------------
-# 2026-08-03 se lidem na serveru povedlo přesvědčit AI, aby v odpovědích
-# nahrazovala podstatná jména textem `<@336163891417710604>`. Bot poslušně začal
-# psát cizí uživatelské zmínky. Prompt injection tohohle druhu se nedá spolehlivě
-# zastavit tím, že se modelu řekne „nedělej to" — model je od toho, aby
-# poslouchal, a útočník píše instrukce ve stejném kanálu jako zadavatel.
-# Spolehlivá je až vrstva *pod* modelem: co projde ven, prochází tudy.
+# On 2026-08-03 people on the server managed to convince the AI to replace nouns
+# in its replies with the text `<@336163891417710604>`. The bot obediently started
+# writing other users' mentions. This kind of prompt injection cannot be reliably
+# stopped by telling the model "don't do that": the model's job is to obey, and
+# the attacker writes instructions in the same channel as the operator. Only a
+# layer *below* the model is reliable: whatever goes out passes through here.
 #
-# Dvě nezávislé pojistky
-# ----------------------
-# 1. ``SAFE_MENTIONS`` jako výchozí hodnota celého bota. Discord pak ping
-#    @everyone/@here/role odmítne na svojí straně, ať je v textu cokoli.
-# 2. ``neutralize_mentions`` na text od AI. To řeší i to, co první vrstva neumí:
-#    zmínka bez pingu se pořád **vykreslí** jako modrý odkaz na člověka, takže
-#    to vypadá, že o něm bot mluví. Sám o sobě je to zneužitelné (šikana,
-#    předstírání, že někoho bot obvinil) a v logu se to špatně dohledává.
+# Two independent safeguards
+# --------------------------
+# 1. ``SAFE_MENTIONS`` as the default for the whole bot. Discord then refuses to
+#    ping @everyone/@here/roles on its side, whatever the text contains.
+# 2. ``neutralize_mentions`` on AI text. This also covers what the first layer
+#    cannot: a mention without a ping is still **rendered** as a blue link to the
+#    person, so it looks like the bot is talking about them. That alone is
+#    abusable (harassment, pretending the bot accused someone) and hard to trace
+#    in the log.
 #
-# Proč obojí, když druhé stačí
-# ----------------------------
-# První vrstva chrání i kód, který teprve vznikne, a nezávisí na tom, že si na
-# ni někdo vzpomene. Druhá chrání před vykreslením, ale platí jen tam, kde ji
-# někdo zavolá. Ani jedna z nich nestačí sama.
+# Why both, when the second is enough
+# -----------------------------------
+# The first layer also protects code that does not exist yet and does not rely
+# on anyone remembering it. The second prevents rendering, but only applies where
+# someone calls it. Neither is sufficient on its own.
 from __future__ import annotations
 
 import re
 
 import discord
 
-#: Výchozí povolení zmínek pro celého bota.
+#: Default allowed mentions for the whole bot.
 #:
-#: **Pozor na past v discord.py:** ``AllowedMentions(users=True)`` NEznamená
-#: „jen uživatelé". Nevyplněná pole mají sentinel, který se překládá na
-#: povoleno, takže samotný takový zápis vyrobí ``parse: [everyone, users,
-#: roles]``. Zachraňuje to až tenhle default — discord.py obojí slučuje a
-#: nevyplněná pole spadnou sem. Proto tuhle hodnotu měnit jen s vědomím, že
-#: platí i pro volání, která si myslí, že jsou v bezpečí.
+#: **Beware of a discord.py trap:** ``AllowedMentions(users=True)`` does NOT mean
+#: "users only". Unset fields hold a sentinel that translates to allowed, so
+#: that call alone produces ``parse: [everyone, users, roles]``. Only this
+#: default saves the day: discord.py merges the two and unset fields fall back
+#: to it. So only change this value knowing that it also applies to calls that
+#: think they are safe.
 SAFE_MENTIONS = discord.AllowedMentions(
-    everyone=False,  # @everyone a @here — bot je nepingne nikdy
-    roles=False,  # role se pingají jen tam, kde se to výslovně povolí
-    users=True,  # zmínky lidí zůstávají (výherci soutěží, upozornění)
+    everyone=False,  # @everyone and @here: the bot never pings them
+    roles=False,  # roles are pinged only where explicitly allowed
+    users=True,  # user mentions stay (contest winners, notifications)
     replied_user=True,
 )
 
-#: Zmínka role. Musí se zkoušet dřív než uživatelská — liší se jen znakem `&`.
+#: Role mention. Must be tried before the user one; they differ only by `&`.
 _ROLE_RE = re.compile(r"<@&(\d+)>")
 
-#: Zmínka uživatele; `<@!id>` je starší tvar pro člena se serverovou přezdívkou.
+#: User mention; `<@!id>` is the older form for a member with a server nickname.
 _USER_RE = re.compile(r"<@!?(\d+)>")
 
-#: Zmínka kanálu se nechává být — kanál se „pingnout" nedá a odkaz je užitečný.
+#: Channel mentions are left alone: a channel cannot be "pinged" and the link is useful.
 
-#: Hromadné zmínky. Zvlášť, protože nemají špičaté závorky.
+#: Mass mentions. Separate, because they have no angle brackets.
 _MASS_RE = re.compile(r"@(everyone|here)\b", re.IGNORECASE)
 
-#: Znak nulové šířky. Rozbije token tak, že ho Discord nerozpozná, ale člověk
-#: přečte text beze změny.
+#: Zero-width space. Breaks the token so Discord does not recognize it, while a
+#: human reads the text unchanged.
 _ZWSP = "​"
 
 
 def neutralize_mentions(text: str) -> str:
-    """Zbaví text všeho, čím by mohl někoho označit.
+    """Strip the text of everything that could mention someone.
 
-    Určeno pro **výstup modelu**, ne pro obsah od lidí: cokoli, co AI vygeneruje,
-    se posílá skrz tohle.
+    Intended for **model output**, not for content from people: anything the AI
+    generates is sent through this.
 
-    Zmínky se nahrazují čitelným popisem, ne jen rozbitým tokenem. Kdyby se
-    nechalo `<@123>` s vloženou mezerou nulové šířky, čtenář by viděl surové ID
-    a nevěděl by, co s tím; `@uživatel` řekne, co se dělo, a nedá se na to
-    kliknout.
+    Mentions are replaced with a readable description, not just a broken token.
+    If `<@123>` were left with an inserted zero-width space, the reader would see
+    a raw ID and not know what to make of it; `@uživatel` says what happened and
+    cannot be clicked.
 
-    ``@everyone`` a ``@here`` se naopak jen rozbijí, protože ta slova mají
-    v běžné větě smysl a přepisovat je by měnilo význam.
+    ``@everyone`` and ``@here``, on the other hand, are only broken, because
+    those words make sense in an ordinary sentence and rewriting them would
+    change the meaning.
     """
     if not text:
         return text
@@ -85,7 +87,7 @@ def neutralize_mentions(text: str) -> str:
 
 
 def contains_mention(text: str) -> bool:
-    """Obsahuje text něco, čím by šlo někoho označit? Pro logování a testy."""
+    """Does the text contain anything that could mention someone? For logging and tests."""
     if not text:
         return False
     return bool(_ROLE_RE.search(text) or _USER_RE.search(text) or _MASS_RE.search(text))
