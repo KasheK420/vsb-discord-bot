@@ -88,10 +88,12 @@ async def wait_for_nudge(target: str, timeout: float) -> bool:
         await asyncio.sleep(timeout)
         return False
     event = event_for(name)
+    # asyncio.timeout, not wait_for: on Python 3.11 wait_for swallows a
+    # cancel that arrives while the event is being set (fixed in 3.12), so a
+    # nudge during cog_unload left the loop running forever.
     try:
-        await asyncio.wait_for(event.wait(), timeout=timeout)
-    except asyncio.CancelledError:
-        raise
+        async with asyncio.timeout(timeout):
+            await event.wait()
     except TimeoutError:
         # asyncio.TimeoutError is an alias of TimeoutError on 3.11+.
         return False

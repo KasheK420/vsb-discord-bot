@@ -11,6 +11,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # The suite takes ~15 s; a hang (e.g. a lost cancellation) must not burn hours.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
