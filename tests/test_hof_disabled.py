@@ -19,6 +19,7 @@ def _config(**overrides):
         fame_proposal_threshold=5,
         fame_max_age_days=7,
         guild_id=1,
+        hall_of_fame_excluded_channel_ids=[690424189173235763],
     )
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -52,7 +53,35 @@ async def test_enabled_hof_schedules_one_check_per_message(monkeypatch):
     await cog.on_raw_reaction_add(_payload(member=SimpleNamespace(bot=True)))
     await cog.on_raw_reaction_add(_payload(guild_id=2))
     await cog.on_raw_reaction_add(_payload(channel_id=321))  # the Hall itself
+    await cog.on_raw_reaction_add(_payload(channel_id=690424189173235763))  # owner-excluded
     assert calls == [(10, 123)]
+
+
+def test_excluded_channel_default_and_its_threads(monkeypatch):
+    import discord
+
+    from bot.utils.config import Config
+
+    monkeypatch.delenv("HALL_OF_FAME_EXCLUDED_CHANNEL_IDS", raising=False)
+    assert 690424189173235763 in Config().hall_of_fame_excluded_channel_ids
+
+    the_guild = SimpleNamespace(default_role=object())
+    the_parent = _Channel(id=690424189173235763, guild=the_guild, nsfw=False, public=True)
+
+    class FakeThread(discord.Thread):
+        # Plain class attributes shadow the read-only Thread properties.
+        id = 5
+        guild = the_guild
+        parent = the_parent
+        nsfw = False
+
+        def __init__(self) -> None:
+            pass
+
+        def is_private(self) -> bool:
+            return False
+
+    assert not is_public_source(FakeThread(), {690424189173235763})
 
 
 @pytest.mark.asyncio
