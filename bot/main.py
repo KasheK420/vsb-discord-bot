@@ -549,7 +549,14 @@ class VSBBot(commands.Bot):
             )
 
     async def close(self):
-        """Clean shutdown"""
+        """Clean shutdown. Idempotent: SIGTERM and main()'s finally both call
+        it, and the second caller just waits for the first run to finish."""
+        task = getattr(self, "_shutdown_task", None)
+        if task is None:
+            task = self._shutdown_task = asyncio.ensure_future(self._shutdown())
+        await asyncio.shield(task)
+
+    async def _shutdown(self):
         logger.info("Bot shutting down...")
 
         if self.embed_logger:
@@ -610,16 +617,33 @@ class VSBBot(commands.Bot):
         # Cog unload hooks (health, ip-ban, daily18, task loops…) still need
         # the DB pool and the log sink. BotBase.close() would only run them
         # after both are gone, so remove the cogs here first.
+        # Docker gives us 10 s after SIGTERM; one stuck unload hook must not eat
+        # all of it. asyncio.wait (unlike wait_for) does not block on a hook
+        # that ignores cancellation.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 4.0
         for cog_name in tuple(self.cogs):
-            try:
-                await asyncio.wait_for(self.remove_cog(cog_name), timeout=3.0)
-            except Exception as e:
-                logger.error(f"Error unloading cog {cog_name}: {e}")
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                logger.warning("Cog unload budget exhausted; skipping %s and the rest", cog_name)
+                break
+            started = loop.time()
+            unload = asyncio.ensure_future(self.remove_cog(cog_name))
+            done, _ = await asyncio.wait({unload}, timeout=min(remaining, 2.0))
+            took = loop.time() - started
+            if not done:
+                unload.cancel()
+                logger.warning("Cog %s unload timed out after %.1fs", cog_name, took)
+            elif unload.exception() is not None:
+                logger.error(f"Error unloading cog {cog_name}: {unload.exception()}")
+            elif took > 0.5:
+                logger.info("Cog %s unloaded in %.1fs", cog_name, took)
+        logger.info("Shutdown: cogs unloaded")
 
         try:
             from bot.utils.background import drain
 
-            await drain(timeout=5.0)
+            await drain(timeout=2.0)
         except Exception as e:
             logger.error(f"Error draining background tasks: {e}")
 
@@ -649,6 +673,7 @@ class VSBBot(commands.Bot):
             await self.db_service.close()
         except Exception as e:
             logger.error(f"Error closing database: {e}")
+        logger.info("Shutdown: gateway and database closed")
 
 
 async def main():
@@ -706,8 +731,9 @@ async def main():
         logger.error(f"Bot crashed with error: {e}")
         logger.exception("Bot crash traceback:")
     finally:
-        if not bot.is_closed():
-            await bot.close()
+        # Also when SIGTERM already started close(): bot.start() returns as
+        # soon as the gateway drops, and asyncio.run() would cancel the rest.
+        await bot.close()
         logger.info("Bot shutdown complete")
 
 
