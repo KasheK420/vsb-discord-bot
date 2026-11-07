@@ -256,13 +256,10 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
 
         # Import and add cogs
         from bot.cogs.auth_management_cog import AuthManagementCog
-        from bot.cogs.casino_cog import CasinoCog
         from bot.cogs.economy_cog import EconomyCog
-        from bot.cogs.gambling_cog import GamblingCog
         from bot.cogs.hall_of_fame_cog import HallOfFameCog
         from bot.cogs.hall_of_shame_cog import HallOfShameCog
         from bot.cogs.health_cog import HealthCog
-        from bot.cogs.shop_cog import ShopCog
         from bot.cogs.welcome_cog import WelcomeCog
 
         # Each cog wrapped individually so one bad cog cannot abort the rest
@@ -294,9 +291,9 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
 
         set_shame_reporter(ShameReporter(bot, getattr(bot.config, "hall_of_shame_channel_id", 0)))
         await _try_add("EconomyCog", lambda: EconomyCog(bot))
-        await _try_add("GamblingCog", lambda: GamblingCog(bot))
-        await _try_add("ShopCog", lambda: ShopCog(bot))
-        await _try_add("CasinoCog", lambda: CasinoCog(bot))
+        # /casino, /gamble and /shop are switched off (owner decision
+        # 2026-11-07). The cogs and their tables stay, so turning them back on
+        # is just re-adding the three _try_add lines.
         await _try_add("HealthCog", lambda: HealthCog(bot, bot.config))
         await _try_add(
             "AuthManagementCog",

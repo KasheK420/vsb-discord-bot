@@ -878,7 +878,7 @@ class DiagnosticsCog(commands.Cog):
             gobj = discord.Object(id=int(getattr(self.bot.config, "guild_id", 0) or 0))
             cmds = self.bot.tree.get_commands(guild=gobj)
             cmd_names = {c.name for c in cmds}
-            wanted = {"mod", "ai", "casino", "auth", "verify", "diag"}
+            wanted = {"mod", "ai", "auth", "verify", "diag"}
             present = wanted & cmd_names
             missing = wanted - cmd_names
             ok = n_cogs > 0 and not missing
