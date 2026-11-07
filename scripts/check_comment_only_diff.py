@@ -49,7 +49,8 @@ def main() -> int:
         except subprocess.CalledProcessError:
             continue  # new file
         try:
-            new = open(path, encoding="utf-8").read()
+            with open(path, encoding="utf-8") as fh:
+                new = fh.read()
         except FileNotFoundError:
             continue  # deleted file
         try:
