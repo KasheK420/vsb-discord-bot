@@ -1,16 +1,17 @@
 # bot/cogs/server_log_cog.py
 #
-# ServerLogCog (W5 — strukturované server logování).
+# ServerLogCog (W5 — structured server logging).
 #
-# Posílá strukturované embedy do log kanálu o dění na serveru:
-#   * on_message_delete / on_message_edit  (kdo, kde, before/after, redakce odkazů)
-#   * on_member_join / on_member_remove    (stáří účtu, počet členů)
-#   * on_member_update                     (změny rolí, nickname)
-#   * on_voice_state_update                (join / leave / move ve voice)
+# Sends structured embeds about server activity to the log channel:
+#   * on_message_delete / on_message_edit  (who, where, before/after, link redaction)
+#   * on_member_join / on_member_remove    (account age, member count)
+#   * on_member_update                     (role changes, nickname)
+#   * on_voice_state_update                (join / leave / move in voice)
 #
-# Vše je tolerantní (try/except, neshazuje bota), respektuje lehký rate-limit,
-# ignoruje boty a používá tz-aware časy. Kanál se bere z konfigurace
-# (`admin_log_channel_id`) nebo z env `SERVER_LOG_CHANNEL_ID` (má přednost).
+# Everything is fault-tolerant (try/except, never takes the bot down), respects a
+# light rate limit, ignores bots and uses tz-aware times. The channel comes from
+# the config (`admin_log_channel_id`) or from the env `SERVER_LOG_CHANNEL_ID`
+# (which takes precedence).
 from __future__ import annotations
 
 import logging
@@ -27,7 +28,7 @@ from ..services.logging_service import LogCategory, LogLevel
 
 logger = logging.getLogger(__name__)
 
-# Detekce odkazů — pro "redakci" (zalomení do code-blocku, ať se needění embedy/pingy).
+# Link detection — for "redaction" (wrapping in a code block so no embeds/pings unfurl).
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _INVITE_RE = re.compile(r"(discord\.gg/\S+|discord(?:app)?\.com/invite/\S+)", re.IGNORECASE)
 
@@ -37,8 +38,8 @@ def _utcnow() -> datetime:
 
 
 def redact_links(text: str | None) -> str:
-    """Zneškodní odkazy v textu — obalí je do `inline code`, aby Discord
-    nedělal embedy ani klikací pozvánky v log kanálu. Vrací bezpečný text."""
+    """Defuse links in the text — wrap them in `inline code` so Discord does not
+    create embeds or clickable invites in the log channel. Returns safe text."""
     if not text:
         return ""
     text = _INVITE_RE.sub(lambda m: f"`{m.group(0)}`", text)
@@ -47,7 +48,7 @@ def redact_links(text: str | None) -> str:
 
 
 def truncate(text: str | None, limit: int = 1024) -> str:
-    """Ořízne text na Discord limit pole embedu (s elipsou)."""
+    """Truncate text to the Discord embed field limit (with an ellipsis)."""
     if not text:
         return "—"
     text = str(text)
@@ -56,25 +57,26 @@ def truncate(text: str | None, limit: int = 1024) -> str:
     return text[: limit - 1] + "…"
 
 
-# Události, které nejdou do Discordu, se posílají sem — `bot_log_sink` je
-# odveze do `bot_logs` a web (`/administrace/logy`) je ukáže. Bez tohohle by
-# vypnutý přepínač znamenal, že se událost ztratí úplně: handler se ukončil
-# hned na začátku a do databáze nikdy nic nezapsal. Komentář u přepínačů přitom
-# sliboval, že „historie je celá na webu" — což bez tohohle nebyla pravda.
+# Events that do not go to Discord are sent here — `bot_log_sink` carries them
+# to `bot_logs` and the web (`/administrace/logy`) shows them. Without this, a
+# disabled switch meant the event was lost entirely: the handler returned right
+# at the start and never wrote anything to the database. Meanwhile the comment by
+# the switches promised that "the full history is on the web" — which was not
+# true without this.
 _db_only_logger = logging.getLogger("bot.log.web_only")
 
 
 def _log_db_only(kind: str, **fields) -> None:
-    """Zapíše serverovou událost jen do databáze (ne do Discordu)."""
+    """Write a server event to the database only (not to Discord)."""
     try:
         parts = " ".join(f"{k}={v}" for k, v in fields.items() if v not in (None, ""))
         _db_only_logger.info("[ServerLog] %s %s", kind, parts)
-    except Exception:  # logování nesmí shodit handler události
+    except Exception:  # logging must not take down the event handler
         pass
 
 
 def _env_flag(name: str, default: bool = True) -> bool:
-    """Přečte boolean přepínač z env (``1/0/true/false/yes/no``)."""
+    """Read a boolean switch from env (``1/0/true/false/yes/no``)."""
     raw = os.getenv(name)
     if raw is None or raw.strip() == "":
         return default
@@ -82,7 +84,7 @@ def _env_flag(name: str, default: bool = True) -> bool:
 
 
 def account_age_days(created_at: datetime, now: datetime | None = None) -> int:
-    """Stáří účtu ve dnech (tz-aware). Pomocná čistá funkce pro logy/testy."""
+    """Account age in days (tz-aware). Pure helper function for logs/tests."""
     now = now or _utcnow()
     if created_at.tzinfo is None:
         created_at = created_at.replace(tzinfo=UTC)
@@ -90,7 +92,7 @@ def account_age_days(created_at: datetime, now: datetime | None = None) -> int:
 
 
 def diff_roles(before: list[int], after: list[int]) -> tuple[list[int], list[int]]:
-    """Vrátí (přidané_role_ids, odebrané_role_ids) jako čistá funkce."""
+    """Return (added_role_ids, removed_role_ids) as a pure function."""
     bset, aset = set(before), set(after)
     added = sorted(aset - bset)
     removed = sorted(bset - aset)
@@ -98,9 +100,9 @@ def diff_roles(before: list[int], after: list[int]) -> tuple[list[int], list[int
 
 
 class ServerLogCog(commands.Cog):
-    """Strukturované logování serverového dění do log kanálu."""
+    """Structured logging of server activity to the log channel."""
 
-    # Jednoduchý rate-limit, ať se log kanál nezahltí (např. při hromadných editacích).
+    # Simple rate limit so the log channel is not flooded (e.g. during mass edits).
     _MAX_PER_WINDOW = 25
     _WINDOW_SECONDS = 10
 
@@ -120,14 +122,15 @@ class ServerLogCog(commands.Cog):
         self.log_channel_id = chan_id
         self._recent_sends: deque[float] = deque()
 
-        # Konfigurovatelné: co všechno logovat (env přepínače, výchozí zapnuto).
-        # Výchozí hodnoty se 2026-08 obrátily u dvou nejobjemnějších kategorií.
-        # Do Discordu tekl každý smazaný a upravený příspěvek a každý přesun
-        # mezi voice kanály — odtud 112 × HTTP 429 za týden, tedy zahozené
-        # embedy včetně těch, na kterých záleží. Obojí je navíc citlivé: obsah
-        # smazaných zpráv končil v kanálu, kam vidí celý server.
-        # Historie je celá na webu (`/administrace/logy`); kdo ji chce i
-        # v Discordu, zapne si SERVER_LOG_MESSAGES=1 / SERVER_LOG_VOICE=1.
+        # Configurable: what to log (env switches, on by default).
+        # In 2026-08 the defaults were flipped for the two highest-volume
+        # categories. Every deleted and edited post and every move between voice
+        # channels flowed into Discord — hence 112 × HTTP 429 per week, i.e.
+        # dropped embeds, including the ones that matter. Both are also
+        # sensitive: the content of deleted messages ended up in a channel the
+        # whole server can see.
+        # The full history is on the web (`/administrace/logy`); anyone who wants
+        # it in Discord too can set SERVER_LOG_MESSAGES=1 / SERVER_LOG_VOICE=1.
         self._log_messages = _env_flag("SERVER_LOG_MESSAGES", default=False)
         self._log_members = _env_flag("SERVER_LOG_MEMBERS")
         self._log_roles = _env_flag("SERVER_LOG_ROLES")
@@ -135,7 +138,7 @@ class ServerLogCog(commands.Cog):
 
     # --------------------------------------------------------------- helpers #
     def _rate_ok(self) -> bool:
-        """Lehký posuvný rate-limit, ať nehammerujeme log kanál."""
+        """Light sliding-window rate limit so we do not hammer the log channel."""
         now = time.monotonic()
         while self._recent_sends and (now - self._recent_sends[0]) > self._WINDOW_SECONDS:
             self._recent_sends.popleft()
@@ -158,17 +161,17 @@ class ServerLogCog(commands.Cog):
         return None
 
     async def _send(self, embed: discord.Embed) -> None:
-        """Pošle embed do log kanálu. Preferuje EmbedLogger a jeho kategorii
-        SERVER (vlákno „Server Events" + dedup + sdílený rate-limit), jinak
-        přímý channel.send. Nikdy nevyhazuje."""
+        """Send an embed to the log channel. Prefers EmbedLogger and its SERVER
+        category (the "Server Events" thread + dedup + shared rate limit),
+        otherwise a direct channel.send. Never raises."""
         try:
             if not self._rate_ok():
                 logger.debug("[ServerLog] rate-limited, embed dropped")
                 return
             logger_obj = getattr(self.bot, "embed_logger", None) or self.embed_logger
             if logger_obj is not None and hasattr(logger_obj, "_route"):
-                # Routuj přes kategorii SERVER do jejího vlákna (s dedup TTL),
-                # ne přes _safe_send, který posílá vždy do root kanálu.
+                # Route via the SERVER category into its thread (with dedup TTL),
+                # not via _safe_send, which always posts to the root channel.
                 await logger_obj._route(
                     LogCategory.SERVER,
                     embed,
@@ -177,12 +180,12 @@ class ServerLogCog(commands.Cog):
                 )
                 return
             if logger_obj is not None:
-                # Starší logger bez _route — bezpečný fallback.
+                # Older logger without _route — safe fallback.
                 await logger_obj._safe_send(embed)
                 return
             chan = await self._resolve_channel()
             if chan is not None:
-                # allowed_mentions=none → log nikdy nikoho nepingne (i mimo embed).
+                # allowed_mentions=none → the log never pings anyone (even outside the embed).
                 await chan.send(
                     embed=embed,
                     allowed_mentions=discord.AllowedMentions.none(),
@@ -219,7 +222,7 @@ class ServerLogCog(commands.Cog):
                     priloh=len(message.attachments or []),
                 )
                 return
-            # Prázdné smazání (jen embed/příloha, žádný text a žádné přílohy) přeskoč.
+            # Skip empty deletions (embed only, no text and no attachments).
             if not message.content and not message.attachments:
                 return
             embed = self._base_embed("Zpráva smazána", LogLevel.WARNING)
@@ -255,7 +258,7 @@ class ServerLogCog(commands.Cog):
                         po=truncate(after.content or "", 300),
                     )
                 return
-            # Ignoruj falešné edity (embed unfurl bez změny obsahu).
+            # Ignore fake edits (embed unfurl without a content change).
             if before.content == after.content:
                 return
             embed = self._base_embed("Zpráva upravena", LogLevel.INFO)
@@ -276,8 +279,8 @@ class ServerLogCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_bulk_message_delete(self, messages: list[discord.Message]) -> None:
-        """Hromadné smazání (purge / mod nástroj) — jeden souhrnný embed,
-        ať se log kanál nezahltí jednotlivými ``on_message_delete``."""
+        """Bulk deletion (purge / mod tool) — one summary embed, so the log
+        channel is not flooded with individual ``on_message_delete`` events."""
         try:
             if not messages:
                 return
@@ -293,12 +296,12 @@ class ServerLogCog(commands.Cog):
             if getattr(first, "guild", None) is None:
                 return
             channel = getattr(first, "channel", None)
-            # Spočítej jen ne-botí zprávy do náhledu, ale celkový počet ukaž celý.
+            # Only non-bot messages go into the preview, but show the full total count.
             human = [m for m in messages if not self._is_bot_author(m)]
             embed = self._base_embed("Hromadné smazání zpráv", LogLevel.WARNING)
             embed.add_field(name="Kanál", value=getattr(channel, "mention", "—"), inline=True)
             embed.add_field(name="Počet zpráv", value=str(len(messages)), inline=True)
-            # Náhled posledních pár smazaných zpráv (ořezaný).
+            # Preview of the last few deleted messages (truncated).
             preview_lines = []
             for m in human[:10]:
                 author = getattr(getattr(m, "author", None), "display_name", "?")
@@ -370,7 +373,7 @@ class ServerLogCog(commands.Cog):
             embed = self._base_embed("Člen upraven", LogLevel.INFO)
             embed.add_field(name="Uživatel", value=f"{after.mention} (`{after.id}`)", inline=False)
 
-            # Nickname (součást "members")
+            # Nickname (part of "members")
             if self._log_members and before.nick != after.nick:
                 changes = True
                 embed.add_field(
@@ -379,7 +382,7 @@ class ServerLogCog(commands.Cog):
                     inline=False,
                 )
 
-            # Role
+            # Roles
             added, removed = (
                 diff_roles([r.id for r in before.roles], [r.id for r in after.roles])
                 if self._log_roles
@@ -401,7 +404,7 @@ class ServerLogCog(commands.Cog):
                 )
 
             if not changes:
-                return  # nic zajímavého (např. status/aktivita) — nelogujeme
+                return  # nothing interesting (e.g. status/activity) — not logged
             embed.set_footer(text="Server Log • member_update")
             await self._send(embed)
         except Exception as e:
@@ -429,7 +432,7 @@ class ServerLogCog(commands.Cog):
             bchan = before.channel
             achan = after.channel
             if bchan == achan:
-                return  # mute/deaf/stream toggle — nelogujeme (šum)
+                return  # mute/deaf/stream toggle — not logged (noise)
 
             if bchan is None and achan is not None:
                 title, level, detail = "Voice — připojení", LogLevel.SUCCESS, achan.mention

@@ -1,35 +1,37 @@
-# Znalostní báze bota
+# Bot knowledge base
 
-Každý soubor `*.md` v téhle složce se při startu bota nahraje do tabulky
-`kb_articles` a AI z něj čerpá u zmínek, `/ai ask`, soukromých odpovědí
-a v help-center fóru. Stačí soubor upravit, commitnout a nasadit; články,
-které ze složky zmizí, bot sám smaže. Ručně přidané články (`/kb-admin add`)
-synchronizace nemění.
+Every `*.md` file in this folder is loaded into the `kb_articles` table when the
+bot starts, and the AI draws on it for mentions, `/ai ask`, private replies and in
+the help-center forum. Just edit the file, commit and deploy; articles that
+disappear from the folder are deleted by the bot automatically. Manually added
+articles (`/kb-admin add`) are not affected by the sync.
 
-## Formát
+## Format
 
 ```markdown
-# Hlavní název
-url: https://odkaz.ke.zdroji      (nepovinné)
-tags: edison, zápis, předměty      (nepovinné, pomáhá vyhledávání)
+# Main title
+url: https://link.to.source      (optional)
+tags: edison, zápis, předměty     (optional, helps search)
 
-Úvodní text…
+Intro text…
 
-## Podsekce
-Text podsekce…
+## Subsection
+Subsection text…
 ```
 
-Každá sekce `##` je samostatný článek („Hlavní název - Podsekce“). Piš proto
-krátké sekce k jedné otázce: vyhledávání vrátí jen tu sekci a model dostane
-nejvýš ~900 znaků z každé nalezené.
+Each `##` section is a separate article ("Main title - Subsection"). So write
+short sections, each answering one question: search returns only that section,
+and the model gets at most ~900 characters from each match.
 
-## Co sem patří
+## What belongs here
 
-- ověřené informace: studijní řád, harmonogram, kontakty na studijní oddělení,
-  návody (EDISON, SSO, Wi-Fi, tisk), pravidla a fungování Discordu,
-- vždy s odkazem na oficiální zdroj (`url:`), aby šlo údaj ověřit.
+- verified information: study regulations, the academic calendar, contacts for
+  the study department, guides (EDISON, SSO, Wi-Fi, printing), rules and how the
+  Discord works,
+- always with a link to the official source (`url:`), so the information can be
+  verified.
 
-Nepiš sem nic, co se rychle mění a nikdo to nebude udržovat (termíny konkrétních
-zkoušek, rozvrhy). Osobní údaje sem nepatří.
+Don't put anything here that changes quickly and that nobody will maintain
+(dates of specific exams, timetables). Personal data does not belong here.
 
-Hledání: `/kb faq dotaz` (kdokoli), `/kb-admin search dotaz` (správci).
+Search: `/kb faq query` (anyone), `/kb-admin search query` (admins).

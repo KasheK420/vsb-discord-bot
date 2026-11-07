@@ -116,11 +116,11 @@ def resolve_client_ip(remote: str | None, headers) -> str | None:
     return remote
 
 
-# Roboti, kteří si sami od sebe stahují adresy, na které narazí. Callback je
-# jednorázový, takže robot, který ho načte dřív než člověk, mu ověření sebere.
-# Seznam je záměrně široký a hledá se v něm podřetězec — falešně pozitivní
-# robot přijde nanejvýš o neutrální 200, falešně negativní člověk přijde
-# o ověření.
+# Robots that fetch any URL they come across on their own. The callback is
+# single-use, so a robot that loads it before the human steals their
+# verification. The list is deliberately broad and matched as substrings — a
+# false-positive robot loses at most a neutral 200, a false-negative human loses
+# their verification.
 _BOT_UA_MARKERS = (
     "google-read-aloud",
     "googlebot",
@@ -152,24 +152,25 @@ _BOT_UA_MARKERS = (
 
 
 def is_bot_user_agent(user_agent: str | None) -> bool:
-    """Je to robot, kterému se callback zpracovávat nemá? Čistá funkce."""
+    """Is this a robot whose callback must not be processed? Pure function."""
     if not user_agent:
-        # Prohlížeč se vždy představí. Prázdný User-Agent u callbacku je
-        # skript nebo skener, ne student.
+        # A browser always identifies itself. An empty User-Agent on the
+        # callback is a script or a scanner, not a student.
         return True
     ua = user_agent.lower()
     return any(marker in ua for marker in _BOT_UA_MARKERS)
 
 
 def _failure_reference_block(ref: str, ticket_url: str | None = None) -> str:
-    """Blok s kódem chyby, který jde označit a zkopírovat.
+    """A block with the error code that can be selected and copied.
 
-    Smysl: člověk, kterému ověření selhalo z našeho důvodu, nemá co řešit sám.
-    Potřebuje jedinou věc — něco, co pošle moderátorům, aby to našli. Kód je
-    zároveň v automaticky založeném tiketu, takže admin nemusí nic dohledávat.
+    Purpose: someone whose verification failed for a reason on our side has
+    nothing to fix themselves. They need just one thing — something to send to
+    the moderators so they can find it. The code is also in the automatically
+    created ticket, so the admin does not have to look anything up.
 
-    `user-select: all` znamená, že jedno kliknutí označí celý kód; na mobilu
-    je to rozdíl mezi „zkopíruju" a „přepíšu s překlepem".
+    `user-select: all` means a single click selects the whole code; on mobile
+    that is the difference between "I copy it" and "I retype it with a typo".
     """
     odkaz = ""
     if ticket_url:
@@ -194,10 +195,11 @@ def _failure_reference_block(ref: str, ticket_url: str | None = None) -> str:
 
 
 def classify_callback_failure(exc: BaseException) -> tuple[str, str, int]:
-    """Podle výjimky vybere nadpis, text a HTTP kód. Čistá funkce.
+    """Pick the heading, text and HTTP status based on the exception. Pure function.
 
-    Cílem je, aby člověk poznal **jestli je chyba u něj, u školy, nebo u nás**
-    a co má dělat dál. To je jediná otázka, kterou v tu chvíli řeší.
+    The goal is for the person to tell **whether the fault is theirs, the
+    school's, or ours** and what to do next. That is the only question they care
+    about at that moment.
     """
     zprava = str(exc)
 
@@ -225,7 +227,7 @@ def classify_callback_failure(exc: BaseException) -> tuple[str, str, int]:
             400,
         )
 
-    # Chyby, které vrací samo VŠB CAS (`raise Exception(f"{code}: {msg}")`).
+    # Errors returned by VŠB CAS itself (`raise Exception(f"{code}: {msg}")`).
     if any(k in zprava for k in ("INVALID_TICKET", "INVALID_SERVICE", "INVALID_REQUEST")):
         return (
             "VŠB SSO nepotvrdilo přihlášení",
@@ -615,26 +617,27 @@ class OAuthWebServer:
     # Handlers
     # ----------------------------------------------------------------- #
     async def handle_root(self, request: web.Request) -> web.Response:
-        """Root endpoint — vždy neutrální 200, nikdy nezahajuje ověření.
+        """Root endpoint — always a neutral 200, never starts verification.
 
-        Dřív tu byla větev, která z query stringu vzala `?_=<discord_id>` a
-        rovnou pro to ID vygenerovala CAS login URL. Bylo to **obejití celého
-        ověřování**: endpoint je veřejný na `sso.vsb-discord.cz` a to ID
-        nikdo neověřoval. Kdokoli mohl poslat odkaz
+        There used to be a branch here that took `?_=<discord_id>` from the query
+        string and generated a CAS login URL for that ID right away. That was a
+        **bypass of the whole verification**: the endpoint is public on
+        `sso.vsb-discord.cz` and nobody verified that ID. Anyone could send the link
 
-            https://sso.vsb-discord.cz/?_=<cizí discord id>
+            https://sso.vsb-discord.cz/?_=<someone else's discord id>
 
-        libovolnému studentovi VŠB. Ten viděl jen legitimní `sso.vsb.cz`,
-        přihlásil se svými skutečnými údaji — a bot přiřadil jeho identitu
-        a studentskou roli **tomu Discord účtu, který si zvolil útočník**.
-        V kombinaci s `ON CONFLICT (login) DO UPDATE` ve `verify_user` šlo
-        takhle i přepsat ověřovací záznam už ověřeného člověka.
+        to any VŠB student. They saw only the legitimate `sso.vsb.cz`, logged in
+        with their real credentials — and the bot assigned their identity and the
+        student role **to the Discord account chosen by the attacker**. Combined
+        with `ON CONFLICT (login) DO UPDATE` in `verify_user`, this could even
+        overwrite the verification record of an already verified person.
 
-        Ověření smí zahájit jedině `handle_auth_button`, kde `discord_id`
-        pochází z kryptograficky podepsané Discord interakce
-        (`interaction.user.id`) a nedá se podvrhnout. Odtud si uživatel odnáší
-        hotový odkaz rovnou na CAS — tenhle endpoint v tom toku nikdy nefiguroval
-        a nikde v repu se negeneroval; byl to mrtvý kód s dírou.
+        Only `handle_auth_button` may start verification, where `discord_id`
+        comes from a cryptographically signed Discord interaction
+        (`interaction.user.id`) and cannot be forged. From there the user gets a
+        ready-made link straight to CAS — this endpoint never took part in that
+        flow and was not generated anywhere in the repo; it was dead code with a
+        hole.
         """
         self._note_request(request, 200)
         logger.debug(
@@ -670,15 +673,15 @@ class OAuthWebServer:
                 headers=build_security_headers({"Content-Type": "text/plain"}),
             )
 
-        # Roboti nesmí ověření spotřebovat. Callback je jednorázový: kdo ho
-        # načte první, spálí CAS ticket. Změřeno 2026-08-02: Google Read Aloud
-        # (služba, která na Androidu předčítá stránky) si adresu stáhne pár
-        # vteřin po uživateli — 87 požadavků, z toho jeden **prošel jako první**
-        # a ticket spotřeboval. Ten člověk se ověřil, ale ve svém prohlížeči
-        # uviděl „Authentication Failed". Zbylých 86 vyrobilo červený poplach
-        # v admin logu za něco, co byla jen fungující ochrana proti replay.
+        # Robots must not consume the verification. The callback is single-use:
+        # whoever loads it first burns the CAS ticket. Measured 2026-08-02: Google
+        # Read Aloud (the Android service that reads pages aloud) fetches the URL
+        # a few seconds after the user — 87 requests, one of which **got through
+        # first** and consumed the ticket. That person was verified, but their
+        # browser showed "Authentication Failed". The other 86 raised a red alarm
+        # in the admin log for what was just working replay protection.
         #
-        # Roboti tedy dostanou neutrální 200 a callback se vůbec nezpracuje.
+        # So robots get a neutral 200 and the callback is not processed at all.
         ua = request.headers.get("User-Agent", "")
         if is_bot_user_agent(ua):
             self._note_request(request, 200)
@@ -712,16 +715,16 @@ class OAuthWebServer:
                 headers=build_security_headers({"Content-Type": "text/html; charset=utf-8"}),
             )
         except Exception as e:
-            # Rozlišit příčinu. Dřív padalo VŠECHNO do jedné anglické stránky
-            # s HTTP 500 a větou „Authentication could not be completed" —
-            # z čehož člověk nepoznal, jestli je chyba u něj, u školy, nebo
-            # u nás. Jedna z nabízených příčin („your VSB credentials are
-            # invalid") navíc nemohla nikdy nastat: špatné heslo řeší CAS na
-            # svojí straně a ticket by vůbec nevydal. Posílali jsme tak lidi
-            # kontrolovat heslo, které bylo správně.
+            # Distinguish the cause. EVERYTHING used to end up on a single English
+            # page with HTTP 500 and the sentence "Authentication could not be
+            # completed" — from which nobody could tell whether the fault was
+            # theirs, the school's, or ours. One of the suggested causes ("your
+            # VSB credentials are invalid") could never happen anyway: CAS handles
+            # a wrong password on its side and would not issue a ticket at all.
+            # We were sending people to check a password that was correct.
             #
-            # HTTP kód je taky podstatný: 500 znamená „chyba u nás" a riskuje,
-            # že Cloudflare podstrčí vlastní chybovou stránku místo téhle.
+            # The HTTP status matters too: 500 means "our fault" and risks
+            # Cloudflare substituting its own error page for this one.
             nadpis, telo, status = classify_callback_failure(e)
             ref = getattr(e, "ref", None)
             ticket_url = getattr(e, "ticket_url", None)
@@ -759,7 +762,7 @@ class OAuthWebServer:
 
     async def handle_internal_nudge(self, request: web.Request) -> web.Response:
         """
-        Wake one of the bot's polling loops (contract: "Šťouch").
+        Wake one of the bot's polling loops (contract: "Šťouch", i.e. a nudge).
 
         Carries no data and changes nothing: the queue in the database stays the
         only source of truth, so a lost, duplicated or refused nudge costs at
@@ -1008,16 +1011,16 @@ class OAuthWebServer:
         *,
         body_html: str | None = None,
     ) -> str:
-        """Chybová stránka.
+        """Error page.
 
-        `error_message` se **vždy escapuje** — je to výchozí, bezpečná cesta.
-        Vlastní formátování (odkazy, tučné) se předává výhradně přes
-        `body_html`, což je explicitní přiznání „tohle HTML je moje, ne od
-        uživatele". Nikdy tam nesmí jít `str(e)`.
+        `error_message` is **always escaped** — that is the default, safe path.
+        Custom formatting (links, bold) is passed exclusively via `body_html`,
+        which is an explicit statement that "this HTML is mine, not from the
+        user". `str(e)` must never go there.
 
-        Rozdělené schválně: kdyby escapování zmizelo z výchozí cesty, byla by
-        injekce jen otázkou toho, kdo příště zavolá tuhle funkci s cizím
-        textem.
+        Split on purpose: if escaping disappeared from the default path,
+        injection would only be a matter of who next calls this function with
+        foreign text.
         """
         title = html.escape(str(title))
         error_message = body_html if body_html is not None else html.escape(str(error_message))

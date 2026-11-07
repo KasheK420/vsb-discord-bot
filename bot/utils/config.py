@@ -71,11 +71,11 @@ class Config:
     honeypot_channel_id: int = int(os.getenv("HONEYPOT_CHANNEL_ID", "1530954116191490098"))
 
     # Health Monitor
-    # Bez explicitního nastavení je health panel VYPNUTÝ. Dřív tu byl natvrdo
-    # zapsaný kanál z úplně jiného serveru; na VŠB Discordu neexistuje, takže
-    # ho health služba hledala každou minutu a pokaždé zalogovala ERROR —
-    # 5 400 z 5 414 chyb za týden byla jen tahle jedna. Alerting na ERROR se
-    # tím stal nepoužitelným.
+    # Without an explicit setting the health panel is OFF. There used to be a
+    # hard-coded channel from a completely different server here; it does not
+    # exist on the VŠB Discord, so the health service looked for it every minute
+    # and logged an ERROR each time — 5,400 of 5,414 errors in a week were just
+    # this one. That made alerting on ERROR useless.
     health_channel_id: int = int(os.getenv("HEALTH_CHANNEL_ID", "0") or "0")
     health_update_interval_s: int = int(os.getenv("HEALTH_UPDATE_INTERVAL_S", "60") or "60")
     # Optional: scrape Prometheus Node Exporter on the host for real host stats
@@ -157,8 +157,8 @@ class Config:
     ai_random_gif_chance: float = float(os.getenv("AI_RANDOM_GIF_CHANCE", "0.10") or "0.10")
 
     # NEW: Tenor GIF integration
-    # GIFy bere KLIPY (Tenor v2 kompatibilni). Fallback na stara TENOR_* env
-    # jmena, aby nasazeni bez noveho klice nezustalo uplne bez GIFu.
+    # GIFs come from KLIPY (Tenor v2 compatible). Falls back to the old TENOR_* env
+    # names so a deployment without the new key is not left without GIFs entirely.
     klipy_api_key: str = os.getenv("KLIPY_API_KEY", "") or os.getenv("TENOR_API_KEY", "") or ""
     klipy_locale: str = os.getenv("KLIPY_LOCALE", "") or os.getenv("TENOR_LOCALE", "cs_CZ")
     klipy_content_filter: str = os.getenv("KLIPY_CONTENT_FILTER", "") or os.getenv(

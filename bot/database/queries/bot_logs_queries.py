@@ -16,9 +16,9 @@ from typing import Any
 
 import asyncpg
 
-# Pozor: tenhle logger je v `_SELF_LOGGERS` v bot_log_sink.py, takže se jeho
-# záznamy do `bot_logs` nezapisují — což je přesně správně, když hlásíme, že
-# zápis do `bot_logs` nefunguje. Jde do stdout a do souboru.
+# Careful: this logger is in `_SELF_LOGGERS` in bot_log_sink.py, so its records
+# are not written to `bot_logs` — which is exactly right when reporting that
+# writing to `bot_logs` does not work. It goes to stdout and to the file.
 logger = logging.getLogger(__name__)
 
 # Levels accepted by the CHECK constraint. Anything else is coerced to INFO by
@@ -75,25 +75,26 @@ class BotLogsQueries:
             )
             await BotLogsQueries._warn_on_schema_drift(conn)
 
-    # Sloupce, bez kterých `insert_batch` neprojde.
+    # Columns without which `insert_batch` fails.
     _REQUIRED_COLUMNS = ("created_at", "level", "source", "message", "meta", "repeat_count")
 
     @staticmethod
     async def _warn_on_schema_drift(conn) -> None:
-        """Zakřič, když `bot_logs` existuje, ale nemá sloupce, které čekáme.
+        """Shout when `bot_logs` exists but lacks the columns we expect.
 
-        ``CREATE TABLE IF NOT EXISTS`` je idempotentní, ale **není konvergentní**:
-        když tabulka existuje s jiným schématem, tiše se přeskočí a nikdo se to
-        nedozví. Přesně tak se v červenci 2026 ztrácely logy — v databázi ležela
-        stará `bot_logs` (se sloupci `bot_name`/`message` a bez `source`
-        a `repeat_count`), zápisy padaly na chybějící sloupec a `BotLogSink`
-        je podle svého kontraktu „drop, never retry" mlčky zahazoval. Trvalo
-        to, než si toho někdo všiml, protože chybí ta zpráva o chybějícím logu.
+        ``CREATE TABLE IF NOT EXISTS`` is idempotent but **not convergent**: when
+        the table exists with a different schema it is silently skipped and nobody
+        finds out. That is exactly how logs were lost in July 2026 — the database
+        held an old `bot_logs` (with `bot_name`/`message` columns and without
+        `source` and `repeat_count`), writes failed on the missing column and
+        `BotLogSink`, per its "drop, never retry" contract, silently discarded them.
+        It took a while before anyone noticed, because the message about the
+        missing log is exactly what is missing.
 
-        Tady se z tiché ztráty stává hlasitá chyba. Tabulku **záměrně
-        nepřejmenováváme ani nemigrujeme automaticky** — přerovnávat produkční
-        tabulku při startu je přesně ten druh chytré automatiky, která způsobí
-        další incident. Řešení je ruční a je popsané v hlášce.
+        Here the silent loss becomes a loud error. The table is **deliberately not
+        renamed or migrated automatically** — reshuffling a production table at
+        startup is exactly the kind of clever automation that causes the next
+        incident. The fix is manual and is described in the message.
         """
         try:
             rows = await conn.fetch(
@@ -112,7 +113,7 @@ class BotLogsQueries:
                     ", ".join(missing),
                 )
         except Exception as e:
-            # Diagnostika nesmí shodit start bota.
+            # Diagnostics must not crash the bot's startup.
             logger.debug("[bot_logs] kontrolu schématu se nepodařilo provést: %s", e)
 
     @staticmethod

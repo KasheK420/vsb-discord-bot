@@ -71,12 +71,12 @@ BULK_DELETE_CHUNK = 100
 # must contain exactly one message.
 WARNING_MARKER = "vsb-honeypot-warning-v1"
 
-# Nejkratší mezera mezi dvěma překreslením čítače v panelu.
+# Shortest gap between two redraws of the counter in the panel.
 #
-# Panel se překresluje po každém zásahu. Zásahy chodí po jednom leda v klidu —
-# napadený účet jich pošle deset za vteřinu a Discord by edity odmítl dřív, než
-# by se stihl dopočítat. Minuta je pod rozlišovací schopností člověka, který se
-# na kanál kouká, a nad rate limitem.
+# The panel is redrawn after every hit. Hits arrive one at a time only when things
+# are calm: a compromised account sends ten a second, and Discord would reject the
+# edits before the count caught up. A minute is below what a person watching the
+# channel can notice, and above the rate limit.
 COUNTER_REFRESH_COOLDOWN_SECONDS = 60
 
 
@@ -243,15 +243,15 @@ def truncate_archive(entries: list[dict[str, Any]], limit: int = 1000) -> str:
 
 def format_counter_value(stats: dict[str, Any] | None) -> str | None:
     """
-    Text čítače do varovného panelu, nebo ``None`` když se nemá ukazovat.
+    Counter text for the warning panel, or ``None`` when it should not be shown.
 
-    ``None`` znamená „nevíme“ — typicky nedostupná databáze. To je jiný stav než
-    nula a nesmí se s ní splést: napsat „zatím nikoho“ ve chvíli, kdy jen spadl
-    Postgres, by z čítače udělalo lháře přesně v okamžiku, kdy si ho někdo
-    přečte.
+    ``None`` means "we don't know", typically an unavailable database. That is a
+    different state from zero and must not be confused with it: writing "nobody yet"
+    when Postgres merely went down would make the counter a liar exactly when
+    someone reads it.
 
-    Formulace záměrně nikoho neobviňuje. Účty, které do pasti napsaly, si to
-    skoro nikdy nevybraly — a panel čte i ten, koho past chytila.
+    The wording deliberately blames no one. Accounts that posted in the trap almost
+    never chose to, and the panel is also read by whoever the trap caught.
     """
     if not stats or not stats.get("ok"):
         return None
@@ -264,9 +264,9 @@ def format_counter_value(stats: dict[str, Any] | None) -> str | None:
             "*Nothing caught yet — which is good news.*"
         )
 
-    # Čeština má tři tvary; „účtů“ je správně pro 0 a 5+, „účty“ pro 2 až 4,
-    # „účet“ pro 1. Bez tohohle by tam stálo „1 účtů“, což každý přečte jako
-    # chybu a přestane textu věřit.
+    # Czech has three plural forms: „účtů“ is right for 0 and 5+, „účty“ for 2 to 4,
+    # „účet“ for 1. Without this it would say „1 účtů“, which everyone reads as a
+    # bug and then stops trusting the text.
     def _ucty(n: int) -> str:
         if n == 1:
             return "1 účet"
@@ -425,8 +425,8 @@ class HoneypotCog(commands.Cog):
         # but does not slow anything down; this is what keeps a burst of
         # messages from walking mute -> kick -> ban in a couple of seconds.
         self._last_offense_at: dict[int, float] = {}
-        # Varovný panel s čítačem: ID zapamatované zprávy a kdy se naposledy
-        # překreslila. Čítač se edituje na místě, nikdy neposílá novou zprávu.
+        # Warning panel with the counter: ID of the remembered message and when it was
+        # last redrawn. The counter is edited in place, never sent as a new message.
         self._panel_message_id: int | None = None
         self._counter_refreshed_at: float = 0.0
 
@@ -581,8 +581,8 @@ class HoneypotCog(commands.Cog):
             await self._ban(message, member, guild, count)
 
         await self._report_to_shame(message, action, count, offending_content)
-        # Čítač až nakonec: trest a hlášení jsou to důležité, překreslení panelu
-        # je ozdoba a nesmí je zdržet ani shodit.
+        # Counter last: the punishment and the report are what matter; redrawing the
+        # panel is decoration and must not delay or break them.
         with contextlib.suppress(Exception):
             await self.refresh_counter(now=now)
 
@@ -631,9 +631,9 @@ class HoneypotCog(commands.Cog):
         """
         Mirror the incident into the Hall of Shame, beside AutoMod's alerts.
 
-        Záznam se posílá s ``likely_compromised=True``: past nechytá lidi, kteří
-        porušují pravidla, ale účty, které přestaly poslouchat svého majitele.
-        Popisky proto mluví o účtu, ne o člověku (renderuje
+        The record is sent with ``likely_compromised=True``: the trap does not catch
+        people breaking the rules but accounts that stopped obeying their owner.
+        The labels therefore talk about the account, not the person (rendered by
         ``shame_reporter._build_compromised_embed``).
         """
         reporter = get_shame_reporter()
@@ -886,15 +886,15 @@ class HoneypotCog(commands.Cog):
     # ---------------- warning panel ----------------
 
     async def _current_stats(self) -> dict[str, Any] | None:
-        """Čísla pro čítač, nebo ``None`` když je nelze získat."""
+        """Numbers for the counter, or ``None`` when they cannot be obtained."""
         guild_id = int(getattr(self.bot.config, "guild_id", 0) or 0)
         if not guild_id:
             return None
         try:
             return await HoneypotQueries.stats(database_service.pool, guild_id=guild_id)
         except Exception as e:
-            # Čítač je ozdoba, panel je varování. Když nejdou čísla, panel se
-            # publikuje bez nich — nikdy naopak.
+            # The counter is decoration, the panel is the warning. When numbers are
+            # unavailable, the panel is published without them, never the other way round.
             logger.debug("[Honeypot] statistiky pro čítač selhaly: %s", e)
             return None
 
@@ -905,15 +905,15 @@ class HoneypotCog(commands.Cog):
         Idempotent: updates our previous panel if it is still there, posts a new
         one otherwise. Safe to call on every startup.
 
-        Tohle je jediné místo v celém botovi, které smí do nástražné místnosti
-        poslat zprávu — a smí to jen uvnitř ``allow_honeypot_panel()``. Bez toho
-        bloku by ho globální stráž (``bot/utils/channel_guard.py``) zastavila
-        stejně jako kohokoli jiného.
+        This is the only place in the whole bot allowed to send a message into the
+        trap channel, and only inside ``allow_honeypot_panel()``. Without that
+        block the global guard (``bot/utils/channel_guard.py``) would stop it
+        like anyone else.
 
-        Editovat existující panel by šlo i bez povolení, protože stráž hlídá
-        ``send``, ne ``edit``. Blok je kolem obou větví schválně: nikdo, kdo
-        tenhle kód bude číst za rok, nemá řešit, která z nich povolení
-        potřebuje.
+        Editing an existing panel would work without permission, because the guard
+        watches ``send``, not ``edit``. The block wraps both branches on purpose:
+        nobody reading this code a year from now should have to work out which of
+        them needs the permission.
         """
         if self.channel_id == 0:
             return "honeypot_channel_id není nastaveno"
@@ -951,16 +951,16 @@ class HoneypotCog(commands.Cog):
 
     async def refresh_counter(self, *, force: bool = False, now: float | None = None) -> bool:
         """
-        Překreslí čítač v panelu. Vrací True, když se edit opravdu provedl.
+        Redraw the counter in the panel. Returns True when the edit actually happened.
 
-        Edituje **na místě** zapamatovanou zprávu — nikdy neposílá novou. To je
-        podstata celé funkce: kanál musí zůstat prázdný až na jediné varování,
-        takže čítač nesmí být samostatná zpráva, která by po roce provozu
-        vyrobila stovku řádků v pasti.
+        Edits the remembered message **in place**, never sends a new one. That is
+        the essence of the function: the channel must stay empty apart from the single
+        warning, so the counter must not be a separate message that would produce a
+        hundred lines in the trap after a year of operation.
 
-        Bez zapamatovaného ID (po restartu, než doběhne ``on_ready``) se nic
-        neděje — dohledávat panel přes ``history`` při každém zásahu by z
-        obyčejné spamové vlny udělalo desítky zbytečných dotazů.
+        Without a remembered ID (after a restart, before ``on_ready`` finishes)
+        nothing happens: looking up the panel via ``history`` on every hit would turn
+        an ordinary spam wave into dozens of pointless requests.
         """
         now = time.time() if now is None else now
         if self.channel_id == 0 or self._panel_message_id is None:
@@ -979,8 +979,8 @@ class HoneypotCog(commands.Cog):
                 await msg.edit(embed=embed)
             return True
         except discord.NotFound:
-            # Panel někdo smazal. Zapomenout ID; příští ensure_warning_message
-            # (start bota nebo /honeypot setup) ho publikuje znovu.
+            # Someone deleted the panel. Forget the ID; the next ensure_warning_message
+            # (bot startup or /honeypot setup) publishes it again.
             self._panel_message_id = None
             return False
         except discord.HTTPException as e:
@@ -1018,9 +1018,9 @@ class HoneypotCog(commands.Cog):
             value=f"{ESCALATION_COOLDOWN_SECONDS:.0f} s",
         )
 
-        # Kolikrát stráž zastavila bota, aby do pasti nenapsal. Nenulová hodnota
-        # není chyba stráže, ale stopa — buď někdo zkouší bota využít, nebo má
-        # nějaká konfigurace z webu nastavené špatné ID kanálu.
+        # How many times the guard stopped the bot from posting into the trap. A non-zero
+        # value is not a guard bug but a clue: either someone is trying to abuse the bot,
+        # or some web configuration has the wrong channel ID set.
         blocked = blocked_counts().get(self.channel_id, 0)
         embed.add_field(
             name="Zastavených pokusů bota psát sem",

@@ -41,11 +41,11 @@ class VSBBot(commands.Bot):
         intents.members = True
         intents.guilds = True
         intents.reactions = True
-        # Výchozí povolení zmínek pro celého bota. Bez něj platí pro každé
-        # odeslání bez explicitní hodnoty Discordí default, tedy „pingej co
-        # chceš" — a ``AllowedMentions(users=True)`` u volajícího ho nezachrání,
-        # protože v discord.py taky znamená [everyone, users, roles].
-        # Viz bot/utils/mention_guard.py.
+        # Default allowed mentions for the whole bot. Without it, every send
+        # without an explicit value gets Discord's default, i.e. "ping whatever
+        # you want" — and ``AllowedMentions(users=True)`` at the caller does not
+        # save it, because in discord.py that also means [everyone, users, roles].
+        # See bot/utils/mention_guard.py.
         super().__init__(
             command_prefix=config.command_prefix,
             intents=intents,
@@ -92,10 +92,10 @@ class VSBBot(commands.Bot):
             self._startup_status_fields[k.replace("_", " ")] = str(v)
 
         try:
-            # Přes `panel`, ne `update_status`: vykreslení řeší `postav_beh`,
-            # které z dvaceti nasbíraných polí ukáže tři podstatná. Zbytek
-            # (Bot ID, Cached Users, Global Scope…) je zajímavý jednou za rok
-            # a je v aplikačním logu.
+            # Via `panel`, not `update_status`: rendering is done by `postav_beh`,
+            # which shows the three important ones of the twenty collected
+            # fields. The rest (Bot ID, Cached Users, Global Scope…) is
+            # interesting once a year and is in the application log.
             from bot.utils.log_panels import PANEL_BEH, postav_beh
 
             await self.embed_logger.panel(
@@ -113,10 +113,10 @@ class VSBBot(commands.Bot):
 
         self.startup_time = datetime.utcnow()
 
-        # Nástražná místnost: stráž nad Messageable.send se instaluje jako první
-        # věc po startu, dřív než se načtou cogy a spustí jakákoli smyčka. Od
-        # tohohle okamžiku neexistuje v procesu cesta, jak do pasti poslat
-        # zprávu — ani z konfigurace, ani z cogu, který teprve vznikne.
+        # Honeypot channel: the guard over Messageable.send is installed as the
+        # very first thing after startup, before cogs load and any loop starts.
+        # From this moment on there is no path in the process to send a message
+        # into the trap — neither from the config nor from a cog yet to be created.
         from bot.utils.channel_guard import install_global_guard
 
         install_global_guard(self)
@@ -374,11 +374,11 @@ class VSBBot(commands.Bot):
             if results["users_fail"]:
                 fields["Users Missing"] = "\n".join(results["users_fail"])
 
-            # Ověření konfigurace jde do panelu běhu, ne do vlastního embedu.
+            # The config check goes into the runtime panel, not its own embed.
             #
-            # Vypisovat deset kanálů a devět rolí, které jsou v pořádku, nemá
-            # cenu — v pořádku být mají. Zajímavé je jedině to, co chybí, a to
-            # se vejde na jeden řádek.
+            # Listing ten channels and nine roles that are fine is pointless —
+            # they are supposed to be fine. The only interesting part is what is
+            # missing, and that fits on one line.
             chybi = [
                 *results["channels_fail"],
                 *results["roles_fail"],
@@ -698,16 +698,17 @@ async def main():
 
     bot = VSBBot(config)
 
-    # Obsluha SIGTERM. Bez ní se `finally` níž při běžném `docker stop` NIKDY
-    # nespustí: výchozí chování SIGTERM je okamžité ukončení procesu jádrem,
-    # takže se `VSBBot.close()` (shutdown embed, doflushnutí `BotLogSink`,
-    # zastavení služeb, uzavření DB poolu) přeskočí celý. Na tomhle serveru to
-    # není okrajový případ — Watchtower kontejner restartuje při každé nové
-    # verzi, takže se pokaždé tiše ztratila poslední dávka logů (až 50 řádků
-    # nebo 2 s) a nikdy nedorazilo oznámení o vypnutí.
+    # SIGTERM handling. Without it the `finally` below NEVER runs on a regular
+    # `docker stop`: the default SIGTERM behaviour is immediate termination of the
+    # process by the kernel, so `VSBBot.close()` (shutdown embed, final flush of
+    # `BotLogSink`, stopping services, closing the DB pool) is skipped entirely.
+    # On this server that is not an edge case — Watchtower restarts the container
+    # on every new version, so the last batch of logs (up to 50 lines or 2 s) was
+    # silently lost every time and the shutdown notice never arrived.
     #
-    # `add_signal_handler` na Windows pro SIGTERM neexistuje — proto try/except,
-    # aby lokální vývoj nespadl. V kontejneru běží Linux, kde funguje.
+    # `add_signal_handler` does not exist for SIGTERM on Windows — hence the
+    # try/except, so local development does not crash. The container runs Linux,
+    # where it works.
     loop = asyncio.get_running_loop()
 
     def _request_stop(signame: str) -> None:

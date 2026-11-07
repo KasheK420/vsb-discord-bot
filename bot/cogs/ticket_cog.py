@@ -56,7 +56,7 @@ from bot.utils.ticket_transcript import (
 
 logger = logging.getLogger(__name__)
 
-# Jednotná paleta embedů (sdílená konvence napříč cogy).
+# Unified embed palette (a shared convention across cogs).
 CLR_INFO = 0x3498DB
 CLR_BRAND = 0x1ABC9C
 CLR_NEUTRAL = 0x95A5A6
@@ -701,9 +701,9 @@ class TicketCog(commands.Cog):
         embed.add_field(name="Kategorie", value=f"{category.emoji} {category.label}", inline=True)
         if detail:
             embed.add_field(name="Popis", value=detail[:1024], inline=False)
-        # Tohle NENÍ ozdoba. Ukládat lidem soukromý rozhovor s moderátorem a
-        # neříct jim o tom je za čarou, i když jde „jen“ o support. Věta stojí
-        # v prvním příspěvku vlákna, takže ji člen vidí dřív, než začne psát.
+        # This is NOT decoration. Storing someone's private conversation with a
+        # moderator without telling them crosses the line, even if it is "just" support.
+        # The sentence sits in the thread's first post, so the member sees it before typing.
         self._refresh_config()
         embed.add_field(
             name="🔒 Než začneš psát",
@@ -713,10 +713,10 @@ class TicketCog(commands.Cog):
         embed.set_thumbnail(url=interaction.user.display_avatar.url)
         embed.set_footer(text=f"VŠB Discord • Ticket #{row['id']}")
         try:
-            # Ping personálu musí být napsaný explicitně — zmínky rolí jsou od
-            # 2026-08-03 ve výchozím stavu zakázané (bot/utils/mention_guard.py).
-            # Bez toho by se nový ticket založil, panel by dorazil, a nikoho by
-            # to neupozornilo; člověk čekající na pomoc by se to nedozvěděl.
+            # The staff ping must be allowed explicitly: role mentions have been
+            # disabled by default since 2026-08-03 (bot/utils/mention_guard.py).
+            # Without this a new ticket would be created and the panel would arrive,
+            # but nobody would be notified, and the person waiting for help would never know.
             await thread.send(
                 content=staff_mentions or None,
                 embed=embed,
@@ -733,8 +733,8 @@ class TicketCog(commands.Cog):
             content=truncate_content(f"[{category.key}] {subject}\n{detail}"),
             kind="open",
         )
-        # Zapiš, že upozornění o archivaci padlo — jednorázový sweep pro starší
-        # vlákna se pak tomuhle ticketu vyhne a nepošle ho podruhé.
+        # Record that the archiving notice was given, so the one-time sweep for older
+        # threads skips this ticket and does not send it a second time.
         await TicketQueries.add_message(
             pool,
             ticket_id=int(row["id"]),
@@ -817,8 +817,8 @@ class TicketCog(commands.Cog):
                 "Tento ticket už je zavřený.", ephemeral=True
             )
 
-        # Zavřené vlákno se archivuje a zamkne, takže už do něj nikdo nenapíše;
-        # ven z paměti, ať cache neroste přes celou historii serveru.
+        # A closed thread is archived and locked, so nobody will post in it again;
+        # drop it from memory so the cache does not grow over the server's whole history.
         self._ticket_threads.pop(thread.id, None)
 
         await TicketQueries.add_message(
@@ -942,8 +942,8 @@ class TicketCog(commands.Cog):
                 "• Naráz můžeš mít otevřený **jeden** ticket\n"
                 "• Čím konkrétnější popis, tím rychlejší odpověď\n"
                 "• Do téhle místnosti se nepíše — použij formulář\n"
-                # Upozornění patří sem, ne až do vlákna: rozhodnutí „napíšu jim
-                # to“ padá tady, ne až po otevření ticketu.
+                # The notice belongs here, not only in the thread: the decision "I'll
+                # write to them" is made here, not after the ticket is opened.
                 + PANEL_NOTICE_LINE
             ),
             inline=False,
@@ -1032,9 +1032,9 @@ class TicketCog(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self):
         """Keep the ticket panel present and in sync, like the VSB panels."""
-        # Druhá šance pro cache: při cog_load ještě nemusel běžet databázový
-        # pool. Bez tohohle by po nešťastném startu tiše nepřibyla ani jedna
-        # zpráva a nikdo by si toho nevšiml.
+        # Second chance for the cache: the database pool may not have been running yet
+        # at cog_load. Without this, after an unlucky start not a single message would
+        # be recorded, silently, and nobody would notice.
         if not self._threads_loaded:
             await self._refresh_thread_cache()
         if not self._notice_swept:
@@ -1170,15 +1170,15 @@ class TicketCog(commands.Cog):
             except Exception as e:
                 logger.warning("[Tickets] zápis upozornění selhal (pošle se znovu): %s", e)
             sent += 1
-            # Ne všechno naráz: sto vláken v řadě je pro rate limit zbytečná
-            # provokace a nikdo na to nečeká.
+            # Not everything at once: a hundred threads in a row needlessly provokes
+            # the rate limit, and nobody is waiting for it.
             await asyncio.sleep(1.0)
         if sent:
             logger.info("[Tickets] upozornění o archivaci odesláno do %d vláken", sent)
 
     @tasks.loop(hours=24)
     async def purge_loop(self):
-        """Denní retenční úklid. Nikdy nesmí spadnout — jen zaloguje."""
+        """Daily retention cleanup. Must never crash; it only logs."""
         try:
             self._refresh_config()
             if not self._cfg["purge_enabled"]:

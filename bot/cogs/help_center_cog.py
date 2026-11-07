@@ -14,7 +14,7 @@ from bot.utils.ai_helper import get_ai_service
 
 logger = logging.getLogger(__name__)
 
-# Jednotná paleta embedů (sdílená konvence napříč cogy).
+# Unified embed palette (a convention shared across cogs).
 CLR_INFO = 0x3498DB
 
 

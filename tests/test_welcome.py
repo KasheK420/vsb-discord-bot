@@ -228,8 +228,8 @@ async def test_poem_strips_code_fences_and_caps_six_lines(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# GifClient (KLIPY) — mrtvý klíč (401/403) vypne GIFy na 6 h místo spamu na každé
-# uvítání; a hláška nesmí obsahovat URL s API klíčem.
+# GifClient (KLIPY): a dead key (401/403) disables GIFs for 6 h instead of spamming on
+# every welcome, and the log message must not contain the URL with the API key.
 # ---------------------------------------------------------------------------
 
 
@@ -252,8 +252,8 @@ async def test_tenor_403_trips_circuit_breaker(monkeypatch, caplog):
 
     monkeypatch.setattr(client, "_get", _boom)
     assert await client.search_gifs("vítání") == []
-    # Jistička: klient se hlásí jako vypnutý a další volání nejde do sítě.
+    # Circuit breaker: the client reports itself disabled and the next call skips the network.
     assert not client.is_enabled
     assert await client.search_gifs("vítání") == []
-    # Klíč nesmí uniknout do logu.
+    # The key must not leak into the log.
     assert "dead-key" not in caplog.text

@@ -948,13 +948,13 @@ def test_prazsky_cas_rozhoduje_o_hodine():
 
     try:
         praha = ZoneInfo("Europe/Prague")
-    except Exception:  # pragma: no cover - holý Windows bez tzdata
+    except Exception:  # pragma: no cover - bare Windows without tzdata
         pytest.skip("tzdata není k dispozici")
-    # 06:30 UTC v létě je 08:30 v Praze: s HODINA=8 se má poslat.
+    # 06:30 UTC in summer is 08:30 in Prague: with HODINA=8 it should be sent.
     utc = datetime(2026, 8, 4, 6, 30, tzinfo=UTC)
     assert modul.ma_se_poslat(ted=utc.astimezone(praha), hodina=8, posledni=None) is True
     assert modul.ma_se_poslat(ted=utc, hodina=8, posledni=None) is False
-    # 23:30 UTC je už další den v Praze — datum posledního postu se bere pražské.
+    # 23:30 UTC is already the next day in Prague - the last post date is taken in Prague time.
     pozde = datetime(2026, 8, 4, 23, 30, tzinfo=UTC).astimezone(praha)
     assert pozde.date() == date(2026, 8, 5)
     assert modul.ma_se_poslat(ted=pozde, hodina=0, posledni=date(2026, 8, 4)) is True

@@ -43,7 +43,7 @@ POLL_CUSTOM_PREFIX = "poll:vote:"  # custom_id = poll:vote:<option_idx>
 # Never let user-supplied poll/tag content ping anyone.
 NO_MENTIONS = discord.AllowedMentions.none()
 
-# Jednotná paleta embedů (sdílená konvence napříč cogy).
+# Unified embed palette (a convention shared across cogs).
 CLR_INFO = 0x3498DB
 CLR_BRAND = 0x1ABC9C
 CLR_NEUTRAL = 0x95A5A6
@@ -117,7 +117,7 @@ class PollView(discord.ui.View):
 
 
 class UtilityCog(commands.Cog):
-    """Polls, reminders a tagy (custom příkazy)."""
+    """Polls, reminders and tags (custom commands)."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot

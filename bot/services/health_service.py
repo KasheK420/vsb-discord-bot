@@ -167,11 +167,11 @@ class HealthMonitorService:
             try:
                 chan = await self.bot.fetch_channel(self.channel_id)
             except except_channel_gone:
-                # Kanál opravdu neexistuje nebo do něj nesmíme — to je
-                # konfigurační chyba, ne přechodný stav. Opakovat ji každou
-                # minutu znamená utopit skutečné chyby v šumu (5 400 identických
-                # ERROR za týden). Řekneme to jednou a službu vypneme; napraví
-                # se restartem po opravě configu.
+                # The channel really does not exist or we are not allowed in it.
+                # That is a configuration error, not a transient state. Repeating
+                # it every minute drowns real errors in noise (5,400 identical
+                # ERRORs a week). Report it once and disable the service; a
+                # restart after fixing the config brings it back.
                 if not getattr(self, "_channel_missing_reported", False):
                     self._channel_missing_reported = True
                     logger.error(
@@ -182,10 +182,10 @@ class HealthMonitorService:
                 self.channel_id = 0
                 return
             except Exception as e:
-                # Rate limit, 5xx, výpadek sítě — přechodné. Vypnout se kvůli
-                # nim natrvalo by znamenalo, že nástroj na hlášení výpadků sám
-                # umlkne při prvním výpadku sítě a do restartu bota se
-                # neprobere. Zkusíme to zas za tik.
+                # Rate limit, 5xx, network outage: transient. Disabling for good
+                # because of them would mean the outage-reporting tool goes
+                # silent at the first network outage and stays down until the
+                # bot restarts. Try again on the next tick.
                 logger.warning(
                     "[Health] Kanál %s se teď nepodařilo načíst (%s) — zkusím znovu.",
                     self.channel_id,

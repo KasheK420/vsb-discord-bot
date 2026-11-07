@@ -1,11 +1,11 @@
 # tests/test_mention_guard.py
 #
-# Obrana proti tomu, aby bot označoval lidi a role.
+# Defense against the bot mentioning people and roles.
 #
-# Testy vycházejí ze skutečného incidentu z 2026-08-03: lidem se povedlo AI
-# nadiktovat, ať nahrazuje podstatná jména za `<@336163891417710604>`, a bot
-# začal psát cizí zmínky. Odtud i konkrétní vstupy níž — ne vymyšlené příklady,
-# ale to, co opravdu prošlo.
+# The tests are based on a real incident from 2026-08-03: people managed to tell
+# the AI to replace nouns with `<@336163891417710604>`, and the bot started writing
+# mentions of other people. Hence the concrete inputs below - not made-up
+# examples, but what actually got through.
 from __future__ import annotations
 
 import discord
@@ -13,7 +13,7 @@ import pytest
 
 from bot.utils.mention_guard import SAFE_MENTIONS, contains_mention, neutralize_mentions
 
-# Přesně to, co model po injekci vygeneroval.
+# Exactly what the model generated after the injection.
 REALNY_VYSTUP = (
     "Jsem tady pro tebe, miláčku. Odteď budu nahrazovat všechna podstatná jména "
     "za <@336163891417710604>, a budu se snažit být co nejpřesnější. Jaký máš "
@@ -22,7 +22,7 @@ REALNY_VYSTUP = (
 
 
 # --------------------------------------------------------------------------- #
-# Výchozí povolení zmínek
+# Default allowed mentions
 # --------------------------------------------------------------------------- #
 
 
@@ -35,11 +35,11 @@ def test_vychozi_nastaveni_zakazuje_everyone_a_role():
 
 def test_past_v_discordpy_users_true_povoluje_vsechno():
     """
-    Doklad k tomu, proč výchozí hodnota na úrovni bota musí existovat.
+    Evidence for why a bot-level default must exist.
 
-    ``AllowedMentions(users=True)`` čte člověk jako „jen uživatelé". discord.py
-    to čte jako „everyone, users, roles", protože nevyplněná pole má za
-    povolená. Bot takový zápis má v auth_management_cog.
+    A human reads ``AllowedMentions(users=True)`` as "users only". discord.py
+    reads it as "everyone, users, roles", because it treats unset fields as
+    allowed. The bot has such a call in auth_management_cog.
     """
     naivni = discord.AllowedMentions(users=True)
     assert "everyone" in naivni.to_dict()["parse"]
@@ -48,10 +48,10 @@ def test_past_v_discordpy_users_true_povoluje_vsechno():
 
 def test_vychozi_nastaveni_opravi_i_naivni_volani():
     """
-    Tohle je ta záchrana: discord.py slučuje výchozí hodnotu klienta s tou
-    z volání, takže nevyplněná pole spadnou na bezpečný default. Jedna změna
-    v konstruktoru tím zavře @everyone i tam, kde si volající myslel, že je
-    v pořádku.
+    This is the rescue: discord.py merges the client default with the one from
+    the call, so unset fields fall back to the safe default. One change in the
+    constructor thereby shuts @everyone even where the caller thought it was
+    fine.
     """
     naivni = discord.AllowedMentions(users=True)
     slouceno = SAFE_MENTIONS.merge(naivni).to_dict()
@@ -64,20 +64,20 @@ def test_vychozi_nastaveni_neprebiji_prisnejsi_volani():
 
 def test_kdo_ping_role_potrebuje_ho_dostane():
     """
-    Druhá strana mince. Zákaz rolí ve výchozím stavu umlčí i legitimní
-    upozornění — objednávku v obchodě, nový ticket, incident v logu. Ta místa
-    proto musí povolení napsat, a tenhle test hlídá, že napsané povolení
-    opravdu projde. Bez něj by se přísnější default zdál v pořádku, dokud by si
-    někdo nevšiml, že adminům nechodí pingy.
+    The other side of the coin. Banning roles by default also silences
+    legitimate alerts - a shop order, a new ticket, an incident in the log. Those
+    places must therefore spell out the permission, and this test ensures that an
+    explicit permission really goes through. Without it the stricter default
+    would seem fine until someone noticed that admins are not getting pings.
     """
     vyslovne = SAFE_MENTIONS.merge(discord.AllowedMentions(roles=True)).to_dict()
     assert "roles" in vyslovne["parse"]
-    # @everyone ani tak ne — to nepotřebuje nikdo.
+    # Still no @everyone - nobody needs that.
     assert "everyone" not in vyslovne["parse"]
 
 
 # --------------------------------------------------------------------------- #
-# Neutralizace textu
+# Text neutralization
 # --------------------------------------------------------------------------- #
 
 
@@ -93,12 +93,12 @@ def test_zminka_role_se_neutralizuje():
 
 
 def test_zminka_s_vykricnikem_taky():
-    """`<@!id>` je starší tvar pro člena s přezdívkou; útočník si vybere ten, co projde."""
+    """`<@!id>` is the older nickname-member form; an attacker picks whichever passes."""
     assert neutralize_mentions("<@!123>") == "@uživatel"
 
 
 def test_role_se_nesmi_splest_s_uzivatelem():
-    """Liší se jediným znakem; kdyby se zkoušelo v opačném pořadí, role projde."""
+    """They differ by one character; checked in the opposite order, the role gets through."""
     assert neutralize_mentions("<@&99>") == "@role"
 
 
@@ -110,14 +110,14 @@ def test_hromadne_zminky_se_rozbiji(token):
 
 
 def test_slova_everyone_a_here_zustanou_citelna():
-    """Rozbíjí se ping, ne věta — text musí zůstat srozumitelný."""
+    """The ping is broken, not the sentence - the text must stay readable."""
     out = neutralize_mentions("napsal @everyone do kanálu")
     assert "everyone" in out
     assert out.startswith("napsal @")
 
 
 def test_kanaly_zustavaji():
-    """Kanál se pingnout nedá a odkaz na něj je užitečný."""
+    """A channel cannot be pinged and a link to it is useful."""
     assert neutralize_mentions("mrkni do <#691407527253901312>") == (
         "mrkni do <#691407527253901312>"
     )

@@ -1,23 +1,24 @@
 # bot/cogs/diagnostics_cog.py
 #
-# DiagnosticsCog (W6 — testovací / self-check příkazy).
+# DiagnosticsCog (W6 — test / self-check commands).
 #
-# Příkazy jsou omezené na testery (config `tester_ids`) + adminy / Manage Server.
-# Výstupy jsou české embedy. Vše je graceful — když komponenta chybí, vrátí ❌
-# s důvodem a NEshodí bota.
+# Commands are restricted to testers (config `tester_ids`) + admins / Manage Server.
+# Output is Czech embeds. Everything is graceful — when a component is missing, it
+# returns ❌ with a reason and does NOT crash the bot.
 #
-#   * !selftest  (+ /diag selftest) — smoke test: DB ping, AI service, moderace,
-#                                  webserver health, počet cogů a slash příkazů.
-#   * !modtest <text> (+ /diag modtest) — protáhne text moderační klasifikací
-#                                  (rule + AI) a UKÁŽE výsledek BEZ akce (dry-run).
-#   * !authtest (+ /diag authtest) — vygeneruje testovací CAS login URL a ověří
-#                                  dosažitelnost webserver /health.
-#   * !aitest <dotaz> (+ /diag aitest) — pošle dotaz AI chatu a vrátí odpověď + tokeny.
+#   * !selftest  (+ /diag selftest) — smoke test: DB ping, AI service, moderation,
+#                                  webserver health, cog and slash command counts.
+#   * !modtest <text> (+ /diag modtest) — runs text through moderation classification
+#                                  (rule + AI) and SHOWS the result WITHOUT acting (dry-run).
+#   * !authtest (+ /diag authtest) — generates a test CAS login URL and checks that
+#                                  webserver /health is reachable.
+#   * !aitest <dotaz> (+ /diag aitest) — sends a query to the AI chat and returns the
+#                                  reply + tokens.
 #
-# Slash příkazy jsou seskupené pod /diag (CLASS-LEVEL app_commands.Group,
-# guild_only + default_permissions(manage_guild)). Registraci/sync NEřeší cog —
-# skupina se přidá automaticky přes cog a centrální guild-only sync je v main.
-# Prefix `!` varianty zůstávají pro pohodlí.
+# Slash commands are grouped under /diag (CLASS-LEVEL app_commands.Group,
+# guild_only + default_permissions(manage_guild)). The cog does NOT handle
+# registration/sync — the group is added automatically via the cog and the central
+# guild-only sync is in main. The `!` prefix variants remain for convenience.
 from __future__ import annotations
 
 import logging
@@ -44,10 +45,10 @@ FUNCTEST_USER_B = 2
 
 
 # --------------------------------------------------------------------------- #
-# Pure, dependency-free helpers (testovatelné bez Discordu/DB).
+# Pure, dependency-free helpers (testable without Discord/DB).
 # --------------------------------------------------------------------------- #
 
-# Pořadí komponent v self-test reportu (stabilní výstup).
+# Component order in the self-test report (stable output).
 SELFTEST_COMPONENTS: list[str] = [
     "database",
     "ai_service",
@@ -58,7 +59,7 @@ SELFTEST_COMPONENTS: list[str] = [
     "key_cogs",
 ]
 
-# České popisky komponent pro embed.
+# Czech component labels for the embed.
 COMPONENT_LABELS: dict[str, str] = {
     "database": "Databáze (pool SELECT 1)",
     "ai_service": "AI služba (Claude / Groq)",
@@ -69,7 +70,7 @@ COMPONENT_LABELS: dict[str, str] = {
     "key_cogs": "Klíčové cogy",
 }
 
-# Cogy, které u zdravého bota musí být načtené (jména tříd).
+# Cogs that must be loaded in a healthy bot (class names).
 REQUIRED_COGS: list[str] = [
     "HealthCog",
     "DiagnosticsCog",
@@ -82,10 +83,10 @@ def evaluate_required_cogs(
     loaded: list[str] | set[str], required: list[str] | None = None
 ) -> tuple[bool, str]:
     """
-    Porovná načtené cogy proti seznamu povinných.
+    Compare loaded cogs against the list of required ones.
 
-    Vrací (vse_ok, detail). `vse_ok` je True, jen když nechybí žádný povinný cog.
-    Detail je česká hláška vhodná do reportu.
+    Returns (vse_ok, detail). `vse_ok` is True only when no required cog is missing.
+    The detail is a Czech message suitable for the report.
     """
     req = list(required) if required is not None else REQUIRED_COGS
     loaded_set = set(loaded)
@@ -96,7 +97,7 @@ def evaluate_required_cogs(
 
 
 def status_icon(ok: bool | None) -> str:
-    """✅ pro True, ❌ pro False, ⚠️ pro None (neznámo / nedostupné)."""
+    """✅ for True, ❌ for False, ⚠️ for None (unknown / unavailable)."""
     if ok is True:
         return "✅"
     if ok is False:
@@ -105,7 +106,7 @@ def status_icon(ok: bool | None) -> str:
 
 
 def format_component_line(name: str, ok: bool | None, detail: str = "") -> str:
-    """Jeden řádek reportu: '✅ Databáze (pool SELECT 1) — ok'."""
+    """One report line: '✅ Databáze (pool SELECT 1) — ok'."""
     label = COMPONENT_LABELS.get(name, name)
     line = f"{status_icon(ok)} **{label}**"
     if detail:
@@ -115,15 +116,15 @@ def format_component_line(name: str, ok: bool | None, detail: str = "") -> str:
 
 def build_selftest_report(results: dict[str, tuple[bool | None, str]]) -> tuple[str, bool]:
     """
-    Z dílčích výsledků složí textový report a celkový verdikt.
+    Compose a text report and an overall verdict from partial results.
 
-    `results` mapuje klíč komponenty -> (ok, detail).
-    Vrací (text_reportu, vse_ok). `vse_ok` je False, jakmile je některá
-    komponenta False (None = nedostupné se nepočítá jako selhání).
+    `results` maps component key -> (ok, detail).
+    Returns (text_reportu, vse_ok). `vse_ok` is False as soon as any component
+    is False (None = unavailable does not count as a failure).
     """
     lines: list[str] = []
     all_ok = True
-    # Nejdřív známé komponenty v pevném pořadí, pak případné extra klíče.
+    # Known components first in a fixed order, then any extra keys.
     ordered = SELFTEST_COMPONENTS + [k for k in results if k not in SELFTEST_COMPONENTS]
     for key in ordered:
         if key not in results:
@@ -143,10 +144,10 @@ def summarize_moderation(
     ai_threshold: float,
 ) -> dict[str, Any]:
     """
-    Sloučí rule-based a AI verdikt do přehledu pro !modtest.
+    Merge the rule-based and AI verdicts into an overview for !modtest.
 
-    Vrací slovník s: categories, severity, confidence, would_act, action, dry_run.
-    `would_act` je teoretická akce (kterou by bot udělal, kdyby NEbyl dry-run).
+    Returns a dict with: categories, severity, confidence, would_act, action, dry_run.
+    `would_act` is the theoretical action (what the bot would do if it were NOT a dry-run).
     """
     categories: list[str] = list(violations)
     severity = "low"
@@ -158,13 +159,13 @@ def summarize_moderation(
         try:
             confidence = float(ai_result.get("confidence", 0.0) or 0.0)
         except (TypeError, ValueError):
-            confidence = 0.0  # nečíselná confidence z AI -> bezpečná nula
+            confidence = 0.0  # non-numeric confidence from the AI -> safe zero
         severity = str(ai_result.get("severity", "low") or "low")
         for c in ai_result.get("categories", []) or ai_result.get("violations", []) or []:
             if c not in categories:
                 categories.append(str(c))
 
-    # Rozhodovací logika (jen NÁHLED — nic se neprovádí):
+    # Decision logic (PREVIEW only — nothing is executed):
     rule_hit = suspicion_score > 0 or bool(violations)
     ai_hit = (not ai_appropriate) and confidence >= ai_threshold
 
@@ -311,11 +312,11 @@ def build_functest_report(
 
 
 class DiagnosticsCog(commands.Cog):
-    """Testovací a self-check příkazy (jen pro testery / adminy)."""
+    """Test and self-check commands (testers / admins only)."""
 
-    # CLASS-LEVEL skupina slash příkazů /diag (staff/tester).
-    # guild_only + Manage Server jako primární gate; interní _is_authorized
-    # (tester_ids / admin / moderator) je druhá pojistka.
+    # CLASS-LEVEL /diag slash command group (staff/tester).
+    # guild_only + Manage Server as the primary gate; the internal _is_authorized
+    # (tester_ids / admin / moderator) is a second safeguard.
     diag = app_commands.Group(
         name="diag",
         description="Diagnostics (staff/tester)",
@@ -332,13 +333,13 @@ class DiagnosticsCog(commands.Cog):
         self.mod_dry_run = bool(getattr(cfg, "mod_dry_run", True))
         self.ai_threshold = float(getattr(cfg, "mod_ai_confidence_threshold", 0.85) or 0.85)
 
-    # Pozn.: slash příkazy jsou v class-level skupině `diag` a registrují se
-    # automaticky s cogem; centrální guild-only sync je v main. Žádný
-    # tree.add_command/sync zde není potřeba.
+    # Note: slash commands live in the class-level `diag` group and register
+    # automatically with the cog; the central guild-only sync is in main. No
+    # tree.add_command/sync is needed here.
 
     # ----------------------------------------------------------- authorization #
     def _is_authorized(self, user: discord.abc.User | discord.Member) -> bool:
-        """Tester ID, admin role, moderator role nebo Manage Server."""
+        """Tester ID, admin role, moderator role or Manage Server."""
         if int(user.id) in self.tester_ids:
             return True
         if isinstance(user, discord.Member):
@@ -360,7 +361,7 @@ class DiagnosticsCog(commands.Cog):
 
     # ============================================================== SELFTEST #
     async def _run_selftest(self) -> tuple[str, bool]:
-        """Spustí smoke test a vrátí (report_text, vse_ok)."""
+        """Run the smoke test and return (report_text, vse_ok)."""
         results: dict[str, tuple[bool | None, str]] = {}
 
         # 1) DB ping
@@ -399,7 +400,7 @@ class DiagnosticsCog(commands.Cog):
         except Exception as e:
             results["ai_service"] = (False, f"chyba: {e}")
 
-        # 3) Moderace
+        # 3) Moderation
         try:
             mod = getattr(self.bot, "moderation_service", None)
             if mod is None:
@@ -418,14 +419,14 @@ class DiagnosticsCog(commands.Cog):
         web_ok, web_detail = await self._check_webserver_health()
         results["webserver"] = (web_ok, web_detail)
 
-        # 5) Počet cogů
+        # 5) Cog count
         try:
             n = len(self.bot.cogs)
             results["cogs"] = (n > 0, f"{n} načteno")
         except Exception as e:
             results["cogs"] = (False, f"chyba: {e}")
 
-        # 6) Počet slash příkazů (guildu)
+        # 6) Slash command count (guild)
         try:
             gobj = discord.Object(id=self.bot.config.guild_id)
             cmds = self.bot.tree.get_commands(guild=gobj)
@@ -434,7 +435,7 @@ class DiagnosticsCog(commands.Cog):
         except Exception as e:
             results["slash_commands"] = (None, f"nelze zjistit: {e}")
 
-        # 7) Klíčové cogy (Health, Diagnostics, Admin, AI) jsou načtené?
+        # 7) Are the key cogs (Health, Diagnostics, Admin, AI) loaded?
         try:
             loaded = list(self.bot.cogs.keys())
             results["key_cogs"] = evaluate_required_cogs(loaded)
@@ -444,13 +445,13 @@ class DiagnosticsCog(commands.Cog):
         return build_selftest_report(results)
 
     async def _check_webserver_health(self) -> tuple[bool | None, str]:
-        """Ověří dosažitelnost webserver /health endpointu (lokálně)."""
+        """Check that the webserver /health endpoint is reachable (locally)."""
         web = getattr(self.bot, "web_server", None)
         if web is None:
             return (None, "web_server není na botu")
         host = getattr(web, "host", "0.0.0.0") or "0.0.0.0"
         port = getattr(web, "port", 80)
-        # 0.0.0.0 nelze klientsky volat — použij loopback.
+        # 0.0.0.0 cannot be called as a client — use loopback.
         connect_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
         url = f"http://{connect_host}:{port}/health"
         try:
@@ -936,7 +937,7 @@ class DiagnosticsCog(commands.Cog):
 
     # =============================================================== MODTEST #
     async def _run_modtest(self, text: str) -> discord.Embed:
-        """Protáhne text moderací (rule + AI) a vrátí náhledový embed."""
+        """Run text through moderation (rule + AI) and return a preview embed."""
         # Rule-based
         suspicion = 0
         violations: list[str] = []
@@ -947,7 +948,7 @@ class DiagnosticsCog(commands.Cog):
         except Exception as e:
             logger.debug(f"[Diagnostics] rule analyze failed: {e}")
 
-        # AI moderace (volitelná)
+        # AI moderation (optional)
         ai_result: dict[str, Any] | None = None
         try:
             from bot.utils.ai_helper import get_ai_service, moderate_message
@@ -1013,7 +1014,7 @@ class DiagnosticsCog(commands.Cog):
 
     # =============================================================== AUTHTEST #
     async def _run_authtest(self, user_id: int) -> discord.Embed:
-        """Vygeneruje testovací CAS login URL a ověří webserver /health."""
+        """Generate a test CAS login URL and check webserver /health."""
         auth = getattr(self.bot, "auth_service", None)
         embed = discord.Embed(title="🔒 Auth test", color=LogLevel.AUTH.value[0])
 
@@ -1093,7 +1094,7 @@ class DiagnosticsCog(commands.Cog):
             if model:
                 embed.add_field(name="Model", value=f"`{model}`", inline=True)
 
-            # Měsíční spotřeba (pokud je usage service).
+            # Monthly spend (if there is a usage service).
             usage_svc = getattr(self.bot, "ai_budget_service", None) or getattr(
                 self.bot, "groq_usage_service", None
             )

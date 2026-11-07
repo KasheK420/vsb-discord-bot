@@ -48,7 +48,7 @@ def _account_age_days(dt: datetime | None) -> float | None:
 
 
 def _locale_str(value: Any) -> str | None:
-    """discord.Locale (nebo cokoli) → prostý string pro JSON i asyncpg."""
+    """discord.Locale (or anything) → plain string for both JSON and asyncpg."""
     if value is None:
         return None
     return str(value) or None
@@ -80,12 +80,12 @@ def _first_ip_from_headers(headers: dict | None) -> str | None:
 
 
 class VerificationFailure(Exception):
-    """Selhání ověření, o kterém má člověk dostat srozumitelnou zprávu.
+    """A verification failure the user should get a clear message about.
 
-    Nese `ref` — krátký kód, který uvidí uživatel na chybové stránce a který
-    je zároveň v automaticky založeném tiketu. Díky němu si člověk nemusí
-    pamatovat nic jiného: zkopíruje kód, pošle ho moderátorům a ti podle něj
-    najdou přesně jeho případ.
+    Carries `ref`, a short code the user sees on the error page and that also
+    appears in the automatically created ticket. Thanks to it the user does not
+    have to remember anything else: they copy the code, send it to the
+    moderators, and the moderators use it to find exactly their case.
     """
 
     def __init__(self, message: str, *, ref: str, ticket_url: str | None = None):
@@ -95,11 +95,11 @@ class VerificationFailure(Exception):
 
 
 def failure_ref() -> str:
-    """Krátký kód pro jedno konkrétní selhání.
+    """A short code for one specific failure.
 
-    Záměrně náhodný, ne otisk chyby: uživatele nezajímá, kolik lidí má stejný
-    problém, ale jak najít **ten svůj**. Bez matoucích znaků (0/O, 1/I/l), aby
-    šel opsat z mobilu.
+    Deliberately random, not an error fingerprint: the user does not care how
+    many people have the same problem, only how to find **their own**. No
+    confusable characters (0/O, 1/I/l), so it can be copied from a phone.
     """
     abeceda = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
     return "VSB-" + "".join(secrets.choice(abeceda) for _ in range(6))
@@ -397,18 +397,18 @@ class AuthService:
         try:
             existing_user = await self.user_queries.get_user_by_id(int(user_id))
             if existing_user and existing_user.activity == 1:
-                # Databáze říká „ověřený" — ale má ten člověk roli doopravdy?
+                # The database says "verified", but does the user actually have the role?
                 #
-                # Dřív se tady bez ptaní odpovědělo „Již jsi ověřený!" a skončilo.
-                # To zabetonovalo dvě situace, ze kterých se člověk nemohl dostat
-                # vlastními silami:
-                #   1. Odešel ze serveru a vrátil se. Discord mu role při odchodu
-                #      smazal, `users.activity` zůstalo 1 — takže neměl roli
-                #      a jediné tlačítko, kterým ji šlo získat, ho odmítalo.
-                #   2. Ověření kdysi „prošlo", ale `assign_discord_role` selhal
-                #      (chybějící oprávnění, studená cache členů). Ta funkce
-                #      výjimky polykala, takže se to tvářilo jako úspěch.
-                # V obou případech pomohl jedině admin. Teď si to spravíme sami.
+                # This used to reply "Již jsi ověřený!" without checking and stop.
+                # That locked in two situations the user could not get out of on
+                # their own:
+                #   1. They left the server and came back. Discord removed their
+                #      roles on leave, `users.activity` stayed 1, so they had no
+                #      role and the only button that could grant it rejected them.
+                #   2. Verification once "succeeded", but `assign_discord_role`
+                #      failed (missing permissions, cold member cache). That function
+                #      swallowed exceptions, so it looked like success.
+                # In both cases only an admin could help. Now we fix it ourselves.
                 member = interaction.guild.get_member(int(user_id)) if interaction.guild else None
                 if member is not None and not self.member_has_sso_role(member):
                     obnoveno = await self.assign_discord_role(
@@ -474,10 +474,10 @@ class AuthService:
                 acct_created.isoformat() if isinstance(acct_created, datetime) else None
             ),
             "account_age_days_at_auth": _account_age_days(acct_created),
-            # str(), ne enum: `interaction.locale` je discord.Locale a asyncpg
-            # ho odmítne („expected str, got _EnumValue_Locale"). Pád upsertu
-            # discord_profiles pak strhl FK i pod verification_audit a
-            # discord_user_stats — tři varování, jedna příčina (2026-07-29).
+            # str(), not the enum: `interaction.locale` is a discord.Locale and
+            # asyncpg rejects it ("expected str, got _EnumValue_Locale"). The failed
+            # discord_profiles upsert then took down the FK under verification_audit
+            # and discord_user_stats too: three warnings, one cause (2026-07-29).
             "interaction_locale": _locale_str(getattr(interaction, "locale", None)),
             "guild_locale": _locale_str(getattr(interaction, "guild_locale", None)),
         }
@@ -513,14 +513,14 @@ class AuthService:
         Only the SHA-256 hash of the state is persisted; the plaintext lives only
         in the CAS service URL handed to the user.
         """
-        # Opportunistic housekeeping. `prune_pending_auths` uklidí slovník
-        # v paměti, ale **tabulku `cas_auth_state` v databázi neuklízel nikdo**:
-        # `cleanup_expired_auths()` sice existuje, ale nikde se nevolala, takže
-        # se prošlé řádky (s Discord metadaty přihlašujícího) hromadily —
-        # v produkci jich bylo 514 z 515 a ležely tam od června.
+        # Opportunistic housekeeping. `prune_pending_auths` cleans the in-memory
+        # dict, but **nobody cleaned the `cas_auth_state` table in the database**:
+        # `cleanup_expired_auths()` exists but was never called, so expired rows
+        # (with the Discord metadata of whoever logged in) piled up; in production
+        # 514 of 515 rows were expired and had been there since June.
         #
-        # Neschovává se za to nová smyčka: úklid se spustí odsud, ale nejvýš
-        # jednou za hodinu, aby každé přihlášení nespouštělo DELETE.
+        # No new loop hides behind this: cleanup is triggered from here, but at
+        # most once an hour, so that not every login runs a DELETE.
         prune_pending_auths(self.pending_auths)
         self._maybe_schedule_state_cleanup()
 
@@ -695,7 +695,7 @@ class AuthService:
         except Exception as e:
             logger.warning(f"cleanup_expired_states_db failed: {e}")
 
-    # Kanál, kam se zakládají tikety k selhanému ověření. Prázdné = vypnuto.
+    # Channel where tickets for failed verifications are opened. Empty = disabled.
     VERIFY_TICKET_CHANNEL_ID = int(os.getenv("VERIFY_TICKET_CHANNEL_ID", "0") or "0")
 
     async def _open_failure_ticket(
@@ -707,15 +707,15 @@ class AuthService:
         login: str | None,
         client_ip: str | None,
     ) -> str | None:
-        """Založí privátní vlákno k selhanému ověření. Vrací odkaz, nebo None.
+        """Open a private thread for a failed verification. Returns its link, or None.
 
-        Zakládá se **jen u skutečných problémů** — tedy tam, kde už víme, o koho
-        jde. Prošlý odkaz, znovupoužitý ticket ani požadavek od crawleru sem
-        nikdy nedojdou: ty selžou dřív, než se stav vyřeší, takže nemají
-        discord_id a tahle metoda se pro ně nezavolá. To je záměr, ne náhoda —
-        jinak by kanál zaplavil šum.
+        Opened **only for real problems**, i.e. where we already know who it is.
+        An expired link, a reused ticket or a crawler request never get here:
+        they fail before the state is resolved, so they have no discord_id and
+        this method is never called for them. That is intentional, not luck;
+        otherwise the channel would drown in noise.
 
-        Nikdy nevyhodí výjimku: tiket je pomoc navíc, ne součást ověření.
+        Never raises: the ticket is extra help, not part of verification.
         """
         if not self.VERIFY_TICKET_CHANNEL_ID:
             return None
@@ -747,7 +747,7 @@ class AuthService:
             embed.add_field(name="VŠB login", value=f"`{login or 'neznámý'}`", inline=True)
             embed.add_field(name="Typ chyby", value=f"`{type(error).__name__}`", inline=False)
             embed.add_field(name="Chyba", value=f"```{str(error)[:900]}```", inline=False)
-            # IP jen zkrácená — na korelaci v logu stačí, celou sem tahat nemusíme.
+            # Truncated IP only: enough to correlate with logs, no need for the full one.
             if client_ip:
                 embed.add_field(
                     name="IP (zkrácená)", value=f"`{client_ip.rsplit('.', 1)[0]}.x`", inline=True
@@ -889,10 +889,10 @@ class AuthService:
             # Failure path: keep state for safe retry; do NOT add ticket to used_tickets.
             logger.error(f"Auth processing failed: {e}")
 
-            # Sem se dostane jen skutečný problém: stav už je vyřešený, takže
-            # **víme, o koho jde**. Prošlý odkaz, znovupoužitý ticket i požadavek
-            # od crawleru selžou dřív a nikdy sem nedojdou — proto tady tiket
-            # zakládat můžeme, aniž by kanál zaplavil šum.
+            # Only a real problem gets here: the state is already resolved, so
+            # **we know who it is**. An expired link, a reused ticket and a crawler
+            # request all fail earlier and never reach this point, so we can open
+            # a ticket here without flooding the channel with noise.
             ref = failure_ref()
             ticket_url = await self._open_failure_ticket(
                 ref=ref,
@@ -917,8 +917,8 @@ class AuthService:
             except Exception:
                 pass
 
-            # Přebalit, aby si chybová stránka mohla vzít kód i odkaz na tiket.
-            # Původní výjimka zůstává jako příčina, takže se nic neztratí.
+            # Rewrap so the error page can pick up both the code and the ticket link.
+            # The original exception stays as the cause, so nothing is lost.
             raise VerificationFailure(str(e), ref=ref, ticket_url=ticket_url) from e
 
     async def validate_cas_ticket(self, ticket: str, state: str) -> dict:
@@ -1120,8 +1120,9 @@ class AuthService:
         # Assign Discord role (API calls are happy with string IDs)
         role_ok = await self.assign_discord_role(str(discord_user_id_int), user_type)
         if not role_ok:
-            # Ověření v databázi platí, ale role nedorazila. Musí to být hlasité —
-            # jinak má člověk „úspěšné" ověření a nulový přístup.
+            # Verification is stored in the database, but the role did not arrive.
+            # This must be loud; otherwise the user has a "successful" verification
+            # and zero access.
             logger.error("Ověření %s uloženo, ale roli se nepodařilo přiřadit", discord_user_id_int)
             if self.embed_logger:
                 await self.embed_logger.log_error(
@@ -1130,10 +1131,11 @@ class AuthService:
                     context=f"discord_id={discord_user_id_int} login={login}",
                 )
 
-        # Re-verifikace: vrátit role, které kampaň odebrala. Po opravě z
-        # 2026-08 je to většinou no-op (odebírá se jen Student/Teacher, které
-        # `assign_discord_role` výše právě vrátil), ale zálohy z původní
-        # kampaně obsahují i všechny ostatní role — ty se musí vrátit celé.
+        # Re-verification: restore the roles the campaign removed. Since the
+        # 2026-08 fix this is mostly a no-op (only Student/Teacher are removed,
+        # which `assign_discord_role` above just restored), but backups from the
+        # original campaign also contain all other roles, which must be restored
+        # in full.
         try:
             from bot.cogs.auth_management_cog import AuthManagementCog
 
@@ -1173,8 +1175,8 @@ class AuthService:
                 username=discord_meta.get("username") or (member.name if member else "unknown"),
                 global_name=discord_meta.get("global_name"),
                 discriminator=discord_meta.get("discriminator"),
-                # _locale_str i tady: starší rozpracované stavy v paměti můžou
-                # enum pořád nést, a jeden neuložený profil = FK pád dvou tabulek.
+                # _locale_str here too: older in-flight states in memory may still
+                # carry the enum, and one unsaved profile = FK failure in two tables.
                 locale=_locale_str(
                     discord_meta.get("interaction_locale") or discord_meta.get("guild_locale")
                 ),
@@ -1258,15 +1260,15 @@ class AuthService:
         return user_type
 
     async def assign_discord_role(self, discord_user_id: str, user_type: int) -> bool:
-        """Přiřadí uživateli roli podle typu. Vrací, jestli se to povedlo.
+        """Assign the user a role by type. Returns whether it succeeded.
 
-        Návratová hodnota je podstatná: dřív tahle funkce **polykala všechny
-        výjimky** a nic nevracela, takže `verify_user` doběhl jako úspěch i
-        tehdy, když člověk roli nedostal (chybějící oprávnění, studená cache
-        členů). Uživateli přišlo „ověření proběhlo", v databázi měl
-        `activity = 1`, ale na serveru nikam neviděl — a další pokus mu
-        tlačítko odmítlo hláškou „Již jsi ověřený!". Bez admina se z toho
-        nedostal.
+        The return value matters: this function used to **swallow all
+        exceptions** and return nothing, so `verify_user` finished as a success
+        even when the user did not get the role (missing permissions, cold
+        member cache). The user got "verification complete", had `activity = 1`
+        in the database, but could not see anything on the server, and the next
+        attempt was rejected by the button with "Již jsi ověřený!". They could
+        not get out of it without an admin.
         """
         try:
             gid = int(self.config.guild_id)
@@ -1318,11 +1320,12 @@ class AuthService:
         return True
 
     def member_has_sso_role(self, member: discord.Member) -> bool:
-        """Má člen fyzicky roli, kterou ověření uděluje?
+        """Does the member actually have the role that verification grants?
 
-        Zdrojem pravdy o ověření je řádek v `users`, ale zdrojem pravdy o
-        **přístupu** je Discord. Když se ty dva rozejdou, vyhrává Discord —
-        člověk bez role prostě nikam nevidí, ať si databáze myslí cokoli.
+        The source of truth for verification is the row in `users`, but the
+        source of truth for **access** is Discord. When the two diverge, Discord
+        wins: a user without the role simply cannot see anything, whatever the
+        database thinks.
         """
         try:
             managed = {
@@ -1331,29 +1334,30 @@ class AuthService:
             }
             managed.discard(0)
             return any(r.id in managed for r in getattr(member, "roles", []))
-        except Exception:  # radši nabídnout opravu než ji omylem zablokovat
+        except Exception:  # better to offer the fix than to block it by mistake
             return False
 
     def generate_verification_code(self) -> str:
         """Generate random verification code."""
         return secrets.token_urlsafe(8)[:8]
 
-    # Jak často nejvýš spustit úklid prošlých stavů v databázi.
+    # Maximum frequency of the expired-state cleanup in the database.
     STATE_CLEANUP_INTERVAL_S = 3600.0
 
     def _maybe_schedule_state_cleanup(self) -> None:
-        """Spustí úklid `cas_auth_state`, když od posledního uplynula hodina.
+        """Run the `cas_auth_state` cleanup if an hour has passed since the last one.
 
-        Fire-and-forget s uloženou referencí — bez ní může GC task uklidit
-        uprostřed práce. Nikdy nevyhodí výjimku do přihlašovací cesty:
-        neuklizené řádky jsou nepříjemnost, neúspěšné přihlášení je chyba.
+        Fire-and-forget with a stored reference; without it the GC may collect
+        the task mid-work. Never raises into the login path: uncleaned rows are
+        a nuisance, a failed login is a bug.
         """
         try:
             now = time.monotonic()
             last = getattr(self, "_last_state_cleanup", None)
-            # `None` (ne 0.0) jako sentinel: `time.monotonic()` počítá na Linuxu
-            # od startu stroje, takže krátce po bootu je malé číslo a porovnání
-            # proti nule by úklid první hodinu po restartu vždy přeskočilo.
+            # `None` (not 0.0) as the sentinel: on Linux `time.monotonic()` counts
+            # from machine boot, so shortly after boot it is a small number and a
+            # comparison against zero would always skip cleanup in the first hour
+            # after a restart.
             if last is not None and (now - last) < self.STATE_CLEANUP_INTERVAL_S:
                 return
             self._last_state_cleanup = now

@@ -329,17 +329,17 @@ class IPBanService:
         """
         Called by the webserver when an IP crosses the abuse threshold.
 
-        Auto-bans jsou **trvalé** — rozhodnutí majitele (2026-07-29). Dřív byly
-        na 24 hodin s odůvodněním, že práh může sepnout na sdíleném NAT nebo
-        školním proxy a trvalý automatický ban by odřízl celou budovu, aniž by
-        si toho někdo všiml.
+        Auto-bans are **permanent**, by the owner's decision (2026-07-29). They used
+        to last 24 hours, on the grounds that the threshold could trip on a shared NAT
+        or a school proxy, and a permanent automatic ban would cut off a whole building
+        without anyone noticing.
 
-        To riziko trvá, jen se s ním teď zachází jinak: ban je vidět
-        v administraci (`/administrace/banlist`), dá se zrušit jedním
-        kliknutím a `is_bannable()` dál odmítá privátní a vyhrazené rozsahy,
-        takže vlastní reverzní proxy zabanovat nejde. Kdyby se ukázalo, že
-        práh sepne na univerzitním rozsahu, patří ten rozsah na výjimku —
-        ne zpátky na dočasnost, která problém jen skryla na den.
+        That risk remains; it is just handled differently now: the ban is visible
+        in the admin panel (`/administrace/banlist`), can be lifted with one
+        click, and `is_bannable()` still refuses private and reserved ranges,
+        so our own reverse proxy cannot be banned. If the threshold turns out to
+        trip on a university range, that range belongs on an exception list,
+        not back on temporary bans, which only hid the problem for a day.
         """
         if not ip or not is_bannable(ip):
             return

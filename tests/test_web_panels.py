@@ -245,8 +245,8 @@ def test_row_type_is_inferred_from_options_when_omitted():
         ({"description": "d", "url": "javascript:alert(1)"}, "embed.url"),
         ({"description": "d", "image": "ftp://x/y.png"}, "embed.image"),
         ({"description": "d", "color": "modrá"}, "embed.color"),
-        # Discord vrací URL_TYPE_INVALID_URL (ověřeno proti API 2026-07-29):
-        # hostitel musí být tečkovaná doména bez podtržítek a mezer.
+        # Discord returns URL_TYPE_INVALID_URL (verified against the API 2026-07-29):
+        # the host must be a dotted domain without underscores or spaces.
         ({"description": "d", "url": "HTTP://ASDSAD"}, "embed.url"),
         ({"description": "d", "url": "http://asdsad"}, "embed.url"),
         ({"description": "d", "url": "http://as_d.cz"}, "embed.url"),
@@ -263,9 +263,9 @@ def test_embed_limits_are_rejected_with_a_readable_message(embed, fragment):
     "url",
     [
         "http://asdsad.cz",
-        "HTTP://ASDSAD.CZ",  # velikost písmen Discordu nevadí (ověřeno proti API)
+        "HTTP://ASDSAD.CZ",  # Discord does not mind letter case (verified against the API)
         "https://vsb.cz:8443/cesta?q=1",
-        "https://vsb-discord.cz/č",  # diakritika v cestě projde, v doméně by ne
+        "https://vsb-discord.cz/č",  # diacritics pass in the path, they would not in the domain
     ],
 )
 def test_embed_urls_discord_accepts_are_accepted(url):
@@ -759,7 +759,7 @@ def test_restore_views_rebuilds_persistent_views_from_the_db(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# `{role}` v panelu (§6) — komponenta zná roli, kterou uděluje
+# `{role}` in a panel (§6) - the component knows the role it grants
 # --------------------------------------------------------------------------- #
 class FakeRole:
     def __init__(self, role_id, name):
@@ -815,7 +815,7 @@ def test_publish_substitutes_the_button_role_into_its_label():
     assert [c.label for c in view.children] == ["Chci 18+"]
     embed = channel.sent[0]["embed"]
     assert embed.title == "VŠB-TUO Discord"
-    # Společný text panelu roli nemá — panel jich uděluje víc než jednu.
+    # The shared panel text has no role - the panel grants more than one.
     assert embed.description == "Role: {role}"
 
 

@@ -66,14 +66,14 @@ class SelectionDiagnostics:
         self.rejected[reason] += 1
 
 
-#: Ženské signály: pravidla, jejichž tag sám o sobě pohlaví neurčuje (např.
-#: „Outdoor"), musí mít navíc aspoň jeden z nich, aby do „Holky dne" nepropadlo
-#: něco jiného.
+#: Female signals: rules whose tag does not determine gender on its own (e.g.
+#: „Outdoor") must additionally have at least one of these, so nothing else slips
+#: into „Holky dne".
 _ZENSKE_SIGNALY = frozenset({"female", "natural tits", "milf", "boobs", "tits", "pussy"})
 
-#: Místnosti „kluk" a „sranda" byly zrušeny; zůstává jen RedGIFs „holka".
-#: Každý dotaz musí projít stejnými věkovými a souhlasovými blocklisty níže —
-#: proto tu záměrně chybí věkově dvojznačné kategorie jako „Petite" či „Teen".
+#: The „kluk" and „sranda" channels were removed; only RedGIFs „holka" remains.
+#: Every query must pass the same age and consent blocklists below, which is why
+#: age-ambiguous categories such as „Petite" or „Teen" are deliberately missing here.
 REDGIFS_POLICIES = {
     "holka": RedgifsFeedPolicy(
         key="holka",

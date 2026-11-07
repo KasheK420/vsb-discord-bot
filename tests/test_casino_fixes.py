@@ -1,15 +1,16 @@
-"""Regresní testy na dva exploity v kasinu.
+"""Regression tests for two casino exploits.
 
-1. **Ruleta — sázky během animace.** `RouletteView._spin` strhne body, počká
-   `asyncio.sleep(1.2)` kvůli animaci a teprve pak vyhodnotí sázky. Router
-   tlačítek neměl žádný zámek, takže během té 1,2 s šlo přisázet zadarmo.
-2. **Higher/Lower — pevný násobitel a cashout zdarma.** Násobil se pevných
-   1,2× bez ohledu na ležící kartu (EV kroku +11 % u esa) a cashout bez tipu
-   vracel celou sázku, takže „koukni na kartu a rozmysli se" bylo zdarma.
+1. **Roulette - bets during the animation.** `RouletteView._spin` deducts points,
+   waits `asyncio.sleep(1.2)` for the animation and only then evaluates the bets.
+   The button router had no lock, so during those 1.2 s you could add bets for free.
+2. **Higher/Lower - fixed multiplier and free cashout.** It multiplied by a fixed
+   1.2x regardless of the face-up card (step EV +11 % on an ace) and a cashout
+   without a guess returned the whole bet, so "look at the card and change your
+   mind" was free.
 
-Oba testy jsou psané tak, aby na původním kódu SELHALY.
+Both tests are written to FAIL on the original code.
 
-Spuštění z kořene repa:
+Run from the repo root:
     .venv/Scripts/python.exe -m pytest tests/test_casino_fixes.py -v
 """
 
@@ -34,7 +35,7 @@ from bot.cogs.casino_cog import (
 )
 
 # --------------------------------------------------------------------------- #
-# Falešný Discord Interaction + falešná ekonomika
+# Fake Discord Interaction + fake economy
 # --------------------------------------------------------------------------- #
 
 
@@ -63,7 +64,7 @@ class _FakeFollowup:
 
 
 class FakeInteraction:
-    """Minimum, které `_SafeView._safe_edit` / `_safe_send` potřebují."""
+    """The minimum that `_SafeView._safe_edit` / `_safe_send` need."""
 
     def __init__(self, user_id: int):
         self.user = SimpleNamespace(id=user_id)
@@ -79,7 +80,7 @@ class FakeInteraction:
 
 
 class FakeEconomy:
-    """Náhrada za `EconomyQueries` — jen sčítá, kolik se strhlo a vyplatilo."""
+    """Stand-in for `EconomyQueries` - only sums up what was deducted and paid out."""
 
     def __init__(self, balance: int = 1_000_000):
         self.balance = balance
@@ -109,7 +110,7 @@ def economy(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# 1) Ruleta: sázka přidaná po roztočení se nesmí vyplatit
+# 1) Roulette: a bet added after the spin must not pay out
 # --------------------------------------------------------------------------- #
 
 
@@ -120,49 +121,49 @@ def _roulette_view(unit: int = 10) -> RouletteView:
 
 
 def test_roulette_bet_during_spin_animation_is_not_paid(economy, monkeypatch):
-    """Klik na vítěznou sázku během animace se nesmí vyplatit.
+    """Clicking a winning bet during the animation must not pay out.
 
-    Scénář exploitu: sázka Straight na 7 se přidá až v okamžiku, kdy už jsou
-    body strženy a kolo „se točí". Padne 7 → starý kód vyplatil 10×36 = 360
-    bodů za sázku, kterou nikdy nestrhl.
+    Exploit scenario: a Straight bet on 7 is added only once the points are
+    already deducted and the wheel "is spinning". 7 comes up -> the old code paid
+    10×36 = 360 points for a bet it never deducted.
     """
     view = _roulette_view(unit=10)
-    monkeypatch.setattr(cc.secrets, "randbelow", lambda _n: 7)  # 7 = červená, lichá
+    monkeypatch.setattr(cc.secrets, "randbelow", lambda _n: 7)  # 7 = red, odd
 
     itx = FakeInteraction(42)
-    asyncio.run(view.interaction_check_and_route(itx, "ru_red"))  # legitimní sázka 10
+    asyncio.run(view.interaction_check_and_route(itx, "ru_red"))  # legitimate bet of 10
 
     injected = FakeInteraction(42)
 
     async def _click_during_animation(_delay):
-        # Tohle je přesně ten exploit: klik v okně mezi stržením a vyhodnocením.
+        # This is exactly the exploit: a click in the window between deduction and evaluation.
         await view.interaction_check_and_route(injected, "ru_red")
         view_select = next(c for c in view.children if hasattr(c, "options"))
-        view_select._values = ["7"]  # co by dorazilo z Discordu
+        view_select._values = ["7"]  # what would arrive from Discord
         await view_select.callback(injected)
 
     monkeypatch.setattr(cc.asyncio, "sleep", _click_during_animation)
 
     asyncio.run(view._spin(itx))
 
-    # Strhla se jen legitimní desítka.
+    # Only the legitimate ten was deducted.
     assert economy.spent == 10
-    # Padla 7 (červená) → vyplácí se jen Red 2×10. Straight 7 přidaný během
-    # animace se vyplatit NESMÍ (starý kód by přidal 360).
+    # 7 (red) came up -> only Red 2×10 pays. The Straight 7 added during the
+    # animation MUST NOT pay out (the old code would add 360).
     assert economy.awarded == 20, f"vyplaceno {economy.awarded}, čekáno 20"
 
-    # Vyhodnocená množina sázek musí sedět na to, co se strhlo.
+    # The evaluated set of bets must match what was deducted.
     staked = sum(int(b["amt"]) for b in view.locked_bets)
     assert staked == economy.spent
 
-    # A hráč dostal jasnou hlášku, že je zavřeno.
+    # And the player got a clear message that betting is closed.
     assert any("uzavřen" in m for m in injected.ephemeral_messages)
 
 
 def test_roulette_router_rejects_bets_after_spin(economy, monkeypatch):
-    """Po dotočení už nesmí projít žádná nová sázka."""
+    """No new bet may get through once the spin has finished."""
     view = _roulette_view(unit=10)
-    monkeypatch.setattr(cc.secrets, "randbelow", lambda _n: 0)  # nula = vše prohrává
+    monkeypatch.setattr(cc.secrets, "randbelow", lambda _n: 0)  # zero = everything loses
 
     itx = FakeInteraction(42)
     asyncio.run(view.interaction_check_and_route(itx, "ru_red"))
@@ -177,12 +178,12 @@ def test_roulette_router_rejects_bets_after_spin(economy, monkeypatch):
 
 
 def test_roulette_normal_round_still_works(economy, monkeypatch):
-    """Kontrola, že zámek nerozbil běžnou hru."""
+    """Check that the lock did not break normal play."""
     view = _roulette_view(unit=25)
-    monkeypatch.setattr(cc.secrets, "randbelow", lambda _n: 17)  # 17 = černá, lichá
+    monkeypatch.setattr(cc.secrets, "randbelow", lambda _n: 17)  # 17 = black, odd
 
     itx = FakeInteraction(42)
-    for cid in ("ru_black", "ru_odd", "ru_dz2"):  # 17 je v 2. tuctu (13–24)
+    for cid in ("ru_black", "ru_odd", "ru_dz2"):  # 17 is in the 2nd dozen (13-24)
         asyncio.run(view.interaction_check_and_route(itx, cid))
     asyncio.run(view._spin(itx))
 
@@ -191,7 +192,7 @@ def test_roulette_normal_round_still_works(economy, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# 2) Higher/Lower: EV jednoho kroku nesmí být kladné pro žádnou kartu
+# 2) Higher/Lower: single-step EV must not be positive for any card
 # --------------------------------------------------------------------------- #
 
 
@@ -201,11 +202,11 @@ def _hol_view(bet: int = 100) -> HigherLowerView:
 
 
 def _step_multiplier(view: HigherLowerView, higher: bool) -> float:
-    """Násobitel za správný tip — s fallbackem na chování původního kódu.
+    """Multiplier for a correct guess - with a fallback to the original behavior.
 
-    Starý `_resolve` násobil natvrdo 1,2× bez ohledu na kartu. Fallback tu je
-    proto, aby test na starém kódu selhal na skutečném tvrzení o EV, ne na
-    AttributeError.
+    The old `_resolve` multiplied by a hard-coded 1.2x regardless of the card. The
+    fallback exists so that on the old code the test fails on the actual EV
+    assertion, not on an AttributeError.
     """
     fn = getattr(view, "_step_mult", None)
     if fn is None:
@@ -215,10 +216,10 @@ def _step_multiplier(view: HigherLowerView, higher: bool) -> float:
 
 @pytest.mark.parametrize("rank", RANKS)
 def test_hol_step_ev_never_positive(rank):
-    """EV jednoho tipu = P(výhra) × násobitel musí být ≤ 1 pro každou kartu.
+    """EV of one guess = P(win) × multiplier must be ≤ 1 for every card.
 
-    Starý kód: eso má P(higher) ≈ 0,92, krát pevných 1,2 → EV 1,10. Kdo tipoval
-    jen na esech a králích, měl proti kasinu +10 % na krok.
+    Old code: an ace has P(higher) ≈ 0.92, times a fixed 1.2 -> EV 1.10. Anyone
+    guessing only on aces and kings had +10 % per step against the casino.
     """
     view = _hol_view()
     view.current = f"{rank}♠"
@@ -228,12 +229,12 @@ def test_hol_step_ev_never_positive(rank):
         ev = p * _step_multiplier(view, higher)
         assert ev <= 1.0 + 1e-9, f"karta {rank}, higher={higher}: EV {ev:.4f} > 1"
         if p > 0:
-            # Marže kasina má být přesně ta deklarovaná, ne náhodná.
+            # The casino margin must be exactly the declared one, not accidental.
             assert abs(ev - (1.0 - CRASH_HOUSE_EDGE)) < 1e-9, (rank, higher, ev)
 
 
 def _legacy_prob(view: HigherLowerView, higher: bool) -> float:
-    """Referenční výpočet šance — nezávislý na implementaci ve view."""
+    """Reference probability calculation - independent of the view's implementation."""
     cur = view._rank_val(view.current)
     good = sum(
         1 for c in view.deck if (view._rank_val(c) > cur if higher else view._rank_val(c) < cur)
@@ -243,7 +244,7 @@ def _legacy_prob(view: HigherLowerView, higher: bool) -> float:
 
 @pytest.mark.parametrize("rank", RANKS)
 def test_hol_win_prob_matches_actual_remaining_deck(rank):
-    """Šance se počítá ze skutečně zbývajících karet, ne z jednoho balíčku."""
+    """Probability is computed from the cards actually remaining, not from one deck."""
     view = _hol_view()
     view.current = f"{rank}♠"
     assert len(view.deck) == 52 * HigherLowerView.DECKS
@@ -252,7 +253,7 @@ def test_hol_win_prob_matches_actual_remaining_deck(rank):
 
 
 def test_hol_best_strategy_has_no_positive_ev():
-    """Ani „hraj jen tam, kde je to výhodné" nesmí být kladné EV."""
+    """Not even "play only where it pays off" may have positive EV."""
     for rank in RANKS:
         view = _hol_view()
         view.current = f"{rank}♠"
@@ -264,12 +265,12 @@ def test_hol_best_strategy_has_no_positive_ev():
 
 
 # --------------------------------------------------------------------------- #
-# 3) Higher/Lower: cashout bez jediného tipu
+# 3) Higher/Lower: cashout without a single guess
 # --------------------------------------------------------------------------- #
 
 
 def test_hol_cashout_without_guess_pays_no_more_than_bet(economy):
-    """Prohlídka první karty nesmí být zadarmo vratná."""
+    """Looking at the first card must not be refundable for free."""
     view = _hol_view(bet=1000)
     view.new_round()
     assert view.guesses == 0
@@ -284,10 +285,10 @@ def test_hol_cashout_without_guess_pays_no_more_than_bet(economy):
 
 
 def test_hol_cashout_after_guess_works(economy, monkeypatch):
-    """Po skutečném tipu cashout normálně funguje a platí férový násobitel."""
+    """After a real guess the cashout works normally and pays a fair multiplier."""
     view = _hol_view(bet=1000)
-    # Deterministicky: leží dvojka, další karta je král → „higher" vyjde.
-    view.deck = [f"{r}♠" for r in RANKS]  # A..K, pop() bere K
+    # Deterministic: a two is face up, the next card is a king -> "higher" wins.
+    view.deck = [f"{r}♠" for r in RANKS]  # A..K, pop() takes K
     view.current = "2♥"
     expected_step = view._step_mult(True)
 

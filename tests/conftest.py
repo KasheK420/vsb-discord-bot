@@ -1,28 +1,28 @@
 """
 tests/conftest.py
 
-Sdílené fixtury pro integrační vrstvu, která běží proti **skutečnému**
-PostgreSQL serveru (ne proti mockům).
+Shared fixtures for the integration layer, which runs against a **real**
+PostgreSQL server (not mocks).
 
-Proč to existuje
-----------------
-Unit testy v ``tests/`` běží bez databáze a tím pádem nikdy neuvidí, jak se
-produkční SQL chová proti reálnému schématu. Dvě tiché produkční havárie
-z 28. 7. 2026 byly přesně tohoto druhu:
+Why this exists
+---------------
+The unit tests in ``tests/`` run without a database and therefore never see
+how production SQL behaves against the real schema. Two silent production
+failures on 2026-07-28 were exactly of this kind:
 
-* ``bot_logs`` existovala se **starým** schématem, ``CREATE TABLE IF NOT
-  EXISTS`` se tiše přeskočil a log sink zahazoval každou dávku;
-* ``shame_stats`` měla z legacy schématu **cizí klíč na ``users(id)``**, takže
-  moderace selhala u každého neověřeného uživatele.
+* ``bot_logs`` existed with the **old** schema, ``CREATE TABLE IF NOT
+  EXISTS`` was silently skipped and the log sink dropped every batch;
+* ``shame_stats`` carried a **foreign key to ``users(id)``** from the legacy
+  schema, so moderation failed for every unverified user.
 
-Obojí je chyba ve *schématu a omezeních*, ne v Pythonu - chytí ji jen skutečná
-databáze.
+Both are bugs in the *schema and constraints*, not in Python; only a real
+database catches them.
 
-Jak to spustit
---------------
-Integrační testy jsou v ``pyproject.toml`` vyloučené z výchozího běhu
-(``addopts = "-m 'not integration'"``), takže obyčejný ``pytest`` zůstává
-rychlý. Zapnou se explicitně::
+How to run it
+-------------
+Integration tests are excluded from the default run in ``pyproject.toml``
+(``addopts = "-m 'not integration'"``), so plain ``pytest`` stays fast. Enable
+them explicitly::
 
     docker run -d --name pg-itest -p 127.0.0.1:5433:5432 \\
         -e POSTGRES_USER=itest -e POSTGRES_PASSWORD=itest \\
@@ -31,8 +31,9 @@ rychlý. Zapnou se explicitně::
     TEST_DATABASE_URL=postgresql://itest:itest@127.0.0.1:5433/vsb_bot_test \\
         pytest -m integration
 
-Bez ``TEST_DATABASE_URL`` se testy přeskočí pouze lokálně. V CI nebo při
-nastavené, ale nedostupné URL sonda tvrdě selže, aby neúspěch neprošel zeleně.
+Without ``TEST_DATABASE_URL`` the tests are skipped, but only locally. In CI, or
+with a URL that is set but unreachable, the probe fails hard so a failure cannot
+pass as green.
 """
 
 from __future__ import annotations
@@ -46,30 +47,30 @@ from urllib.parse import urlparse
 import pytest
 import pytest_asyncio
 
-# Repo root na sys.path, aby šlo importovat ``bot.*`` i při spuštění odjinud
-# (zbytek testů to dělá per-file; tady to stačí jednou).
+# Repo root on sys.path so ``bot.*`` imports work even when run from elsewhere
+# (the other tests do this per file; here once is enough).
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
 # --------------------------------------------------------------------------- #
-# Pojistka proti smazání produkční databáze
+# Safeguard against wiping the production database
 # --------------------------------------------------------------------------- #
 #
-# ``clean_db`` dělá DROP SCHEMA public CASCADE. Kdyby TEST_DATABASE_URL někdy
-# ukázala na ostrou databázi, byla by to katastrofa - proto se cíl kontroluje a
-# při podezření se testy NEpřeskočí, ale tvrdě spadnou. Přeskočení by problém
-# schovalo.
+# ``clean_db`` runs DROP SCHEMA public CASCADE. If TEST_DATABASE_URL ever pointed
+# at a live database, it would be a disaster, so the target is checked and on
+# suspicion the tests are NOT skipped but fail hard. Skipping would hide the
+# problem.
 _FORBIDDEN_DB_NAMES = frozenset({"db", "vsb_bot", "vsb_discord", "postgres", "template1"})
 
 
 class UnsafeTestDatabase(RuntimeError):
-    """TEST_DATABASE_URL nevypadá jako jednorázová testovací databáze."""
+    """TEST_DATABASE_URL does not look like a disposable test database."""
 
 
 class IntegrationDatabaseUnavailable(RuntimeError):
-    """Povinná integrační databáze není dostupná."""
+    """The required integration database is not available."""
 
 
 def _database_url() -> str | None:
@@ -77,7 +78,7 @@ def _database_url() -> str | None:
 
 
 def _guard_disposable(url: str) -> None:
-    """Ověř, že URL míří na zahoditelnou databázi (jméno musí obsahovat 'test')."""
+    """Check that the URL targets a disposable database (name must contain 'test')."""
     name = (urlparse(url).path or "").lstrip("/")
     if not name or name.lower() in _FORBIDDEN_DB_NAMES or "test" not in name.lower():
         raise UnsafeTestDatabase(
@@ -90,7 +91,7 @@ def _guard_disposable(url: str) -> None:
 
 
 async def _ping(url: str) -> None:
-    import asyncpg  # lazy: ať tenhle conftest nikdy nerozbije unit testy
+    import asyncpg  # lazy: this conftest must never break the unit tests
 
     conn = await asyncpg.connect(url, timeout=5)
     try:
@@ -104,10 +105,10 @@ _probe_cache: object = _UNSET
 
 
 def _skip_reason() -> str | None:
-    """Lokálně vrátí skip bez URL, jinak vyžaduje dostupnou databázi.
+    """Locally return a skip reason without a URL, otherwise require a reachable DB.
 
-    Sonda se dělá jednou za session a výsledek se cachuje - jinak by každý
-    test platil connect/close navíc.
+    The probe runs once per session and the result is cached; otherwise every
+    test would pay for an extra connect/close.
     """
     global _probe_cache
     if _probe_cache is not _UNSET:
@@ -124,7 +125,7 @@ def _skip_reason() -> str | None:
             "skutečnému Postgresu se přeskakují."
         )
     else:
-        _guard_disposable(url)  # záměrně NEchytáme: špatný cíl musí spadnout
+        _guard_disposable(url)  # deliberately NOT caught: a wrong target must fail
         try:
             asyncio.run(_ping(url))
             reason = None
@@ -138,7 +139,7 @@ def _skip_reason() -> str | None:
 
 
 # --------------------------------------------------------------------------- #
-# Fixtury
+# Fixtures
 # --------------------------------------------------------------------------- #
 
 
@@ -160,22 +161,22 @@ def _ai_public_everywhere(request, monkeypatch):
 
 @pytest.fixture(scope="session")
 def pg_url() -> str:
-    """URL testovací DB; přeskočí jen lokálně bez URL, ostatní chyby shodí."""
+    """Test DB URL; skips only locally without a URL, other errors fail the run."""
     reason = _skip_reason()
     if reason:
         pytest.skip(reason)
     url = _database_url()
-    assert url is not None  # zaručeno _skip_reason()
+    assert url is not None  # guaranteed by _skip_reason()
     return url
 
 
 @pytest_asyncio.fixture
 async def pg_pool(pg_url: str):
-    """asyncpg pool proti TEST_DATABASE_URL.
+    """asyncpg pool against TEST_DATABASE_URL.
 
-    Function-scoped záměrně: pool musí žít ve stejné event loop jako test a
-    ``clean_db`` mezitím pod ním podřezává schéma, takže sdílení connectionů
-    mezi testy by jen zvyšovalo riziko zavlečeného stavu.
+    Function-scoped on purpose: the pool must live in the same event loop as the
+    test, and ``clean_db`` pulls the schema out from under it in between, so
+    sharing connections across tests would only raise the risk of leaked state.
     """
     import asyncpg
 
@@ -188,12 +189,12 @@ async def pg_pool(pg_url: str):
 
 @pytest_asyncio.fixture
 async def clean_db(pg_pool):
-    """Prázdné ``public`` schéma před každým testem.
+    """An empty ``public`` schema before every test.
 
-    DROP + CREATE je hrubé, ale je to jediná varianta, která spolehlivě smaže i
-    to, co produkční ``ensure_schema`` vyrobí mimo tabulky (sekvence, indexy,
-    constrainty) - a přesně o ty tady jde. Uklízí se *před* testem, aby po
-    případném pádu zůstal stav k prohlédnutí.
+    DROP + CREATE is blunt, but it is the only option that reliably removes what
+    production ``ensure_schema`` creates outside tables too (sequences, indexes,
+    constraints), and those are exactly what matters here. Cleanup happens
+    *before* the test so that after a failure the state remains for inspection.
     """
     async with pg_pool.acquire() as conn:
         await conn.execute("DROP SCHEMA IF EXISTS public CASCADE;")

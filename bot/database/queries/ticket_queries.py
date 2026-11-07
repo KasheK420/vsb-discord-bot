@@ -145,10 +145,10 @@ class TicketQueries:
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_support_tickets_one_open "
                 "ON support_tickets(guild_id, opener_id) WHERE state <> 'closed';"
             )
-            # Web čte přepis jednoho ticketu seřazený podle času; od chvíle, kdy
-            # se ukládají i skutečné zprávy, jich v tabulce nebudou stovky, ale
-            # desetitisíce. Bez tohohle indexu je z toho seq scan na každé
-            # otevření detailu.
+            # The web reads one ticket's transcript ordered by time; since real
+            # messages are stored too, the table will hold not hundreds but tens
+            # of thousands of rows. Without this index every opening of the detail
+            # view is a seq scan.
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_support_ticket_messages_ticket "
                 "ON support_ticket_messages(ticket_id, at);"

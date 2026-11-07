@@ -1,17 +1,19 @@
 """
-Root endpoint webserveru nesmí zahajovat ověření.
+The webserver root endpoint must not start verification.
 
-Dřív tu byla větev, která z query stringu vzala `?_=<discord_id>` a rovnou pro
-to ID vygenerovala CAS login URL. Endpoint je veřejný na `sso.vsb-discord.cz`
-a to ID nikdo neověřoval, takže šlo poslat studentovi VŠB odkaz
+There used to be a branch that took `?_=<discord_id>` from the query string and
+generated a CAS login URL for that ID straight away. The endpoint is public on
+`sso.vsb-discord.cz` and nobody verified the ID, so you could send a VŠB student
+the link
 
-    https://sso.vsb-discord.cz/?_=<cizí discord id>
+    https://sso.vsb-discord.cz/?_=<someone else's discord id>
 
-Student viděl jen legitimní `sso.vsb.cz`, přihlásil se svými skutečnými údaji
-a bot přiřadil jeho identitu a studentskou roli **cizímu Discord účtu**.
+The student saw only the legitimate `sso.vsb.cz`, logged in with their real
+credentials, and the bot assigned their identity and student role to **someone
+else's Discord account**.
 
-Ověření smí zahájit jedině tlačítko v Discordu, kde `discord_id` pochází
-z podepsané interakce.
+Verification may only be started by the button in Discord, where `discord_id`
+comes from a signed interaction.
 """
 
 from __future__ import annotations
@@ -28,10 +30,10 @@ from bot.utils.webserver import OAuthWebServer
 
 
 def _kod_bez_docstringu(fn) -> str:
-    """Zdroj funkce bez docstringu.
+    """Function source without its docstring.
 
-    Docstring `handle_root` ten útok popisuje, takže by kontrola na řetězce
-    našla sama sebe. Testovat se má kód, ne komentář o kódu.
+    The `handle_root` docstring describes the attack, so a string check would
+    find itself. The code should be tested, not a comment about the code.
     """
     zdroj = inspect.getsource(fn)
     doc = inspect.getdoc(fn)
@@ -42,7 +44,7 @@ def _kod_bez_docstringu(fn) -> str:
 
 
 def test_root_nikdy_negeneruje_cas_url():
-    """Regrese: v `handle_root` nesmí být volání, které zahajuje ověření."""
+    """Regression: `handle_root` must not contain a call that starts verification."""
     zdroj = _kod_bez_docstringu(OAuthWebServer.handle_root)
     assert "generate_cas_login_url" not in zdroj, (
         "handle_root zahajuje CAS ověření — to je obejití autentizace, "
@@ -57,15 +59,15 @@ def test_root_necte_discord_id_z_query():
 
 
 def test_root_nepresmerovava():
-    """302 z rootu znamenalo přesměrování na CAS — nic jiného tam nebylo."""
+    """A 302 from the root meant a redirect to CAS; there was nothing else there."""
     zdroj = _kod_bez_docstringu(OAuthWebServer.handle_root)
     assert "302" not in zdroj
 
 
 def test_cas_url_generuje_jen_overeny_tok():
-    """Jediný, kdo smí ověření zahájit, je handler tlačítka z Discordu.
+    """The only thing allowed to start verification is the Discord button handler.
 
-    Kontroluje se, že `discord_id` pochází z interakce, ne z HTTP requestu.
+    Checks that `discord_id` comes from the interaction, not from the HTTP request.
     """
     from bot.services.auth_service import AuthService
 

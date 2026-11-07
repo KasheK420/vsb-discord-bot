@@ -406,7 +406,7 @@ def test_section_returns_an_empty_dict_for_unknown_or_scalar_keys():
 
 
 def test_patch_section_merges_into_the_overlay_row_not_over_it(monkeypatch):
-    """Slash příkaz i web píšou do stejného řádku — jeden nesmí smazat druhého."""
+    """The slash command and the web write to the same row; neither may wipe the other."""
     stored = {"messages": {"welcome": {"enabled": True}, "autorole": {"role_ids": [1]}}}
     written = {}
 
@@ -429,7 +429,7 @@ def test_patch_section_merges_into_the_overlay_row_not_over_it(monkeypatch):
     assert ok is True
     assert written["key"] == "messages"
     assert written["by"] == "discord:7"
-    # Sourozenecké klíče přežily; změnil se jen ten poslaný.
+    # Sibling keys survived; only the one sent changed.
     assert written["value"]["welcome"] == {"enabled": True}
     assert written["value"]["autorole"]["role_ids"] == [1, 2]
 
@@ -444,7 +444,7 @@ def test_patch_section_refuses_nonsense_and_survives_a_dead_database(monkeypatch
         raise RuntimeError("db down")
 
     monkeypatch.setattr(BotConfigQueries, "get_overlay", boom)
-    # Výpadek databáze nesmí shodit slash příkaz, natož bota.
+    # A database outage must not crash the slash command, let alone the bot.
     assert asyncio.run(svc.patch_section("messages", {"autorole": {}})) is False
 
 

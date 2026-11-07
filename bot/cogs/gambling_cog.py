@@ -27,7 +27,7 @@ SYMBOLS = [
     {"emoji": "7️⃣", "weight": 2, "pay": {3: 52, 4: 209, 5: 522}},
     {"emoji": "💎", "weight": 1, "pay": {3: 105, 4: 418, 5: 1045}},
 ]
-# 10 typických výplatních linií přes 5 válců a 4 řádky (0..3)
+# 10 typical paylines across 5 reels and 4 rows (0..3)
 PAYLINES = [
     [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)],
     [(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)],
@@ -56,12 +56,12 @@ def _weighted_symbol() -> str:
 
 
 def spin_slots() -> list[list[str]]:
-    """4 řádky × 5 sloupců grid."""
+    """4 rows × 5 columns grid."""
     return [[_weighted_symbol() for _ in range(NUM_REELS)] for __ in range(NUM_ROWS)]
 
 
 def evaluate_grid(grid: list[list[str]], bet_per_line: int) -> tuple[int, list[str]]:
-    """Vrací (celková výhra v bodech, list popisů výher na jednotlivých liniích)."""
+    """Return (total win in points, list of win descriptions for individual lines)."""
 
     def symbol_pay(emoji: str, n: int) -> int:
         for s in SYMBOLS:
@@ -89,7 +89,7 @@ def evaluate_grid(grid: list[list[str]], bet_per_line: int) -> tuple[int, list[s
 
 
 def grid_to_art(grid: list[list[str]]) -> str:
-    # jednoduché monospaced vykreslení 4x5 s rámečky
+    # simple monospaced 4x5 rendering with borders
     col = NUM_REELS
     row = NUM_ROWS
     top = "┌" + "───────┬" * (col - 1) + "───────┐"
@@ -117,7 +117,7 @@ def fmt_delta(v: int) -> str:
 
 # ---------- Gambling Cog ----------
 class GamblingCog(commands.Cog):
-    """Gambling: balance, dice panel, slots panel. Výsledky a sázky přes body z Economy."""
+    """Gambling: balance, dice panel, slots panel. Bets and results use Economy points."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot

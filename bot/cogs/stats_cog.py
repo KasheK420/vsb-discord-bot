@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 FLUSH_INTERVAL_S = 60
 
-# Jednotná paleta embedů (sdílená konvence napříč cogy).
+# Unified embed palette (a convention shared across cogs).
 CLR_INFO = 0x3498DB
 CLR_BRAND = 0x1ABC9C
 
@@ -51,7 +51,7 @@ def _fmt_duration(seconds: int) -> str:
 
 
 class StatsCog(commands.Cog):
-    """Sběr a zobrazení statistik aktivity serveru."""
+    """Collection and display of server activity statistics."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -97,7 +97,7 @@ class StatsCog(commands.Cog):
     async def on_message(self, message: discord.Message):
         if message.guild is None or message.author.bot:
             return
-        # Ignoruj systémové zprávy (join oznámení, pin, boost…) — nejsou "aktivita".
+        # Ignore system messages (join notices, pins, boosts...) - they are not "activity".
         if getattr(message, "type", None) not in (
             None,
             discord.MessageType.default,
@@ -227,7 +227,7 @@ class StatsCog(commands.Cog):
     group = app_commands.Group(name="stats", description="Server statistics")
 
     def _guild_id_for(self, itx: Interaction) -> int:
-        """Bezpečně zjistí guild_id (interakce > config), bez pádu když config chybí."""
+        """Safely resolve guild_id (interaction > config); no crash if config is missing."""
         cfg = getattr(self.bot, "config", None)
         return int(itx.guild_id or getattr(cfg, "guild_id", 0) or 0)
 
@@ -309,7 +309,7 @@ class StatsCog(commands.Cog):
             emb.set_footer(
                 text="VŠB Discord • Statistiky • Aktivní uživatelé = součet denních oken"
             )
-            # V embedu mentiony nepingují, ale pro jistotu vypneme.
+            # Mentions in an embed do not ping, but disable them just in case.
             await itx.followup.send(
                 embed=emb,
                 ephemeral=True,
@@ -320,7 +320,7 @@ class StatsCog(commands.Cog):
             await itx.followup.send("Chyba při načítání statistik.", ephemeral=True)
 
     async def _build_user_embed(self, target) -> discord.Embed:
-        """Sestaví embed se statistikami uživatele (sdíleno /userstats a /me)."""
+        """Build the user statistics embed (shared by /userstats and /me)."""
         pool = database_service.pool
         xp_row = None
         if pool is not None:

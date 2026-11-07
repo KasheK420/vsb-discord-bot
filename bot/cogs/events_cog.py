@@ -1,18 +1,19 @@
 # bot/cogs/events_cog.py
 #
-# Eventy / deadliny pro VŠB komunitu (zkoušky, termíny, akce).
+# Events / deadlines for the VŠB community (exams, dates, happenings).
 #
-# Tým vytvoří event příkazem ``/event-admin create`` s absolutním datem ve formátu
-# ``YYYY-MM-DD HH:MM`` (chápáno jako lokální čas Europe/Prague). Bot pošle embed
-# s RSVP tlačítky (Půjdu / Nepůjdu / Možná) a živě zobrazuje počty účastníků.
+# The team creates an event with ``/event-admin create`` using an absolute date in the
+# format ``YYYY-MM-DD HH:MM`` (interpreted as Europe/Prague local time). The bot posts
+# an embed with RSVP buttons (Půjdu / Nepůjdu / Možná) and shows live attendee counts.
 #
-# Automatické připomínky (defaultně 24h a 1h předem) řeší background tasks loop,
-# který každých 60 s kontroluje "due" připomínky a pinguje účastníky v kanálu
-# eventu. Po proběhnutí se event označí jako proběhlý (past) a embed zešedne.
+# Automatic reminders (by default 24h and 1h before) are handled by a background
+# tasks loop that checks for "due" reminders every 60 s and pings attendees in the
+# event's channel. Once the event has taken place it is marked as past and the
+# embed turns grey.
 #
-# Persistence: tabulky events + event_rsvps (viz events_queries). RSVP tlačítka
-# mají statické custom_id ("event_rsvp:<status>"), takže jediný persistent view
-# se po restartu znovu naváže na všechny aktivní event zprávy.
+# Persistence: tables events + event_rsvps (see events_queries). The RSVP buttons
+# have a static custom_id ("event_rsvp:<status>"), so a single persistent view
+# re-attaches to all active event messages after a restart.
 from __future__ import annotations
 
 import logging
@@ -46,26 +47,26 @@ logger = logging.getLogger(__name__)
 
 RSVP_CUSTOM_ID_PREFIX = "event_rsvp"
 
-# Které RSVP stavy se pingují u připomínky.
+# Which RSVP states get pinged by a reminder.
 _PING_STATES = (RSVP_GOING, RSVP_MAYBE)
 
-# Připomínka pinguje účastníky — nikdy ne @everyone/@here/role.
+# A reminder pings attendees — never @everyone/@here/roles.
 _PING_MENTIONS = discord.AllowedMentions(everyone=False, roles=False, users=True)
 
 _EMOJI = {RSVP_GOING: "✅", RSVP_NOT_GOING: "❌", RSVP_MAYBE: "❔"}
 
-# Jednotná paleta embedů (sdílená konvence napříč cogy).
+# Unified embed palette (a convention shared across cogs).
 CLR_INFO = 0x3498DB
 CLR_NEUTRAL = 0x95A5A6
 
 
 def _now() -> datetime:
-    """Aktuální tz-aware čas v Europe/Prague."""
+    """Current tz-aware time in Europe/Prague."""
     return datetime.now(prague_tz())
 
 
 def _humanize_lead(offset_hours: int) -> str:
-    """České 'za …' znění pro libovolný offset připomínky (hodiny → dny)."""
+    """Czech 'za …' ("in …") wording for any reminder offset (hours → days)."""
     if offset_hours == 1:
         return "už za hodinu"
     if offset_hours % 24 == 0:
@@ -81,7 +82,7 @@ def _humanize_lead(offset_hours: int) -> str:
 
 
 def _build_event_embed(event: dict, counts: dict[str, int]) -> discord.Embed:
-    """Sestaví embed pro event z DB řádku + spočítaných RSVP."""
+    """Build the event embed from a DB row + counted RSVPs."""
     start_at: datetime = event["start_at"]
     cancelled = event.get("cancelled")
     past = event.get("past")
@@ -115,18 +116,18 @@ def _build_event_embed(event: dict, counts: dict[str, int]) -> discord.Embed:
         value=str(counts.get(RSVP_MAYBE, 0)),
         inline=True,
     )
-    # Pozn.: footer je čistý text — mention by se nevykreslila, proto jde do pole.
+    # Note: the footer is plain text — a mention would not render, so it goes in a field.
     emb.add_field(name="🙋 Pořádá", value=f"<@{event['author_id']}>", inline=False)
     emb.set_footer(text=f"VŠB Discord • Event #{event['id']}")
     return emb
 
 
 class EventRSVPView(discord.ui.View):
-    """Persistent view se třemi RSVP tlačítky.
+    """Persistent view with three RSVP buttons.
 
-    Tlačítka jsou bezstavová vůči konkrétnímu eventu — event se dohledá z
-    message_id v okamžiku kliknutí, takže jedna instance obsluhuje všechny
-    aktivní event zprávy i po restartu bota.
+    The buttons hold no state about a specific event — the event is looked up from
+    the message_id at click time, so a single instance serves all active event
+    messages, even after a bot restart.
     """
 
     def __init__(self) -> None:
@@ -145,7 +146,7 @@ class EventRSVPView(discord.ui.View):
         result = await EventQueries.set_rsvp(pool, int(event["id"]), itx.user.id, status)
         counts = count_rsvps(await EventQueries.rsvps(pool, int(event["id"])))
 
-        # Obnov počty v embedu.
+        # Refresh the counts in the embed.
         try:
             if itx.message:
                 emb = _build_event_embed(event, counts)
@@ -188,7 +189,7 @@ class EventRSVPView(discord.ui.View):
 
 
 class EventsCog(commands.Cog):
-    """Eventy / deadliny: /event list|info|cancel, /event-admin create + připomínky."""
+    """Events / deadlines: /event list|info|cancel, /event-admin create + reminders."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
@@ -198,7 +199,7 @@ class EventsCog(commands.Cog):
 
     async def cog_load(self) -> None:
         await EventQueries.ensure_schema(database_service.pool)
-        # Re-registrace persistent view, ať tlačítka fungují i po restartu.
+        # Re-register the persistent view so the buttons work after a restart too.
         self.bot.add_view(self._view)
         if not self.check_events.is_running():
             self.check_events.start()
@@ -206,7 +207,7 @@ class EventsCog(commands.Cog):
             guild_obj = discord.Object(id=self.bot.config.guild_id)
             self.bot.tree.add_command(self.group, guild=guild_obj)
             self.bot.tree.add_command(self.admin_group, guild=guild_obj)
-            # centrální sync řeší main._sync_app_commands (žádný sync zde)
+            # central sync is handled by main._sync_app_commands (no sync here)
         except Exception as e:
             logger.warning(f"[Events] group register: {e}")
 
@@ -297,7 +298,7 @@ class EventsCog(commands.Cog):
         }
         emb = _build_event_embed(event_row, dict.fromkeys(RSVP_STATES, 0))
 
-        # Kontrola PŘED potvrzením, ať se neohlásí úspěch, který nenastal.
+        # Check BEFORE confirming, so no success is reported that did not happen.
         if refuse_and_log(
             getattr(channel, "id", None), getattr(self.bot, "config", None), kdo="Události"
         ):
@@ -365,9 +366,10 @@ class EventsCog(commands.Cog):
                 "⛔ Zrušit event může jen jeho autor nebo admin.", ephemeral=True
             )
 
-        # Odpověz hned (network refresh embedu může trvat > 3 s a zabil by interakci).
+        # Reply right away (the network refresh of the embed can take > 3 s and would
+        # kill the interaction).
         await itx.response.send_message("✅ Event zrušen.", ephemeral=True)
-        # Aktualizuj embed na "zrušeno".
+        # Update the embed to "zrušeno" (cancelled).
         event = await EventQueries.get(pool, id)
         if event:
             await self._refresh_message(event)
@@ -375,7 +377,7 @@ class EventsCog(commands.Cog):
     # ---- helpers -------------------------------------------------------- #
 
     async def _refresh_message(self, event: dict) -> None:
-        """Přerenderuje embed event zprávy podle aktuálního stavu DB."""
+        """Re-render the event message embed from the current DB state."""
         message_id = event.get("message_id")
         if not message_id:
             return
@@ -395,7 +397,7 @@ class EventsCog(commands.Cog):
             logger.debug(f"[Events] refresh message failed: {e}")
 
     async def _send_reminder(self, event: dict, offset_hours: int) -> None:
-        """Pošle připomínku do kanálu eventu a pingne přihlášené účastníky."""
+        """Send a reminder to the event channel and ping the signed-up attendees."""
         pool = database_service.pool
         channel = self.bot.get_channel(int(event["channel_id"]))
         if channel is None:
@@ -441,7 +443,7 @@ class EventsCog(commands.Cog):
                     or DEFAULT_REMINDER_OFFSETS_HOURS
                 )
 
-                # Due připomínky, které ještě neproběhly a event je v budoucnu.
+                # Due reminders that have not fired yet, while the event is in the future.
                 if not is_event_past(start_at, now):
                     for off, fire_at in reminder_times(start_at, offsets_hours=offsets).items():
                         if off in fired:
@@ -450,7 +452,7 @@ class EventsCog(commands.Cog):
                             await self._send_reminder(event, off)
                             await EventQueries.mark_fired(pool, int(event["id"]), off)
                 else:
-                    # Event proběhl → označ jako past a zešedni embed.
+                    # The event is over → mark it as past and grey out the embed.
                     await EventQueries.mark_past(pool, int(event["id"]))
                     fresh = await EventQueries.get(pool, int(event["id"]))
                     if fresh:

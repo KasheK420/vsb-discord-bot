@@ -189,13 +189,14 @@ class OnboardingExtrasCog(commands.Cog):
         return any(r.id in admin_ids for r in getattr(member, "roles", []))
 
     # ================================================================== #
-    # 1) AUTOROLE — tenká fasáda nad `messages.autorole`
+    # 1) AUTOROLE — thin facade over `messages.autorole`
     # ================================================================== #
     #
-    # Příkaz zůstává, jen píše jinam. Zdroj pravdy je konfigurační sekce
-    # `messages.autorole`, kterou čte MessagesCog a edituje web; kdyby příkaz
-    # dál psal do své tabulky, měl by admin zase dva seznamy a jeden z nich by
-    # ho tiše obcházel. Rozdávání rolí při vstupu tenhle cog nedělá vůbec.
+    # The command stays, it just writes elsewhere. The source of truth is the
+    # `messages.autorole` config section, read by MessagesCog and edited by the
+    # web; if the command kept writing to its own table, the admin would again
+    # have two lists, one of them silently bypassing them. This cog does not
+    # grant roles on join at all.
     autorole_group = app_commands.Group(
         name="autorole",
         description="Automatic roles for new members (admin)",
@@ -204,7 +205,7 @@ class OnboardingExtrasCog(commands.Cog):
     )
 
     def _config_service(self):
-        """Konfigurační služba, nebo None, když ještě neběží."""
+        """The config service, or None when it is not running yet."""
         try:
             from bot.services.bot_config_service import get_config_service
 
@@ -214,11 +215,11 @@ class OnboardingExtrasCog(commands.Cog):
             return None
 
     def _autorole_cfg(self, service) -> dict:
-        """Normalizovaná podsekce ``messages.autorole`` (nikdy neúplná)."""
+        """The normalized ``messages.autorole`` subsection (never incomplete)."""
         return normalize_messages_config(service.section("messages"))["autorole"]
 
     async def _autorole_patch(self, itx: Interaction, service, patch: dict) -> bool:
-        """Zápis do overlay pod jménem toho, kdo příkaz spustil."""
+        """Write to the overlay under the name of whoever ran the command."""
         return await service.patch_section(
             "messages", {"autorole": patch}, updated_by=f"discord:{itx.user.id}"
         )
@@ -282,8 +283,9 @@ class OnboardingExtrasCog(commands.Cog):
             )
         current.append(role.id)
         patch: dict = {key: current}
-        # Stará cesta žádný vypínač neměla — role prostě padaly. Kdyby příkaz
-        # jen zapsal id do vypnuté sekce, admin by čekal roli, která nepřijde.
+        # The old path had no on/off switch; roles were just granted. If the
+        # command only wrote the id into a disabled section, the admin would
+        # wait for a role that never comes.
         notes: list[str] = []
         if not cfg["enabled"]:
             patch["enabled"] = True
@@ -362,9 +364,9 @@ class OnboardingExtrasCog(commands.Cog):
                 out.append(f"• {role.mention if role else f'`{rid}` (smazaná?)'}")
             return "\n".join(out)
 
-        # Stav se vypisuje taky: seznam rolí ve vypnuté sekci vypadá jako
-        # funkční nastavení a přesně tak vznikají hodinové debaty nad tím,
-        # proč nováček roli nedostal.
+        # The state is printed too: a role list in a disabled section looks like
+        # a working setup, and that is exactly how hour-long debates start about
+        # why a newcomer did not get the role.
         state = "zapnuté" if cfg["enabled"] else "**vypnuté**"
         when = "až po ověření" if cfg["verified_only"] else "hned při vstupu"
         delay = f", odklad {cfg['delay_sec']} s" if cfg["delay_sec"] else ""
@@ -511,9 +513,9 @@ class OnboardingExtrasCog(commands.Cog):
     # ================================================================== #
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
-        # Autorole ZÁMĚRNĚ nejsou tady. Rozdává je MessagesCog z jediné
-        # konfigurace (`messages.autorole`); dřív je rozdávaly oba cogy naráz
-        # a nový člen dostal součet obou seznamů. Viz hlavička souboru.
+        # Autoroles are DELIBERATELY not here. MessagesCog grants them from the
+        # single config (`messages.autorole`); both cogs used to grant them at
+        # once and a new member got the sum of both lists. See the file header.
         if not member.bot:
             await self._send_welcome_card(member)
 

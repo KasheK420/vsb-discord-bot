@@ -1,18 +1,18 @@
 """
 Unit tests for the ticket transcript helpers (bot.utils.ticket_transcript).
 
-Kontext: od 29. 7. 2026 bot ukládá i skutečnou konverzaci v ticketu, ne jen
-čtyři události životního cyklu. Listener `on_message` běží na KAŽDÉ zprávě na
-tříapůltisícovém serveru, takže veškeré rozhodování, které jde udělat bez I/O,
-sedí v čistých funkcích tady — a tohle je jejich pojistka.
+Context: since 2026-07-29 the bot also stores the actual conversation in a
+ticket, not just the four lifecycle events. The `on_message` listener runs on
+EVERY message on a 3,500-member server, so all decisions that can be made
+without I/O live in pure functions there, and these tests are their safety net.
 
-Testuje se to, co může tiše pokazit data nebo soukromí:
+They cover what could silently corrupt data or privacy:
 
-  * rozpoznání ticketového vlákna (podle id z paměti, ne podle názvu),
-  * sestavení obsahu včetně příloh a případ „není co uložit“,
-  * ořez na 2000 znaků tak, aby byl ořez VIDĚT,
-  * idempotence jednorázového upozornění o archivaci,
-  * normalizace konfigurace a retenční lhůta.
+  * ticket thread detection (by id from memory, not by name),
+  * building the content including attachments, and the "nothing to store" case,
+  * truncation to 2000 characters so that the truncation is VISIBLE,
+  * idempotence of the one-time archiving notice,
+  * config normalization and the retention period.
 
 Run from repo root:
     .venv/Scripts/python.exe -m pytest tests/test_ticket_transcript.py -v
@@ -56,7 +56,7 @@ KNOWN = {111: 7, 222: 8}
 
 
 # --------------------------------------------------------------------------- #
-# Rozpoznání ticketového vlákna
+# Ticket thread detection
 # --------------------------------------------------------------------------- #
 
 
@@ -69,7 +69,7 @@ def test_unknown_thread_is_not_a_ticket():
 
 
 def test_thread_id_may_arrive_as_string():
-    """Discord dává int, ale volající to nesmí zabít, kdyby dal string."""
+    """Discord gives an int, but a caller passing a string must not break it."""
     assert is_ticket_thread("111", KNOWN) is True
 
 
@@ -79,12 +79,12 @@ def test_nonsense_thread_id_is_not_a_ticket(bad):
 
 
 def test_empty_cache_means_nothing_is_archived():
-    """Cache se nenačetla -> radši nic než hádání podle názvu vlákna."""
+    """Cache not loaded -> better nothing than guessing by thread name."""
     assert is_ticket_thread(111, {}) is False
 
 
 # --------------------------------------------------------------------------- #
-# should_archive_message — celý filtr on_message
+# should_archive_message: the whole on_message filter
 # --------------------------------------------------------------------------- #
 
 
@@ -111,7 +111,7 @@ def test_message_outside_a_thread_is_ignored():
 
 
 def test_message_in_a_non_ticket_thread_is_ignored():
-    """Nejdůležitější case: běžná diskuzní vlákna se nesmí archivovat vůbec."""
+    """The most important case: ordinary discussion threads must never be archived."""
     assert _filter(thread_id=999) is False
 
 
@@ -132,7 +132,7 @@ def test_archiving_can_be_switched_off():
 
 
 # --------------------------------------------------------------------------- #
-# truncate_content — z ořezu musí být poznat, že byl ořez
+# truncate_content: a truncated result must show that it was truncated
 # --------------------------------------------------------------------------- #
 
 
@@ -157,7 +157,7 @@ def test_truncation_never_exceeds_the_limit():
 
 
 def test_absurdly_small_limit_does_not_produce_a_longer_string():
-    """Značka se nevejde -> holý ořez, ale nikdy delší, než volající povolil."""
+    """Marker does not fit -> bare cut, but never longer than the caller allowed."""
     assert truncate_content("abcdef", 3) == "abc"
 
 
@@ -175,7 +175,7 @@ def test_text_is_stripped():
 
 
 def test_empty_message_stores_nothing():
-    """Prázdný řádek v přepisu vypadá na webu jako ztracená zpráva."""
+    """An empty row in the transcript looks like a lost message on the web."""
     assert build_message_content("") is None
     assert build_message_content(None) is None
     assert build_message_content("   \n  ") is None
@@ -234,7 +234,7 @@ def test_long_message_is_truncated_to_the_same_limit_as_open():
 
 
 def test_attachment_links_survive_a_long_message():
-    """Ořezává se text, ne odkaz na screenshot — ten je často to podstatné."""
+    """The text is truncated, not the screenshot link; that is often what matters."""
     out = build_message_content("z" * 5000, [("screen.png", "https://cdn.example/screen.png")])
     assert len(out) <= MAX_CONTENT_LEN
     assert out.endswith("https://cdn.example/screen.png")
@@ -248,15 +248,15 @@ def test_wall_of_attachments_still_fits_the_limit():
 
 
 # --------------------------------------------------------------------------- #
-# Upozornění členům
+# Notices to members
 # --------------------------------------------------------------------------- #
 
 
 def test_notice_says_what_happens_and_for_how_long():
     text = archive_notice(90)
-    assert "administraci" in text  # kdo to uvidí
-    assert "90" in text  # jak dlouho to tam bude
-    assert "ukládají" in text  # že se to vůbec ukládá
+    assert "administraci" in text  # who will see it
+    assert "90" in text  # how long it stays there
+    assert "ukládají" in text  # that it is stored at all
 
 
 def test_notice_follows_the_configured_retention():
@@ -272,7 +272,7 @@ def test_ticket_without_a_notice_needs_one():
 
 
 def test_ticket_that_was_told_is_not_told_twice():
-    """Idempotence stojí na záznamu v databázi, ne na příznaku v paměti."""
+    """Idempotence relies on a database record, not on an in-memory flag."""
     assert needs_archive_notice(["open", KIND_NOTICE, KIND_MESSAGE]) is False
 
 
@@ -281,7 +281,7 @@ def test_notice_check_survives_an_empty_history():
 
 
 # --------------------------------------------------------------------------- #
-# Konfigurace a retence
+# Configuration and retention
 # --------------------------------------------------------------------------- #
 
 
@@ -292,7 +292,7 @@ def test_defaults_archive_and_purge():
 
 
 def test_config_is_always_complete():
-    """Volající ho indexuje bez `.get()`, tak nesmí přijít poloviční slovník."""
+    """The caller indexes it without `.get()`, so it must never be a partial dict."""
     for raw in (None, {}, [], "nesmysl", {"retention_days": 10}):
         cfg = normalize_tickets_config(raw)
         assert set(cfg) == {"archive_messages", "retention_days", "purge_enabled"}
@@ -325,7 +325,7 @@ def test_cutoff_is_retention_days_ago():
 
 
 def test_open_ticket_never_expires():
-    """Dokud se ticket řeší, je přepis pracovní materiál, ne archiv."""
+    """While the ticket is being handled, the transcript is working material, not an archive."""
     assert is_expired(None, datetime.now(UTC), 1) is False
 
 

@@ -25,11 +25,12 @@ import asyncpg
 
 
 def utc_today_iso() -> str:
-    """Dnešní datum v UTC jako ISO string (``YYYY-MM-DD``).
+    """Today's date in UTC as an ISO string (``YYYY-MM-DD``).
 
-    Sběr i čtení musí používat *stejnou* časovou zónu jako DB (`CURRENT_DATE`
-    běží v UTC), jinak se kolem půlnoci zprávy započítají do jiného dne, než
-    v jakém je pak agregace čte. Proto všude používáme UTC, ne lokální čas.
+    Both collection and reading must use the *same* time zone as the DB
+    (`CURRENT_DATE` runs in UTC); otherwise around midnight messages are counted
+    into a different day than the one the aggregation later reads. That is why
+    UTC is used everywhere, not local time.
     """
     return datetime.now(UTC).date().isoformat()
 

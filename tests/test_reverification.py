@@ -1,23 +1,24 @@
 """
-Testy pro opravu re-verifikační kampaně (2026-08).
+Tests for the re-verification campaign fix (2026-08).
 
-Kampaň v srpnu 2026 dopadla špatně ze tří důvodů a každý z nich má tady svůj
-test, aby se nemohl vrátit:
+The August 2026 campaign went wrong for three reasons, and each of them has its
+own test here so it cannot come back:
 
-  * `sso_managed_role_ids`  — purge smí odebrat jen role, které ověření
-                              uděluje. Dřív bral všechno kromě chráněných,
-                              takže lidé přišli i o fakultu, ročník a herní role.
-  * `should_start_campaign` — kampaň se nesmí rozjet podruhé po restartu bota
-                              v tentýž den; jinak znovu oholí ty, kdo se to
-                              ráno zrovna ověřili.
-  * `next_wave_action`      — kampaň jede po vlnách s odstupem a po pilotní
-                              vlně se sama zastaví; celá nesmí projet za noc.
-  * `discord_log_policy`    — co má jít do Discordu a co stačí na web.
-  * `IncidentTracker`       — incident až při opakování, ne při první chybě.
+  * `sso_managed_role_ids`  - the purge may remove only roles that verification
+                              grants. It used to take everything except protected
+                              roles, so people also lost faculty, year and game roles.
+  * `should_start_campaign` - the campaign must not start a second time after a
+                              bot restart on the same day; otherwise it strips
+                              again those who had just verified that morning.
+  * `next_wave_action`      - the campaign runs in spaced-out waves and stops by
+                              itself after the pilot wave; it must not run
+                              through entirely in one night.
+  * `discord_log_policy`    - what goes to Discord and what is enough on the web.
+  * `IncidentTracker`       - an incident only on repetition, not on the first error.
 
-Nic z toho nesahá na Discord ani na databázi, takže to běží bez fixtur.
+None of this touches Discord or the database, so it runs without fixtures.
 
-Spouštět z kořene repa:
+Run from the repo root:
     .venv/Scripts/python.exe -m pytest tests/test_reverification.py -v
 """
 
@@ -44,7 +45,7 @@ from bot.services.logging_service import LogCategory, LogLevel, discord_log_poli
 
 
 class FakeConfig:
-    """Minimální config s ID rolí, jaká má VŠB Discord."""
+    """Minimal config with the role IDs the VŠB Discord has."""
 
     student_role_id = 691417700949295114
     teacher_role_id = 689909803119935665
@@ -52,7 +53,7 @@ class FakeConfig:
     admin_role_id = 689908370018402343
     host_role_id = 690325052658548756
     absolvent_role_id = 690325135542190091
-    # Fakulty, ročníky, studijní forma — self-role z /selfrole_classes.
+    # Faculties, years, study form - self-roles from /selfrole_classes.
     classes_role_ids: ClassVar[list[int]] = [
         689898671365554288,
         689898703577940103,
@@ -64,22 +65,22 @@ class FakeConfig:
 
 
 # --------------------------------------------------------------------------- #
-# sso_managed_role_ids — rozsah odebíraných rolí
+# sso_managed_role_ids - scope of removed roles
 # --------------------------------------------------------------------------- #
 
 
 def test_removes_exactly_the_roles_verification_grants():
-    """Symetrie: odebíráme přesně to, co `assign_discord_role` uděluje."""
+    """Symmetry: we remove exactly what `assign_discord_role` grants."""
     ids = sso_managed_role_ids(FakeConfig())
     assert ids == {FakeConfig.student_role_id, FakeConfig.teacher_role_id}
 
 
 def test_self_roles_are_never_touched():
-    """Fakulta, ročník a Erasmus jsou volba uživatele, ne důsledek ověření.
+    """Faculty, year and Erasmus are the user's choice, not a result of verification.
 
-    Tohle je regrese na jádro srpnového průšvihu: `remove_verification` bral
-    všechny role kromě chráněných, takže lidem mizely role, které jim ověření
-    nikdy nedalo.
+    This is a regression test for the core of the August mess: `remove_verification`
+    took all roles except protected ones, so people lost roles that verification
+    never gave them.
     """
     ids = sso_managed_role_ids(FakeConfig())
     for role_id in FakeConfig.classes_role_ids:
@@ -88,14 +89,14 @@ def test_self_roles_are_never_touched():
 
 
 def test_extra_role_ids_from_env_are_honoured(monkeypatch):
-    """Únikový východ pro případ, že se okruh rolí rozšíří."""
+    """Escape hatch in case the set of roles grows."""
     monkeypatch.setenv("REVERIFY_EXTRA_ROLE_IDS", "111,222")
     ids = sso_managed_role_ids(FakeConfig())
     assert {111, 222} <= ids
 
 
 def test_extra_role_ids_ignore_junk(monkeypatch):
-    """Prázdné hodnoty, nuly a nesmysly se tiše zahazují, ne aby to spadlo."""
+    """Empty values, zeros and junk are silently dropped instead of crashing."""
     monkeypatch.setenv("REVERIFY_EXTRA_ROLE_IDS", " , 0, abc, 333 ,")
     ids = sso_managed_role_ids(FakeConfig())
     assert 333 in ids
@@ -103,7 +104,7 @@ def test_extra_role_ids_ignore_junk(monkeypatch):
 
 
 def test_missing_role_ids_do_not_crash():
-    """Nenastavené role (None/0) v množině nemají co dělat."""
+    """Unset roles (None/0) do not belong in the set."""
 
     class Empty:
         student_role_id = 0
@@ -113,7 +114,7 @@ def test_missing_role_ids_do_not_crash():
 
 
 # --------------------------------------------------------------------------- #
-# should_start_campaign — kampaň jen jednou
+# should_start_campaign - campaign only once
 # --------------------------------------------------------------------------- #
 
 AUG1 = datetime(2026, 8, 1, 23, 45, tzinfo=UTC)
@@ -131,11 +132,12 @@ def test_does_not_start_on_other_days():
 
 
 def test_does_not_restart_after_bot_restart_same_day():
-    """Regrese: tohle je chyba, která by 1. 8. oholila i ty, kdo se ověřili.
+    """Regression: this bug would on Aug 1 strip even those who had verified.
 
-    Původní kód se ptal jen na `not purge_in_progress`. Když purge doběhl a bot
-    se pak restartoval, `daily_check` se spustil hned po startu, podmínku
-    splnil a rozjel kampaň znovu — proti lidem s čerstvě vrácenou rolí.
+    The original code checked only `not purge_in_progress`. When the purge finished
+    and the bot then restarted, `daily_check` ran right after startup, met the
+    condition and started the campaign again - against people with freshly
+    restored roles.
     """
     finished = {"campaign": "2026-08", "in_progress": False}
     assert should_start_campaign(AUG1, finished, "2026-08") is False
@@ -147,7 +149,7 @@ def test_does_not_start_while_already_running():
 
 
 def test_starts_again_next_year():
-    """Loňská dokončená kampaň letošní neblokuje."""
+    """Last year's finished campaign does not block this year's."""
     last_year = {"campaign": "2025-08", "in_progress": False}
     assert should_start_campaign(AUG1, last_year, "2026-08") is True
 
@@ -188,7 +190,7 @@ def test_essential_keeps_what_needs_attention(category, level):
     ],
 )
 def test_essential_drops_routine_chatter(category):
-    """Běžný provoz do Discordu nepatří — na to je web."""
+    """Routine traffic does not belong in Discord - that is what the web is for."""
     assert discord_log_policy(category, LogLevel.INFO, "essential") is False
     assert discord_log_policy(category, LogLevel.SUCCESS, "essential") is False
 
@@ -204,19 +206,19 @@ def test_minimal_profile_keeps_only_failures():
 
 
 def test_unknown_profile_falls_back_to_essential():
-    """Překlep v env nesmí potichu zapnout `full` ani všechno vypnout."""
+    """A typo in env must not silently enable `full` or turn everything off."""
     assert discord_log_policy(LogCategory.SERVER, LogLevel.INFO, "nesmysl") is False
     assert discord_log_policy(LogCategory.SERVER, LogLevel.ERROR, "nesmysl") is True
     assert discord_log_policy(LogCategory.SERVER, LogLevel.ERROR, "") is True
 
 
 # --------------------------------------------------------------------------- #
-# IncidentTracker — incident až při opakování
+# IncidentTracker - incident only on repetition
 # --------------------------------------------------------------------------- #
 
 
 def test_single_error_raises_no_incident():
-    """Jedna chyba se stane. To není incident."""
+    """A single error happens. That is not an incident."""
     tracker = IncidentTracker(threshold=3, window_s=60, cooldown_s=600)
     assert tracker.record("abc", now=1000.0) is False
 
@@ -229,7 +231,7 @@ def test_incident_raised_at_threshold():
 
 
 def test_hits_outside_window_do_not_count():
-    """Tři chyby za tři hodiny nejsou hořící server."""
+    """Three errors in three hours are not a server on fire."""
     tracker = IncidentTracker(threshold=3, window_s=60, cooldown_s=600)
     tracker.record("abc", now=1000.0)
     tracker.record("abc", now=1100.0)
@@ -237,7 +239,7 @@ def test_hits_outside_window_do_not_count():
 
 
 def test_cooldown_suppresses_repeat_alerts():
-    """Upozornění se nesmí stát tím spamem, před kterým chrání."""
+    """The alert must not become the very spam it protects against."""
     tracker = IncidentTracker(threshold=2, window_s=60, cooldown_s=600)
     tracker.record("abc", now=1000.0)
     assert tracker.record("abc", now=1001.0) is True
@@ -267,12 +269,12 @@ def test_prune_drops_stale_fingerprints():
 
 
 # --------------------------------------------------------------------------- #
-# fingerprint — stabilní napříč restarty
+# fingerprint - stable across restarts
 # --------------------------------------------------------------------------- #
 
 
 def test_fingerprint_is_stable():
-    """Na rozdíl od `hash()` nesmí záviset na PYTHONHASHSEED."""
+    """Unlike `hash()`, it must not depend on PYTHONHASHSEED."""
     a = fingerprint("Auth", "ValueError", "něco se pokazilo")
     b = fingerprint("Auth", "ValueError", "něco se pokazilo")
     assert a == b
@@ -280,10 +282,10 @@ def test_fingerprint_is_stable():
 
 
 def test_fingerprint_ignores_variable_ids():
-    """Táž chyba s jiným ID uživatele je pořád táž chyba.
+    """The same error with a different user ID is still the same error.
 
-    Bez setření čísel by každý výskyt měl vlastní otisk a práh incidentu by se
-    nikdy nepřekročil.
+    Without erasing the numbers every occurrence would have its own fingerprint
+    and the incident threshold would never be exceeded.
     """
     a = fingerprint("Auth", "KeyError", "user 123456789 not found")
     b = fingerprint("Auth", "KeyError", "user 987654321 not found")
@@ -298,17 +300,17 @@ def test_fingerprint_separates_different_errors():
 
 
 # --------------------------------------------------------------------------- #
-# Vlny — omezení blast radiusu
+# Waves - limiting the blast radius
 # --------------------------------------------------------------------------- #
 
 WAVE_T0 = datetime(2026, 8, 1, 0, 0, tzinfo=UTC)
 
 
 def test_pilot_wave_is_smaller_than_the_rest():
-    """Nultá vlna je pilotní.
+    """Wave zero is the pilot.
 
-    Kdyby byla stejně velká jako ostatní, ztratil by kontrolní bod smysl —
-    smyslem je, aby na pripadnou chybu doplatilo padesat lidi, ne tri tisice.
+    If it were as large as the others, the checkpoint would be pointless - the
+    point is that a potential bug hurts fifty people, not three thousand.
     """
     assert wave_size_for(0, pilot_size=50, size=250) == 50
     assert wave_size_for(1, pilot_size=50, size=250) == 250
@@ -316,12 +318,12 @@ def test_pilot_wave_is_smaller_than_the_rest():
 
 
 def test_wave_size_never_zero():
-    """Nula by znamenala vlnu, která nikoho neosloví a kampaň by stála."""
+    """Zero would mean a wave that reaches nobody and the campaign would stall."""
     assert wave_size_for(0, pilot_size=0, size=0) == 1
 
 
 def test_paused_campaign_does_nothing():
-    """Pauza má přednost před vším ostatním."""
+    """Pause takes precedence over everything else."""
     assert (
         next_wave_action(
             WAVE_T0,
@@ -360,7 +362,7 @@ def test_first_wave_starts_immediately():
 
 
 def test_next_wave_waits_for_the_interval():
-    """Mezi vlnami musí být odstup — to je ten čas na všimnutí si problému."""
+    """There must be a gap between waves - that is the time to notice a problem."""
     later = WAVE_T0 + timedelta(hours=5)
     assert (
         next_wave_action(
@@ -391,10 +393,10 @@ def test_next_wave_starts_after_the_interval():
 
 
 def test_whole_campaign_cannot_run_in_one_night():
-    """Regrese na srpen 2026: 3 083 lidí za jednu noc.
+    """Regression for August 2026: 3,083 people in one night.
 
-    Simuluje běh vln nad frontou a kontroluje, že se za prvních 24 hodin
-    osloví jen pilotní vlna — a že se pak čeká.
+    Simulates waves running over the queue and checks that in the first 24 hours
+    only the pilot wave is contacted - and that it then waits.
     """
     queue = 3083
     wave_remaining = 0
@@ -402,7 +404,7 @@ def test_whole_campaign_cannot_run_in_one_night():
     osloveno = 0
     now = WAVE_T0
 
-    for _ in range(500):  # dost iterací na celý den po pěti minutách
+    for _ in range(500):  # enough iterations for a whole day in five-minute steps
         action = next_wave_action(
             now,
             paused=False,
@@ -428,18 +430,18 @@ def test_whole_campaign_cannot_run_in_one_night():
 
 
 # --------------------------------------------------------------------------- #
-# Mines — bezrizikové první políčko
+# Mines - risk-free first tile
 # --------------------------------------------------------------------------- #
 
 
 def test_mines_prvni_pole_nevyplaci():
-    """Regrese: první odhalení v Mines je zadarmo, takže za něj nesmí být výhra.
+    """Regression: the first reveal in Mines is free, so it must not pay out.
 
-    Miny se rozmisťují až PO prvním kliknutí a právě kliknuté pole vynechávají,
-    takže první tah je se 100% jistotou bezpečný. Původní vzorec ale počítal
-    survival přes všech 25 polí a vyplácel (1-edge)*25/(25-mines). Při 8 minách
-    to bylo 1,41: vsadit 1 000, kliknout jednou a vybrat 1 411 — garantovaný
-    zisk bez rizika, opakovatelný donekonečna.
+    Mines are placed only AFTER the first click and skip the clicked tile, so the
+    first move is 100% safe. The original formula, however, computed survival
+    over all 25 tiles and paid (1-edge)*25/(25-mines). With 8 mines that was
+    1.41: bet 1,000, click once and cash out 1,411 - a guaranteed risk-free
+    profit, repeatable forever.
     """
     from bot.cogs.casino_cog import MinesView
 
@@ -452,10 +454,10 @@ def test_mines_prvni_pole_nevyplaci():
 
 
 def test_mines_ma_zapornou_ev_pro_hrace():
-    """Kasino musí mít marži — jinak je hra nekonečný zdroj bodů.
+    """The casino must have a margin - otherwise the game is an endless source of points.
 
-    Pro každý počet min a každý počet odhalených polí platí:
-    EV = P(přežití) × výplata <= sázka.
+    For every number of mines and every number of revealed tiles:
+    EV = P(survival) × payout <= bet.
     """
     from bot.cogs.casino_cog import MinesView
 
@@ -466,8 +468,8 @@ def test_mines_ma_zapornou_ev_pro_hrace():
             view.mines = mines
             view.safe_count = safe
 
-            # Skutečná pravděpodobnost, že se hráč dostal na `safe` polí:
-            # první je zadarmo, riziko začíná druhým polem z 24 neznámých.
+            # Actual probability that the player reached `safe` tiles:
+            # the first is free, risk starts with the second tile out of 24 unknown.
             survival = 1.0
             for i in range(safe - 1):
                 survival *= (24 - mines - i) / (24 - i)
@@ -477,7 +479,7 @@ def test_mines_ma_zapornou_ev_pro_hrace():
 
 
 # --------------------------------------------------------------------------- #
-# Ochrana zálohy a rozsahu — regrese z revize 2026-08-02
+# Backup and scope protection - regressions from the 2026-08-02 review
 # --------------------------------------------------------------------------- #
 
 
@@ -502,7 +504,7 @@ class FakeMember:
 
 
 def _cog_with_protected(protected):
-    """AuthManagementCog bez konstruktoru — jen s tím, co `is_protected` čte."""
+    """AuthManagementCog without the constructor - only with what `is_protected` reads."""
     from bot.cogs.auth_management_cog import AuthManagementCog
 
     cog = AuthManagementCog.__new__(AuthManagementCog)
@@ -511,12 +513,12 @@ def _cog_with_protected(protected):
 
 
 def test_moderator_bez_nakonfigurovane_role_je_chraneny():
-    """Regrese: MODERATOR_ROLE_ID i VIP_ROLE_ID mají v configu default "0".
+    """Regression: MODERATOR_ROLE_ID and VIP_ROLE_ID both default to "0" in config.
 
-    `_clean_role_id_set` nulu zahodí, takže na produkčním configu obsahovalo
-    `protected_roles` jen admin/host/absolvent — a každý moderátor i VIP bez
-    nakonfigurované role by skončil ve frontě na odebrání ověření.
-    `is_admin` fallback na Discord oprávnění měl, `is_protected` ne.
+    `_clean_role_id_set` drops the zero, so on the production config
+    `protected_roles` contained only admin/host/absolvent - and every moderator
+    and VIP without a configured role would end up in the verification-removal
+    queue. `is_admin` had a fallback to Discord permissions, `is_protected` did not.
     """
     cog = _cog_with_protected({111})
     moderator = FakeMember(roles=[FakeRole(999)], perms=FakePerms(ban_members=True))
@@ -530,7 +532,7 @@ def test_admin_bez_role_je_chraneny():
 
 
 def test_bezny_clen_chraneny_neni():
-    """Pojistka nesmí chránit všechny — to by kampaň zrušila úplně."""
+    """The safeguard must not protect everyone - that would cancel the campaign entirely."""
     cog = _cog_with_protected({111})
     clen = FakeMember(roles=[FakeRole(999)], perms=FakePerms())
     assert cog.is_protected(clen) is False
@@ -542,20 +544,20 @@ def test_clen_s_chranenou_roli_je_chraneny():
 
 
 # --------------------------------------------------------------------------- #
-# Tempo rozesílání — po karanténě od Discordu (2026-08-03)
+# Send rate - after the Discord quarantine (2026-08-03)
 # --------------------------------------------------------------------------- #
 
 
 def test_tempo_je_pod_hranici_hromadne_rozesilky():
-    """Regrese na to nejdražší, co se dnes stalo.
+    """Regression for the most expensive thing that happened today.
 
-    Srpnová kampaň rozeslala 3 298 DM za čtyři hodiny. Po zhruba 1 830 z nich
-    **Discord bota zavřel do karantény za spam** (chyba 20026) a od 3. hodiny
-    ranní neprošla ani jedna zpráva — z toho 1 123 lidí, o kterých jsme si
-    mysleli, že mají zavřené DM.
+    The August campaign sent 3,298 DMs in four hours. After roughly 1,830 of them
+    **Discord quarantined the bot for spam** (error 20026) and from 3 a.m. not a
+    single message got through - including 1,123 people we thought had their
+    DMs closed.
 
-    Test hlídá strop, ne konkrétní čísla: kdyby někdo v budoucnu vlnu zvětšil
-    nebo rozestup zkrátil, musí to být vědomé rozhodnutí, ne překlep.
+    The test guards the ceiling, not specific numbers: if someone later enlarges
+    the wave or shortens the gap, it has to be a conscious decision, not a typo.
     """
     import bot.cogs.auth_management_cog as mod
 

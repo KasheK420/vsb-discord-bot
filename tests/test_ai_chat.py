@@ -500,9 +500,10 @@ async def test_generate_response_aggregates_instead_of_per_request_embed(svc, mo
 
     import bot.services.ai_service as ai_mod
 
-    # `*_a, **kw` je nutné: produkční kód předává `timeout=ClientTimeout(...)`,
-    # aby zaseknutý požadavek na Groq nedržel bota 300 s (výchozí aiohttp).
-    # Fake, který argumenty nepřijme, by testoval jinou signaturu než realitu.
+    # `*_a, **kw` is required: production code passes `timeout=ClientTimeout(...)`
+    # so a stuck Groq request does not hold the bot for 300 s (the aiohttp default).
+    # A fake that does not accept the arguments would test a different signature
+    # than reality.
     monkeypatch.setattr(ai_mod.aiohttp, "ClientSession", lambda *_a, **_kw: _FakeSession(payload))
 
     out = await svc.generate_response(messages=[{"role": "user", "content": "hi"}])
@@ -550,9 +551,10 @@ async def test_generate_response_graceful_without_bump(svc, monkeypatch):
     }
     import bot.services.ai_service as ai_mod
 
-    # `*_a, **kw` je nutné: produkční kód předává `timeout=ClientTimeout(...)`,
-    # aby zaseknutý požadavek na Groq nedržel bota 300 s (výchozí aiohttp).
-    # Fake, který argumenty nepřijme, by testoval jinou signaturu než realitu.
+    # `*_a, **kw` is required: production code passes `timeout=ClientTimeout(...)`
+    # so a stuck Groq request does not hold the bot for 300 s (the aiohttp default).
+    # A fake that does not accept the arguments would test a different signature
+    # than reality.
     monkeypatch.setattr(ai_mod.aiohttp, "ClientSession", lambda *_a, **_kw: _FakeSession(payload))
 
     out = await svc.generate_response(messages=[{"role": "user", "content": "hi"}])

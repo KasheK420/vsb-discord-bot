@@ -28,7 +28,7 @@ from bot.database.queries.leveling_queries import LevelingQueries, progress_pct,
 
 logger = logging.getLogger(__name__)
 
-# Jednotná paleta embedů (sdílená konvence napříč cogy).
+# Unified embed palette (a convention shared across cogs).
 CLR_BRAND = 0x1ABC9C
 
 try:
@@ -395,7 +395,7 @@ class LevelingCog(commands.Cog):
 
     @commands.command(name="leaderboard", aliases=["lb", "top"])
     async def leaderboard_prefix(self, ctx: commands.Context, by: str = "xp"):
-        """!leaderboard [xp|points] — top 10 (s listováním)."""
+        """!leaderboard [xp|points]: top 10 (with paging)."""
         by = "points" if str(by).lower() in ("points", "body", "p") else "xp"
         embed, page, page_count = await self._build_leaderboard_embed(
             by, page=0, highlight_user_id=ctx.author.id

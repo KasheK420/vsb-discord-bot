@@ -38,7 +38,7 @@ from bot.utils.economy_logic import (
 
 logger = logging.getLogger(__name__)
 
-# Jednotná paleta embedů (sdílená konvence napříč cogy).
+# Unified embed palette (a convention shared across cogs).
 CLR_SUCCESS = 0x2ECC71
 CLR_INFO = 0x3498DB
 CLR_WARNING = 0xF1C40F
@@ -52,7 +52,7 @@ def _user_embed(
     user: discord.abc.User | None = None,
     footer: str = "VŠB Discord • XP a body",
 ) -> discord.Embed:
-    """Malý helper: jednotný uživatelský embed (barva, timestamp, footer, avatar)."""
+    """Small helper: a uniform user embed (color, timestamp, footer, avatar)."""
     emb = discord.Embed(title=title, color=color, timestamp=discord.utils.utcnow())
     emb.set_footer(text=footer)
     if user is not None:
@@ -97,7 +97,7 @@ class EconomyCog(commands.Cog):
         self._econ_reloads = -1
         # Sliding window of awarded messages per user (diminishing returns).
         self._activity = ActivityWindow()
-        # Nastaví i denní odměnu (sekce `economy.daily`) — viz `_apply_econ`.
+        # Also sets the daily reward (section `economy.daily`) — see `_apply_econ`.
         self._apply_econ()
         self._last_msg_ts: dict[int, float] = {}
         # key: (reactor_id, author_id) -> last awarded timestamp
@@ -127,9 +127,9 @@ class EconomyCog(commands.Cog):
         self.xp_rx = self.econ["reaction"]["xp"]
         self.pt_rx = self.econ["reaction"]["points"]
         self.daily_cap = self.econ["daily_cap_xp"]
-        # Denní odměna — dřív tři konstanty z `bot.config`, které se nedaly
-        # změnit bez nasazení. `build_economy_defaults` je z `bot.config` pořád
-        # bere jako výchozí, takže existující nasazení se nikam nepohne.
+        # Daily reward — formerly three constants from `bot.config` that could not
+        # be changed without a deploy. `build_economy_defaults` still takes them
+        # from `bot.config` as defaults, so existing deployments do not shift.
         self.daily_reward = self.econ["daily"]["base"]
         self.daily_streak_bonus = self.econ["daily"]["streak_bonus"]
         self.daily_cooldown_hours = self.econ["daily"]["cooldown_hours"]

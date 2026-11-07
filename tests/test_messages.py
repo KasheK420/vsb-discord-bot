@@ -1,16 +1,16 @@
 """
-Unit testy pro zprávy nastavované z webu (kontrakt §3.2 a §7):
+Unit tests for messages configured from the web (contract §3.2 and §7):
 
-  * ``bot.utils.variables``        — dosazování proměnných do textů a specu,
-  * ``bot.utils.messages_config``  — sekce ``messages`` a pravidla klíčových slov,
-  * ``bot.utils.schedule_logic``   — parser cronu a výpočet dalšího běhu,
-  * ``bot.cogs.messages_cog``      — smyčka plánovaných zpráv a klíčová slova.
+  * ``bot.utils.variables``        — variable substitution in texts and specs,
+  * ``bot.utils.messages_config``  — the ``messages`` section and keyword rules,
+  * ``bot.utils.schedule_logic``   — cron parser and next-run calculation,
+  * ``bot.cogs.messages_cog``      — the scheduled-message loop and keywords.
 
-Tyhle funkce posílají zprávy do veřejného kanálu 3000členného serveru a
-rozdávají role. Cokoli, co se dá nastavit z prohlížeče, se tu proto testuje
-i v podobě, ve které to je rozbité — vadný regex, nemožný cron, prázdný payload.
+These functions post messages to a public channel of a 3000-member server and
+hand out roles. Anything that can be set from the browser is therefore also
+tested in its broken form: a bad regex, an impossible cron, an empty payload.
 
-Spouštět z kořene repozitáře:
+Run from the repository root:
     .venv/Scripts/python.exe -m pytest tests/test_messages.py -v
 """
 
@@ -74,7 +74,7 @@ def prague(y, m, d, hh=0, mm=0):
 
 
 # =========================================================================== #
-# 1. Proměnné
+# 1. Variables
 # =========================================================================== #
 
 
@@ -84,7 +84,7 @@ def test_render_substitutes_known_variables():
 
 
 def test_unknown_variable_stays_verbatim():
-    """Překlep v textu nesmí zprávu shodit ani ji tiše zmrzačit."""
+    """A typo in the text must neither crash the message nor silently mangle it."""
     assert render("Ahoj {nekdo_neznamy}", {"user": "@n"}) == "Ahoj {nekdo_neznamy}"
     assert render("{ mezery uvnitř }", {}) == "{ mezery uvnitř }"
 
@@ -126,7 +126,7 @@ def test_unknown_names_lists_first_occurrences_only():
 def test_build_context_omits_missing_values_and_formats_the_count():
     ctx = build_context(server="VŠB", member_count=2480)
     assert ctx == {"server": "VŠB", "počet_členů": "2\u00a0480"}
-    assert "user" not in ctx  # -> `{user}` zůstane v textu vidět
+    assert "user" not in ctx  # -> `{user}` stays visible in the text
 
 
 def test_build_context_survives_a_nonsense_member_count():
@@ -145,7 +145,7 @@ def test_render_embed_covers_every_text_and_leaves_urls_alone():
     out = render_embed(embed, {"user": "@n", "server": "VŠB", "počet_členů": "10"})
     assert out["title"] == "VŠB"
     assert out["description"] == "Ahoj @n"
-    assert out["url"] == "https://example.com/{user}"  # adresy se nedosazují
+    assert out["url"] == "https://example.com/{user}"  # URLs are not substituted
     assert out["author"]["name"] == "VŠB"
     assert out["footer"]["text"] == "10 členů"
     assert out["fields"][0] == {"name": "VŠB", "value": "@n", "inline": False}
@@ -155,7 +155,7 @@ def test_render_spec_does_not_mutate_the_input():
     spec = {"panel_id": "p", "content": "{user}", "embed": None, "rows": []}
     out = render_spec(spec, {"user": "@n"})
     assert out["content"] == "@n"
-    assert spec["content"] == "{user}"  # tentýž spec se dá použít pro dalšího člena
+    assert spec["content"] == "{user}"  # the same spec can be reused for the next member
 
 
 def test_render_spec_clamps_a_title_that_grew_past_the_limit():
@@ -196,7 +196,7 @@ def test_render_spec_renders_component_labels():
 
 
 # --------------------------------------------------------------------------- #
-# `{role}` — dva zdroje, jinde doslova (§6)
+# `{role}`: two sources, literal elsewhere (§6)
 # --------------------------------------------------------------------------- #
 
 
@@ -221,7 +221,7 @@ def test_highest_role_name_picks_the_top_real_role():
 
 
 def test_highest_role_name_ignores_everyone_and_junk():
-    # Nováček má jen @everyone -> žádná hodnota, token zůstane doslova.
+    # A newcomer has only @everyone -> no value, the token stays literal.
     assert highest_role_name([_Role(1, "@everyone", 0, default=True)]) is None
     assert highest_role_name([]) is None
     assert highest_role_name(None) is None
@@ -235,7 +235,7 @@ def test_spec_role_ids_collects_buttons_and_options_without_duplicates():
                 "type": "buttons",
                 "buttons": [
                     {"kind": "button", "role_id": 10},
-                    {"kind": "link"},  # odkaz roli nemá
+                    {"kind": "link"},  # a link has no role
                     {"kind": "button", "role_id": 10},
                 ],
             },
@@ -270,12 +270,12 @@ def test_render_spec_resolves_role_per_component():
     assert out["rows"][0]["buttons"][1]["label"] == "Chci EKF"
     assert out["rows"][1]["options"][0]["label"] == "EKF"
     assert out["rows"][1]["options"][0]["description"] == "role EKF"
-    # Ve společném textu panelu `{role}` hodnotu nemá — panel jich uděluje víc.
+    # In the panel's shared text `{role}` has no value; the panel grants several.
     assert out["content"] == "Vyber si: {role}"
 
 
 def test_render_spec_keeps_role_literal_when_the_role_is_unknown():
-    # Role smazaná mezi uložením a publikací: prázdný popisek by byl horší.
+    # Role deleted between saving and publishing: an empty label would be worse.
     spec = {
         "panel_id": "p",
         "content": None,
@@ -302,7 +302,7 @@ def test_render_spec_runs_for_role_names_alone():
 
 
 # =========================================================================== #
-# 2. Sekce `messages`
+# 2. The `messages` section
 # =========================================================================== #
 
 
@@ -344,7 +344,7 @@ def test_delay_is_clamped():
 
 
 # --------------------------------------------------------------------------- #
-# Automatické role — jediný zdroj pravdy
+# Automatic roles: single source of truth
 # --------------------------------------------------------------------------- #
 
 
@@ -360,8 +360,8 @@ def test_merge_legacy_is_a_noop_when_the_old_table_is_empty():
 
 
 def test_merge_legacy_unions_both_lists_and_turns_the_section_on():
-    # Dneska se rozdávají role z OBOU zdrojů, takže sjednocení je jediná
-    # varianta, která nikomu tiše nesebere roli, kterou dosud dostával.
+    # Today roles are handed out from BOTH sources, so the union is the only
+    # option that does not silently take away a role someone used to get.
     patch = merge_legacy_autoroles(
         {"autorole": {"role_ids": [1, 2], "enabled": False}},
         legacy_human=[2, 3],
@@ -369,7 +369,7 @@ def test_merge_legacy_unions_both_lists_and_turns_the_section_on():
     )
     assert patch["role_ids"] == [1, 2, 3]
     assert patch["enabled"] is True
-    # Boti v tabulce nebyli -> `skip_bots` se nesahá.
+    # No bots in the table -> `skip_bots` is left untouched.
     assert "skip_bots" not in patch
 
 
@@ -383,8 +383,8 @@ def test_merge_legacy_reenables_bots_when_the_old_table_had_them():
 
 
 def test_merge_legacy_is_idempotent():
-    # Kdyby se vyprázdnění staré tabulky nepovedlo, druhý průchod nesmí nic
-    # zdvojit ani přepsat.
+    # If emptying the old table failed, a second pass must not duplicate or
+    # overwrite anything.
     first = merge_legacy_autoroles({}, legacy_human=[5], legacy_bot=[6])
     second = merge_legacy_autoroles({"autorole": first}, legacy_human=[5], legacy_bot=[6])
     assert second["role_ids"] == first["role_ids"] == [5]
@@ -392,7 +392,7 @@ def test_merge_legacy_is_idempotent():
 
 
 # --------------------------------------------------------------------------- #
-# Payload zprávy
+# Message payload
 # --------------------------------------------------------------------------- #
 
 
@@ -423,7 +423,7 @@ def test_message_payload_enforces_discord_limits():
 
 
 # --------------------------------------------------------------------------- #
-# Klíčová slova
+# Keywords
 # --------------------------------------------------------------------------- #
 
 
@@ -488,7 +488,7 @@ def test_word_match_does_not_fire_inside_a_longer_word():
 
 
 def test_contains_would_fire_inside_a_longer_word():
-    """Rozdíl mezi contains a word je celý důvod, proč obojí existuje."""
+    """The difference between contains and word is the whole reason both exist."""
     rules, _ = compile_keyword_rules([good_rule(match="contains", pattern="ban")])
     assert rule_matches(rules[0], "koupil banán") is True
 
@@ -562,18 +562,18 @@ def test_cron_sunday_is_zero_and_seven():
     [
         "",
         None,
-        "* * * *",  # čtyři pole
-        "* * * * * *",  # šest polí
-        "60 * * * *",  # minuta mimo rozsah
-        "* 24 * * *",  # hodina mimo rozsah
-        "0 0 0 * *",  # den 0 neexistuje
-        "0 0 * 13 *",  # měsíc 13
-        "0 0 * * 8",  # den v týdnu 8
-        "10-5 * * * *",  # rozsah pozpátku
-        "MON * * * *",  # jména nepodporujeme
+        "* * * *",  # four fields
+        "* * * * * *",  # six fields
+        "60 * * * *",  # minute out of range
+        "* 24 * * *",  # hour out of range
+        "0 0 0 * *",  # day 0 does not exist
+        "0 0 * 13 *",  # month 13
+        "0 0 * * 8",  # weekday 8
+        "10-5 * * * *",  # reversed range
+        "MON * * * *",  # names are not supported
         "@daily",
-        "*/0 * * * *",  # nulový krok
-        "0,, * * * *",  # prázdná položka
+        "*/0 * * * *",  # zero step
+        "0,, * * * *",  # empty item
     ],
 )
 def test_cron_rejects_nonsense(bad):
@@ -591,8 +591,8 @@ def test_cron_error_is_czech_and_names_the_field():
 def test_next_cron_run_finds_today_then_tomorrow():
     spec = parse_cron("0 9 * * *")
     assert next_cron_run(spec, prague(2026, 7, 28, 8, 0), tz=TZ) == prague(2026, 7, 28, 9, 0)
-    # Hranice je výlučná: v 9:00 se hledá až zítřejších devět, jinak by se
-    # zpráva odeslala dvakrát ve stejné minutě.
+    # The boundary is exclusive: at 9:00 the search finds tomorrow's 9:00,
+    # otherwise the message would be sent twice in the same minute.
     assert next_cron_run(spec, prague(2026, 7, 28, 9, 0), tz=TZ) == prague(2026, 7, 29, 9, 0)
 
 
@@ -603,7 +603,7 @@ def test_next_cron_run_every_quarter_hour():
 
 
 def test_next_cron_run_weekday():
-    # 2026-07-28 je úterý; nejbližší pondělí je 3. srpna.
+    # 2026-07-28 is a Tuesday; the next Monday is August 3.
     spec = parse_cron("0 9 * * 1")
     assert next_cron_run(spec, prague(2026, 7, 28, 12, 0), tz=TZ) == prague(2026, 8, 3, 9, 0)
 
@@ -614,11 +614,11 @@ def test_next_cron_run_day_of_month():
 
 
 def test_day_and_weekday_are_a_union_like_real_cron():
-    """``0 0 13 * 5`` = třináctého NEBO v pátek, jak to dělá cron všude jinde."""
+    """``0 0 13 * 5`` = on the 13th OR on Friday, as cron does everywhere else."""
     spec = parse_cron("0 0 13 * 5")
-    # 2026-08-13 je čtvrtek -> vyhovuje kvůli dni v měsíci.
+    # 2026-08-13 is a Thursday -> matches because of the day of month.
     assert next_cron_run(spec, prague(2026, 8, 12, 12, 0), tz=TZ) == prague(2026, 8, 13, 0, 0)
-    # 2026-08-14 je pátek -> vyhovuje kvůli dni v týdnu.
+    # 2026-08-14 is a Friday -> matches because of the weekday.
     assert next_cron_run(spec, prague(2026, 8, 13, 12, 0), tz=TZ) == prague(2026, 8, 14, 0, 0)
 
 
@@ -638,7 +638,7 @@ def test_next_cron_run_accepts_a_naive_datetime():
 
 
 # =========================================================================== #
-# 4. Plánování
+# 4. Scheduling
 # =========================================================================== #
 
 
@@ -658,7 +658,7 @@ def test_interval_continues_from_the_last_run():
 
 
 def test_interval_skips_missed_slots_instead_of_catching_up():
-    """Po čtyřhodinovém výpadku nikdo nechce dvacet čtyři zpráv naráz."""
+    """After a four-hour outage nobody wants twenty-four messages at once."""
     now = prague(2026, 7, 28, 14, 3)
     last = prague(2026, 7, 28, 10, 0)
     got = next_interval_run(interval_min=10, now=now, last_run_at=last)
@@ -720,7 +720,7 @@ def test_stale_once_only_applies_to_unsent_one_shots():
 
 
 # =========================================================================== #
-# 5. Dotazy
+# 5. Queries
 # =========================================================================== #
 
 
@@ -734,7 +734,7 @@ def test_queries_are_a_no_op_without_a_pool():
             )
             is None
         )
-        # Zápisy nesmí spadnout ani bez poolu.
+        # Writes must not crash even without a pool.
         await ScheduledMessagesQueries.set_next_run(None, 1, None)
         await ScheduledMessagesQueries.mark_sent(
             None, 1, sent_at=datetime.now(UTC), next_run_at=None
@@ -798,7 +798,7 @@ class FakeChannel(discord.abc.Messageable):
         self.guild = guild
         self.sent = []
 
-    async def _get_channel(self):  # pragma: no cover - vyžaduje ABC
+    async def _get_channel(self):  # pragma: no cover - required by the ABC
         return self
 
     async def send(self, **kwargs):
@@ -875,7 +875,7 @@ def test_send_payload_validates_renders_and_prefixes():
     assert sent["content"] == "<@1>"
     assert sent["embed"].title == "Vítej na VŠB"
     assert sent["embed"].description == "Je nás 2\u00a0480"
-    # Hromadné zmínky se nikdy neposílají, ani z textu, který napsal admin.
+    # Mass mentions are never sent, not even from text written by an admin.
     assert sent["allowed_mentions"].everyone is False
 
 
@@ -887,7 +887,7 @@ def test_send_payload_reports_a_broken_payload_as_fatal():
     )
     assert message is None and fatal is True
     assert "256" in error
-    assert channel.sent == []  # Discord se ani nevolal
+    assert channel.sent == []  # Discord was not even called
 
 
 def test_send_payload_treats_a_discord_refusal_as_temporary():
@@ -924,9 +924,9 @@ def test_keyword_cooldown_lets_the_first_through_only():
     assert cog._cooldown_ok("r", 1, 60, 1000.0) is True
     assert cog._cooldown_ok("r", 1, 60, 1030.0) is False
     assert cog._cooldown_ok("r", 1, 60, 1070.0) is True
-    # Jiný kanál má vlastní cooldown.
+    # Another channel has its own cooldown.
     assert cog._cooldown_ok("r", 2, 60, 1071.0) is True
-    # Nulový cooldown nic nedrží.
+    # A zero cooldown holds nothing back.
     assert cog._cooldown_ok("r", 1, 0, 1071.0) is True
 
 
@@ -955,12 +955,12 @@ def test_run_rule_reacts_and_replies():
 
 
 # --------------------------------------------------------------------------- #
-# Smyčka plánovaných zpráv
+# Scheduled-message loop
 # --------------------------------------------------------------------------- #
 
 
 class Recorder:
-    """Zachytí, co by cog zapsal do `scheduled_messages`."""
+    """Captures what the cog would write to `scheduled_messages`."""
 
     def __init__(self):
         self.next_run = []
@@ -1004,7 +1004,7 @@ def sched_row(**over):
 
 
 def test_a_freshly_planned_row_is_not_sent_in_the_same_pass(monkeypatch):
-    """Uložení plánu ve webu nesmí být zároveň odeslání."""
+    """Saving a schedule on the web must not also send it."""
     rec = Recorder()
     rec.install(monkeypatch)
     channel = FakeChannel(guild=FakeGuild())
@@ -1075,12 +1075,12 @@ def test_a_broken_cron_disables_the_row_instead_of_looping(monkeypatch):
 def test_a_missing_channel_is_retried_at_the_next_slot(monkeypatch):
     rec = Recorder()
     rec.install(monkeypatch)
-    cog = make_cog(None)  # bot žádný kanál nenajde
+    cog = make_cog(None)  # the bot finds no channel
     row = sched_row(next_run_at=prague(2026, 7, 28, 9, 0))
 
     assert asyncio.run(cog.handle_scheduled(row, prague(2026, 7, 28, 9, 0))) is False
     _row_id, error, next_at, disable = rec.failed[0]
-    assert disable is False  # smazaný kanál se může vrátit
+    assert disable is False  # a deleted channel may come back
     assert next_at == prague(2026, 7, 29, 9, 0)
     assert "Kanál" in error
 
@@ -1125,7 +1125,7 @@ def test_process_due_never_lets_one_bad_row_kill_the_pass(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# Cog: automatické role a `{role}`
+# Cog: automatic roles and `{role}`
 # --------------------------------------------------------------------------- #
 
 
@@ -1147,7 +1147,7 @@ def _cog_with_autorole(**over):
 def test_autorole_list_depends_on_who_joined():
     cog = _cog_with_autorole()
     assert cog.autorole_ids_for(_Member()) == [1, 2]
-    # `skip_bots` je hlavní vypínač, ne filtr seznamu.
+    # `skip_bots` is a master switch, not a list filter.
     assert cog.autorole_ids_for(_Member(is_bot=True)) == []
     cog = _cog_with_autorole(skip_bots=False)
     assert cog.autorole_ids_for(_Member(is_bot=True)) == [9]
@@ -1164,13 +1164,13 @@ def test_member_values_leave_role_out_for_a_brand_new_member():
     cog = make_cog()
     member = _Member(roles=[_Role(1, "@everyone", 0, default=True)])
     values = cog._member_values(member, FakeGuild())
-    # Klíč tam NENÍ -> `{role}` zůstane v textu doslova (§6, pravidlo 1).
+    # The key is NOT there -> `{role}` stays literal in the text (§6, rule 1).
     assert "role" not in values
     assert render("Vítej mezi {role}", values) == "Vítej mezi {role}"
 
 
 class FakeConfigService:
-    """Tolik z BotConfigService, kolik migrace potřebuje."""
+    """As much of BotConfigService as the migration needs."""
 
     def __init__(self, messages=None, ok=True):
         self.messages = messages or {}
@@ -1224,7 +1224,7 @@ def test_migration_folds_the_old_table_into_the_config_and_empties_it(monkeypatc
     assert patch["autorole"]["bot_role_ids"] == [99]
     assert patch["autorole"]["enabled"] is True
     assert by == "bot:migrace"
-    # Prázdná tabulka JE příznak „migrováno“ — jinak by se role vzkřísily.
+    # The empty table IS the "migrated" marker; otherwise the roles would come back.
     assert cleared == [(False, []), (True, [])]
 
 
@@ -1244,7 +1244,7 @@ def test_migration_keeps_the_old_table_when_the_config_write_fails(monkeypatch):
     cog = _cog_for_migration()
     service = FakeConfigService(ok=False)
     assert asyncio.run(cog.migrate_legacy_autoroles(service)) is False
-    # Nic se nesmazalo -> při příštím startu se to zkusí znovu.
+    # Nothing was deleted -> it is retried on the next startup.
     assert cleared == []
 
 
@@ -1263,7 +1263,7 @@ def test_migration_survives_a_broken_database(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# Vlastní příkazy (§7)
+# Custom commands (§7)
 # --------------------------------------------------------------------------- #
 
 from bot.utils.messages_config import (
@@ -1279,15 +1279,15 @@ def test_command_prefix_falls_back_to_bang_on_garbage():
     assert sanitize_command_prefix("??") == "??"
     assert sanitize_command_prefix("") == "!"
     assert sanitize_command_prefix("    ") == "!"
-    assert sanitize_command_prefix("!!!!") == "!"  # přes limit 3
+    assert sanitize_command_prefix("!!!!") == "!"  # over the limit of 3
     assert sanitize_command_prefix("@ ") == "!"
-    assert sanitize_command_prefix("#") == "!"  # kanálová zmínka není prefix
+    assert sanitize_command_prefix("#") == "!"  # a channel mention is not a prefix
 
 
 def test_command_rule_needs_id_name_and_reply():
     rule, err = normalize_command_rule({"id": "wifi", "reply": {"content": "Heslo: eduroam"}}, 0)
     assert err is None
-    assert rule["name"] == "wifi"  # jméno spadne na id
+    assert rule["name"] == "wifi"  # the name falls back to the id
     assert rule["reply"]["content"] == "Heslo: eduroam"
 
     _, err = normalize_command_rule({"id": "x", "reply": {}}, 0)
@@ -1312,8 +1312,8 @@ def test_compile_command_rules_dedups_ids_and_names():
     cmds, problems = compile_command_rules(
         [
             {"id": "a", "name": "wifi", "reply": {"content": "1"}},
-            {"id": "a", "name": "jine", "reply": {"content": "2"}},  # duplicitní id
-            {"id": "b", "name": "wifi", "reply": {"content": "3"}},  # duplicitní jméno
+            {"id": "a", "name": "jine", "reply": {"content": "2"}},  # duplicate id
+            {"id": "b", "name": "wifi", "reply": {"content": "3"}},  # duplicate name
             {"id": "c", "name": "menza", "reply": {"content": "4"}},
         ]
     )
@@ -1404,7 +1404,7 @@ def test_command_cooldown_swallows_the_message_but_does_not_resend():
     m1 = _fake_message(channel, guild, "!wifi")
     m2 = _fake_message(channel, guild, "!wifi")
     assert asyncio.run(cog._maybe_command(m1)) is True
-    assert asyncio.run(cog._maybe_command(m2)) is True  # vyřízeno, ale bez odpovědi
+    assert asyncio.run(cog._maybe_command(m2)) is True  # handled, but without a reply
     assert len(channel.sent) == 1
 
 
@@ -1416,23 +1416,24 @@ def test_commands_config_normalizes_prefix_and_rules():
 
 
 def test_cooldown_does_not_swallow_right_after_host_boot():
-    """Regrese: cooldown nesmí platit pro pravidlo, které se nikdy nepoužilo.
+    """Regression: the cooldown must not apply to a rule that was never used.
 
-    `_cooldown_ok` porovnává `time.monotonic()` proti sentinelu. Když byl
-    sentinel `0.0`, tak krátce po startu stroje (kdy `monotonic()` vrací malé
-    číslo, protože na Linuxu počítá od bootu) vyšlo `now - 0.0 < cooldown` jako
-    „cooldown běží" i pro první použití — bot by prvních 60 s po restartu
-    hostitele tiše polykal všechny příkazy.
+    `_cooldown_ok` compares `time.monotonic()` against a sentinel. When the
+    sentinel was `0.0`, shortly after the machine started (when `monotonic()`
+    returns a small number, because on Linux it counts from boot)
+    `now - 0.0 < cooldown` evaluated as "cooldown running" even for the first
+    use: for the first 60 s after a host restart the bot would silently swallow
+    every command.
 
-    Odhaleno na čerstvě nabootovaném CI runneru, kde `monotonic()` byl < 60.
+    Caught on a freshly booted CI runner where `monotonic()` was < 60.
     """
     guild = FakeGuild()
     channel = FakeChannel(guild=guild)
     cog = _cog_with_commands(channel, [{"id": "wifi", "reply": {"content": "x"}}])
 
-    # now = 3 sekundy od bootu, cooldown 60 s, pravidlo nikdy nepoužité
+    # now = 3 seconds since boot, cooldown 60 s, rule never used
     assert cog._cooldown_ok("cmd:wifi", channel.id, 60, 3.0) is True
-    # a hned podruhé už cooldown platit má
+    # and on the very next use the cooldown must apply
     assert cog._cooldown_ok("cmd:wifi", channel.id, 60, 4.0) is False
-    # po uplynutí zase projde
+    # once it expires, it passes again
     assert cog._cooldown_ok("cmd:wifi", channel.id, 60, 70.0) is True

@@ -1,18 +1,19 @@
 """
-Integrační testy schématu ``bot_logs`` (incident 2026-07-28, tichá ztráta logů).
+Integration tests for the ``bot_logs`` schema (incident 2026-07-28, silent log loss).
 
-Co se stalo
------------
-Tabulka ``bot_logs`` už v databázi existovala se starým schématem. Produkční
-``BotLogsQueries.ensure_schema`` je postavená na ``CREATE TABLE IF NOT
-EXISTS``, takže se **tiše přeskočila** a schéma zůstalo staré.
-``insert_batch`` pak psal do sloupce ``source``, který ve staré tabulce
-neexistuje, a ``BotLogSink.flush()`` má kontrakt "při jakékoli chybě dávku zahoď,
-nikdy neopakuj" - takže se logy jen mlčky ztrácely. Nic nespadlo, nic nekřičelo.
+What happened
+-------------
+The ``bot_logs`` table already existed in the database with the old schema.
+Production ``BotLogsQueries.ensure_schema`` is built on ``CREATE TABLE IF NOT
+EXISTS``, so it was **silently skipped** and the schema stayed old.
+``insert_batch`` then wrote to the ``source`` column, which does not exist in
+the old table, and ``BotLogSink.flush()`` has the contract "on any error drop the
+batch, never retry", so logs just vanished silently. Nothing crashed, nothing
+complained.
 
-Legacy DDL níže **není odhad**: je odečtené z produkční tabulky
-``bot_logs_legacy_20260728`` na HomePL (``shared-postgres``, databáze ``db``)
-přes ``\\d`` dne 2026-08-02.
+The legacy DDL below **is not a guess**: it was read from the production table
+``bot_logs_legacy_20260728`` in the production database
+via ``\\d`` on 2026-08-02.
 """
 
 from __future__ import annotations
@@ -35,14 +36,14 @@ from bot.services.bot_log_sink import BotLogSink
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
-# Přesné schéma produkční tabulky před opravou (viz docstring modulu).
-# Klíčové rozdíly proti dnešnímu schématu:
-#   * chybí sloupce ``source`` a ``repeat_count`` - insert_batch je vyžaduje,
-#   * ``bot_name`` je NOT NULL bez defaultu - i kdyby se insert trefil do
-#     ostatních sloupců, spadl by na něm,
-#   * ``meta`` je nullable bez defaultu, ``level`` je varchar(10) bez CHECKu.
-# Indexy nesou jména, která dnešní ensure_schema chce vytvořit - jejich
-# ``CREATE INDEX IF NOT EXISTS`` se proto taky tiše přeskočí.
+# Exact schema of the production table before the fix (see the module docstring).
+# Key differences from today's schema:
+#   * the ``source`` and ``repeat_count`` columns are missing; insert_batch needs them,
+#   * ``bot_name`` is NOT NULL without a default; even if the insert matched the
+#     other columns, it would fail on this one,
+#   * ``meta`` is nullable without a default, ``level`` is varchar(10) without a CHECK.
+# The indexes carry the names today's ensure_schema wants to create, so their
+# ``CREATE INDEX IF NOT EXISTS`` is silently skipped as well.
 LEGACY_BOT_LOGS_DDL = """
 CREATE TABLE bot_logs (
     id         BIGSERIAL PRIMARY KEY,
@@ -81,7 +82,7 @@ def _sample_row() -> tuple[datetime, str, str, str, str, int]:
 
 
 def _record(message: str) -> logging.LogRecord:
-    """LogRecord, který sink neodfiltruje (nesmí pocházet ze _SELF_LOGGERS)."""
+    """A LogRecord the sink does not filter out (must not come from _SELF_LOGGERS)."""
     return logging.LogRecord(
         name="tests.integration.bot_logs_producer",
         level=logging.INFO,
@@ -94,7 +95,7 @@ def _record(message: str) -> logging.LogRecord:
 
 
 # --------------------------------------------------------------------------- #
-# 1) Kontrolní běh na čisté databázi - dokazuje, že měřicí aparát funguje.
+# 1) Control run on a clean database: proves the measuring apparatus works.
 # --------------------------------------------------------------------------- #
 
 
@@ -109,7 +110,7 @@ async def test_ensure_schema_on_empty_db_allows_insert(pg_pool, clean_db):
 
 
 async def test_sink_flush_writes_batch_on_fresh_schema(pg_pool, clean_db):
-    """Kontrolní protějšek k tichému zahození - tady se zapsat MUSÍ."""
+    """Control counterpart to the silent drop: here the write MUST happen."""
     await BotLogsQueries.ensure_schema(pg_pool)
 
     sink = BotLogSink(lambda: pg_pool, level=logging.INFO)
@@ -123,16 +124,16 @@ async def test_sink_flush_writes_batch_on_fresh_schema(pg_pool, clean_db):
 
 
 # --------------------------------------------------------------------------- #
-# 2) Reprodukce incidentu - legacy tabulka pod dnešním kódem.
+# 2) Incident reproduction: the legacy table under today's code.
 # --------------------------------------------------------------------------- #
 
 
 async def test_legacy_table_survives_ensure_schema_unrepaired(pg_pool, clean_db):
-    """Doklad, že problém je ve schématu, ne v Pythonu.
+    """Evidence that the problem is in the schema, not in Python.
 
-    Tenhle test *prochází* a je tu jako popis reality: ``ensure_schema`` legacy
-    tabulku nijak nemigruje, protože ``CREATE TABLE IF NOT EXISTS`` na existující
-    tabulku nesahá.
+    This test *passes* and documents reality: ``ensure_schema`` does not migrate
+    the legacy table at all, because ``CREATE TABLE IF NOT EXISTS`` does not
+    touch an existing table.
     """
     async with pg_pool.acquire() as conn:
         await conn.execute(LEGACY_BOT_LOGS_DDL)
@@ -186,7 +187,7 @@ async def test_sink_flush_does_not_silently_drop_on_legacy_schema(pg_pool, clean
 
     await sink.flush()
 
-    # Tohle je jádro věci: sink nevyhodí výjimku, jen si přičte 'dropped'.
+    # This is the crux: the sink does not raise, it only increments 'dropped'.
     assert sink.last_error is None, f"sink zahodil dávku: {sink.last_error}"
     assert sink.handler.dropped == 0
     assert sink.handler.written == 1

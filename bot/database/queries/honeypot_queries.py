@@ -93,17 +93,17 @@ class HoneypotQueries:
     @staticmethod
     async def stats(pool: asyncpg.Pool | None, *, guild_id: int) -> dict[str, Any]:
         """
-        Souhrn pro čítač ve varovném panelu.
+        Summary for the counter in the warning panel.
 
-        Jeden dotaz místo čtyř: panel se překresluje i uprostřed spamové vlny,
-        tedy přesně ve chvíli, kdy se databáze nemá čím zdržovat.
+        One query instead of four: the panel is redrawn even in the middle of a
+        spam wave, which is exactly when the database should not be held up.
 
-        ``COUNT(*)`` je počet **účtů**, ``SUM(offense_count)`` počet **zpráv** —
-        v panelu se ukazuje první z nich, protože „kolik už to chytilo lidí“ je
-        otázka na účty, ne na zprávy.
+        ``COUNT(*)`` is the number of **accounts**, ``SUM(offense_count)`` the
+        number of **messages**. The panel shows the former, because "how many
+        people has it caught" is a question about accounts, not messages.
 
-        Při nedostupné DB se vrací samé nuly; panel pak čítač schová, místo aby
-        tvrdil, že past nikdy nic nechytila.
+        When the DB is unavailable, all zeros are returned; the panel then hides
+        the counter instead of claiming the trap has never caught anything.
         """
         empty = {"users": 0, "offenses": 0, "last_seen": None, "last_30d": 0, "ok": False}
         if pool is None:

@@ -1,24 +1,25 @@
 # bot/database/queries/reverification_queries.py
 #
-# Perzistence pro roční re-verifikační kampaň.
+# Persistence for the yearly re-verification campaign.
 #
-# Do 2026-08 žil celý stav kampaně ve dvou JSON souborech uvnitř kontejneru
-# (`data/role_backups.json`, `data/purge_state.json`). Produkční compose ale
-# mountuje jen `/app/logs`, takže první update přes Watchtower by zálohy rolí
-# 2 939 lidí zahodil — a nikdo by se to nedozvěděl. Stav proto patří do
-# databáze, kde ho navíc vidí web.
+# Until 2026-08 the whole campaign state lived in two JSON files inside the
+# container (`data/role_backups.json`, `data/purge_state.json`). The production
+# compose, however, mounts only `/app/logs`, so the first Watchtower update would
+# have thrown away the role backups of 2,939 people, and nobody would have
+# noticed. The state therefore belongs in the database, where the web can see it
+# too.
 #
-# Čtyři tabulky, každá jedna věc:
-#   * `reverification_backups`  — co komu bylo odebráno a jestli se to vrátilo
-#   * `reverification_state`    — jednořádkový stav běžící kampaně (fronta)
-#   * `reverification_notices`  — komu se povedlo/nepovedlo doručit výzvu
-#   * `reverification_optouts`  — kdo místo ověření sáhl po Host/Absolvent
+# Four tables, one thing each:
+#   * `reverification_backups`  — what was removed from whom and whether it came back
+#   * `reverification_state`    — single-row state of the running campaign (queue)
+#   * `reverification_notices`  — who the prompt was / was not delivered to
+#   * `reverification_optouts`  — who picked Host/Absolvent instead of verifying
 #
-# Kampaň se identifikuje řetězcem `campaign` (typicky "2026-08"), aby šlo
-# příští rok reportovat odděleně a aby staré řádky nebylo nutné maza.
+# A campaign is identified by the `campaign` string (typically "2026-08"), so
+# next year can be reported separately and old rows need not be deleted.
 #
-# Každá metoda snese ``pool is None`` — výpadek databáze znamená „nezapíše se
-# audit“, ne pád bota.
+# Every method tolerates ``pool is None``: a database outage means "the audit is
+# not written", not a bot crash.
 from __future__ import annotations
 
 import json
@@ -30,7 +31,7 @@ import asyncpg
 
 
 def current_campaign(now: datetime | None = None) -> str:
-    """Označení kampaně pro daný okamžik, formát ``YYYY-MM`` (čistá funkce)."""
+    """Campaign label for the given moment, format ``YYYY-MM`` (pure function)."""
     ts = now or datetime.now()
     return f"{ts.year:04d}-{ts.month:02d}"
 
@@ -42,7 +43,7 @@ class ReverificationQueries:
 
     @staticmethod
     async def ensure_schema(pool: asyncpg.Pool | None) -> None:
-        """Založí tabulky kampaně. Idempotentní."""
+        """Create the campaign tables. Idempotent."""
         if pool is None:
             return
         async with pool.acquire() as conn:
@@ -73,9 +74,9 @@ class ReverificationQueries:
                 updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
             );
             """)
-            # Vlny (přidáno 2026-08-02, po vyhodnocení srpnové kampaně).
-            # ALTER ... IF NOT EXISTS, protože tabulka už v produkci existuje —
-            # CREATE TABLE IF NOT EXISTS výše by ji jen tiše přeskočil.
+            # Waves (added 2026-08-02, after evaluating the August campaign).
+            # ALTER ... IF NOT EXISTS, because the table already exists in
+            # production; CREATE TABLE IF NOT EXISTS above would silently skip it.
             for ddl in (
                 "ALTER TABLE reverification_state ADD COLUMN IF NOT EXISTS "
                 "wave_index INTEGER NOT NULL DEFAULT 0",
@@ -110,7 +111,7 @@ class ReverificationQueries:
             """)
 
     # ------------------------------------------------------------------ #
-    # Zálohy rolí
+    # Role backups
     # ------------------------------------------------------------------ #
 
     @staticmethod
@@ -121,12 +122,13 @@ class ReverificationQueries:
         *,
         campaign: str,
     ) -> None:
-        """Uloží odebrané role.
+        """Store the removed roles.
 
-        Opakované volání pro stejného člověka **nepřepíše** starší nevrácenou
-        zálohu prázdným seznamem — přesně tak se v srpnu 2026 dalo přijít o
-        role: druhý běh purge zazálohoval už oholený stav. Role se místo toho
-        sjednotí a `removed_at` zůstane původní.
+        A repeated call for the same person does **not** overwrite an older,
+        unrestored backup with an empty list. That is exactly how roles could be
+        lost in August 2026: the second purge run backed up the already stripped
+        state. Instead the roles are merged and `removed_at` keeps its original
+        value.
         """
         if pool is None:
             return
@@ -162,7 +164,7 @@ class ReverificationQueries:
 
     @staticmethod
     async def get_pending(pool: asyncpg.Pool | None, discord_id: int) -> list[int] | None:
-        """Role čekající na vrácení, nebo ``None`` když žádná záloha není."""
+        """Roles waiting to be restored, or ``None`` when there is no backup."""
         if pool is None:
             return None
         async with pool.acquire() as conn:
@@ -175,7 +177,7 @@ class ReverificationQueries:
 
     @staticmethod
     async def mark_restored(pool: asyncpg.Pool | None, discord_id: int, via: str) -> None:
-        """Označí zálohu za vyřízenou. ``via`` = sso | claim | staff | expired."""
+        """Mark the backup as resolved. ``via`` = sso | claim | staff | expired."""
         if pool is None:
             return
         async with pool.acquire() as conn:
@@ -206,7 +208,7 @@ class ReverificationQueries:
 
     @staticmethod
     async def restore_stats(pool: asyncpg.Pool | None, campaign: str) -> dict[str, int]:
-        """Počty vrácení podle cesty (sso/claim/staff) + kolik ještě čeká."""
+        """Restore counts by path (sso/claim/staff) + how many are still pending."""
         if pool is None:
             return {}
         async with pool.acquire() as conn:
@@ -218,7 +220,7 @@ class ReverificationQueries:
         return {r["via"]: int(r["c"]) for r in rows}
 
     # ------------------------------------------------------------------ #
-    # Stav kampaně
+    # Campaign state
     # ------------------------------------------------------------------ #
 
     @staticmethod
@@ -245,10 +247,10 @@ class ReverificationQueries:
         paused: bool | None = None,
         wave_started: bool = False,
     ) -> None:
-        """Zapíše stav fronty. ``started``/``finished``/``wave_started`` razítkují časy.
+        """Write the queue state. ``started``/``finished``/``wave_started`` stamp times.
 
-        Sloupce vln jsou volitelné (``None`` = nesahat), aby běžný zápis
-        průběhu dávky nepřepsal stav vlny nebo pauzu.
+        The wave columns are optional (``None`` = leave untouched), so a routine
+        batch-progress write does not overwrite the wave state or the pause.
         """
         if pool is None:
             return
@@ -294,7 +296,7 @@ class ReverificationQueries:
             )
 
     # ------------------------------------------------------------------ #
-    # Doručování výzev
+    # Prompt delivery
     # ------------------------------------------------------------------ #
 
     @staticmethod
@@ -306,7 +308,7 @@ class ReverificationQueries:
         method: str,
         error: str | None = None,
     ) -> None:
-        """Zaznamená pokus o doručení. ``method`` = dm | channel | failed."""
+        """Record a delivery attempt. ``method`` = dm | channel | failed."""
         if pool is None:
             return
         async with pool.acquire() as conn:
@@ -329,7 +331,7 @@ class ReverificationQueries:
 
     @staticmethod
     async def notice_stats(pool: asyncpg.Pool | None, campaign: str) -> dict[str, int]:
-        """Rozpad doručení podle metody — kolik DM, kolik kanál, kolik selhalo."""
+        """Delivery breakdown by method: how many DM, how many channel, how many failed."""
         if pool is None:
             return {}
         async with pool.acquire() as conn:
@@ -342,7 +344,7 @@ class ReverificationQueries:
 
     @staticmethod
     async def unreachable(pool: asyncpg.Pool | None, campaign: str, limit: int = 1000) -> list[int]:
-        """Lidé, kterým výzva neprošla DM — cíl veřejné připomínky."""
+        """People whose prompt did not get through by DM: targets of the public reminder."""
         if pool is None:
             return []
         async with pool.acquire() as conn:
@@ -355,7 +357,7 @@ class ReverificationQueries:
         return [int(r["discord_id"]) for r in rows]
 
     # ------------------------------------------------------------------ #
-    # Opt-out přes Host/Absolvent
+    # Opt-out via Host/Absolvent
     # ------------------------------------------------------------------ #
 
     @staticmethod
@@ -390,19 +392,19 @@ class ReverificationQueries:
         return {r["role"]: int(r["c"]) for r in rows}
 
     # ------------------------------------------------------------------ #
-    # Jednorázový import ze starých JSON souborů
+    # One-off import from the old JSON files
     # ------------------------------------------------------------------ #
 
     @staticmethod
     async def import_legacy_json(
         pool: asyncpg.Pool | None, path: str | Path, *, campaign: str
     ) -> int:
-        """Nasype `data/role_backups.json` do tabulky. Vrací počet řádků.
+        """Load `data/role_backups.json` into the table. Returns the row count.
 
-        Běží při startu, dokud soubor existuje. Řádky, které už v tabulce jsou,
-        se nepřepisují (``save_backup`` je slučuje), takže druhý běh nic
-        nezkazí. Soubor se **nemaže** — je to poslední kopie dat, která jinde
-        neexistují.
+        Runs at startup for as long as the file exists. Rows already in the
+        table are not overwritten (``save_backup`` merges them), so a second run
+        breaks nothing. The file is **not deleted**: it is the last copy of data
+        that exists nowhere else.
         """
         if pool is None:
             return 0

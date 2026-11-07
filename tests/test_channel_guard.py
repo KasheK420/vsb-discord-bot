@@ -1,12 +1,13 @@
 # tests/test_channel_guard.py
 #
-# Nástražná místnost stojí a padá s tím, že v ní bot nikdy nic nenapíše. Tenhle
-# soubor testuje **globální stráž** — tu, která obaluje `discord.abc.Messageable.send`.
+# The honeypot channel stands or falls on the bot never writing anything in it.
+# This file tests the **global guard** — the one that wraps
+# `discord.abc.Messageable.send`.
 #
-# Testy jsou psané tak, aby padaly na správnou věc: každý zkouší jednu cestu,
-# kterou by šlo pravidlo obejít (obyčejné odeslání, vlákno v pasti, souběžná
-# úloha, jiný typ kanálu), ne implementaci. Kdyby stráž zmizela, spadne jich
-# většina.
+# The tests are written to fail for the right reason: each one tries one way the
+# rule could be bypassed (a plain send, a thread inside the trap, a concurrent
+# task, a different channel type), not the implementation. If the guard
+# disappeared, most of them would fail.
 from __future__ import annotations
 
 import asyncio
@@ -30,7 +31,7 @@ JINY_KANAL = 999888777
 
 
 class _FakeMessageable:
-    """Nejmenší možná náhrada za kanál: ID, případně rodič, a záznam odeslání."""
+    """The smallest possible channel stand-in: ID, optionally a parent, and a send log."""
 
     def __init__(self, channel_id, parent_id=None):
         self.id = channel_id
@@ -38,7 +39,7 @@ class _FakeMessageable:
             self.parent_id = parent_id
         self.sent = []
 
-    async def send(self, *args, **kwargs):  # nahrazeno stráží
+    async def send(self, *args, **kwargs):  # replaced by the guard
         self.sent.append((args, kwargs))
         return SimpleNamespace(id=1)
 
@@ -46,12 +47,12 @@ class _FakeMessageable:
 @pytest.fixture
 def guarded():
     """
-    Nainstalovaná stráž a config, na kterém se dá měnit ID pasti.
+    An installed guard and a config on which the trap ID can be changed.
 
-    Stráž nahradí `discord.abc.Messageable.send` obalem, který na konci volá tu
-    metodu, co tam byla před ním. Fixture tam proto nejdřív podstrčí náš
-    zaznamenávající `send` a teprve pak instaluje stráž — testy pak volají
-    obalenou funkci přímo s fake kanálem a nepotřebují nic z Discordu.
+    The guard replaces `discord.abc.Messageable.send` with a wrapper that finally
+    calls whatever method was there before it. The fixture therefore first slips
+    in our recording `send` and only then installs the guard — the tests then call
+    the wrapped function directly with a fake channel and need nothing from Discord.
     """
     import discord
 
@@ -78,7 +79,7 @@ async def _send(guarded, channel, text="ahoj"):
 
 
 # --------------------------------------------------------------------------- #
-# Čisté rozhodování
+# Pure decisions
 # --------------------------------------------------------------------------- #
 
 
@@ -88,7 +89,7 @@ def test_honeypot_je_v_zakazanych_kanalech():
 
 
 def test_nenastaveny_honeypot_nezakazuje_nic():
-    """Nula znamená „nemáme past“, ne „kanál číslo nula je past“."""
+    """Zero means "we have no trap", not "channel number zero is the trap"."""
     assert forbidden_channel_ids(SimpleNamespace(honeypot_channel_id=0)) == set()
     assert forbidden_channel_ids(SimpleNamespace()) == set()
     assert forbidden_channel_ids(None) == set()
@@ -108,12 +109,12 @@ def test_refuse_and_log_hlasi_jen_zakazany_kanal():
 
 
 def test_refuse_and_log_prezije_chybejici_config():
-    """Cog bez `bot.config` nesmí spadnout uprostřed odesílání zprávy."""
+    """A cog without `bot.config` must not crash in the middle of sending a message."""
     assert refuse_and_log(JINY_KANAL, None, kdo="test") is False
 
 
 # --------------------------------------------------------------------------- #
-# Globální stráž
+# Global guard
 # --------------------------------------------------------------------------- #
 
 
@@ -134,7 +135,7 @@ async def test_odeslani_do_pasti_je_zastaveno(guarded):
 
 @pytest.mark.asyncio
 async def test_vlakno_v_pasti_je_taky_past(guarded):
-    """Vlákno má vlastní ID, ale je to pořád past — rozhoduje `parent_id`."""
+    """A thread has its own ID, but it is still the trap — `parent_id` decides."""
     vlakno = _FakeMessageable(123456789, parent_id=HONEYPOT)
     with pytest.raises(ForbiddenChannelError):
         await _send(guarded, vlakno)
@@ -144,9 +145,9 @@ async def test_vlakno_v_pasti_je_taky_past(guarded):
 @pytest.mark.asyncio
 async def test_chyba_neni_httpexception(guarded):
     """
-    Půlka bota odchytává `discord.HTTPException` jako „Discord má výpadek“.
-    Kdyby z toho ForbiddenChannelError dědil, ticho by spolklo právě ten případ,
-    kvůli kterému stráž existuje.
+    Half of the bot catches `discord.HTTPException` as "Discord is having an
+    outage". If ForbiddenChannelError inherited from it, the silence would swallow
+    exactly the case the guard exists for.
     """
     import discord
 
@@ -177,11 +178,11 @@ async def test_povoleni_konci_s_blokem(guarded):
 @pytest.mark.asyncio
 async def test_povoleni_neprosakuje_do_soubezne_ulohy(guarded):
     """
-    Tohle je důvod, proč povolení drží ContextVar a ne obyčejný příznak.
+    This is why the permission is held in a ContextVar and not a plain flag.
 
-    Bot běží na asyncio: kdyby povolení bylo globální, stačilo by, aby honeypot
-    cog zrovna překresloval panel, a jakákoli jiná korutina by v tu chvíli
-    prošla do pasti taky.
+    The bot runs on asyncio: if the permission were global, it would be enough for
+    the honeypot cog to be redrawing its panel, and any other coroutine would get
+    into the trap at that moment too.
     """
     ch = _FakeMessageable(HONEYPOT)
     vysledek: dict[str, object] = {}
@@ -204,19 +205,20 @@ async def test_povoleni_neprosakuje_do_soubezne_ulohy(guarded):
 @pytest.mark.asyncio
 async def test_zmena_configu_za_behu_plati_hned(guarded):
     """
-    ID pasti se edituje z webu. Stráž si ho proto nesmí zapamatovat při startu —
-    jinak by po přenastavení kanálu chránila starý a nový nechala otevřený.
+    The trap ID is edited from the web. The guard therefore must not memorize it at
+    startup — otherwise, after the channel is reconfigured, it would protect the old
+    one and leave the new one open.
     """
     novy = 424242
     ch = _FakeMessageable(novy)
-    await _send(guarded, ch)  # zatím to není past
+    await _send(guarded, ch)  # not a trap yet
     assert len(ch.sent) == 1
 
     guarded.cfg.honeypot_channel_id = novy
 
     with pytest.raises(ForbiddenChannelError):
         await _send(guarded, _FakeMessageable(novy))
-    # a starý honeypot už chráněný není
+    # and the old honeypot is no longer protected
     stary = _FakeMessageable(HONEYPOT)
     await _send(guarded, stary)
     assert len(stary.sent) == 1
@@ -232,7 +234,7 @@ async def test_pocitadlo_zastavenych_pokusu(guarded):
 
 
 # --------------------------------------------------------------------------- #
-# Interakce (slash příkazy, tlačítka)
+# Interactions (slash commands, buttons)
 # --------------------------------------------------------------------------- #
 
 
@@ -245,11 +247,11 @@ class _FakeInteraction:
 @pytest.fixture
 def interakce():
     """
-    Stráž nad odpověďmi na interakce, s podstrčenými originály.
+    The guard over interaction responses, with stubbed originals.
 
-    Odpovědi na slash příkazy nejdou přes `Messageable.send` — míří rovnou na
-    endpoint interakce. Bez tohohle by stačilo napsat v pasti `/help` a bot by
-    do ní veřejně odpověděl.
+    Slash command responses do not go through `Messageable.send` — they go
+    straight to the interaction endpoint. Without this, typing `/help` in the trap
+    would be enough for the bot to reply there publicly.
     """
     import discord
 
@@ -300,7 +302,7 @@ async def test_odpoved_v_pasti_je_vynucene_soukroma(interakce):
 
 @pytest.mark.asyncio
 async def test_odpoved_jinde_zustava_verejna(interakce):
-    """Vynucení se nesmí rozlézt na zbytek serveru."""
+    """The enforcement must not spread to the rest of the server."""
     resp = SimpleNamespace(_parent=_FakeInteraction(JINY_KANAL))
     await interakce.response(resp, "ahoj")
     assert "ephemeral" not in interakce.zaznam[-1]
@@ -316,14 +318,16 @@ async def test_vlakno_v_pasti_taky_vynuti_soukromi(interakce):
 @pytest.mark.asyncio
 async def test_defer_v_pasti_zesoukromi_i_followup(interakce):
     """
-    Nejzrádnější případ. Defer rozhoduje o viditelnosti všeho, co přijde po něm;
-    když se propásne, followup skončí veřejně v pasti a nedá se to vzít zpět.
+    The most treacherous case. The defer decides the visibility of everything that
+    follows it; if it is missed, the followup ends up public in the trap and cannot
+    be taken back.
     """
     resp = SimpleNamespace(_parent=_FakeInteraction(HONEYPOT))
     await interakce.defer(resp)
     assert interakce.zaznam[-1]["ephemeral"] is True
 
-    # Followup webhook nenese ID kanálu — rozhodnutí se sem musí donést z deferu.
+    # The followup webhook carries no channel ID — the decision has to be carried
+    # over from the defer.
     await interakce.followup(SimpleNamespace(), "výsledek")
     assert interakce.zaznam[-1] == {"kde": "followup", "ephemeral": True}
 
@@ -338,14 +342,14 @@ async def test_followup_mimo_past_zustava_verejny(interakce):
 
 @pytest.mark.asyncio
 async def test_explicitni_ephemeral_se_neprepisuje(interakce):
-    """Stráž nesmí přepsat rozhodnutí, které volající udělal sám."""
+    """The guard must not override a decision the caller made themselves."""
     resp = SimpleNamespace(_parent=_FakeInteraction(JINY_KANAL))
     await interakce.response(resp, "ahoj", ephemeral=True)
     assert interakce.zaznam[-1]["ephemeral"] is True
 
 
 def test_instalace_je_idempotentni():
-    """Dvojí instalace by stráž navrstvila na sebe a logovala každý pokus dvakrát."""
+    """A double install would stack the guard on itself and log every attempt twice."""
     import discord
 
     original = discord.abc.Messageable.send

@@ -1,16 +1,16 @@
 # bot/database/queries/daily18_queries.py
 #
-# Stav denních příspěvků do 18+ místností: co už bylo posláno a kdy naposledy.
+# State of the daily posts to the 18+ channels: what has been sent and when last.
 #
-# Obojí musí přežít restart. Kdyby to leželo v paměti, každé nasazení (a
-# Watchtower nasazuje klidně několikrát denně) by zapomnělo, že se dnes už
-# posílalo, a kanál by dostal několik příspěvků za sebou. To je přesně ten druh
-# chyby, které si nikdo nevšimne jako chyby — vypadá to jako „bot dneska
-# nějak spamuje".
+# Both must survive a restart. If they lived in memory, every deployment (and
+# Watchtower may deploy several times a day) would forget that something was
+# already posted today, and the channel would get several posts in a row. That is
+# exactly the kind of bug nobody recognises as a bug: it just looks like "the bot
+# is somehow spamming today".
 #
-# Read-only a cleanup helpery snesou ``pool is None``. Skutečný post a zápis
-# hlasu databázi vyžadují a bez ní explicitně selžou; správný směr je raději
-# nic neposlat/neuložit než vyrábět neautoritativní stav.
+# Read-only and cleanup helpers tolerate ``pool is None``. The actual post and the
+# vote write require the database and fail explicitly without it; the right
+# direction is to send/store nothing rather than produce non-authoritative state.
 from __future__ import annotations
 
 import hashlib
@@ -43,15 +43,15 @@ from bot.utils.daily18_submissions import (
 
 logger = logging.getLogger(__name__)
 
-#: Jak dlouho si pamatujeme, co jsme poslali.
+#: How long we remember what we have sent.
 #:
-#: Rok proto, že „holka dne" se opakovat nemá ani po delší době, a řádek stojí
-#: pár desítek bajtů. Bez úklidu by tabulka rostla donekonečna a nikdo by si
-#: toho nevšiml, dokud by nedošlo místo.
+#: A year, because the „holka dne" should not repeat even after a long time, and a
+#: row costs a few dozen bytes. Without cleanup the table would grow forever and
+#: nobody would notice until the disk ran out.
 HISTORIE_DNI = 365
 
-# Jeden zamek pro celou sekvenci vyber -> Discord send -> DB commit. Je
-# session-level, proto jej post_lock drzi na jednom vyhrazenem spojeni.
+# One lock for the whole select -> Discord send -> DB commit sequence. It is
+# session-level, so post_lock holds it on one dedicated connection.
 POST_LOCK_ID = 18_018_018
 SCHEMA_MIGRATION_LOCK_ID = 18_018_001
 RETENTION_LOCK_ID = 18_018_090
@@ -283,10 +283,10 @@ class Daily18Queries:
             );
             """)
             await conn.execute("LOCK TABLE daily18_state IN ACCESS EXCLUSIVE MODE")
-            # Pořadové číslo příspěvku. Přidává se zvlášť přes ALTER, protože
-            # `CREATE TABLE IF NOT EXISTS` na existující tabulce nic neudělá —
-            # je idempotentní, ale ne konvergentní, takže nový sloupec by se
-            # na běžícím serveru nikdy neobjevil.
+            # Sequence number of the post. Added separately via ALTER, because
+            # `CREATE TABLE IF NOT EXISTS` does nothing on an existing table:
+            # it is idempotent but not convergent, so a new column would never
+            # appear on a running server.
             await conn.execute(
                 "ALTER TABLE daily18_state ADD COLUMN IF NOT EXISTS poradi INT NOT NULL DEFAULT 0;"
             )
@@ -665,7 +665,7 @@ class Daily18Queries:
 
     @staticmethod
     async def stav(pool: Daily18Pool | None, feed: str) -> tuple[date | None, bool]:
-        """(kdy naposledy, je pozastaveno). Bez DB se tváří jako pozastaveno."""
+        """(last posted, is paused). Without a DB it reports as paused."""
         if pool is None:
             return None, True
         async with pool.acquire() as conn:
@@ -678,7 +678,7 @@ class Daily18Queries:
 
     @staticmethod
     async def stav_na_conn(conn: Daily18Connection, feed: str) -> tuple[date | None, bool]:
-        """Na caller-owned spojení znovu načte stav pod post advisory lockem."""
+        """Reload the state on a caller-owned connection under the post advisory lock."""
         row = await conn.fetchrow(
             "SELECT last_posted, paused FROM daily18_state WHERE feed=$1", feed
         )
@@ -688,19 +688,19 @@ class Daily18Queries:
 
     @staticmethod
     async def videne_globalne(conn: Daily18Connection, prefix: str) -> set[str]:
-        """Vrati klice se zadanym LIKE prefixem napric vsemi feedy."""
+        """Return keys matching the given LIKE prefix across all feeds."""
         rows = await conn.fetch("SELECT klic FROM daily18_seen WHERE klic LIKE $1", prefix)
         return {row["klic"] for row in rows}
 
     @staticmethod
     async def videne_pro_feed(conn: Daily18Connection, feed: str) -> set[str]:
-        """Vrátí dedup klíče jednoho feedu na caller-owned spojení."""
+        """Return the dedup keys of one feed on a caller-owned connection."""
         rows = await conn.fetch("SELECT klic FROM daily18_seen WHERE feed=$1", feed)
         return {row["klic"] for row in rows}
 
     @staticmethod
     async def nahled_poradi(conn: Daily18Connection, feed: str) -> int:
-        """Vrati dalsi poradi bez zmeny stavu."""
+        """Return the next sequence number without changing state."""
         poradi = await conn.fetchval(
             """
             SELECT COALESCE(
@@ -717,7 +717,7 @@ class Daily18Queries:
     async def post_lock(
         pool: Daily18Pool | None,
     ) -> AsyncIterator[Daily18Connection]:
-        """Drzi session advisory lock na jednom vyhrazenem DB spojeni."""
+        """Hold a session advisory lock on one dedicated DB connection."""
         if pool is None:
             raise RuntimeError("daily18 post vyzaduje databazovy pool")
 
@@ -768,7 +768,7 @@ class Daily18Queries:
         submitter_id: int | None = None,
         submission_id: int | None = None,
     ) -> bool:
-        """Atomicky zapise stav az po uspesnem odeslani na Discord."""
+        """Atomically write the state, only after a successful send to Discord."""
         if (submission_id is None) == (source_kind == "submission"):
             raise ValueError("daily18 source_kind a submission_id nejsou konzistentni")
         if source_kind == "submission" and query is not None:
@@ -1335,8 +1335,8 @@ class Daily18Queries:
     ) -> LearningProfile:
         """Return only 90-day, eligible, latest-per-voter aggregates for one feed.
 
-        Učí se jen feedy v ``LEARNABLE_TAGS`` (RedGIFs „holka" a booru „anime").
-        Anime nemá dotazová pravidla, takže se u něj počítají jen tagové afinity.
+        Only feeds in ``LEARNABLE_TAGS`` learn (RedGIFs „holka" and booru „anime").
+        Anime has no query rules, so only tag affinities are computed for it.
         """
         if conn is None or feed not in LEARNABLE_TAGS:
             return LearningProfile.neutral(feed, frozen=True)
@@ -1475,7 +1475,7 @@ class Daily18Queries:
 
     @staticmethod
     async def uklid(pool: Daily18Pool | None) -> int:
-        """Zahodí záznamy starší než ``HISTORIE_DNI``. Vrací počet smazaných."""
+        """Delete records older than ``HISTORIE_DNI``. Returns the number deleted."""
         if pool is None:
             return 0
         async with pool.acquire() as conn:

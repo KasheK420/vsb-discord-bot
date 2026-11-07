@@ -1,28 +1,31 @@
 """
-Testy atomicity nákupu v shopu (`ShopQueries.purchase` + `/shop buy`).
+Tests for shop purchase atomicity (`ShopQueries.purchase` + `/shop buy`).
 
-Dřív se nákup skládal ze dvou nezávislých transakcí: cog nejdřív strhl body
-(`EconomyQueries.spend_points`) a *potom* zvlášť založil objednávku. Když druhý
-krok selhal, uživatel zaplatil a nedostal nic — a kompenzační "refund" v cogu
-selhal ze stejného důvodu jako krok, který měl napravit. Testy níž tenhle scénář
-simulují a hlídají, že platba i objednávka žijí v jedné transakci.
+A purchase used to consist of two independent transactions: the cog first deducted
+points (`EconomyQueries.spend_points`) and *then* separately created the order. When
+the second step failed, the user paid and got nothing - and the compensating
+"refund" in the cog failed for the same reason as the step it was meant to fix. The
+tests below simulate this scenario and ensure payment and order live in one
+transaction.
 
-Fake pool: v repu se pro DB-free testy používá `_FakePool` z `tests/test_economy.py`,
-který dispatchuje podle prefixu SQL. Ten je pro shop moc hrubý, takže tu je jeho
-poctivější varianta (`_FakeShopPool`) se třemi vlastnostmi navíc, bez kterých by
-tyhle testy nic neověřovaly:
+Fake pool: the repo uses `_FakePool` from `tests/test_economy.py` for DB-free tests,
+which dispatches by SQL prefix. That is too coarse for the shop, so here is a more
+faithful variant (`_FakeShopPool`) with three extra properties without which these
+tests would verify nothing:
 
-  * **rollback** — transakce si vede undo-log a při výjimce ho odvine pozpátku;
-    bez toho by "selhal druhý krok" nešlo odlišit od "nic se nestalo" (globální
-    snapshot by nešel, přepsal by mezitím commitnutou souběžnou transakci),
-  * **zámky řádků** — `SELECT ... FOR UPDATE` drží asyncio zámek do konce
-    transakce, takže dvě souběžné korutiny se serializují jako v Postgresu,
-  * **neznámý dotaz = AssertionError** místo tichého ignorování.
+  * **rollback** - the transaction keeps an undo log and unwinds it backwards on
+    an exception; without it "the second step failed" could not be told apart
+    from "nothing happened" (a global snapshot would not work, it would overwrite
+    a concurrent transaction committed in the meantime),
+  * **row locks** - `SELECT ... FOR UPDATE` holds an asyncio lock until the end of
+    the transaction, so two concurrent coroutines are serialized as in Postgres,
+  * **unknown query = AssertionError** instead of silently ignoring it.
 
-**Co to pořád není:** fake nespouští SQL. Neověří syntaxi, typy, CHECK/FK
-constrainty, skutečnou izolaci Postgresu ani to, že `FOR UPDATE` sedí na správném
-řádku — jen to, že kód ty zámky *vezme* a v jakém pořadí volá jednotlivé kroky.
-Skutečné chování transakce ověří až test proti reálné DB.
+**What it still is not:** the fake does not run SQL. It does not verify syntax,
+types, CHECK/FK constraints, real Postgres isolation, or that `FOR UPDATE` hits the
+right row - only that the code *takes* those locks and in which order it calls the
+individual steps. Real transaction behavior is only verified by a test against a
+real DB.
 """
 
 import asyncio
@@ -43,12 +46,12 @@ from bot.database.queries.shop_queries import (
 )
 
 # --------------------------------------------------------------------------- #
-# Fake asyncpg pool s rollbackem a zámky řádků
+# Fake asyncpg pool with rollback and row locks
 # --------------------------------------------------------------------------- #
 
 
 class _DBDown(Exception):
-    """Simuluje pád spojení uprostřed transakce (restart bota / výpadek DB)."""
+    """Simulates a connection drop mid-transaction (bot restart / DB outage)."""
 
 
 class _FakeShopConn:
@@ -57,7 +60,7 @@ class _FakeShopConn:
         self._held: set = set()
         self._undo: list | None = None
 
-    # --- transakce ---------------------------------------------------------
+    # --- transaction -------------------------------------------------------
     def transaction(self):
         conn = self
 
@@ -68,8 +71,8 @@ class _FakeShopConn:
 
             async def __aexit__(self_, exc_type, exc, tb):
                 if exc_type is not None:
-                    # ROLLBACK: odvineme jen vlastní zápisy (globální snapshot by
-                    # zahodil i to, co mezitím commitla souběžná transakce).
+                    # ROLLBACK: unwind only our own writes (a global snapshot would
+                    # also discard what a concurrent transaction committed meanwhile).
                     for fn in reversed(conn._undo or []):
                         fn()
                 conn._undo = None
@@ -95,12 +98,12 @@ class _FakeShopConn:
         self._held.add(key)
 
     async def _guard(self, sql: str):
-        # Bod přepnutí korutin — bez něj by se souběžné nákupy nikdy neproložily.
+        # Coroutine switch point - without it concurrent purchases would never interleave.
         await asyncio.sleep(0)
         if self.pool.dead:
             raise _DBDown("connection is closed")
         if self.pool.fail_on and self.pool.fail_on in sql:
-            # Spojení odešlo: všechno další (včetně případného refundu) taky selže.
+            # Connection gone: everything else (including any refund) fails too.
             self.pool.dead = True
             raise _DBDown(f"connection lost during: {self.pool.fail_on}")
 
@@ -122,7 +125,7 @@ class _FakeShopConn:
                 )
             )
         elif s.startswith("UPDATE xp_stats SET points = points + $2"):
-            # adjust_points (starý dvoukrokový průchod) — delta může být záporná
+            # adjust_points (old two-step flow) - delta may be negative
             uid, delta = args[0], args[1]
             self.pool.wallets[uid]["points"] += delta
             self._record(
@@ -171,7 +174,7 @@ class _FakeShopConn:
                 "total_price": args[3],
             }
             self.pool.orders.append(order)
-            # sekvence se při rollbacku nevrací (stejně jako BIGSERIAL) — mizí jen řádek
+            # the sequence is not rolled back (same as BIGSERIAL) - only the row goes away
             self._record(lambda: self.pool.orders.remove(order))
             return {"id": oid}
         raise AssertionError(f"neočekávaný SQL ve fetchrow(): {s}")
@@ -188,7 +191,7 @@ class _FakeShopPool:
         self.fail_on: str | None = None
         self.dead = False
 
-    # --- pomůcky pro testy -------------------------------------------------
+    # --- test helpers ------------------------------------------------------
     def add_item(self, item_id, price, stock, name="Tričko"):
         self.items[item_id] = {
             "id": item_id,
@@ -216,7 +219,7 @@ class _FakeShopPool:
 
 
 # --------------------------------------------------------------------------- #
-# Fake Discord interakce pro test cogu
+# Fake Discord interaction for the cog test
 # --------------------------------------------------------------------------- #
 
 
@@ -232,7 +235,7 @@ class _FakeUser:
 class _FakeInteraction:
     def __init__(self, uid):
         self.user = _FakeUser(uid)
-        self.guild = None  # DM -> oznamovací embed se přeskočí
+        self.guild = None  # DM -> the announcement embed is skipped
         self.sent: list = []
         itx = self
 
@@ -267,7 +270,7 @@ async def _run_buy(cog, itx, item_id, qty=1):
 
 
 # --------------------------------------------------------------------------- #
-# 1) Úspěšný nákup
+# 1) Successful purchase
 # --------------------------------------------------------------------------- #
 
 
@@ -281,9 +284,9 @@ def test_purchase_debits_points_and_creates_order():
     assert res["total"] == 60
     assert res["order_id"] == 1
     assert res["points_left"] == 40
-    assert pool.wallets[77]["points"] == 40  # body strženy
-    assert pool.items[1]["stock"] == 3  # sklad snížen
-    assert len(pool.orders) == 1  # objednávka existuje
+    assert pool.wallets[77]["points"] == 40  # points deducted
+    assert pool.items[1]["stock"] == 3  # stock reduced
+    assert len(pool.orders) == 1  # order exists
     assert pool.orders[0] == {
         "id": 1,
         "user_id": 77,
@@ -291,7 +294,7 @@ def test_purchase_debits_points_and_creates_order():
         "qty": 2,
         "total_price": 60,
     }
-    # platba je dohledatelná v xp_events
+    # the payment is traceable in xp_events
     assert pool.events == [{"user_id": 77, "delta_points": -60, "meta": "shop:buy:item#1x2"}]
 
 
@@ -312,13 +315,13 @@ def test_cog_buy_reports_order_and_balance():
     assert pool.wallets[9]["points"] == 75
     assert len(pool.orders) == 1
     assert "Objednávka **#1**" in itx.sent[0]
-    assert "75" in itx.sent[0]  # zůstatek v hlášce
+    assert "75" in itx.sent[0]  # balance in the message
 
 
 # --------------------------------------------------------------------------- #
-# 2) Selhání druhého kroku nesmí nechat stržené body
-#    (na starém dvoutransakčním kódu tenhle test padá — body byly commitnuté
-#     a "refund" selhal na stejném výpadku)
+# 2) A failed second step must not leave points deducted
+#    (this test fails on the old two-transaction code - the points were committed
+#     and the "refund" failed on the same outage)
 # --------------------------------------------------------------------------- #
 
 
@@ -326,7 +329,7 @@ def test_failed_order_insert_rolls_back_the_payment():
     pool = _FakeShopPool()
     pool.add_item(1, price=50, stock=3)
     pool.add_wallet(77, 200)
-    pool.fail_on = "INSERT INTO shop_orders"  # DB umře přesně mezi platbou a objednávkou
+    pool.fail_on = "INSERT INTO shop_orders"  # DB dies exactly between payment and order
 
     async def run():
         with pytest.raises(_DBDown):
@@ -334,17 +337,17 @@ def test_failed_order_insert_rolls_back_the_payment():
 
     asyncio.run(run())
 
-    assert pool.wallets[77]["points"] == 200  # ani bod navíc/míň
+    assert pool.wallets[77]["points"] == 200  # not a single point more/less
     assert pool.items[1]["stock"] == 3
     assert pool.orders == []
     assert pool.events == []
 
 
 def test_cog_buy_does_not_charge_when_order_fails():
-    """Průchod celým příkazem /shop buy: uživatel dostane srozumitelnou hlášku
-    a jeho zůstatek je nedotčený. Fake pool po prvním selhání zůstane 'mrtvý',
-    takže případná kompenzační transakce (starý refund) taky selže — přesně jako
-    při reálném výpadku DB."""
+    """Run through the whole /shop buy command: the user gets a clear message
+    and their balance is untouched. The fake pool stays 'dead' after the first
+    failure, so any compensating transaction (the old refund) fails too - exactly
+    as in a real DB outage."""
     import bot.cogs.shop_cog as shop_cog
 
     pool = _FakeShopPool()
@@ -368,7 +371,7 @@ def test_cog_buy_does_not_charge_when_order_fails():
 
 
 # --------------------------------------------------------------------------- #
-# 3) Nedostatek bodů / zásob / neznámá položka — srozumitelné odmítnutí
+# 3) Not enough points / stock / unknown item - clear rejection
 # --------------------------------------------------------------------------- #
 
 
@@ -410,8 +413,8 @@ def test_purchase_rejects_missing_item_bad_qty_and_stock():
 
 
 def test_purchase_without_wallet_row_is_insufficient_not_crash():
-    """Uživatel, který nikdy nic nenapsal, nemá řádek v xp_stats. Nesmí to
-    spadnout na None — musí přijít 'nedostatek bodů'."""
+    """A user who has never written anything has no row in xp_stats. It must not
+    crash on None - it must result in 'not enough points'."""
     pool = _FakeShopPool()
     pool.add_item(1, price=10, stock=1)
 
@@ -460,18 +463,18 @@ def test_cog_buy_messages_stay_human_readable(scenario, expected):
 
 
 # --------------------------------------------------------------------------- #
-# 4) Souběh — tytéž body ani tentýž kus zboží se nesmí prodat dvakrát
+# 4) Concurrency - the same points or the same item must not be sold twice
 # --------------------------------------------------------------------------- #
 
 
 def test_concurrent_purchases_of_different_items_do_not_double_spend():
-    """Dva souběžné nákupy *různých* položek z jedné peněženky.
+    """Two concurrent purchases of *different* items from one wallet.
 
-    Tohle je ostrá verze testu na double-spend: zámek na položce tu nepomůže
-    (každá korutina drží jinou), takže obstojí jen `SELECT points ... FOR UPDATE`
-    na peněžence uvnitř téže transakce. Ověřeno, že varianta bez toho zámku
-    (čtení zůstatku bez FOR UPDATE) tímhle testem projde do mínusu: -20 bodů
-    a dvě objednávky.
+    This is the strict version of the double-spend test: the item lock does not
+    help here (each coroutine holds a different one), so only
+    `SELECT points ... FOR UPDATE` on the wallet inside the same transaction holds
+    up. Verified that the variant without that lock (reading the balance without
+    FOR UPDATE) goes negative in this test: -20 points and two orders.
     """
     pool = _FakeShopPool()
     pool.add_item(1, price=60, stock=5)
@@ -497,11 +500,11 @@ def test_concurrent_purchases_of_different_items_do_not_double_spend():
 
 
 def test_concurrent_purchases_do_not_double_spend_points():
-    """Dva nákupy téže položky 'najednou' z jednoho účtu: na oba peníze nejsou.
+    """Two purchases of the same item 'at once' from one account: not enough for both.
 
-    Pozn.: tady stačí i zámek na položce (obě korutiny sahají na stejný řádek
-    shop_items), takže sám o sobě tenhle test chybějící zámek peněženky
-    neodhalí — od toho je test výš.
+    Note: the item lock alone is enough here (both coroutines touch the same
+    shop_items row), so this test by itself does not reveal a missing wallet
+    lock - that is what the test above is for.
     """
     pool = _FakeShopPool()
     pool.add_item(1, price=60, stock=5)
@@ -546,13 +549,13 @@ def test_concurrent_purchases_do_not_oversell_stock():
     assert isinstance(failed[0], InsufficientStock)
     assert pool.items[1]["stock"] == 0
     assert len(pool.orders) == 1
-    # zaplatil právě ten, kdo zboží dostal
+    # exactly the one who got the item paid
     paid = [uid for uid in (1, 2) if pool.wallets[uid]["points"] == 990]
     assert paid == [pool.orders[0]["user_id"]]
 
 
 def test_many_concurrent_purchases_spend_exactly_the_balance():
-    """10 souběžných nákupů po 30 bodech se zůstatkem 100 -> projdou právě 3."""
+    """10 concurrent purchases of 30 points with a balance of 100 -> exactly 3 succeed."""
     pool = _FakeShopPool()
     pool.add_item(1, price=30, stock=100)
     pool.add_wallet(77, 100)

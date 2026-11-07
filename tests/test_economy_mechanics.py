@@ -193,17 +193,17 @@ def test_build_economy_defaults_survives_a_config_object_without_the_attrs():
 
 
 def test_daily_reward_is_configurable_and_keeps_todays_numbers():
-    # TODO(config) z první vlny: tři konstanty v cogu -> sekce `economy.daily`.
+    # TODO(config) from the first wave: three constants in the cog -> section `economy.daily`.
     cfg = normalize_economy_config({})
     assert cfg["daily"] == {"base": 100, "streak_bonus": 25, "cooldown_hours": 24}
     changed = normalize_economy_config({"daily": {"base": 250, "cooldown_hours": 12}})
     assert changed["daily"]["base"] == 250
     assert changed["daily"]["cooldown_hours"] == 12
-    assert changed["daily"]["streak_bonus"] == 25  # neposlané klíče drží default
+    assert changed["daily"]["streak_bonus"] == 25  # keys not sent keep their default
 
 
 def test_daily_cooldown_can_never_become_a_free_money_button():
-    # Nula hodin = „vyber si kolikrát chceš“; minimum je proto hodina.
+    # Zero hours = "claim as often as you like"; the minimum is therefore one hour.
     assert (
         normalize_economy_config({"daily": {"cooldown_hours": 0}})["daily"]["cooldown_hours"] == 1
     )

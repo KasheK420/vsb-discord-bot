@@ -381,10 +381,10 @@ def _make_logger(channel, use_threads=True, monkeypatch=None):
     el._flush_task = None
     el._flush_interval = 0.0
     el._flush_jobs = []
-    # Tyhle testy zkoumají SMĚROVÁNÍ (thready, dedup), ne filtrační politiku.
-    # S výchozím profilem `essential` by se informativní záznamy do Discordu
-    # vůbec nedostaly a testy by měřily něco jiného, než mají. Politika má
-    # vlastní testy níž.
+    # These tests examine ROUTING (threads, dedup), not the filtering policy.
+    # With the default `essential` profile, informational entries would never
+    # reach Discord and the tests would measure something other than intended.
+    # The policy has its own tests below.
     el.log_profile = "full"
     el._incidents = IncidentTracker(threshold=10**6)
     return el
@@ -836,9 +836,9 @@ def test_log_event_delegates_to_route():
     el = _make_logger(chan, use_threads=True)
     calls = {}
 
-    # `**kwargs` schválně: `_route` dostal parametry `level` a `vzdy`, když se
-    # do něj přesunula brána, a úzká náhrada by spadla na tom, že testovaná
-    # metoda předala argument navíc — což s tím, co test ověřuje, nesouvisí.
+    # `**kwargs` on purpose: `_route` gained the `level` and `vzdy` parameters
+    # when the gate moved into it, and a narrow stub would fail because the method
+    # under test passed an extra argument, which is unrelated to what the test checks.
     async def fake_route(
         category, embed, *, dedup_title="", dedup_fields=None, dedup_key=None, dedup=True, **kwargs
     ):
@@ -976,16 +976,16 @@ def test_stale_persisted_thread_id_recreated_once(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# Brána na hrdle
+# Gate at the bottleneck
 #
-# `discord_log_policy` se do 2026-08-04 uplatňovala jen ve dvou z osmnácti
-# vstupních bodů; ostatní volaly `_route` rovnou a nastavení
-# DISCORD_LOG_PROFILE je míjelo. Nejhorší byl ServerLogCog, který sahá na
-# `_route` zvenčí jako na privátní metodu a posílal 784 zpráv denně
-# v kategorii, kterou má profil zahazovat.
+# Until 2026-08-04 `discord_log_policy` was applied in only two of eighteen
+# entry points; the others called `_route` directly and bypassed the
+# DISCORD_LOG_PROFILE setting. The worst was ServerLogCog, which reaches into
+# `_route` from outside as a private method and sent 784 messages a day in a
+# category the profile is supposed to drop.
 #
-# Pozor: `_make_logger` nastavuje profil na "full", takže zbytek testů v tomhle
-# souboru bránu vůbec nepotká. Proto se tady profil přepisuje ručně.
+# Note: `_make_logger` sets the profile to "full", so the rest of the tests in
+# this file never hit the gate. That is why the profile is overridden by hand here.
 # --------------------------------------------------------------------------- #
 
 
@@ -996,7 +996,7 @@ def _logger_essential(channel):
 
 
 def test_route_zahodi_co_profil_nepousti():
-    """Jádro opravy: kontrola je v `_route`, ne u volajících."""
+    """The core of the fix: the check lives in `_route`, not in the callers."""
     chan = FakeTextChannel()
     el = _logger_essential(chan)
     emb = el._create_base_embed("Člen upraven", "přezdívka", LogLevel.INFO)
@@ -1007,7 +1007,7 @@ def test_route_zahodi_co_profil_nepousti():
 
 
 def test_route_pousti_to_co_si_zada_pozornost():
-    """Druhá strana — brána nesmí utnout i to, kvůli čemu lidi ten kanál mají."""
+    """The other side: the gate must not cut what people have the channel for."""
     chan = FakeTextChannel()
     el = _logger_essential(chan)
     emb = el._create_base_embed("Ban", "spam", LogLevel.WARNING)
@@ -1019,8 +1019,8 @@ def test_route_pousti_to_co_si_zada_pozornost():
 
 def test_vzdy_je_jedina_cesta_kolem():
     """
-    Výjimka existuje (chyby a panely), ale musí být napsaná — tedy vidět
-    v kódu i v diffu, ne vzniknout opomenutím.
+    An exception exists (errors and panels), but it must be written out, i.e.
+    visible in the code and in the diff, not arise by omission.
     """
     chan = FakeTextChannel()
     el = _logger_essential(chan)
@@ -1033,14 +1033,15 @@ def test_vzdy_je_jedina_cesta_kolem():
 
 def test_volani_zvenci_uz_branu_neobejde():
     """
-    Přesně případ ServerLogCog: cizí kód volá `_route` napřímo. Dřív tím
-    politiku minul, teď ne — a to je celý smysl přesunu na hrdlo.
+    Exactly the ServerLogCog case: foreign code calls `_route` directly. It used
+    to bypass the policy that way, now it does not, which is the whole point of
+    moving the gate to the bottleneck.
     """
     chan = FakeTextChannel()
     el = _logger_essential(chan)
     emb = el._create_base_embed("Člen upraven", "role", LogLevel.INFO)
 
-    # tak, jak to dělá server_log_cog.py
+    # the way server_log_cog.py does it
     asyncio.run(el._route(LogCategory.SERVER, emb, dedup=False, level=LogLevel.INFO))
 
     assert len(chan.sent) == 0
@@ -1048,8 +1049,8 @@ def test_volani_zvenci_uz_branu_neobejde():
 
 def test_zahozene_neni_ztracene(caplog):
     """
-    Co neprojde do Discordu, musí skončit v `bot_logs` přes web_only logger —
-    jinak by se ze zpřísnění profilu stala tichá ztráta dat.
+    Whatever does not go to Discord must end up in `bot_logs` via the web_only
+    logger; otherwise tightening the profile would become silent data loss.
     """
     chan = FakeTextChannel()
     el = _logger_essential(chan)
@@ -1062,17 +1063,18 @@ def test_zahozene_neni_ztracene(caplog):
 
 
 # --------------------------------------------------------------------------- #
-# Ladicí stopy přihlášení
+# Login debug traces
 #
-# Jedno přihlášení přes CAS vyrábělo osm zpráv: šest mezikroků plus začátek
-# a výsledek. Mezikroky jsou ladicí stopa — mají smysl při dohledávání „proč
-# se tomuhle člověku nepodařilo ověřit", ne v kanálu pro lidi.
+# A single CAS login produced eight messages: six intermediate steps plus the
+# start and the result. The intermediate steps are a debug trace; they are useful
+# when investigating "why did this person fail to verify", not in a channel for
+# humans.
 # --------------------------------------------------------------------------- #
 
 
 def test_jen_web_neposila_do_discordu():
     chan = FakeTextChannel()
-    el = _make_logger(chan, use_threads=False)  # profil "full" — a stejně nesmí projít
+    el = _make_logger(chan, use_threads=False)  # profile "full", and it still must not pass
 
     asyncio.run(
         el.log_custom(
@@ -1088,8 +1090,9 @@ def test_jen_web_neposila_do_discordu():
 
 def test_jen_web_ale_do_databaze_ano(caplog):
     """
-    Nesmí to být tichá ztráta: stopa má skončit v `bot_logs`, odkud ji web
-    ukáže. Právě proto se dá u nepovedeného ověření dohledat, kde to spadlo.
+    This must not be silent loss: the trace has to end up in `bot_logs`, where
+    the web shows it. That is exactly how a failed verification can be traced
+    to where it broke.
     """
     chan = FakeTextChannel()
     el = _make_logger(chan, use_threads=False)
@@ -1111,7 +1114,7 @@ def test_jen_web_ale_do_databaze_ano(caplog):
 
 
 def test_bez_jen_web_se_chova_jako_driv():
-    """Druhá strana — přepínač nesmí utnout běžné volání."""
+    """The other side: the switch must not cut off regular calls."""
     chan = FakeTextChannel()
     el = _make_logger(chan, use_threads=False)
 
@@ -1122,8 +1125,9 @@ def test_bez_jen_web_se_chova_jako_driv():
 
 def test_log_custom_prochazi_branou():
     """
-    `log_custom` posílal přes `_safe_send_to`, tedy mimo hrdlo. Se zpřísněným
-    profilem by tudy dál tekly kategorie, které mají jít jen na web.
+    `log_custom` used to send via `_safe_send_to`, i.e. around the bottleneck.
+    With a tightened profile, categories meant for the web only would keep
+    flowing through it.
     """
     chan = FakeTextChannel()
     el = _make_logger(chan, use_threads=False)

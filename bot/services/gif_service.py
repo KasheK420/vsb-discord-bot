@@ -12,9 +12,9 @@ import aiohttp
 
 logger = logging.getLogger(__name__)
 
-# Po 401/403 nemá smysl klíč zkoušet u každé uvítací zprávy znovu: server
-# vrací Forbidden deterministicky, dokud někdo klíč nevymění. Šest hodin je
-# kompromis mezi „po opravě se chytne sám" a „nespamuje logy ani API".
+# After a 401/403 there is no point retrying the key on every welcome message: the
+# server returns Forbidden deterministically until someone replaces the key. Six hours
+# is a compromise between "recovers by itself after a fix" and "does not spam logs or the API".
 _AUTH_DEAD_S = 6 * 3600
 
 
@@ -38,9 +38,9 @@ class GifClient:
     """
     Minimal GIF search client for KLIPY (Tenor v2 compatible API).
 
-    KLIPY je drop-in nahrada Tenoru: stejne endpointy, parametry i tvar
-    odpovedi (results[].media_formats.gif/tinygif.url) - overeno proti
-    zivemu API 2026-07-30. Docs: https://docs.klipy.com, https://klipy.com/migrate
+    KLIPY is a drop-in replacement for Tenor: same endpoints, parameters and response
+    shape (results[].media_formats.gif/tinygif.url), verified against the
+    live API on 2026-07-30. Docs: https://docs.klipy.com, https://klipy.com/migrate
     """
 
     BASE_URL = "https://api.klipy.com/v2"
@@ -57,7 +57,7 @@ class GifClient:
         self.locale = locale
         self.content_filter = content_filter
         self.media_types = media_types
-        # monotonic čas, do kterého je klíč prohlášený za mrtvý (401/403).
+        # Monotonic time until which the key is considered dead (401/403).
         self._dead_until = 0.0
 
     @property
@@ -99,8 +99,8 @@ class GifClient:
         try:
             data = await self._get("/search", params)
         except aiohttp.ClientResponseError as e:
-            # Bez `e` v hlášce: aiohttp do ní dává celé URL včetně API klíče
-            # a to končilo v docker logs.
+            # No `e` in the message: aiohttp puts the full URL, including the API key,
+            # into it, and that ended up in docker logs.
             if e.status in (401, 403):
                 self._dead_until = time.monotonic() + _AUTH_DEAD_S
                 logger.warning(
@@ -164,5 +164,5 @@ class GifClient:
         return None
 
 
-#: Zpetna kompatibilita pro starsi importy; nove veci berou GifClient.
+#: Backward compatibility for older imports; new code uses GifClient.
 TenorClient = GifClient

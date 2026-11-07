@@ -78,9 +78,9 @@ def looks_like_gif_url(url: str) -> bool:
 
 
 class GifPoolCog(commands.Cog):
-    # CLASS-LEVEL skupina slash příkazů /gifpool (STAFF).
-    # guild_only + Manage Server jako gate na úrovni Discordu. Registrace/sync
-    # NEřeší cog — centrální guild-only sync je v main.
+    # CLASS-LEVEL /gifpool slash command group (STAFF).
+    # guild_only + Manage Server as the Discord-level gate. Registration/sync is
+    # NOT handled by the cog; the central guild-only sync lives in main.
     gifpool = app_commands.Group(
         name="gifpool",
         description="Manage the pool of funny GIFs (staff)",

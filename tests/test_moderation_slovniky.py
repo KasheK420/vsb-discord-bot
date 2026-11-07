@@ -1,16 +1,16 @@
 """
-Moderační slovníky musí chytat to, co chytat mají — a nic navíc.
+Moderation word lists must catch what they are meant to catch, and nothing more.
 
-Nalezeno 2026-08-02: cenzurní hvězdičky ve slovnících byly psané, jako by `*`
-znamenala „libovolný znak" (jako v shellu). V regexu ale `k*` znamená „nula
-a víc k", takže `\bk*rva\b`:
+Found 2026-08-02: the censoring asterisks in the word lists were written as if `*`
+meant "any character" (as in a shell). In a regex, however, `k*` means "zero
+or more k", so `\bk*rva\b`:
 
-  * NECHYTALO `kurva` — tedy přesně to slovo, kvůli kterému pravidlo vzniklo,
-  * CHYTALO `rva`, a `\bbur*k\b` chytalo **`buk`**, což je strom.
+  * did NOT match `kurva`, i.e. exactly the word the rule was created for,
+  * DID match `rva`, and `\bbur*k\b` matched **`buk`**, which is a tree.
 
-Obojí je špatně a každé jinak: první znamená, že moderace nefunguje, druhé že
-nevinná česká věta spálí jedno z 500 denních AI volání (kandidát jde vždy na
-AI posouzení).
+Both are wrong, each in a different way: the first means moderation does not work,
+the second that an innocent Czech sentence burns one of the 500 daily AI calls (a
+candidate always goes to AI review).
 """
 
 from __future__ import annotations
@@ -40,39 +40,39 @@ def _matchuje(text: str) -> list[str]:
 
 
 def test_vsechny_vzory_jdou_zkompilovat():
-    """Nezkompilovatelný vzor by shodil start moderace."""
+    """A pattern that fails to compile would crash moderation startup."""
     for v in _vzory():
         re.compile(v)
 
 
 @pytest.mark.parametrize("slovo", ["kurva", "chuj"])
 def test_zamyslene_slovo_se_chyti(slovo):
-    """Regrese: tohle je přesně to, co cenzurní hvězdička rozbila."""
+    """Regression: this is exactly what the censoring asterisk broke."""
     assert _matchuje(slovo), f"{slovo!r} neprojde žádným vzorem — moderace ho nevidí"
 
 
 @pytest.mark.parametrize(
     "text",
     [
-        "buk",  # strom, chytal \bbur*k\b
+        "buk",  # a tree, matched by \bbur*k\b
         "Byl to buk nebo dub?",
-        "rva",  # zbytek po \bk*rva\b
-        "cj",  # zbytek po \bch*j\b
+        "rva",  # leftover of \bk*rva\b
+        "cj",  # leftover of \bch*j\b
         "Zítra máme zkoušku z matematiky",
         "Kde najdu rozvrh na FEI?",
     ],
 )
 def test_nevinny_text_neni_kandidat(text):
-    """Falešný poplach není jen kosmetika — každý spálí jedno AI volání z 500."""
+    """A false alarm is not just cosmetic: each one burns one AI call out of 500."""
     assert not _matchuje(text), f"{text!r} chytá {_matchuje(text)}"
 
 
 def test_zadna_cenzurni_hvezdicka_nezustala():
-    """Hlídá, aby se stejný vzorec nevrátil při přidávání dalších slov.
+    """Guards against the same pattern coming back when more words are added.
 
-    Hvězdička hned po písmenu je skoro jistě míněná jako cenzura, ne jako
-    regexový kvantifikátor — v tom druhém významu by znamenala „předchozí
-    písmeno nula a vícekrát", což u nadávky nedává smysl.
+    An asterisk right after a letter is almost certainly meant as censoring, not as
+    a regex quantifier: in the latter sense it would mean "the previous letter
+    zero or more times", which makes no sense for a swear word.
     """
     podezrele = [v for v in _vzory() if re.search(r"(?<![\]\)\W])[^\W\d_]\*", v)]
     assert not podezrele, (

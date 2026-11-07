@@ -1,15 +1,17 @@
-# Kontrakt: ovládání bota z webu (2026-07-28)
+# Contract: controlling the bot from the web (2026-07-28)
 
-Doplněk k `2026-07-28-db-kontrakt-web.md`. Web dosud botem jen **koukal** —
-každá moderační akce odkazovala na slash příkaz na Discordu. Tenhle dokument
-zavádí jedinou cestu, kterou smí web botovi něco **uložit**.
+A supplement to `2026-07-28-db-kontrakt-web.md`. Until now the web could only
+**look at** the bot — every moderation action linked to a slash command on
+Discord. This document introduces the single path through which the web may
+**ask** the bot to do something.
 
-## Proč fronta v databázi, a ne HTTP volání
+## Why a database queue instead of HTTP calls
 
-Bot má webserver, takže by web mohl volat přímo. Fronta je ale lepší ze tří
-důvodů: přežije restart bota (akce se neztratí, jen počká), je sama o sobě
-auditem (kdo, co, kdy, s jakým výsledkem) a nevyžaduje sdílené tajemství mezi
-dvěma kontejnery. Cena je latence — tu řeší „šťouch" níže.
+The bot has a web server, so the web could call it directly. A queue is better
+for three reasons: it survives a bot restart (the action isn't lost, it just
+waits), it is an audit log in itself (who, what, when, with what result), and it
+doesn't require a shared secret between two containers. The cost is latency —
+which the "nudge" below addresses.
 
 ## `bot_actions`
 
@@ -17,11 +19,11 @@ dvěma kontejnery. Cena je latence — tu řeší „šťouch" níže.
 CREATE TABLE IF NOT EXISTS bot_actions (
     id           BIGSERIAL PRIMARY KEY,
     created_at   timestamptz NOT NULL DEFAULT now(),
-    requested_by BIGINT NOT NULL,            -- discord id admina/moderátora z webu
-    kind         text   NOT NULL,            -- viz katalog níž
-    target_id    BIGINT,                     -- uživatel/kanál/zpráva, podle druhu
+    requested_by BIGINT NOT NULL,            -- Discord ID of the admin/moderator on the web
+    kind         text   NOT NULL,            -- see the catalogue below
+    target_id    BIGINT,                     -- user/channel/message, depending on kind
     payload      jsonb  NOT NULL DEFAULT '{}',
-    reason       text   NOT NULL,            -- povinné, jde i do Discord auditu
+    reason       text   NOT NULL,            -- required, also goes into the Discord audit log
     status       text   NOT NULL DEFAULT 'pending'
                  CHECK (status IN ('pending','done','failed','refused')),
     started_at   timestamptz,
@@ -34,97 +36,105 @@ CREATE INDEX IF NOT EXISTS bot_actions_pending_idx
 CREATE INDEX IF NOT EXISTS bot_actions_target_idx ON bot_actions (target_id, created_at DESC);
 ```
 
-`refused` ≠ `failed`: *refused* znamená „bot to odmítl provést" (nemá práva,
-cíl má vyšší roli, akce by porušila pravidlo) — je to platná odpověď, ne porucha.
-*failed* je neočekávaná chyba. V UI se liší tónem: refused jantarově s důvodem,
-failed červeně.
+`refused` ≠ `failed`: *refused* means "the bot declined to do it" (it lacks
+permissions, the target has a higher role, the action would break a rule) — it is
+a valid answer, not a malfunction. *failed* is an unexpected error. In the UI
+they differ in tone: refused in amber with the reason, failed in red.
 
-## Katalog druhů
+## Catalogue of kinds
 
-| `kind` | `target_id` | `payload` | co bot udělá |
+| `kind` | `target_id` | `payload` | what the bot does |
 |---|---|---|---|
-| `timeout` | uživatel | `{minutes:int}` | umlčí na N minut (max 40320 = 28 dní) |
-| `untimeout` | uživatel | `{}` | zruší umlčení |
-| `kick` | uživatel | `{}` | vyhodí ze serveru |
-| `ban` | uživatel | `{delete_days:0..7}` | zabanuje |
-| `unban` | uživatel | `{}` | odbanuje |
-| `role_add` | uživatel | `{role_id:"…"}` | přidá roli |
-| `role_remove` | uživatel | `{role_id:"…"}` | odebere roli |
-| `message_delete` | zpráva | `{channel_id:"…"}` | smaže zprávu |
-| `warning_reset` | uživatel | `{}` | vynuluje eskalační čítač (`user_warning_state`) |
-| `honeypot_reset` | uživatel | `{}` | vynuluje počítadlo pastí |
-| `ip_ban` | — | `{ip:"…", hours:int\|null, note:"…"}` | přidá IP pravidlo (vč. propsání do Cloudflare) |
-| `ip_unban` | — | `{ip:"…"}` | zruší IP pravidlo |
-| `reload_config` | — | `{}` | přenačte `bot_config` hned, nečeká na 60s cyklus |
-| `resync_panels` | — | `{}` | znovu zaregistruje persistent views panelů |
+| `timeout` | user | `{minutes:int}` | times out for N minutes (max 40320 = 28 days) |
+| `untimeout` | user | `{}` | removes the timeout |
+| `kick` | user | `{}` | kicks from the server |
+| `ban` | user | `{delete_days:0..7}` | bans |
+| `unban` | user | `{}` | unbans |
+| `role_add` | user | `{role_id:"…"}` | adds a role |
+| `role_remove` | user | `{role_id:"…"}` | removes a role |
+| `message_delete` | message | `{channel_id:"…"}` | deletes the message |
+| `warning_reset` | user | `{}` | resets the escalation counter (`user_warning_state`) |
+| `honeypot_reset` | user | `{}` | resets the honeypot trap counter |
+| `ip_ban` | — | `{ip:"…", hours:int\|null, note:"…"}` | adds an IP rule (including propagation to Cloudflare) |
+| `ip_unban` | — | `{ip:"…"}` | removes an IP rule |
+| `reload_config` | — | `{}` | reloads `bot_config` immediately instead of waiting for the 60 s cycle |
+| `resync_panels` | — | `{}` | re-registers the panels' persistent views |
 
-Neznámý `kind` → `refused` s vysvětlením. Bot **nikdy** nespadne na obsahu řádku.
+Unknown `kind` → `refused` with an explanation. The bot **never** crashes on the
+content of a row.
 
-## Pravidla, která bot vymáhá sám (web na ně nesmí spoléhat)
+## Rules the bot enforces itself (the web must not rely on them)
 
-1. **Hierarchie rolí.** Cíl s rolí vyšší nebo rovnou botově → `refused`
-   („Má na Discordu vyšší roli než bot").
-2. **Nikdy na sebe ani na bota.** `requested_by == target_id` → `refused`.
-3. **Zkušební režim** (`dry_run` v konfiguraci) → akce se **neprovede**,
-   zapíše se `refused` s poznámkou, že běží zkušební režim. Tichý úspěch by
-   byl horší než odmítnutí.
-4. **Meze payloadu** se ořezávají, ne odmítají: `minutes` 1–40320,
+1. **Role hierarchy.** A target with a role higher than or equal to the bot's →
+   `refused` ("Má na Discordu vyšší roli než bot" — "Has a higher role on Discord
+   than the bot").
+2. **Never against oneself or the bot.** `requested_by == target_id` → `refused`.
+3. **Dry-run mode** (`dry_run` in the configuration) → the action is **not
+   executed**; `refused` is recorded with a note that dry-run mode is active. A
+   silent success would be worse than a refusal.
+4. **Payload bounds** are clamped, not rejected: `minutes` 1–40320,
    `delete_days` 0–7, `hours` 1–8760.
-5. **Důvod je povinný** a jde do Discord audit logu ve tvaru
-   `web: <důvod> (<jméno žadatele>)`, aby bylo i na Discordu vidět, že zásah
-   přišel z webu a od koho.
-6. **Idempotence:** `unban` už odbanovaného, `untimeout` neumlčeného,
-   `role_remove` role, kterou cíl nemá → `done` s `result.noop = true`.
-   Opakovaný pokus nesmí skončit chybou.
+5. **A reason is required** and goes into the Discord audit log in the form
+   `web: <reason> (<requester name>)`, so it is visible on Discord too that the
+   action came from the web and from whom.
+6. **Idempotence:** `unban` of an already unbanned user, `untimeout` of a user
+   who isn't timed out, `role_remove` of a role the target doesn't have → `done`
+   with `result.noop = true`. A repeated attempt must not end in an error.
 
-## Zpracování
+## Processing
 
-Smyčka **každých 5 s** vybere nejstarší `pending` (dávka max 10, FIFO),
-nastaví `started_at`, provede, zapíše `finished_at` + `status` (+ `error`
-nebo `result`). `finished_at` se plní **i při selhání** — žádné nekonečné
-opakování; oprava = nový řádek. Řádky se nemažou (audit), úklid po 180 dnech.
+A loop **every 5 s** picks the oldest `pending` rows (batch of max 10, FIFO),
+sets `started_at`, executes, and writes `finished_at` + `status` (+ `error` or
+`result`). `finished_at` is filled in **on failure too** — no endless retries;
+to fix something, insert a new row. Rows are never deleted (audit), cleanup after
+180 days.
 
-Po startu bot dokončí `pending` řádky starší 10 minut jako `failed`
-(„bot byl mimo provoz"), aby se den staré bany neprováděly zpětně.
+After startup the bot closes `pending` rows older than 10 minutes as `failed`
+("bot byl mimo provoz" — "the bot was offline"), so that day-old bans aren't
+executed retroactively.
 
-## Každý zásah je vidět i na Discordu
+## Every action is visible on Discord too
 
-Uzavřený řádek se **vždy** ohlásí do admin log kanálu, do stejné služby
-(`Manual Moderation`), a tedy do stejného vlákna, jako zásahy ze slash příkazů
-(`bot/cogs/admin.py::_mod_log`). Moderátor, který sleduje Discord, tak vidí
-webové i discordové zásahy vedle sebe; dřív byl zásah z prohlížeče vidět jen
-v databázi.
+A closed row is **always** announced in the admin log channel, through the same
+service (`Manual Moderation`) and therefore into the same thread as actions from
+slash commands (`bot/cogs/admin.py::_mod_log`). A moderator watching Discord thus
+sees web and Discord actions side by side; previously an action from the browser
+was visible only in the database.
 
-Embed má tvar:
+The embed looks like this:
 
-| pole | obsah |
+| field | content |
 |---|---|
-| nadpis | `🌐 Zásah z webu: <druh> · #<id řádku>` (u odmítnutí `🌐 Odmítnuto (z webu)`, u selhání `🌐 Selhalo (z webu)`) |
-| popis | `<@žadatel> (web) → <@cíl>` (nebo `(server)` u akcí bez cíle) |
-| **Zdroj** | `🌐 web (administrace) · požadavek #<id>` |
-| **Akce** | český název + `kind` |
-| **Moderátor** | zmínka na žadatele + jeho jméno |
-| **Cíl** | `<@id> (id)`; u `message_delete` `zpráva <id>`, nikdy ne zmínka |
-| **Důvod** | `reason` z řádku, jak ho napsal web (bez prefixu `web:`) |
-| **Stav** | `✅ provedeno` / `🚫 odmítnuto botem` / `❌ selhalo` |
-| poslední pole | `Výsledek` (z `result`), nebo `Proč odmítnuto`, nebo `Chyba` |
+| title | `🌐 Zásah z webu: <kind> · #<row id>` (for refusals `🌐 Odmítnuto (z webu)`, for failures `🌐 Selhalo (z webu)`) |
+| description | `<@requester> (web) → <@target>` (or `(server)` for actions without a target) |
+| **Zdroj** (source) | `🌐 web (administrace) · požadavek #<id>` |
+| **Akce** (action) | Czech name + `kind` |
+| **Moderátor** (moderator) | mention of the requester + their name |
+| **Cíl** (target) | `<@id> (id)`; for `message_delete` `zpráva <id>`, never a mention |
+| **Důvod** (reason) | `reason` from the row as written by the web (without the `web:` prefix) |
+| **Stav** (status) | `✅ provedeno` (done) / `🚫 odmítnuto botem` (refused by bot) / `❌ selhalo` (failed) |
+| last field | `Výsledek` (result, from `result`), or `Proč odmítnuto` (why refused), or `Chyba` (error) |
 
-Pravidla, na kterých to stojí:
+The rules it rests on:
 
-- **`refused` se hlásí taky.** Odmítnutí je odpověď, ne ticho; „bot to
-  neudělal, protože cíl má vyšší roli“ je přesně to, co admin potřebuje vidět.
-  Barvou se liší podle kontraktu: refused jantarově (WARNING), failed červeně
-  (ERROR). Provedený trest zůstává oranžový, ať se v kanálu nepřehlédne.
-- **Číslo požadavku je v nadpisu**, protože logger dedupuje podle
-  (služba, nadpis) v okně 30 s — dva bany za sebou by se jinak slily v jeden.
-- **Hlásí se až po uzavření řádku.** Řádek, který se nepodařilo uzavřít, se
-  provede znovu, a dva embedy o jednom zásahu by byly horší než žádný.
-- **Selhání zápisu do Discordu nesmí nic změnit.** Akce už proběhla a řádek je
-  uzavřený; chyba logování se jen zapíše do souborového logu.
+- **`refused` is reported too.** A refusal is an answer, not silence; "the bot
+  didn't do it because the target has a higher role" is exactly what the admin
+  needs to see. The colour follows the contract: refused in amber (WARNING),
+  failed in red (ERROR). An executed punishment stays orange so it isn't
+  overlooked in the channel.
+- **The request number is in the title**, because the logger deduplicates by
+  (service, title) within a 30 s window — two bans in a row would otherwise merge
+  into one.
+- **It is reported only after the row is closed.** A row that could not be closed
+  is executed again, and two embeds about one action would be worse than none.
+- **A failure to write to Discord must not change anything.** The action has
+  already happened and the row is closed; the logging error is only written to
+  the file log.
 
-## Šťouch — `POST /internal/nudge`
+## The nudge — `POST /internal/nudge`
 
-Aby moderátor nečekal 5 vteřin, vystavuje bot na svém interním webserveru:
+So that a moderator doesn't wait 5 seconds, the bot exposes on its internal web
+server:
 
 ```
 POST /internal/nudge
@@ -133,19 +143,25 @@ Authorization: Bearer <BOT_INTERNAL_TOKEN>
 → 202 {"ok": true}
 ```
 
-- Poslouchá **jen na docker síti**, nikdy přes proxy (žádný veřejný hostname).
-- Token je sdílené tajemství v env obou kontejnerů (`BOT_INTERNAL_TOKEN`).
-  Chybí-li v botovi, endpoint se nezaregistruje vůbec.
-- Šťouch jen **probudí** smyčku. Nenese data a nesmí být jediná cesta:
-  když selže (bot restartuje, síť), web to ignoruje a řádek vyzvedne
-  pravidelný cyklus. Web na odpověď šťouchu nikdy nečeká déle než 1 s.
+(`co` is Czech for "what".)
 
-## Co smí web
+- It listens **only on the Docker network**, never through the proxy (no public
+  hostname).
+- The token is a shared secret in the environment of both containers
+  (`BOT_INTERNAL_TOKEN`). If it is missing in the bot, the endpoint is not
+  registered at all.
+- The nudge only **wakes up** the loop. It carries no data and must not be the
+  only path: if it fails (bot restarting, network), the web ignores it and the
+  row is picked up by the regular cycle. The web never waits more than 1 s for
+  the nudge response.
 
-- **INSERT** do `bot_actions` (`requested_by`, `kind`, `target_id`, `payload`,
-  `reason`). Nic víc — `status`, časy, `error` a `result` patří botovi.
-- **SELECT** pro zobrazení stavu a historie zásahů.
-- Autorizace na straně webu: `timeout`/`untimeout`/`warning_reset`/
-  `honeypot_reset`/`message_delete`/`ip_ban`/`ip_unban` = **moderátor**;
+## What the web may do
+
+- **INSERT** into `bot_actions` (`requested_by`, `kind`, `target_id`, `payload`,
+  `reason`). Nothing more — `status`, the timestamps, `error` and `result` belong
+  to the bot.
+- **SELECT** to display the status and history of actions.
+- Authorisation on the web side: `timeout`/`untimeout`/`warning_reset`/
+  `honeypot_reset`/`message_delete`/`ip_ban`/`ip_unban` = **moderator**;
   `kick`/`ban`/`unban`/`role_add`/`role_remove`/`reload_config`/
-  `resync_panels` = **admin**. Bot si hierarchii hlídá tak jako tak.
+  `resync_panels` = **admin**. The bot enforces the hierarchy regardless.

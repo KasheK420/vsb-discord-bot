@@ -37,7 +37,7 @@ STATUS_REFUSED = "refused"
 VALID_STATUS = (STATUS_PENDING, STATUS_DONE, STATUS_FAILED, STATUS_REFUSED)
 
 # --------------------------------------------------------------------------- #
-# Payload limits (contract, rule 4: "meze se ořezávají, ne odmítají")
+# Payload limits (contract, rule 4: "limits are clamped, not rejected")
 # --------------------------------------------------------------------------- #
 MIN_TIMEOUT_MINUTES = 1
 MAX_TIMEOUT_MINUTES = 40320  # 28 days, Discord's hard ceiling
@@ -313,7 +313,7 @@ def _single_line(text: Any) -> str:
 
 def audit_reason(reason: Any, requester_name: Any, *, limit: int = AUDIT_REASON_LIMIT) -> str:
     """
-    Build ``web: <důvod> (<jméno>)`` for Discord's audit log (contract rule 5).
+    Build ``web: <reason> (<name>)`` for Discord's audit log (contract rule 5).
 
     The shape is fixed on purpose: anyone scrolling the server's audit log can
     see at a glance that the action came from the browser panel and who asked
@@ -406,28 +406,28 @@ def hierarchy_refusal(*, target_top_role: int | None, bot_top_role: int | None) 
 
 
 # --------------------------------------------------------------------------- #
-# Zápis zásahu z webu do admin logu (kontrakt ovládání, §„Zpracování“)
+# Logging web actions to the admin log (control contract, §"Processing")
 # --------------------------------------------------------------------------- #
 #
-# Do téhle chvíle zásah z webu skončil jen v `bot_actions`, v `shame_events`
-# a v souborovém logu. Moderátor, který sleduje Discord, o něm nevěděl —
-# u slash příkazu embed přišel, u kliknutí ve webu ne. Rozdíl mezi „vidím,
-# co se na serveru děje“ a „musím se doptat do administrace“ je přesně to,
-# proč se lidi přestanou dívat do admin kanálu.
+# Until now a web action ended up only in `bot_actions`, in `shame_events`
+# and in the file log. A moderator watching Discord never knew about it:
+# a slash command produced an embed, a click in the web did not. The difference
+# between "I can see what is happening on the server" and "I have to go ask the
+# admin panel" is exactly why people stop looking at the admin channel.
 #
-# Tvar embedu je proto ZÁMĚRNĚ stejný jako u `admin.py::_mod_log` (stejná
-# služba => stejné vlákno admin kanálu, stejná pole), jen s dvěma věcmi navíc:
-# zdrojem („z webu“) a číslem požadavku, aby se dal řádek dohledat ve frontě.
+# The embed shape is therefore DELIBERATELY the same as `admin.py::_mod_log` (same
+# service => same admin channel thread, same fields), with just two additions:
+# the source („z webu“) and the request number, so the row can be found in the queue.
 
-#: Služba pod kterou se loguje — musí sedět se slash příkazy, jinak by zásahy
-#: z webu skončily v jiném vlákně a sjednocení by bylo jen na papíře.
+#: Service to log under. It must match the slash commands, otherwise web actions
+#: would land in a different thread and the unification would exist only on paper.
 WEB_LOG_SERVICE = "Manual Moderation"
 
-#: Zásahy, které někomu něco berou. Rozlišují se jen kvůli barvě embedu:
-#: trest je oranžový (musí být na první pohled vidět), technická akce zelená.
+#: Actions that take something away from someone. Distinguished only for the embed
+#: colour: a punishment is orange (must be visible at a glance), a technical action green.
 PUNITIVE_KINDS = frozenset({"timeout", "kick", "ban", "message_delete", "ip_ban", "role_remove"})
 
-#: Stav -> co se ukáže v poli „Stav“. Odmítnutí NENÍ chyba a nesmí tak vypadat.
+#: Status -> what shows in the „Stav“ field. A refusal is NOT an error and must not look like one.
 STATUS_WORDS: dict[str, str] = {
     STATUS_DONE: "✅ provedeno",
     STATUS_REFUSED: "🚫 odmítnuto botem",
@@ -435,9 +435,9 @@ STATUS_WORDS: dict[str, str] = {
     STATUS_PENDING: "⏳ čeká ve frontě",
 }
 
-#: Začátek nadpisu. Emoji je jen JEDNO a je to zeměkoule — logger si před
-#: nadpis dává vlastní emoji podle úrovně (⚠️/❌), takže druhý křížek by byl
-#: jen šum. Závažnost nese barva a úroveň, tenhle prefix nese „z webu“.
+#: Title prefix. There is only ONE emoji and it is the globe: the logger prepends its
+#: own emoji per level (⚠️/❌), so a second cross would just be noise. Severity is
+#: carried by colour and level; this prefix carries „z webu“.
 _TITLE_PREFIXES: dict[str, str] = {
     STATUS_DONE: "🌐 Zásah z webu",
     STATUS_REFUSED: "🌐 Odmítnuto (z webu)",
@@ -445,19 +445,19 @@ _TITLE_PREFIXES: dict[str, str] = {
     STATUS_PENDING: "🌐 Čeká (z webu)",
 }
 
-#: Limit jednoho pole embedu na Discordu; text se ořezává tady, ať se
-#: nespoléhá na to, že to za nás udělá logger.
+#: Limit for a single Discord embed field; text is truncated here so we do not
+#: rely on the logger doing it for us.
 FIELD_LIMIT = 1000
 
 
 def web_log_level(status: Any, kind: Any) -> str:
     """
-    Jméno úrovně logu (``LogLevel[...]``) pro jeden uzavřený řádek fronty.
+    Log level name (``LogLevel[...]``) for one closed queue row.
 
-    Trojí rozlišení podle kontraktu: *failed* je porucha (červeně), *refused*
-    je platná odpověď (jantarově — a proto WARNING, ne ERROR), *done* je
-    úspěch. Provedený trest zůstává oranžový i při úspěchu: ban, který
-    v admin kanálu vypadá jako zelená potvrzenka, se přehlédne.
+    Three-way split per the contract: *failed* is a fault (red), *refused*
+    is a valid answer (amber, hence WARNING, not ERROR), *done* is
+    success. An executed punishment stays orange even on success: a ban that
+    looks like a green receipt in the admin channel gets overlooked.
     """
     name = str(status or "").strip().lower()
     if name == STATUS_FAILED:
@@ -469,10 +469,10 @@ def web_log_level(status: Any, kind: Any) -> str:
 
 def result_summary(result: Any, *, limit: int = FIELD_LIMIT) -> str:
     """
-    ``result`` jsonb -> jedna čitelná řádka do embedu.
+    ``result`` jsonb -> one readable line for the embed.
 
-    Booleany se překládají do češtiny a ``noop`` se říká slovy: „beze změny“
-    je informace, kdežto ``noop = True`` je něco, co si musí čtenář přeložit.
+    Booleans are translated into Czech and ``noop`` is spelled out: „beze změny“
+    is information, whereas ``noop = True`` is something the reader has to translate.
     """
     if not isinstance(result, dict) or not result:
         return "—"
@@ -490,10 +490,10 @@ def result_summary(result: Any, *, limit: int = FIELD_LIMIT) -> str:
 
 def target_label(kind: Any, target_id: Any) -> str | None:
     """
-    Jak se v logu píše cíl akce — nebo None, když akce cíl nemá.
+    How the action's target is written in the log, or None when it has no target.
 
-    Zpráva NENÍ uživatel: `<@id>` by ze smazané zprávy udělalo zmínku na
-    náhodného člověka se stejným číslem.
+    A message is NOT a user: `<@id>` would turn a deleted message into a mention
+    of a random person with the same number.
     """
     tid = coerce_snowflake(target_id)
     if tid is None:
@@ -517,12 +517,12 @@ def web_log_entry(
     result: Any = None,
 ) -> dict[str, Any]:
     """
-    Jeden uzavřený řádek `bot_actions` -> podklad pro embed do admin kanálu.
+    One closed `bot_actions` row -> the data for an admin channel embed.
 
-    Čistá funkce: vrací jen data (``service``, ``title``, ``description``,
-    ``level``, ``fields``). Sestavení a odeslání embedu dělá cog, takže se
-    tvar dá otestovat bez Discordu — a hlavně, selhání odeslání se nikdy
-    nepotká s výpočtem toho, co se má odeslat.
+    Pure function: returns only data (``service``, ``title``, ``description``,
+    ``level``, ``fields``). The cog builds and sends the embed, so the shape can
+    be tested without Discord and, more importantly, a send failure never gets
+    mixed up with computing what to send.
     """
     name = str(kind or "").strip().lower()
     state = str(status or "").strip().lower()
@@ -536,8 +536,8 @@ def web_log_entry(
     target_text = target or "(server)"
 
     fields: dict[str, str] = {
-        # První pole, protože je to jediná věc, kterou tenhle embed říká navíc
-        # proti slash příkazu: tohle NEudělal nikdo na Discordu.
+        # First field, because it is the only thing this embed says beyond the
+        # slash command version: nobody on Discord did this.
         "Zdroj": f"🌐 web (administrace) · požadavek `#{row_id}`",
         "Akce": f"{label} (`{name or '?'}`)",
         "Moderátor": (f"<@{actor}> ({who})" if actor else who),

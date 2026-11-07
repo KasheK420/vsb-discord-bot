@@ -48,9 +48,9 @@ class ShameAction:
     trigger: str = ""  # the specific keyword/signal, if any
     severity: str = "block"  # block | warn | info
     moderator: Any = None  # set for manual actions; anything with ``.mention``
-    # Zásah, který nevypovídá o člověku, ale o jeho účtu — typicky honeypot.
-    # Mění celé vyznění záznamu z „tenhle porušil pravidla“ na „tenhle účet je
-    # nejspíš napadený, pozor na to, co rozesílá“.
+    # An action that says something about the account, not the person; typically
+    # the honeypot. It changes the whole tone of the entry from "this person broke
+    # the rules" to "this account is probably compromised, beware of what it sends".
     likely_compromised: bool = False
 
 
@@ -83,9 +83,9 @@ def build_embed(event: ShameAction) -> discord.Embed:
     the trigger, then the rule, then the action — so the two sit side by side in
     the channel without the eye having to re-learn the layout.
 
-    ``likely_compromised`` mění vyznění, ne obsah. Fakta zůstávají stejná a
-    zůstává i pořadí polí; jinak se pojmenuje, co se stalo. Detaily viz
-    ``_build_compromised_embed``.
+    ``likely_compromised`` changes the tone, not the content. The facts stay the
+    same and so does the field order; only what happened is named differently.
+    See ``_build_compromised_embed`` for details.
     """
     if event.likely_compromised:
         return _build_compromised_embed(event)
@@ -120,7 +120,7 @@ def build_embed(event: ShameAction) -> discord.Embed:
 
 
 def _build_compromise_note() -> str:
-    """Co má z takového záznamu vytěžit náhodný čtenář kanálu."""
+    """What a casual reader of the channel should take away from such an entry."""
     return (
         "Tenhle účet se choval jako **napadený** — rozeslal zprávu do místnosti, "
         "kam nikdo dobrovolně nepíše. Tak se chová malware nebo někdo cizí, kdo "
@@ -132,22 +132,22 @@ def _build_compromise_note() -> str:
 
 def _build_compromised_embed(event: ShameAction) -> discord.Embed:
     """
-    Záznam o účtu, který se chová jako napadený.
+    Entry for an account that behaves as if compromised.
 
-    Proč vlastní tvar a ne jen jiná barva: záznam v Síni hanby čtou i lidi, kteří
-    o honeypotu nikdy neslyšeli, a výchozí podoba je psaná jako obvinění —
-    „zásah moderace“, „Pravidlo“, „Důvod“. U ukradeného účtu je to popis toho,
-    co se stalo *jeho majiteli*, ne co provedl. Pranýřovat oběť je špatně samo o
-    sobě, a navíc to mrhá tím užitečným: ostatní si mají odnést „nesahej na to,
-    co ti od něj přijde v DM“.
+    Why a separate layout and not just a different colour: the Hall of Shame is
+    read by people who have never heard of the honeypot, and the default layout
+    reads as an accusation: „zásah moderace“, „Pravidlo“, „Důvod“. For a stolen
+    account it describes what happened *to its owner*, not what they did.
+    Pillorying the victim is wrong in itself, and it also wastes the useful part:
+    others should take away "don't touch anything it sends you in DMs".
 
-    Obsah zprávy zůstává citovaný. Je to jediná věc v celém záznamu, podle které
-    ostatní poznají **stejný podvod** u sebe ve schránce.
+    The message content stays quoted. It is the only thing in the whole entry by
+    which others can recognise **the same scam** in their own inbox.
     """
     embed = discord.Embed(
         description=("**Co účet rozeslal:**\n" + quote_content(event.content)),
-        # Vždy oranžová, i když akce byl ban: červená v tomhle kanálu znamená
-        # „tenhle to zavinil“ a tady o vinu nejde.
+        # Always orange, even if the action was a ban: red in this channel means
+        # "this person is to blame", and blame is not the point here.
         color=CLR_WARN,
     )
     embed.set_author(

@@ -292,13 +292,14 @@ class WebPanelsCog(commands.Cog):
         if action == "update" and not message_id:
             return None, "update vyžaduje message_id (bez něj použij action 'publish')"
 
-        # Proměnné (§6). Panel je hromadná zpráva bez adresáta, takže se ve
-        # společném textu dosazují jen serverové hodnoty; `{user}` zůstane
-        # doslova a je na první pohled vidět, že do panelu nepatří. `{role}`
-        # naopak kontext MÁ, ale jen u komponent: každé tlačítko a každá volba
-        # zná roli, kterou uděluje, takže se do jejich popisků dosadí právě ta.
-        # Dosazuje se AŽ po validaci, aby se limity Discordu počítaly z názvu
-        # serveru, ne z „{server}“.
+        # Variables (§6). A panel is a broadcast message with no recipient, so
+        # only server values are substituted into the shared text; `{user}`
+        # stays literal and it is obvious at a glance that it does not belong
+        # in a panel. `{role}`, on the other hand, DOES have a context, but only
+        # for components: each button and option knows the role it grants, so
+        # exactly that role is substituted into its label. Substitution happens
+        # only AFTER validation, so Discord limits are counted from the server
+        # name, not from "{server}".
         guild = getattr(channel, "guild", None)
         spec = render_spec(
             spec,
@@ -343,12 +344,12 @@ class WebPanelsCog(commands.Cog):
 
     def _role_names(self, guild: Any, spec: dict[str, Any]) -> dict[int, str]:
         """
-        Názvy rolí, na které se panel odkazuje — podklad pro `{role}` (§6).
+        Names of the roles the panel references: the source for `{role}` (§6).
 
-        Role, kterou guilda nezná (smazaná mezi uložením a publikací), se do
-        mapy nedostane, takže `{role}` v tom jednom popisku zůstane doslova.
-        Dosadit prázdno by z tlačítka udělalo bezejmenný obdélník a nikdo by
-        nevěděl, že za tím je smazaná role.
+        A role the guild does not know (deleted between saving and publishing)
+        does not get into the map, so `{role}` in that one label stays literal.
+        Substituting an empty value would turn the button into a nameless
+        rectangle and nobody would know a deleted role is behind it.
         """
         if guild is None:
             return {}

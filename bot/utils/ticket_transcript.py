@@ -1,31 +1,33 @@
 # bot/utils/ticket_transcript.py
 #
-# Přepis ticketů: čistá část (bez Discordu a bez databáze).
+# Ticket transcripts: the pure part (no Discord, no database).
 #
-# PROČ TENHLE MODUL EXISTUJE
-# --------------------------
-# Do 29. 7. 2026 se do `support_ticket_messages` zapisovaly jen čtyři události
-# životního cyklu (open / claim / close / reopen). Vlastní rozhovor člena
-# s týmem nikde nezůstal, takže „přečíst si ticket“ na webu znamenalo otevřít
-# Discord. Listener `on_message` v ticket cogu to mění — a protože běží na
-# KAŽDÉ zprávě na tříapůltisícovém serveru, je všechno, co jde spočítat bez
-# I/O, tady: čisté funkce se dají otestovat a hlavně se dají číst.
+# WHY THIS MODULE EXISTS
+# ----------------------
+# Until 2026-07-29 only four lifecycle events (open / claim / close / reopen)
+# were written to `support_ticket_messages`. The actual conversation between the
+# member and the team was not kept anywhere, so "reading a ticket" on the web
+# meant opening Discord. The `on_message` listener in the ticket cog changes
+# that, and because it runs on EVERY message on a 3,500-member server,
+# everything that can be computed without I/O lives here: pure functions can be
+# tested and, above all, read.
 #
-# CO SE UKLÁDÁ A CO NE (rozhodnuto se zadavatelem)
-# ------------------------------------------------
-#   ukládá se:  text zprávy, id autora, čas, u příloh NÁZEV a ODKAZ
-#   neukládá se: obsah souborů, editace zpráv, reakce, smazání
+# WHAT IS STORED AND WHAT IS NOT (agreed with the product owner)
+# --------------------------------------------------------------
+#   stored:     message text, author id, time, attachment NAME and URL
+#   not stored: file contents, message edits, reactions, deletions
 #
-# Přílohy jdou do TÉŽE řádky jako text, ne do vlastního `kind='attachment'`.
-# Důvod: příloha bez věty, která k ní patří, nedává smysl („tady to je“ +
-# screenshot jsou jedna myšlenka), a dvě řádky se stejným autorem a časem se
-# na webu musí zase spojovat, aby bublina nevypadala rozseknutá. Jedna zpráva
-# = jeden řádek je zároveň to, co dělá retenci a mazání triviálním.
+# Attachments go into the SAME row as the text, not into a separate
+# `kind='attachment'`. Reason: an attachment without the sentence it belongs to
+# makes no sense ("here it is" + a screenshot is one thought), and two rows with
+# the same author and time would have to be merged again on the web so the
+# bubble does not look split. One message = one row is also what makes
+# retention and deletion trivial.
 #
-# ODKAZY NA PŘÍLOHY MAJÍ OMEZENOU ŽIVOTNOST. Discord od roku 2024 podepisuje
-# CDN adresy (`?ex=&is=&hm=`) a po zhruba 24 hodinách je odmítá. Ukládáme je
-# celé, protože bez podpisu nefungují vůbec, ale web u nich musí říct, že
-# starší odkaz nemusí otevřít nic — jinak to vypadá jako rozbitá aplikace.
+# ATTACHMENT LINKS HAVE A LIMITED LIFETIME. Since 2024 Discord signs CDN URLs
+# (`?ex=&is=&hm=`) and rejects them after roughly 24 hours. We store them in
+# full, because without the signature they do not work at all, but the web must
+# say that an older link may open nothing; otherwise it looks like a broken app.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -33,70 +35,72 @@ from datetime import datetime, timedelta
 from typing import Any
 
 # --------------------------------------------------------------------------- #
-# Druhy záznamů (`support_ticket_messages.kind`)
+# Record kinds (`support_ticket_messages.kind`)
 # --------------------------------------------------------------------------- #
 
 KIND_OPEN = "open"
 KIND_CLAIM = "claim"
 KIND_CLOSE = "close"
 KIND_REOPEN = "reopen"
-#: Skutečná zpráva ve vlákně — to nové.
+#: An actual message in the thread; the new part.
 KIND_MESSAGE = "message"
-#: Jednorázové upozornění, že se konverzace archivuje. Slouží zároveň jako
-#: příznak „tenhle ticket už upozornění dostal“, viz :func:`needs_archive_notice`.
+#: One-time notice that the conversation is being archived. Also serves as the
+#: "this ticket already got the notice" flag, see :func:`needs_archive_notice`.
 KIND_NOTICE = "notice"
-#: Náhrobek po retenčním úklidu — bez něj by smazaný přepis vypadal stejně
-#: jako ticket z doby, kdy se ještě nearchivovalo.
+#: Tombstone after the retention purge; without it a deleted transcript would
+#: look the same as a ticket from before archiving existed.
 KIND_PURGED = "purged"
 
-#: Druhy, které nese psaný text člověka (a smí se tedy zobrazit jako bublina).
+#: Kinds that carry text written by a person (and so may be shown as a bubble).
 TEXT_KINDS: frozenset[str] = frozenset({KIND_OPEN, KIND_MESSAGE})
 
 # --------------------------------------------------------------------------- #
-# Délky
+# Lengths
 # --------------------------------------------------------------------------- #
 
-#: Stejný strop, jaký `add_message` používá u `open` od začátku. Discord pustí
-#: 2000 znaků na zprávu (4000 s Nitrem), takže tenhle limit ořízne opravdu jen
-#: výjimku, ne běžný provoz.
+#: The same cap `add_message` has used for `open` from the start. Discord allows
+#: 2000 characters per message (4000 with Nitro), so this limit really only
+#: truncates the exception, not normal traffic.
 MAX_CONTENT_LEN = 2000
 
-#: Ořez musí být VIDĚT. Tichý `[:2000]` udělá z „ne, tohle nedělej“ větu
-#: „ne, tohle“ a nikdo nepozná, že chybí zbytek.
+#: Truncation must be VISIBLE. A silent `[:2000]` turns "ne, tohle nedělej" into
+#: "ne, tohle" and nobody notices the rest is missing.
 TRUNCATION_SUFFIX = "… [zkráceno]"
 
-#: Kolik znaků textu má smysl nechat, když přílohy sežerou skoro celý strop.
-#: Pod tímhle číslem se radši ořízne všechno dohromady, ať zbyde aspoň začátek
-#: věty; jinak by u deseti dlouhých CDN odkazů zbyla na text jedna slabika.
+#: How many characters of text are worth keeping when attachments eat almost the
+#: whole cap. Below this number everything is truncated together, so at least the
+#: start of the sentence survives; otherwise ten long CDN links would leave one
+#: syllable of text.
 MIN_BODY_BUDGET = 120
 
 ATTACHMENT_PREFIX = "[příloha] "
 STICKER_PREFIX = "[nálepka] "
-#: Zpráva bez textu i bez přílohy, ve které je jen vložený obsah. Prázdný
-#: řádek by na webu byl horší než nic — vypadal by jako chyba zápisu.
+#: A message with no text and no attachment, containing only embedded content.
+#: An empty row on the web would be worse than nothing; it would look like a
+#: write error.
 EMBED_MARKER = "[vložený obsah bez textu]"
 
 _MAX_LABEL = 100
 
 # --------------------------------------------------------------------------- #
-# Konfigurace (sekce `tickets` v `bot_config`)
+# Configuration (`tickets` section in `bot_config`)
 # --------------------------------------------------------------------------- #
 
-#: Výchozí retence. 90 dní ≈ čtvrtletí: zavřený ticket se v praxi otevírá
-#: znovu do pár týdnů (odvolání proti banu, „to samé se mi děje zas“), po
-#: čtvrtletí už prakticky nikdy. Zároveň je to dost krátko na to, aby na
-#: serveru neležel rok starý soukromý rozhovor, který k ničemu neslouží —
-#: minimalizace údajů není jen fráze, tohle jsou zprávy studentů o jejich
-#: problémech. Metadata ticketu (kdo, kdy, předmět, stav) zůstávají navždy,
-#: maže se jen obsah.
+#: Default retention. 90 days ≈ a quarter: in practice a closed ticket gets
+#: reopened within a few weeks (ban appeal, "the same thing is happening to me
+#: again"), after a quarter practically never. It is also short enough that a
+#: year-old private conversation serving no purpose does not sit on the server;
+#: data minimization is not just a phrase, these are students' messages about
+#: their problems. Ticket metadata (who, when, subject, status) is kept forever,
+#: only the content is deleted.
 DEFAULT_RETENTION_DAYS = 90
 
 TICKETS_DEFAULTS: dict[str, Any] = {
-    # Vypínač archivace. Kdyby se ukázalo, že to lidem vadí, jde to zhasnout
-    # z webu bez nasazování nové verze bota.
+    # Archiving switch. If it turns out people mind, it can be turned off from
+    # the web without deploying a new bot version.
     "archive_messages": True,
     "retention_days": DEFAULT_RETENTION_DAYS,
-    # Úklid se dá vypnout zvlášť — třeba když se ladí, proč něco chybí.
+    # The purge can be disabled separately, e.g. while debugging why something is missing.
     "purge_enabled": True,
 }
 
@@ -120,10 +124,10 @@ def _as_bool(value: Any, fallback: bool) -> bool:
 
 def normalize_tickets_config(raw: Any) -> dict[str, Any]:
     """
-    Vezmi, co zapsal web, a vrať ÚPLNOU a bezpečnou konfiguraci ticketů.
+    Take what the web wrote and return a COMPLETE and safe ticket configuration.
 
-    Nikdy nevyhazuje a nikdy nevrací poloviční slovník — volající ho smí
-    indexovat bez `.get()`. Stejný vzorec jako `normalize_messages_config`.
+    Never raises and never returns a partial dict; the caller may index it
+    without `.get()`. Same pattern as `normalize_messages_config`.
     """
     src: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
 
@@ -142,17 +146,18 @@ def normalize_tickets_config(raw: Any) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
-# Upozornění členům
+# Notices to members
 # --------------------------------------------------------------------------- #
 
 
 def archive_notice(retention_days: int = DEFAULT_RETENTION_DAYS) -> str:
     """
-    Věta, kterou musí člen vidět DŘÍV, než začne psát.
+    The sentence a member must see BEFORE they start writing.
 
-    Ukládat lidem soukromý rozhovor s moderátorem a neříct jim to je hodně
-    za čarou, i když je to „jen“ support. Text schválně říká tři věci: že se
-    ukládá, kdo to uvidí (tým, i mimo Discord) a jak dlouho to tam zůstane.
+    Storing people's private conversation with a moderator without telling them
+    is well over the line, even if it is "just" support. The text deliberately
+    says three things: that it is stored, who will see it (the team, also
+    outside Discord) and how long it stays there.
     """
     return (
         "Zprávy z tohohle vlákna se ukládají do databáze bota a tým si je může "
@@ -162,34 +167,35 @@ def archive_notice(retention_days: int = DEFAULT_RETENTION_DAYS) -> str:
     )
 
 
-#: Zkrácená varianta do panelu, kde se ticket zakládá. Odrážka musí být krátká,
-#: ale musí padnout dřív, než člověk klikne — ne až ve vlákně.
+#: Short variant for the panel where tickets are created. The bullet must be
+#: short, but it must appear before the person clicks, not only in the thread.
 PANEL_NOTICE_LINE = "• Zprávy ve vlákně se **ukládají** a tým je vidí i ve webové administraci"
 
 
 def needs_archive_notice(existing_kinds: Iterable[str]) -> bool:
     """
-    Má se do tohohle (už běžícího) ticketu poslat upozornění o archivaci?
+    Should this (already running) ticket get the archiving notice?
 
-    Idempotence stojí na záznamu ``kind='notice'`` v databázi, ne na příznaku
-    v paměti — restart bota nesmí znamenat druhou kopii téže hlášky ve vlákně.
+    Idempotence relies on the ``kind='notice'`` record in the database, not on
+    an in-memory flag; a bot restart must not mean a second copy of the same
+    notice in the thread.
     """
     return KIND_NOTICE not in {str(k) for k in existing_kinds}
 
 
 # --------------------------------------------------------------------------- #
-# Rozpoznání ticketového vlákna
+# Ticket thread detection
 # --------------------------------------------------------------------------- #
 
 
 def is_ticket_thread(channel_id: Any, known_threads: Mapping[int, int]) -> bool:
     """
-    Je tohle vlákno ticket? Odpověď z paměti, bez dotazu do databáze.
+    Is this thread a ticket? Answered from memory, without a database query.
 
-    ``known_threads`` mapuje ``thread_id -> ticket_id`` a drží ho cog: plní se
-    při startu a mění při založení/zavření/znovuotevření ticketu. Rozpoznávat
-    ticket podle NÁZVU vlákna by bylo lákavé a špatně — název si smí kdokoli
-    s právem spravovat vlákna přejmenovat.
+    ``known_threads`` maps ``thread_id -> ticket_id`` and is owned by the cog:
+    filled at startup and updated when a ticket is created/closed/reopened.
+    Detecting a ticket by the thread NAME would be tempting and wrong: anyone
+    with the manage-threads permission can rename it.
     """
     try:
         return int(channel_id) in known_threads
@@ -208,10 +214,10 @@ def should_archive_message(
     archiving_enabled: bool = True,
 ) -> bool:
     """
-    Celý filtr `on_message` na jednom místě, aby se dal otestovat bez Discordu.
+    The whole `on_message` filter in one place, so it can be tested without Discord.
 
-    Pořadí je schválně od nejlevnějšího: drtivá většina zpráv na serveru není
-    ve vlákně a skončí na prvním `if`.
+    The order deliberately starts with the cheapest check: the vast majority of
+    messages on the server are not in a thread and stop at the first `if`.
     """
     if not is_thread or not in_guild:
         return False
@@ -223,23 +229,23 @@ def should_archive_message(
 
 
 # --------------------------------------------------------------------------- #
-# Sestavení obsahu
+# Building the content
 # --------------------------------------------------------------------------- #
 
 
 def truncate_content(text: str, limit: int = MAX_CONTENT_LEN) -> str:
-    """Ořízni na ``limit`` znaků tak, aby bylo z výsledku poznat, že se ořezalo."""
+    """Truncate to ``limit`` characters so the result shows that it was truncated."""
     if len(text) <= limit:
         return text
     if limit <= len(TRUNCATION_SUFFIX):
-        # Tak malý strop, že se do něj značka nevejde; radši holý ořez než
-        # výstup delší, než volající povolil.
+        # A cap so small the marker does not fit; a bare cut is better than
+        # output longer than the caller allowed.
         return text[:limit]
     return text[: limit - len(TRUNCATION_SUFFIX)].rstrip() + TRUNCATION_SUFFIX
 
 
 def _label(name: Any) -> str:
-    """Název přílohy na jeden bezpečný řádek."""
+    """Attachment name as a single safe line."""
     text = " ".join(str(name or "").split()).strip()
     if not text:
         return "soubor"
@@ -247,7 +253,7 @@ def _label(name: Any) -> str:
 
 
 def format_attachment(name: Any, url: Any) -> str:
-    """Jedna příloha jako řádek `[příloha] název — odkaz`."""
+    """A single attachment as the line `[příloha] name — url`."""
     link = " ".join(str(url or "").split()).strip()
     if not link:
         return f"{ATTACHMENT_PREFIX}{_label(name)}"
@@ -263,14 +269,15 @@ def build_message_content(
     limit: int = MAX_CONTENT_LEN,
 ) -> str | None:
     """
-    Slož obsah jedné zprávy k uložení, nebo vrať ``None``, když není co uložit.
+    Build the stored content of one message, or return ``None`` if there is nothing to store.
 
-    ``None`` je důležité: zpráva, ze které nezbude nic (prázdný text, žádná
-    příloha), nesmí do přepisu zapsat prázdný řádek. Prázdná bublina na webu
-    vypadá jako ztracená zpráva, což je horší než chybějící záznam.
+    ``None`` matters: a message that leaves nothing (empty text, no attachment)
+    must not write an empty row into the transcript. An empty bubble on the web
+    looks like a lost message, which is worse than a missing record.
 
-    Ořezává se PŘEDNOSTNĚ text, ne seznam příloh — o odkaz na screenshot je
-    škoda přijít kvůli tomu, že někdo nalepil do ticketu celý stack trace.
+    The text is truncated FIRST, not the attachment list; it would be a shame to
+    lose a screenshot link because someone pasted a whole stack trace into the
+    ticket.
     """
     body = str(text or "").strip()
 
@@ -288,20 +295,20 @@ def build_message_content(
     if not body:
         return truncate_content(extra_block, limit)
 
-    budget = limit - len(extra_block) - 1  # -1 za oddělovací nový řádek
+    budget = limit - len(extra_block) - 1  # -1 for the separating newline
     if budget < MIN_BODY_BUDGET:
-        # Samotné přílohy zabírají skoro celý strop — ořízni to jako celek.
+        # The attachments alone take almost the whole cap; truncate as a whole.
         return truncate_content(f"{body}\n{extra_block}", limit)
     return f"{truncate_content(body, budget)}\n{extra_block}"
 
 
 # --------------------------------------------------------------------------- #
-# Retence
+# Retention
 # --------------------------------------------------------------------------- #
 
 
 def retention_cutoff(now: datetime, retention_days: int = DEFAULT_RETENTION_DAYS) -> datetime:
-    """Okamžik, před kterým zavřené tickety přijdou o přepis."""
+    """The moment before which closed tickets lose their transcript."""
     days = normalize_tickets_config({"retention_days": retention_days})["retention_days"]
     return now - timedelta(days=days)
 
@@ -310,10 +317,10 @@ def is_expired(
     closed_at: datetime | None, now: datetime, retention_days: int = DEFAULT_RETENTION_DAYS
 ) -> bool:
     """
-    Má se přepis tohohle ticketu smazat?
+    Should this ticket's transcript be deleted?
 
-    Otevřený ticket (``closed_at is None``) nikdy — dokud se řeší, je přepis
-    pracovní materiál, ne archiv.
+    Never for an open ticket (``closed_at is None``): while it is being handled,
+    the transcript is working material, not an archive.
     """
     if closed_at is None:
         return False
@@ -321,5 +328,5 @@ def is_expired(
 
 
 def purge_tombstone(retention_days: int = DEFAULT_RETENTION_DAYS) -> str:
-    """Text náhrobku, který po úklidu zůstane místo přepisu."""
+    """Tombstone text that remains in place of the transcript after the purge."""
     return f"transcript purged after {retention_days} days"

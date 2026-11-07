@@ -50,10 +50,10 @@ SELECT_ACTIONS = ("set_roles",)
 _RE_PANEL_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _RE_KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _RE_HEX_COLOR = re.compile(r"^#?([0-9a-fA-F]{6})$")
-# Discord's own URL validator (URL_TYPE_INVALID_URL, ověřeno proti API
-# 2026-07-29): scheme http/https v libovolné velikosti písmen, ale hostitel
-# MUSÍ být tečkovaná doména z labelů [a-z0-9-] — ``http://asdsad`` i
-# ``http://as_d.cz`` vrací 400. Diakritika v cestě projde, v doméně ne.
+# Discord's own URL validator (URL_TYPE_INVALID_URL, verified against the API
+# 2026-07-29): scheme http/https in any letter case, but the host MUST be a
+# dotted domain made of [a-z0-9-] labels — both ``http://asdsad`` and
+# ``http://as_d.cz`` return 400. Diacritics pass in the path, not in the domain.
 _RE_HOSTNAME = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$", re.IGNORECASE)
 
 
@@ -92,11 +92,12 @@ def _text(value: Any) -> str:
 
 
 def _is_http_url(value: Any) -> bool:
-    """Jen to, co vezme i Discord — prefix ``http(s)://`` nestačí.
+    """Only what Discord accepts too — an ``http(s)://`` prefix is not enough.
 
-    Kontrola prefixem pustila ``HTTP://ASDSAD`` až do API a publikace skončila
-    anglickým 400 ve frontě místo české věty u pole. Proto se tu ověřuje totéž,
-    co Discord: žádné mezery a hostitel ve tvaru domény (viz _RE_HOSTNAME).
+    A prefix check let ``HTTP://ASDSAD`` through to the API and publishing ended
+    with an English 400 in the queue instead of a Czech sentence next to the
+    field. So this checks the same as Discord: no whitespace and a host in
+    domain form (see _RE_HOSTNAME).
     """
     if not isinstance(value, str):
         return False
@@ -108,7 +109,7 @@ def _is_http_url(value: Any) -> bool:
     host = value.split("://", 1)[1]
     for sep in ("/", "?", "#"):
         host = host.split(sep, 1)[0]
-    host = host.rsplit("@", 1)[-1]  # user:pass@ před hostitelem
+    host = host.rsplit("@", 1)[-1]  # user:pass@ before the host
     if ":" in host:
         host, _, port = host.partition(":")
         if not port.isdigit():

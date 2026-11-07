@@ -22,8 +22,8 @@ LEARNING_PROFILE_VERSION = 1
 
 # This is intentionally a versioned source-code allowlist.  Database data may
 # only adjust the bounded values attached to these existing policy tags.
-# Historické místnosti „kluk" a „sranda" byly zrušeny; jejich řádky v DB zůstávají
-# čitelné, ale learning se pro ně už nepočítá.
+# The historical rooms "kluk" and "sranda" were removed; their DB rows remain
+# readable, but learning is no longer computed for them.
 LEARNABLE_TAGS = MappingProxyType(
     {
         "holka": frozenset(
@@ -46,7 +46,7 @@ LEARNABLE_TAGS = MappingProxyType(
                 "outdoor",
             }
         ),
-        # Booru tagy (podtržítková forma, casefold) — ukládají se tak u anime postů.
+        # Booru tags (underscore form, casefolded), as stored with anime posts.
         "anime": frozenset(
             {
                 "cat_ears",
@@ -92,7 +92,7 @@ LEARNABLE_QUERIES = MappingProxyType(
                 "Outdoor",
             }
         ),
-        # Anime nemá dotazová pravidla, učí se jen tagové afinity kandidátů.
+        # Anime has no query rules; only candidate tag affinities are learned.
         "anime": frozenset(),
     }
 )
@@ -346,8 +346,8 @@ def learning_signal(likes: int, dislikes: int) -> float:
 def query_multiplier(likes: int, dislikes: int) -> float:
     """Scale only an already-approved query's base weight.
 
-    ``clamp(1 + 1.2 * signal, 0.40, 2.00)``; prior +8 v jmenovateli signálu drží
-    malé vzorky blízko neutrálu.
+    ``clamp(1 + 1.2 * signal, 0.40, 2.00)``; the +8 prior in the signal's
+    denominator keeps small samples close to neutral.
     """
     value = 1.0 + QUERY_SIGNAL_SCALE * learning_signal(likes, dislikes)
     return min(QUERY_MULTIPLIER_MAX, max(QUERY_MULTIPLIER_MIN, value))

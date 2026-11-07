@@ -1,24 +1,23 @@
 """
-Integrační testy schématu ``shame_stats`` (incident 2026-07-28, moderace padala
-u neověřených uživatelů).
+Integration tests for the ``shame_stats`` schema (incident 2026-07-28, moderation
+crashed for unverified users).
 
-Co se stalo
------------
-Legacy schéma navěsilo ``shame_stats.user_id`` cizím klíčem na ``users(id)``
-(``ON DELETE CASCADE``). Tabulka už existovala, takže ``CREATE TABLE IF NOT
-EXISTS`` v ``ShameQueries.ensure_schema`` se přeskočil a omezení tiše přežilo.
-Důsledek: ``add_event`` selhal na ``ForeignKeyViolationError`` u každého, kdo
-není ověřený přes VŠB SSO - tedy přesně u těch uživatelů, kvůli kterým moderace
-existuje.
+What happened
+-------------
+The legacy schema attached a foreign key from ``shame_stats.user_id`` to ``users(id)``
+(``ON DELETE CASCADE``). The table already existed, so ``CREATE TABLE IF NOT
+EXISTS`` in ``ShameQueries.ensure_schema`` was skipped and the constraint silently
+survived. Consequence: ``add_event`` failed with ``ForeignKeyViolationError`` for
+everyone not verified via VŠB SSO - i.e. exactly the users moderation exists for.
 
-Oprava už v kódu je (``ALTER TABLE shame_stats DROP CONSTRAINT IF EXISTS
-shame_stats_user_id_fkey``). Tyhle testy jsou **regresní zámek** - kdyby ten
-řádek někdo při úklidu smazal, spadne to tady, ne v produkci.
+The fix is already in the code (``ALTER TABLE shame_stats DROP CONSTRAINT IF EXISTS
+shame_stats_user_id_fkey``). These tests are a **regression lock** - if someone
+deletes that line during a cleanup, it fails here, not in production.
 
-Legacy DDL odpovídá produkční tabulce (``\\d shame_stats`` / ``\\d users`` na
-HomePL, databáze ``db``, 2026-08-02) doplněné o cizí klíč, který byl při opravě
-odstraněn. Automatické jméno constraintu ``shame_stats_user_id_fkey`` je přesně
-to, na které ``ensure_schema`` míří.
+The legacy DDL matches the production table (``\\d shame_stats`` / ``\\d users`` on
+the production database, 2026-08-02) plus the foreign key that was removed by the
+fix. The auto-generated constraint name ``shame_stats_user_id_fkey`` is exactly the
+one ``ensure_schema`` targets.
 """
 
 from __future__ import annotations
@@ -37,7 +36,7 @@ from bot.database.queries.shame_queries import ShameQueries
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
-# Neověřený uživatel: v `users` schválně NENÍ.
+# Unverified user: deliberately NOT in `users`.
 UNVERIFIED_USER_ID = 286560250578862080
 MODERATOR_ID = 111111111111111111
 
@@ -85,15 +84,15 @@ async def _fk_constraints(pool, table: str) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
-# 1) Fixtura opravdu reprodukuje původní chybu.
+# 1) The fixture really reproduces the original bug.
 # --------------------------------------------------------------------------- #
 
 
 async def test_legacy_fk_really_blocks_unverified_user(pg_pool, clean_db):
-    """Bez ensure_schema musí legacy cizí klíč zápis odmítnout.
+    """Without ensure_schema the legacy foreign key must reject the write.
 
-    Kdyby tenhle test přestal platit, znamená to, že legacy fixtura přestala
-    reprodukovat incident a zbytek souboru už nic nehlídá.
+    If this test ever stops holding, the legacy fixture no longer reproduces the
+    incident and the rest of the file guards nothing.
     """
     await _install_legacy(pg_pool)
 
@@ -105,7 +104,7 @@ async def test_legacy_fk_really_blocks_unverified_user(pg_pool, clean_db):
 
 
 # --------------------------------------------------------------------------- #
-# 2) Regresní zámek na už provedenou opravu.
+# 2) Regression lock on the fix already applied.
 # --------------------------------------------------------------------------- #
 
 
@@ -121,7 +120,7 @@ async def test_ensure_schema_drops_legacy_fk(pg_pool, clean_db):
 
 
 async def test_add_event_works_for_user_missing_in_users(pg_pool, clean_db):
-    """Jádro incidentu: moderace neověřeného uživatele po ensure_schema projde."""
+    """Core of the incident: moderating an unverified user works after ensure_schema."""
     await _install_legacy(pg_pool)
     await ShameQueries.ensure_schema(pg_pool)
 
@@ -146,10 +145,10 @@ async def test_add_event_works_for_user_missing_in_users(pg_pool, clean_db):
 
 
 async def test_deleting_user_keeps_moderation_history(pg_pool, clean_db):
-    """Druhá polovina staré vady: ON DELETE CASCADE mazal historii přestupků.
+    """The second half of the old defect: ON DELETE CASCADE deleted offence history.
 
-    Po opravě musí smazání záznamu v ``users`` nechat ``shame_stats`` být -
-    jinak by stačilo přijít o řádek v users a přestupky zmizí.
+    After the fix, deleting a row in ``users`` must leave ``shame_stats`` alone -
+    otherwise losing a row in users would be enough to make the offences vanish.
     """
     await _install_legacy(pg_pool)
     await ShameQueries.ensure_schema(pg_pool)

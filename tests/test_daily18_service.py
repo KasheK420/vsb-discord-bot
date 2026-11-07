@@ -1,12 +1,12 @@
 # tests/test_daily18_service.py
 #
-# Stahování videa pro denní příspěvek.
+# Video download for the daily post.
 #
-# Vzniklo kvůli chybě, která se tvářila jako úspěch: `aiohttp` metoda
-# `content.read(n)` vrací **až** n bajtů, ne přesně n — vrátí, co má zrovna
-# v bufferu. Z devatenáctimegového videa tak přišlo 20 kB, funkce hlásila
-# hotovo a Discord dostal useknutý soubor. Nic nespadlo, jen by se to
-# nepřehrálo.
+# Written because of a bug that looked like success: the `aiohttp` method
+# `content.read(n)` returns **up to** n bytes, not exactly n — it returns whatever
+# is in the buffer at the moment. So only 20 kB of a nineteen-megabyte video
+# arrived, the function reported done and Discord got a truncated file. Nothing
+# crashed, it just would not play.
 from __future__ import annotations
 
 import asyncio
@@ -27,7 +27,7 @@ from bot.utils.daily18_submissions import SubmissionSource
 
 
 class _FakeContent:
-    """Tělo odpovědi, které chodí po malých kusech — jako skutečná síť."""
+    """A response body that arrives in small chunks — like a real network."""
 
     def __init__(self, data: bytes, kus: int = 1024):
         self._data = data
@@ -38,7 +38,7 @@ class _FakeContent:
             yield self._data[i : i + self._kus]
 
     async def read(self, n=-1):
-        """Schválně vrací jen první kus — přesně tak, jak to dělá aiohttp."""
+        """Deliberately returns only the first chunk — exactly as aiohttp does."""
         return self._data[: self._kus]
 
 
@@ -289,7 +289,7 @@ async def test_redgifs_neplatny_json_temporary_tokenu_skonci_bez_site(payload):
 
 
 # --------------------------------------------------------------------------- #
-# Zajímavost z Wikimedia
+# Fun fact from Wikimedia
 # --------------------------------------------------------------------------- #
 
 
@@ -998,14 +998,14 @@ async def test_exact_anime_bez_kockoholciho_tagu_neprojde():
 
 
 # --------------------------------------------------------------------------- #
-# Ko?koholka dne (booru)
+# Catgirl of the day (booru)
 # --------------------------------------------------------------------------- #
 
 
 def test_booru_dotazy_vyzaduji_kockoholky_a_explicit():
     urls = {zdroj.jmeno: zdroj.url for zdroj in modul.ZDROJE}
 
-    # Danbooru povol? nep?ihl??en?m jen dva tagy.
+    # Danbooru allows only two tags for anonymous (logged-out) users.
     assert "tags=rating%3Aexplicit+cat_girl&" in urls["danbooru"]
     assert "tags=rating%3Aexplicit+nekomimi&" in urls["konachan"]
     assert "tags=rating%3Aexplicit+nekomimi&" in urls["yandere"]
