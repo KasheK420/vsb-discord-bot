@@ -21,6 +21,7 @@ fixed-size bitmap (CBDT, Noto) emoji fonts. The HoF star is drawn as a vector.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import math
@@ -127,7 +128,7 @@ def _render_emoji(ch: str, px: int) -> Image.Image | None:
 # --------------------------------------------------------------------------- #
 # Network
 # --------------------------------------------------------------------------- #
-async def _fetch_bytes(url: str) -> bytes | None:
+async def _fetch_bytes(session: aiohttp.ClientSession, url: str) -> bytes | None:
     """Fetch a remote image with a hard size cap and no redirects.
 
     URLs come from Discord CDN (avatar / custom-emoji assets), but we still cap
@@ -135,10 +136,9 @@ async def _fetch_bytes(url: str) -> bytes | None:
     downloads on the shared host.
     """
     try:
-        async with (
-            aiohttp.ClientSession() as s,
-            s.get(url, timeout=aiohttp.ClientTimeout(total=8), allow_redirects=False) as r,
-        ):
+        async with session.get(
+            url, timeout=aiohttp.ClientTimeout(total=8), allow_redirects=False
+        ) as r:
             if r.status != 200:
                 return None
             if (r.content_length or 0) > _MAX_FETCH_BYTES:
@@ -167,25 +167,35 @@ def _safe_open(data: bytes | None) -> Image.Image | None:
         return None
 
 
-async def _prefetch_custom_emoji(content: str, px: int) -> dict[str, Image.Image]:
-    """Download every custom emoji referenced in ``content`` once, sized to ~px.
+async def _prefetch_custom_emoji(session: aiohttp.ClientSession, content: str) -> dict[str, bytes]:
+    """Download every custom emoji referenced in ``content`` once.
 
-    Returns ``{emoji_id: RGBA image}``. Missing/failed emoji are simply absent
-    (the drawer then falls back to ``:name:``). Sync drawing later reads this
-    cache, mirroring how the avatar is prefetched.
+    Returns ``{emoji_id: raw bytes}``; failed downloads are simply absent (the
+    drawer then falls back to ``:name:``). Decoding happens in the render thread.
     """
-    cache: dict[str, Image.Image] = {}
+    raw: dict[str, bytes] = {}
     for animated, _name, eid in {m.groups() for m in _CUSTOM_EMOJI_RE.finditer(content)}:
         ext = "gif" if animated else "png"
-        img = _safe_open(await _fetch_bytes(f"https://cdn.discordapp.com/emojis/{eid}.{ext}"))
-        if img is None and animated:  # animated fetch failed → try static frame
-            img = _safe_open(await _fetch_bytes(f"https://cdn.discordapp.com/emojis/{eid}.png"))
-        if img is not None:
-            img = img.convert("RGBA")
-            if img.height != px:
-                ratio = px / img.height
-                img = img.resize((max(1, round(img.width * ratio)), px), Image.LANCZOS)
-            cache[eid] = img
+        data = await _fetch_bytes(session, f"https://cdn.discordapp.com/emojis/{eid}.{ext}")
+        if data is None and animated:  # animated fetch failed → try static frame
+            data = await _fetch_bytes(session, f"https://cdn.discordapp.com/emojis/{eid}.png")
+        if data is not None:
+            raw[eid] = data
+    return raw
+
+
+def _decode_custom_emoji(raw: dict[str, bytes], px: int) -> dict[str, Image.Image]:
+    """``{emoji_id: RGBA image}`` sized to ~px; undecodable emoji are dropped."""
+    cache: dict[str, Image.Image] = {}
+    for eid, data in raw.items():
+        img = _safe_open(data)
+        if img is None:
+            continue
+        img = img.convert("RGBA")
+        if img.height != px:
+            ratio = px / img.height
+            img = img.resize((max(1, round(img.width * ratio)), px), Image.LANCZOS)
+        cache[eid] = img
     return cache
 
 
@@ -413,7 +423,51 @@ async def render_message_card(message: discord.Message, *, stars: int | None = N
     content = message.content or ""
     if stars is None:
         stars = sum(r.count for r in message.reactions) if message.reactions else 0
+    chan = getattr(message.channel, "name", None)
+    meta = message.created_at.strftime("%d.%m.%Y %H:%M") + (f"  ·  #{chan}" if chan else "")
+    has_reactions = bool(message.reactions)
+    pills: list[tuple[str, str | None, int]] = []
+    for reaction in sorted(message.reactions, key=lambda r: r.count, reverse=True)[:6]:
+        uni, url = _reaction_label(reaction)
+        pills.append((uni, url, reaction.count))
 
+    async with aiohttp.ClientSession() as session:
+        emoji_raw = await _prefetch_custom_emoji(session, content)
+        avatar_raw = await _fetch_bytes(session, str(author.display_avatar.url))
+        pill_raw: dict[str, bytes] = {}
+        for uni, url, _count in pills:
+            if not uni and url and url not in pill_raw:
+                data = await _fetch_bytes(session, url)
+                if data is not None:
+                    pill_raw[url] = data
+
+    # Pillow drawing is CPU-bound; keep it off the event loop.
+    return await asyncio.to_thread(
+        _draw_message_card,
+        name=name,
+        content=content,
+        stars=stars,
+        meta=meta,
+        has_reactions=has_reactions,
+        pills=pills,
+        emoji_raw=emoji_raw,
+        avatar_raw=avatar_raw,
+        pill_raw=pill_raw,
+    )
+
+
+def _draw_message_card(
+    *,
+    name: str,
+    content: str,
+    stars: int,
+    meta: str,
+    has_reactions: bool,
+    pills: list[tuple[str, str | None, int]],
+    emoji_raw: dict[str, bytes],
+    avatar_raw: bytes | None,
+    pill_raw: dict[str, bytes],
+) -> bytes:
     W = 1000
     left = 28
     body_px = 30
@@ -422,8 +476,7 @@ async def render_message_card(message: discord.Message, *, stars: int | None = N
     name_f = _font(True, 30)
     small_f = _font(False, 23)
 
-    # Prefetch custom emoji used in the content, then tokenize + wrap.
-    cemoji = await _prefetch_custom_emoji(content, body_px)
+    cemoji = _decode_custom_emoji(emoji_raw, body_px)
     avatar_x = left
     text_x = left + 80 + 22  # avatar(80) + gap
     body = _wrap_tokens(_tokenize(content), tf, body_px, W - text_x - 24, cemoji)[:14]
@@ -431,7 +484,7 @@ async def render_message_card(message: discord.Message, *, stars: int | None = N
     ribbon_h = 60
     content_top = ribbon_h + 100  # below avatar's name + timestamp rows
     content_block = len(body) * line_h
-    pills_h = 48 if message.reactions else 0
+    pills_h = 48 if has_reactions else 0
     H = max(content_top + content_block, ribbon_h + 16 + 80) + pills_h + 28
 
     img = Image.new("RGBA", (W, H), (*DISCORD_BG, 255))
@@ -450,7 +503,7 @@ async def render_message_card(message: discord.Message, *, stars: int | None = N
     # Avatar (round, gold ring)
     ay = ribbon_h + 26
     dr.ellipse((avatar_x - 3, ay - 3, avatar_x + 80 + 3, ay + 80 + 3), outline=GOLD, width=3)
-    avatar_img = _safe_open(await _fetch_bytes(str(author.display_avatar.url)))
+    avatar_img = _safe_open(avatar_raw)
     av = (
         _circle(avatar_img, 80)
         if avatar_img
@@ -460,8 +513,6 @@ async def render_message_card(message: discord.Message, *, stars: int | None = N
 
     # Name + timestamp/channel
     dr.text((text_x, ay), name, font=name_f, fill=(255, 255, 255))
-    chan = getattr(message.channel, "name", None)
-    meta = message.created_at.strftime("%d.%m.%Y %H:%M") + (f"  ·  #{chan}" if chan else "")
     dr.text((text_x, ay + 40), meta, font=small_f, fill=(150, 152, 157))
 
     # Content
@@ -471,20 +522,17 @@ async def render_message_card(message: discord.Message, *, stars: int | None = N
         y += line_h
 
     # Reaction pills
-    if message.reactions:
+    if has_reactions:
         py = max(y + 6, ay + 92)
         px = text_x
         pill_f = _font(False, 22)
-        for i, reaction in enumerate(
-            sorted(message.reactions, key=lambda r: r.count, reverse=True)[:6]
-        ):
-            uni, url = _reaction_label(reaction)
-            count = str(reaction.count)
+        for i, (uni, url, reaction_count) in enumerate(pills):
+            count = str(reaction_count)
             if uni:
                 cl = _emoji_clusters(uni)
                 g = _render_emoji(cl[0] if cl else uni, 24)
             else:
-                cim = _safe_open(await _fetch_bytes(url)) if url else None
+                cim = _safe_open(pill_raw.get(url)) if url else None
                 g = _circle(cim, 24) if cim else None
             ew = g.width if g else 0
             cw = pill_f.getlength(count)

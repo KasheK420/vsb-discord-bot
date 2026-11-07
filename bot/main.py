@@ -21,6 +21,7 @@ from bot.database.database_service import database_service
 from bot.services.auth_service import AuthService
 from bot.services.logging_service import EmbedLogger, LogLevel
 from bot.utils.app_command_errors import VSBCommandTree
+from bot.utils.background import spawn
 from bot.utils.config import Config
 from bot.utils.logging_config import setup_logging
 from bot.utils.mention_guard import SAFE_MENTIONS
@@ -133,7 +134,7 @@ class VSBBot(commands.Bot):
             raise
 
         # Schedule post-login init that runs AFTER we're actually connected
-        asyncio.create_task(self._post_login_init())
+        spawn(self._post_login_init())
 
     async def _post_login_init(self):
         """Post-login initialization after bot is connected"""
@@ -598,6 +599,31 @@ class VSBBot(commands.Bot):
             logger.error(f"Error stopping moderation loops: {e}")
 
         try:
+            from bot.utils.ai_helper import get_ai_service
+
+            ai_service = get_ai_service()
+            if ai_service and hasattr(ai_service, "stop"):
+                await ai_service.stop()
+        except Exception as e:
+            logger.error(f"Error stopping AI service: {e}")
+
+        # Cog unload hooks (health, ip-ban, daily18, task loops…) still need
+        # the DB pool and the log sink. BotBase.close() would only run them
+        # after both are gone, so remove the cogs here first.
+        for cog_name in tuple(self.cogs):
+            try:
+                await asyncio.wait_for(self.remove_cog(cog_name), timeout=3.0)
+            except Exception as e:
+                logger.error(f"Error unloading cog {cog_name}: {e}")
+
+        try:
+            from bot.utils.background import drain
+
+            await drain(timeout=5.0)
+        except Exception as e:
+            logger.error(f"Error draining background tasks: {e}")
+
+        try:
             from bot.services.bot_config_service import get_config_service, set_config_service
 
             cfg_service = get_config_service()
@@ -617,12 +643,12 @@ class VSBBot(commands.Bot):
         except Exception as e:
             logger.error(f"Error stopping DB log sink: {e}")
 
+        await super().close()
+
         try:
             await self.db_service.close()
         except Exception as e:
             logger.error(f"Error closing database: {e}")
-
-        await super().close()
 
 
 async def main():
@@ -664,7 +690,7 @@ async def main():
 
     def _request_stop(signame: str) -> None:
         logger.info("Přijat %s — ukončuji se korektně…", signame)
-        loop.create_task(bot.close())
+        spawn(bot.close(), name="signal-close")
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:

@@ -28,6 +28,7 @@ from bot.database.queries.discord_stats_queries import DiscordStatsQueries
 from bot.database.queries.user_queries import UserQueries
 from bot.database.queries.verification_audit_queries import VerificationAuditQueries
 from bot.services.logging_service import EmbedLogger, LogLevel
+from bot.utils.background import spawn
 from bot.utils.config import Config
 
 logger = logging.getLogger(__name__)
@@ -269,23 +270,15 @@ class AuthService:
         # Registered with VŠB; overridable via env for staging without code change.
         self.service_url = os.getenv("CAS_SERVICE_URL", "https://sso.vsb-discord.cz/callback")
 
-        # Secret used to derive persisted state hashes. Falls back to the bot
-        # token so existing deployments need no new env var; CAS_STATE_SECRET
-        # can be set to rotate independently. No hardcoded public fallback —
-        # worst case (no token either) we use an ephemeral per-process secret
-        # so persisted states just won't survive a restart.
+        # Secret used to derive persisted state hashes. Never derived from the
+        # bot token: a leaked token must not also let anyone forge CAS states.
+        # Without CAS_STATE_SECRET we use an ephemeral per-process secret, so
+        # in-flight logins just won't survive a restart.
         self.state_secret = os.getenv("CAS_STATE_SECRET")
         if not self.state_secret:
-            logger.warning(
-                "CAS_STATE_SECRET is not set — deriving the CAS state secret "
-                "from the bot token. Set CAS_STATE_SECRET to allow rotation "
-                "independent of the token."
-            )
-            self.state_secret = getattr(self.config, "bot_token", None)
-        if not self.state_secret:
-            logger.warning(
-                "No bot token available either — using an ephemeral CAS state "
-                "secret; persisted states will not survive a restart."
+            logger.error(
+                "CAS_STATE_SECRET is not set — using an ephemeral CAS state "
+                "secret; pending logins will not survive a restart."
             )
             self.state_secret = secrets.token_hex(32)
 
@@ -546,16 +539,14 @@ class AuthService:
         # Best-effort durable persistence (does not block URL generation).
         if self.db_pool is not None:
             try:
-                asyncio.create_task(
-                    self._persist_pending_state(state, discord_user_id, extra_meta or {}, now)
-                )
+                spawn(self._persist_pending_state(state, discord_user_id, extra_meta or {}, now))
             except RuntimeError:
                 # No running loop (e.g. called from sync test context) — in-memory
                 # store above is still authoritative for this process.
                 logger.debug("generate_cas_login_url: no running loop, skipped DB persist")
 
         if self.embed_logger:
-            asyncio.create_task(
+            spawn(
                 self.embed_logger.log_custom(
                     service="Authentication",
                     title="Auth URL Generated",
@@ -980,7 +971,7 @@ class AuthService:
                     attributes[tag] = (child.text or "").strip()
 
             if self.embed_logger:
-                asyncio.create_task(
+                spawn(
                     self.embed_logger.log_custom(
                         service="Authentication",
                         title="CAS Response Parsed",
@@ -1251,7 +1242,7 @@ class AuthService:
             else:
                 title_desc = ("Student", "User classified as student (default)")
                 reason = "No teacher indicators found"
-            asyncio.create_task(
+            spawn(
                 self.embed_logger.log_custom(
                     service="Authentication",
                     title="User Type Determined",
@@ -1276,18 +1267,18 @@ class AuthService:
         """
         try:
             gid = int(self.config.guild_id)
-        except:
+        except (TypeError, ValueError):
             gid = self.config.guild_id
 
         guild = self.bot.get_guild(gid)
         if not guild:
             logger.error(f"Guild {self.config.guild_id} not found")
-            return
+            return False
 
         member = guild.get_member(int(discord_user_id))
         if not member:
             logger.error(f"Member {discord_user_id} not found in guild")
-            return
+            return False
 
         role_id = self.config.teacher_role_id if user_type == 2 else self.config.student_role_id
         role_name = "Teacher" if user_type == 2 else "Student"
@@ -1295,7 +1286,7 @@ class AuthService:
         role = guild.get_role(role_id)
         if not role:
             logger.error(f"Role {role_id} not found")
-            return
+            return False
 
         try:
             await member.add_roles(role)

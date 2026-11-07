@@ -23,6 +23,7 @@
 # tree.sync — central sync lives in main._sync_app_commands.
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 from datetime import UTC, datetime, timedelta
@@ -85,6 +86,52 @@ def member_count_caption(count: int) -> str:
     """Human caption shown on the welcome card, e.g. 'Jsi náš 42. člen!'."""
     n = format_member_ordinal(count).lstrip("#")
     return f"Jsi náš {n}. člen!"
+
+
+def _draw_welcome_card(
+    avatar_bytes: bytes | None, display_name: str, caption: str, guild_name: str
+) -> io.BytesIO | None:
+    """Synchronous Pillow part of the welcome card (runs in a worker thread)."""
+    try:
+        width, height = 800, 280
+        img = Image.new("RGB", (width, height), (30, 33, 36))
+        draw = ImageDraw.Draw(img)
+
+        # Background accent bar.
+        draw.rectangle([(0, 0), (width, 8)], fill=(67, 181, 129))
+
+        # Paste the avatar (circular mask).
+        avatar_size = 180
+        if avatar_bytes:
+            try:
+                avatar = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA")
+                avatar = avatar.resize((avatar_size, avatar_size))
+                mask = Image.new("L", (avatar_size, avatar_size), 0)
+                ImageDraw.Draw(mask).ellipse([(0, 0), (avatar_size, avatar_size)], fill=255)
+                img.paste(avatar, (40, 50), mask)
+            except Exception as e:
+                logger.debug(f"[OnboardingExtras] avatar render skipped: {e}")
+
+        # Fonts: fall back to PIL's default bitmap font when TTF is missing.
+        try:
+            title_font = ImageFont.truetype("arial.ttf", 44)
+            sub_font = ImageFont.truetype("arial.ttf", 28)
+        except Exception:
+            title_font = ImageFont.load_default()
+            sub_font = ImageFont.load_default()
+
+        text_x = 260
+        draw.text((text_x, 80), f"Vítej {display_name}!", fill=(255, 255, 255), font=title_font)
+        draw.text((text_x, 150), caption, fill=(67, 181, 129), font=sub_font)
+        draw.text((text_x, 195), guild_name, fill=(170, 170, 170), font=sub_font)
+
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        buf.seek(0)
+        return buf
+    except Exception as e:
+        logger.warning(f"[OnboardingExtras] welcome card render failed: {e}")
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -405,62 +452,20 @@ class OnboardingExtrasCog(commands.Cog):
         failure (missing Pillow, avatar fetch error, etc.)."""
         if not _PIL_AVAILABLE:
             return None
+        avatar_bytes: bytes | None = None
         try:
-            width, height = 800, 280
-            img = Image.new("RGB", (width, height), (30, 33, 36))
-            draw = ImageDraw.Draw(img)
-
-            # Background accent bar.
-            draw.rectangle([(0, 0), (width, 8)], fill=(67, 181, 129))
-
-            # Fetch + paste the avatar (circular mask).
-            avatar_size = 180
-            try:
-                asset = member.display_avatar.replace(size=256, format="png")
-                avatar_bytes = await asset.read()
-                avatar = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA")
-                avatar = avatar.resize((avatar_size, avatar_size))
-                mask = Image.new("L", (avatar_size, avatar_size), 0)
-                ImageDraw.Draw(mask).ellipse([(0, 0), (avatar_size, avatar_size)], fill=255)
-                img.paste(avatar, (40, 50), mask)
-            except Exception as e:
-                logger.debug(f"[OnboardingExtras] avatar render skipped: {e}")
-
-            # Fonts: fall back to PIL's default bitmap font when TTF is missing.
-            try:
-                title_font = ImageFont.truetype("arial.ttf", 44)
-                sub_font = ImageFont.truetype("arial.ttf", 28)
-            except Exception:
-                title_font = ImageFont.load_default()
-                sub_font = ImageFont.load_default()
-
-            text_x = 260
-            draw.text(
-                (text_x, 80),
-                f"Vítej {member.display_name}!",
-                fill=(255, 255, 255),
-                font=title_font,
-            )
-            draw.text(
-                (text_x, 150),
-                member_count_caption(member_number),
-                fill=(67, 181, 129),
-                font=sub_font,
-            )
-            draw.text(
-                (text_x, 195),
-                f"{member.guild.name}",
-                fill=(170, 170, 170),
-                font=sub_font,
-            )
-
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            buf.seek(0)
-            return buf
+            asset = member.display_avatar.replace(size=256, format="png")
+            avatar_bytes = await asset.read()
         except Exception as e:
-            logger.warning(f"[OnboardingExtras] welcome card render failed: {e}")
-            return None
+            logger.debug(f"[OnboardingExtras] avatar fetch skipped: {e}")
+        # Pillow drawing is CPU-bound; keep it off the event loop.
+        return await asyncio.to_thread(
+            _draw_welcome_card,
+            avatar_bytes,
+            member.display_name,
+            member_count_caption(member_number),
+            member.guild.name,
+        )
 
     async def _send_welcome_card(self, member: discord.Member) -> None:
         try:

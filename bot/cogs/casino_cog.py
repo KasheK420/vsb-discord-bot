@@ -12,6 +12,7 @@ from discord.ext import commands, tasks
 from bot.database.database_service import database_service
 from bot.database.queries.economy_queries import EconomyQueries, LotteryQueries
 from bot.services.logging_service import LogLevel
+from bot.utils.background import spawn
 
 
 # ----------------- Helpers: economy -----------------
@@ -1675,7 +1676,7 @@ class CrashView(_SafeView):
 
     def start(self, itx: Interaction):
         self.running = True
-        asyncio.create_task(self._run(itx))
+        spawn(self._run(itx))
 
     async def _run(self, itx: Interaction):
         # increment ~ every 0.6s
