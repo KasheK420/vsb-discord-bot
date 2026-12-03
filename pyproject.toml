@@ -11,7 +11,7 @@ keywords = ["discord", "bot", "moderation", "cas", "sso", "ai", "postgresql"]
 # (exact, hashed); this project is deployed as a container, not a package.
 
 [project.urls]
-Repository = "https://github.com/KasheK420/py_VSB_Discord_Moderation_BOT"
+Repository = "https://github.com/KasheK420/vsb-discord-bot"
 
 # ---- Tool configuration ----
 

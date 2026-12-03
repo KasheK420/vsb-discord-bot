@@ -7,7 +7,7 @@ and taken seriously.
 ## Reporting a vulnerability
 
 Please **do not open a public issue**. Report privately through
-[GitHub security advisories](https://github.com/KasheK420/py_VSB_Discord_Moderation_BOT/security/advisories/new)
+[GitHub security advisories](https://github.com/KasheK420/vsb-discord-bot/security/advisories/new)
 or by e-mail to majoros.lukas@pm.me. Include steps to reproduce and the impact
 you expect. You will get an answer within a few days.
 

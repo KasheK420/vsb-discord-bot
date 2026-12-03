@@ -73,8 +73,8 @@ Content and Server Members intents enabled) and, for verification, a CAS
 service URL registered with your university's SSO.
 
 ```sh
-git clone https://github.com/KasheK420/py_VSB_Discord_Moderation_BOT.git
-cd py_VSB_Discord_Moderation_BOT
+git clone https://github.com/KasheK420/vsb-discord-bot.git
+cd vsb-discord-bot
 cp .env.example .env          # set DISCORD_BOT_TOKEN, DISCORD_GUILD_ID, CAS_STATE_SECRET, DB_PASSWORD
 docker compose up -d --build  # PostgreSQL + bot
 make smoke                    # waits for login, checks logs and /health
