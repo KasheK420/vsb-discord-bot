@@ -2,7 +2,7 @@
 bot/services/bot_log_sink.py
 
 Parallel DB sink for the standard ``logging`` output (contract section 1,
-docs/2026-07-28-db-kontrakt-web.md). The Discord log threads (EmbedLogger /
+docs/database-contract.md). The Discord log threads (EmbedLogger /
 ``log_threads``) stay exactly as they are — this is an ADDITIONAL sink so the
 web can read the same stream out of Postgres.
 

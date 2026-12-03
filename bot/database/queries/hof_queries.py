@@ -1,4 +1,5 @@
-# bot/database/queries/hof_queries.py
+"""Hall of Fame persistence: posted messages, admin proposals and the author leaderboard."""
+
 from __future__ import annotations
 
 from typing import Any

@@ -1,6 +1,6 @@
 """
 Unit tests for the web -> bot control channel
-(docs/2026-07-28-kontrakt-ovladani.md):
+(docs/bot-actions-contract.md):
 
   * ``bot.utils.bot_actions``   — payload trimming, the refused/failed split,
                                   the audit reason format, the pre-flight

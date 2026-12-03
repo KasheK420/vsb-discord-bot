@@ -1,15 +1,18 @@
-# bot/database/queries/reaction_roles_queries.py
-#
-# Persistence for self-assign reaction-role panels. A "panel" is a single bot
-# message carrying button components; clicking a button toggles the mapped role
-# on the clicking member.
-#
-# We store the role mapping as JSON so a panel can grow/shrink without a schema
-# change. The custom_id of each button encodes the role id, so on restart we can
-# rebuild a persistent View purely from the DB rows.
-#
-# All methods tolerate ``pool is None`` gracefully so the bot keeps running when
-# the DB is unavailable.
+"""
+bot/database/queries/reaction_roles_queries.py
+
+Persistence for self-assign reaction-role panels. A "panel" is a single bot
+message carrying button components; clicking a button toggles the mapped role
+on the clicking member.
+
+We store the role mapping as JSON so a panel can grow/shrink without a schema
+change. The custom_id of each button encodes the role id, so on restart we can
+rebuild a persistent View purely from the DB rows.
+
+All methods tolerate ``pool is None`` gracefully so the bot keeps running when
+the DB is unavailable.
+"""
+
 from __future__ import annotations
 
 import json

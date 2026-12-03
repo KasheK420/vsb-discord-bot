@@ -1,4 +1,5 @@
-# bot/services/gif_service.py
+"""GIF search client (KLIPY, Tenor v2 compatible) and curated-GIF checks."""
+
 from __future__ import annotations
 
 import asyncio
@@ -68,7 +69,7 @@ class GifClient:
         url = f"{self.BASE_URL}{path}"
         async with (
             aiohttp.ClientSession() as session,
-            session.get(url, params=params, timeout=8) as resp,
+            session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=8)) as resp,
         ):
             resp.raise_for_status()
             return await resp.json()

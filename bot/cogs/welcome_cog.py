@@ -1,4 +1,9 @@
-# bot/cogs/welcome_cog.py
+"""
+bot/cogs/welcome_cog.py
+Czech welcome and farewell messages: an AI poem (with a canned fallback), an optional GIF and
+an onboarding DM for new members.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -11,7 +16,7 @@ from discord.ext import commands
 
 from bot.services.gif_service import GifClient
 from bot.services.logging_service import LogLevel
-from bot.utils.ai_helper import get_ai_service  # uses your shared AIService accessor
+from bot.utils.ai_helper import get_ai_service
 
 logger = logging.getLogger(__name__)
 
@@ -94,10 +99,9 @@ class WelcomeCog(commands.Cog):
     - On join: public poem in general channel (AI, gpt-oss-120b) + optional Tenor GIF + Czech DM instructions.
     - On leave/kick/ban: public farewell poem (AI) in general channel.
 
-    TODO(config): all channel ids are read via getattr() with graceful fallbacks
-    (general_channel_id -> welcome_channel_id). If/when config gains dedicated
-    `welcome_channel_id` / `general_channel_id` / `klipy_api_key` fields, no code
-    change is needed here. WELCOME_POEM_MODEL is overridable via env.
+    Channel ids are read via getattr() with graceful fallbacks
+    (general_channel_id -> welcome_channel_id). WELCOME_POEM_MODEL is
+    overridable via env.
     """
 
     def __init__(self, bot: commands.Bot):
@@ -153,9 +157,7 @@ class WelcomeCog(commands.Cog):
 
         ai = get_ai_service()
 
-        # Prefer a model that your Groq account actually has.
-        # You can override via env WELCOME_POEM_MODEL if you want to experiment.
-        # Retired keys are remapped by AIService.resolve_model_key(), so a stale
+        # Override the model via env WELCOME_POEM_MODEL. Retired keys are remapped by AIService.resolve_model_key(), so a stale
         # value here degrades to a live model instead of 404-ing.
         model = os.getenv("WELCOME_POEM_MODEL", "").strip() or None
 

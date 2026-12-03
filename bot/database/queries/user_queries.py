@@ -58,30 +58,3 @@ class UserQueries:
                 attributes_json,
                 user.verified_at,
             )
-
-    async def update_user_activity(self, user_id: int, activity: int) -> None:
-        """Update user activity status"""
-        query = "UPDATE users SET activity = $1, updated_at = NOW() WHERE id = $2"
-        async with self.pool.acquire() as conn:
-            await conn.execute(query, activity, user_id)
-
-    async def get_all_active_users(self) -> list[User]:
-        """Get all active users"""
-        query = """
-            SELECT * FROM users WHERE activity = 1
-            ORDER BY verified_at DESC
-        """
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(query)
-            return [User.from_row(dict(row)) for row in rows]
-
-    async def get_users_by_type(self, user_type: int) -> list[User]:
-        """Get users by type (0=student, 2=teacher)"""
-        query = """
-            SELECT * FROM users 
-            WHERE type = $1 AND activity = 1
-            ORDER BY login
-        """
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(query, user_type)
-            return [User.from_row(dict(row)) for row in rows]

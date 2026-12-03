@@ -1,17 +1,17 @@
-# bot/database/queries/utility_queries.py
-#
-# Persistence layer for the utility cogs (polls, reminders, giveaways, tags).
-#
-# Design notes:
-#   * The existing `polls` table in schema.sql has an unrelated fixed shape
-#     (id/start/end/author/type/title/options/emojis) used by the legacy poll
-#     system. To avoid clashing with it we keep our live-vote poll state in two
-#     dedicated tables — `util_polls` (metadata, keyed by the Discord message id)
-#     and `poll_votes` (one row per (message_id, user_id) = one vote each).
-#   * All methods tolerate ``pool is None`` gracefully so the bot keeps running
-#     when the DB is unavailable (mirrors LotteryQueries).
-#   * Pure, testable helpers (duration parsing, winner draw, option validation)
-#     live in ``bot/utils/utility_logic.py`` — this module is DB-only.
+"""Persistence layer for the utility cogs (polls, reminders, giveaways, tags).
+
+Design notes:
+  * The existing `polls` table in schema.sql has an unrelated fixed shape
+    (id/start/end/author/type/title/options/emojis) used by the legacy poll
+    system. To avoid clashing with it we keep our live-vote poll state in two
+    dedicated tables — `util_polls` (metadata, keyed by the Discord message id)
+    and `poll_votes` (one row per (message_id, user_id) = one vote each).
+  * All methods tolerate ``pool is None`` gracefully so the bot keeps running
+    when the DB is unavailable (mirrors LotteryQueries).
+  * Pure, testable helpers (duration parsing, winner draw, option validation)
+    live in ``bot/utils/utility_logic.py`` — this module is DB-only.
+"""
+
 from __future__ import annotations
 
 import json
@@ -410,11 +410,16 @@ class GiveawayQueries:
         return [dict(r) for r in rows]
 
     @staticmethod
-    async def mark_ended(pool: asyncpg.Pool | None, message_id: int) -> None:
+    async def mark_ended(pool: asyncpg.Pool | None, message_id: int) -> bool:
+        """Mark a giveaway ended. Returns True only for the caller that flipped it,
+        so concurrent finalizers (timer loop + ``/giveaway end``) draw winners once."""
         if pool is None:
-            return
+            return True
         async with pool.acquire() as conn:
-            await conn.execute("UPDATE giveaways SET ended=TRUE WHERE message_id=$1", message_id)
+            res = await conn.execute(
+                "UPDATE giveaways SET ended=TRUE WHERE message_id=$1 AND ended=FALSE", message_id
+            )
+        return res.endswith("1")
 
 
 class TagQueries:

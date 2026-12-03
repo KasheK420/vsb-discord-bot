@@ -1,7 +1,13 @@
-# bot/services/service_loader.py
+"""Startup wiring: creates and connects the core services, AI/moderation and cogs.
+
+Called from ``VSBBot.setup_hook`` (core services, AI, moderation) and from
+there on to the community cogs. Optional parts fail soft: a broken optional
+service is logged and skipped instead of stopping the bot.
+"""
+
 import contextlib
 import logging
-from datetime import datetime
+import time
 
 import discord
 
@@ -18,22 +24,20 @@ logger = logging.getLogger(__name__)
 
 _onboarding = None
 _moderation = None
-_initialization_start = None
 
 
 async def init_core_services(bot: discord.Client, config):
-    """Initialize core services with comprehensive logging"""
-    global _initialization_start
-    _initialization_start = datetime.utcnow()
+    """Initialize core services (database, auth, web server, onboarding, schemas)."""
+    initialization_start = time.monotonic()
 
     logger.info("Starting core services initialization...")
 
     # Initialize database first
     try:
         logger.info("Initializing database service...")
-        start_time = datetime.utcnow()
+        start_time = time.monotonic()
         await database_service.initialize()
-        db_init_time = (datetime.utcnow() - start_time).total_seconds()
+        db_init_time = time.monotonic() - start_time
         logger.info(f"Database service initialized in {db_init_time:.2f}s")
     except Exception as e:
         logger.error(f"Failed to initialize database service: {e}")
@@ -61,10 +65,10 @@ async def init_core_services(bot: discord.Client, config):
     # Initialize authentication service
     try:
         logger.info("Initializing authentication service...")
-        start_time = datetime.utcnow()
+        start_time = time.monotonic()
         auth = AuthService(bot, database_service.pool, embed_logger)
         await auth.setup()
-        auth_init_time = (datetime.utcnow() - start_time).total_seconds()
+        auth_init_time = time.monotonic() - start_time
         logger.info(f"Authentication service initialized in {auth_init_time:.2f}s")
     except Exception as e:
         logger.error(f"Failed to initialize authentication service: {e}")
@@ -80,10 +84,10 @@ async def init_core_services(bot: discord.Client, config):
     # Initialize web server
     try:
         logger.info("Initializing OAuth web server...")
-        start_time = datetime.utcnow()
+        start_time = time.monotonic()
         web = OAuthWebServer(auth)
         await web.start()
-        web_init_time = (datetime.utcnow() - start_time).total_seconds()
+        web_init_time = time.monotonic() - start_time
         logger.info(f"OAuth web server started in {web_init_time:.2f}s")
     except Exception as e:
         logger.error(f"Failed to start OAuth web server: {e}")
@@ -115,8 +119,8 @@ async def init_core_services(bot: discord.Client, config):
                 )
         # Don't raise - onboarding is not critical
 
-    # --- Shared bot <-> web contract tables (docs/2026-07-28-db-kontrakt-web.md)
-    # The bot OWNS these four tables and creates them here, with the same
+    # --- Shared bot <-> web contract tables (docs/database-contract.md)
+    # The bot OWNS these tables and creates them here, with the same
     # ensure_schema mechanism every other table uses. Non-fatal: if the DDL
     # fails the bot keeps running exactly as before, only the web-facing
     # features degrade (the web is required to tolerate `undefined_table`).
@@ -134,20 +138,16 @@ async def init_core_services(bot: discord.Client, config):
         from bot.database.queries.log_panel_queries import LogPanelQueries
 
         await LogPanelQueries.ensure_schema(pool)
-        # AI preferences (language, memory, direct mode). These used to be created
-        # lazily on the first conversation - so after a deploy the column did not
-        # exist for a while and the feature depending on it silently did nothing.
-        # Exactly the kind of bug you only notice when someone complains the
-        # toggle does not work.
+        # AI preferences (language, memory, direct mode). Created at startup, not
+        # lazily on the first conversation, so the columns exist right after a deploy.
         from bot.database.queries.ai_prefs_queries import AIPrefsQueries
 
         await AIPrefsQueries.ensure_schema(pool)
         await PanelPublishQueries.ensure_schema(pool)
         await BotActionsQueries.ensure_schema(pool)
 
-        # Re-verification campaign state. It used to live in JSON files inside a
-        # container without `/app/data` mounted - the first Watchtower update
-        # would have silently discarded the role backups of thousands of people.
+        # Re-verification campaign state. It lives in the database (not in files
+        # inside the container) so an image update cannot discard the role backups.
         from bot.database.queries.reverification_queries import ReverificationQueries
 
         await ReverificationQueries.ensure_schema(pool)
@@ -194,7 +194,7 @@ async def init_core_services(bot: discord.Client, config):
                 )
 
     # Log successful core services initialization
-    total_init_time = (datetime.utcnow() - _initialization_start).total_seconds()
+    total_init_time = time.monotonic() - initialization_start
     logger.info(f"Core services initialization completed in {total_init_time:.2f}s")
 
     # Fold into the single self-updating startup status embed when available
@@ -228,12 +228,8 @@ async def _update_startup(bot, embed_logger, phase: str, **fields):
 
 
 async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | None) -> float:
-    """
-    Adds community cogs including auth management
-    """
-    from datetime import datetime
-
-    t0 = datetime.utcnow()
+    """Create the community cogs (each one isolated) and register them with the health panel."""
+    t0 = time.monotonic()
     try:
         # Ensure DB schemas
         from bot.database.queries.economy_queries import EconomyQueries
@@ -264,9 +260,8 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
 
         # Each cog wrapped individually so one bad cog cannot abort the rest
         # (an exception in e.g. ShopCog.cog_load used to skip ~20 later cogs).
-        # Counts for the run panel. Each cog used to report its own message to
-        # Discord; twenty-three lines of "Loaded cog: X" are an application log,
-        # not information for a human. Only the summary and the failures matter.
+        # Counts for the run panel: only the summary and the failures are shown
+        # on Discord; per-cog "Loaded cog" lines stay in the application log.
         nacteno = {"ok": 0, "chyb": 0, "posledni": None}
 
         async def _try_add(label, factory):
@@ -291,9 +286,9 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
 
         set_shame_reporter(ShameReporter(bot, getattr(bot.config, "hall_of_shame_channel_id", 0)))
         await _try_add("EconomyCog", lambda: EconomyCog(bot))
-        # /casino, /gamble and /shop are switched off (owner decision
-        # 2026-11-07). The cogs and their tables stay, so turning them back on
-        # is just re-adding the three _try_add lines.
+        # /casino, /gamble and /shop are switched off on purpose. The cogs and
+        # their tables stay, so turning them back on is just re-adding the three
+        # _try_add lines.
         await _try_add("HealthCog", lambda: HealthCog(bot, bot.config))
         await _try_add(
             "AuthManagementCog",
@@ -361,7 +356,7 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
 
         await _try_add("GifPoolCog", lambda: GifPoolCog(bot))
 
-        dt = (datetime.utcnow() - t0).total_seconds()
+        dt = time.monotonic() - t0
         logger.info(f"Community cogs loaded in {dt:.2f}s")
 
         # Knowledge base articles maintained as Markdown in kb/ (see kb/README.md).
@@ -371,9 +366,8 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
             spawn(sync_kb_directory(database_service.pool), name="kb-sync")
 
         # Counts for the run panel held by `main._update_startup_status`.
-        # No separate panel is created here on purpose - one updated embed already
-        # exists and a second one would be exactly the problem the logging rework
-        # was meant to solve.
+        # No separate panel is created here on purpose: one self-updating embed
+        # is enough.
         if hasattr(bot, "_update_startup_status"):
             try:
                 await bot._update_startup_status(
@@ -443,9 +437,9 @@ async def init_community_cogs(bot: discord.Client, embed_logger: EmbedLogger | N
 
 
 async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger | None):
-    """Initialize AI and moderation services with logging, then community cogs"""
+    """Initialize AI and moderation services, then the community cogs."""
     logger.info("Starting AI and moderation services initialization...")
-    start_time = datetime.utcnow()
+    start_time = time.monotonic()
 
     ai_init_time = 0.0
     mod_init_time = 0.0
@@ -453,9 +447,9 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
     # Initialize AI service
     try:
         logger.info("Initializing AI service...")
-        ai_start = datetime.utcnow()
+        ai_start = time.monotonic()
         await init_ai_service(embed_logger)
-        ai_init_time = (datetime.utcnow() - ai_start).total_seconds()
+        ai_init_time = time.monotonic() - ai_start
         logger.info(f"AI service initialized in {ai_init_time:.2f}s")
 
         # Wire Groq cost governance + serious-channel list onto the AI service.
@@ -491,7 +485,7 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
     # Initialize moderation service
     try:
         logger.info("Initializing smart moderation service...")
-        mod_start = datetime.utcnow()
+        mod_start = time.monotonic()
         global _moderation
         _moderation = SmartModerationService()  # create the instance
 
@@ -501,7 +495,7 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
         # optional: store on the bot for other cogs
         bot.moderation_service = _moderation
 
-        mod_init_time = (datetime.utcnow() - mod_start).total_seconds()
+        mod_init_time = time.monotonic() - mod_start
         logger.info(f"Smart moderation service initialized in {mod_init_time:.2f}s")
 
         # Configuration overlay from the web (bot_config). The defaults snapshot
@@ -545,7 +539,7 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
         logger.warning(f"Community cogs load raised: {e}")
 
     # Log AI and moderation initialization
-    total_ai_mod_time = (datetime.utcnow() - start_time).total_seconds()
+    total_ai_mod_time = time.monotonic() - start_time
     logger.info(f"AI and moderation services initialization completed in {total_ai_mod_time:.2f}s")
 
     try:
@@ -575,212 +569,10 @@ async def init_ai_and_moderation(bot: discord.Client, embed_logger: EmbedLogger 
 
 
 def get_onboarding():
-    """Get the onboarding service instance"""
+    """Return the onboarding service (None before startup)."""
     return _onboarding
 
 
 def get_moderation():
-    """Get the moderation service instance"""
+    """Return the moderation service (None before startup)."""
     return _moderation
-
-
-async def get_service_status() -> dict:
-    """Get status of all services"""
-    global _initialization_start
-
-    status = {
-        "initialization_time": None,
-        "database": {"status": "unknown"},
-        "authentication": {"status": "unknown"},
-        "web_server": {"status": "unknown"},
-        "onboarding": {"status": "unknown"},
-        "ai_service": {"status": "unknown"},
-        "moderation": {"status": "unknown"},
-    }
-
-    if _initialization_start:
-        uptime = (datetime.utcnow() - _initialization_start).total_seconds()
-        status["initialization_time"] = f"{uptime:.2f}s ago"
-        status["uptime_seconds"] = uptime
-
-    # Check database service
-    try:
-        if database_service.pool:
-            health = await database_service.health_check()
-            status["database"] = {
-                "status": "healthy" if health else "unhealthy",
-                "pool_size": (
-                    database_service.pool._size
-                    if hasattr(database_service.pool, "_size")
-                    else "unknown"
-                ),
-            }
-    except Exception as e:
-        status["database"] = {"status": "error", "error": str(e)}
-
-    # Check onboarding service
-    if _onboarding:
-        status["onboarding"] = {"status": "ready"}
-
-    # Check AI service
-    try:
-        from bot.utils.ai_helper import get_ai_service
-
-        ai_service = get_ai_service()
-        if ai_service:
-            usage_stats = await ai_service.get_usage_stats()
-            status["ai_service"] = {
-                "status": usage_stats.get("service_status", "unknown"),
-                "requests_last_hour": usage_stats.get("requests_last_hour", 0),
-                "available_models": usage_stats.get("available_models", 0),
-                "provider": usage_stats.get("provider", "local"),
-                "model": str(usage_stats.get("model") or "unavailable"),
-                "fallback_reason": usage_stats.get("fallback_reason", ""),
-            }
-    except Exception as e:
-        status["ai_service"] = {"status": "error", "error": str(e)}
-
-    # Check moderation service
-    if _moderation:
-        try:
-            mod_stats = _moderation.get_moderation_stats()
-            status["moderation"] = {
-                "status": "enabled" if mod_stats.get("enabled") else "disabled",
-                "version": mod_stats.get("version", "unknown"),
-                "ai_calls_today": mod_stats.get("ai_calls_today", 0),
-                "users_warned": mod_stats.get("total_users_warned", 0),
-            }
-        except Exception as e:
-            status["moderation"] = {"status": "error", "error": str(e)}
-
-    return status
-
-
-async def log_service_status(embed_logger: EmbedLogger):
-    """Log current service status"""
-    if not embed_logger:
-        return
-
-    try:
-        status = await get_service_status()
-
-        fields = {}
-        for service_name, service_info in status.items():
-            if service_name in ["initialization_time", "uptime_seconds"]:
-                continue
-
-            service_status = service_info.get("status", "unknown")
-            if (
-                service_status == "healthy"
-                or service_status == "ready"
-                or service_status == "enabled"
-            ):
-                status_emoji = "✅"
-            elif service_status == "disabled":
-                status_emoji = "⚠️"
-            elif service_status == "error" or service_status == "unhealthy":
-                status_emoji = "❌"
-            else:
-                status_emoji = "❓"
-
-            fields[service_name.replace("_", " ").title()] = f"{status_emoji} {service_status}"
-
-        if status.get("uptime_seconds"):
-            uptime = status["uptime_seconds"]
-            fields["Uptime"] = f"{uptime//3600:.0f}h {(uptime%3600)//60:.0f}m {uptime%60:.0f}s"
-
-        await embed_logger.log_custom(
-            service="Service Loader",
-            title="Service Status Check",
-            description="Current status of all bot services",
-            level=LogLevel.INFO,
-            fields=fields,
-        )
-
-    except Exception as e:
-        logger.error(f"Failed to log service status: {e}")
-        await embed_logger.log_error(
-            service="Service Loader", error=e, context="Failed to generate service status report"
-        )
-
-
-async def shutdown_services(embed_logger: EmbedLogger | None = None):
-    """Gracefully shutdown all services"""
-    logger.info("Starting graceful service shutdown...")
-
-    if embed_logger:
-        await embed_logger.log_custom(
-            service="Service Loader",
-            title="Service Shutdown Initiated",
-            description="Gracefully shutting down all bot services",
-            level=LogLevel.WARNING,
-            fields={"Status": "🔴 Shutting down..."},
-        )
-
-    shutdown_errors = []
-
-    # Shutdown moderation service
-    if _moderation:
-        try:
-            logger.info("Shutting down moderation service...")
-            stop = getattr(_moderation, "stop", None)
-            if stop:
-                await stop()
-            logger.info("Moderation service stopped")
-        except Exception as e:
-            shutdown_errors.append(f"Moderation: {e}")
-            logger.error(f"Error shutting down moderation service: {e}")
-
-    # Stop the config poll loop
-    try:
-        from bot.services.bot_config_service import get_config_service, set_config_service
-
-        cfg_service = get_config_service()
-        if cfg_service:
-            await cfg_service.stop()
-            set_config_service(None)
-    except Exception as e:
-        shutdown_errors.append(f"BotConfig: {e}")
-        logger.error(f"Error stopping bot config service: {e}")
-
-    # Detach + final flush of the DB log sink BEFORE the pool goes away, so the
-    # shutdown lines themselves still make it into bot_logs.
-    try:
-        from bot.services.bot_log_sink import get_log_sink, set_log_sink
-
-        sink = get_log_sink()
-        if sink:
-            await sink.stop()
-            set_log_sink(None)
-    except Exception as e:
-        shutdown_errors.append(f"LogSink: {e}")
-        logger.error(f"Error stopping DB log sink: {e}")
-
-    # Shutdown database service
-    try:
-        logger.info("Shutting down database service...")
-        await database_service.close()
-        logger.info("Database service shutdown complete")
-    except Exception as e:
-        shutdown_errors.append(f"Database: {e}")
-        logger.error(f"Error shutting down database service: {e}")
-
-    if embed_logger and not shutdown_errors:
-        await embed_logger.log_custom(
-            service="Service Loader",
-            title="Service Shutdown Complete",
-            description="All services shutdown gracefully",
-            level=LogLevel.SUCCESS,
-            fields={"Status": "🔴 All services stopped"},
-        )
-    elif embed_logger and shutdown_errors:
-        await embed_logger.log_custom(
-            service="Service Loader",
-            title="Service Shutdown with Errors",
-            description="Some services encountered errors during shutdown",
-            level=LogLevel.ERROR,
-            fields={"Errors": "\n".join(shutdown_errors), "Status": "🔴 Shutdown with issues"},
-        )
-
-    logger.info(f"Service shutdown complete. Errors: {len(shutdown_errors)}")
-    return len(shutdown_errors) == 0

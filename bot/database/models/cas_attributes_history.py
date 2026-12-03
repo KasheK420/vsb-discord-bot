@@ -17,10 +17,6 @@ class CASAttributesHistory:
     attributes: dict[str, Any]
     received_at: datetime | None = None
 
-    def to_row_values(self) -> tuple:
-        # for inserts
-        return (self.discord_id, self.login, json.dumps(self.attributes))
-
     @classmethod
     def from_row(cls, row: dict) -> "CASAttributesHistory":
         attrs = row.get("attributes")

@@ -1,20 +1,20 @@
-# bot/utils/daily18_logic.py
-#
-# Pure logic for the daily posts in the 18+ channels. No network, no Discord,
-# no database — everything here can be tested, and it is.
-#
-# The most important thing in this file is `je_zakazany`. The rest is minor
-# scheduling and deduplication; this alone decides whether the bot posts
-# something to a university server that must never appear there, not even by mistake.
-#
-# Why filtering happens after the download and not in the query
-# --------------------------------------------------------------
-# Danbooru allows anonymous users **two tags per query** (verified 2026-08-03,
-# a three-tag query returns nothing). Excluding the whole blocklist via the URL is
-# therefore impossible even in theory. The response does carry the full `tag_string`,
-# so filtering happens here — which is better regardless of that limit: the list
-# lives in versioned code, not in a URL someone might accidentally truncate, and it
-# applies equally to all sources.
+"""Pure logic for the daily posts in the 18+ channels. No network, no Discord,
+no database — everything here can be tested, and it is.
+
+The most important thing in this file is `je_zakazany`. The rest is minor
+scheduling and deduplication; this alone decides whether the bot posts
+something to a university server that must never appear there, not even by mistake.
+
+Why filtering happens after the download and not in the query
+--------------------------------------------------------------
+Danbooru allows anonymous users **two tags per query** (verified 2026-08-03,
+a three-tag query returns nothing). Excluding the whole blocklist via the URL is
+therefore impossible even in theory. The response does carry the full `tag_string`,
+so filtering happens here — which is better regardless of that limit: the list
+lives in versioned code, not in a URL someone might accidentally truncate, and it
+applies equally to all sources.
+"""
+
 from __future__ import annotations
 
 import re
@@ -241,95 +241,3 @@ def dedup_klic(zdroj: str, ident: str | int) -> str:
     the other.
     """
     return f"{zdroj}:{ident}"
-
-
-# --------------------------------------------------------------------------- #
-# Fun fact under the post
-# --------------------------------------------------------------------------- #
-
-#: Topics that do not fit a fun channel.
-#:
-#: The "fun facts" API also returns things like "98% of murders and rapes are
-#: committed by a close family member" — next to funny porn that is tasteless or even
-#: offensive (and exactly this came up in the first live test on 2026-08-03). The
-#: fact is decoration, so if one misses, another is tried; dropping nine out of ten
-#: costs nothing.
-#:
-#: Two groups, because one rule is not enough for both. The words below are short
-#: and hide inside harmless words — `dead` in `deadline`, `war` in `warm`, `kill`
-#: in `skill`. They are matched as a **whole word**.
-POCHMURNA_SLOVA = frozenset(
-    {
-        "kill",
-        "kills",
-        "killed",
-        "killing",
-        "killer",
-        "killers",
-        "dead",
-        "death",
-        "deaths",
-        "die",
-        "died",
-        "dies",
-        "dying",
-        "war",
-        "wars",
-        "warfare",
-        "abuse",
-        "abused",
-        "abusive",
-        "assault",
-        "assaulted",
-        "victim",
-        "victims",
-        "disease",
-        "diseases",
-        "corpse",
-        "corpses",
-        "bomb",
-        "bombs",
-        "bombing",
-    }
-)
-
-#: These, by contrast, are unambiguous — nothing harmless starts with them, so a
-#: match at the start of a word is enough, and it also covers plurals and derivatives.
-POCHMURNE_PREFIXY = (
-    "murder",
-    "rape",
-    "rapist",
-    "suicid",
-    "genocid",
-    "holocaust",
-    "massacr",
-    "tortur",
-    "terroris",
-    "cancer",
-    "starvation",
-    "execution",
-    "drown",
-    "slaver",
-    "nazi",
-    "pedophil",
-    "molest",
-)
-
-
-def je_fakt_vhodny(text: str) -> bool:
-    """Is this fun fact suitable for a fun post?
-
-    Matching is done in English because the filter runs **before** translation — at
-    that point the text is still in the original, and filtering the translation would
-    add another way to miss.
-    """
-    if not text or not text.strip():
-        return False
-    slova = [w for w in re.split(r"[^a-z]+", text.lower()) if w]
-    for slovo in slova:
-        if slovo in POCHMURNA_SLOVA:
-            return False
-        for prefix in POCHMURNE_PREFIXY:
-            if slovo.startswith(prefix):
-                return False
-    return True

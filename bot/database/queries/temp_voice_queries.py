@@ -1,17 +1,17 @@
-# bot/database/queries/temp_voice_queries.py
-#
-# Persistence layer for the temporary (join-to-create) voice cog.
-#
-# Two tables:
-#   * voice_hubs          — one configured "hub" voice channel per guild. Joining
-#                           it spawns a personal temp channel. Keyed by guild_id
-#                           so a guild has at most one hub.
-#   * temp_voice_channels — one row per live temporary channel, so we can clean
-#                           up orphans after a restart and resolve the owner for
-#                           the owner-only management commands.
-#
-# All methods tolerate ``pool is None`` gracefully (no-op / empty) so the bot
-# keeps running when the DB is unavailable (mirrors the economy/lottery pattern).
+"""Persistence layer for the temporary (join-to-create) voice cog.
+
+Two tables:
+  * voice_hubs          — one configured "hub" voice channel per guild. Joining
+                          it spawns a personal temp channel. Keyed by guild_id
+                          so a guild has at most one hub.
+  * temp_voice_channels — one row per live temporary channel, so we can clean
+                          up orphans after a restart and resolve the owner for
+                          the owner-only management commands.
+
+All methods tolerate ``pool is None`` gracefully (no-op / empty) so the bot
+keeps running when the DB is unavailable (mirrors the economy/lottery pattern).
+"""
+
 from __future__ import annotations
 
 from typing import Any

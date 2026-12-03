@@ -1,6 +1,11 @@
-# Contract: controlling the bot from the web (2026-07-28)
+# Contract: controlling the bot through the `bot_actions` queue
 
-A supplement to `2026-07-28-db-kontrakt-web.md`. Until now the web could only
+> **Summary:** how an external admin tool (originally the now-discontinued web
+> admin panel, "the web" below) asks the bot to do something by inserting rows
+> into `bot_actions`, plus the optional `POST /internal/nudge` wake-up. Written
+> 2026-07-28.
+
+A supplement to [`database-contract.md`](database-contract.md). Until now the web could only
 **look at** the bot — every moderation action linked to a slash command on
 Discord. This document introduces the single path through which the web may
 **ask** the bot to do something.

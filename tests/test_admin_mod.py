@@ -820,3 +820,86 @@ def test_purge_logs_the_action_with_honest_numbers():
     assert logged["extra"]["Smazáno"] == "10"
     assert logged["extra"]["Požadováno"] == "10"
     assert int(logged["extra"]["Prohledáno"]) >= 46  # had to look past the first 10
+
+
+def test_untimeout_refuses_an_administrator_target():
+    """Regression: /mod untimeout used to skip the target/hierarchy guard."""
+    from bot.cogs.admin import AdminCog
+
+    calls = []
+
+    class _Target(FakeMember):
+        top_role = SimpleNamespace(position=5)
+
+        async def timeout(self, until, reason=None):
+            calls.append(until)
+
+    target = _Target(500, FakePerms(administrator=True))
+    guild = SimpleNamespace(
+        me=None,
+        owner_id=1,
+        get_member=lambda uid: target if uid == 500 else None,
+    )
+
+    class _Actor(FakeMember):
+        top_role = SimpleNamespace(position=9)
+
+    actor = _Actor(MOD_ID, FakePerms(manage_messages=True))
+    interaction = FakeInteraction(actor, FakeChannel([]), guild=guild)
+
+    asyncio.run(AdminCog.untimeout.callback(_make_cog(), interaction, target))
+
+    assert calls == []
+    assert "administrátor" in interaction.reply
+
+
+def test_command_error_handler_uses_the_hook_discord_py_actually_calls():
+    """Regression: the handler was a listener for an event discord.py never dispatches."""
+    from bot.cogs.admin import AdminCog
+
+    assert not hasattr(AdminCog.cog_app_command_error, "__cog_special_method__")
+
+
+_IN_GUILD = object()
+
+
+def _check_interaction(user, guild=_IN_GUILD):
+    sent = []
+
+    async def _send(content=None, ephemeral=False):
+        sent.append(content)
+
+    return (
+        SimpleNamespace(user=user, guild=guild, response=SimpleNamespace(send_message=_send)),
+        sent,
+    )
+
+
+def test_ipban_cog_interaction_check_requires_administrator():
+    from bot.cogs.ip_ban_cog import IPBanCog
+
+    cog = IPBanCog.__new__(IPBanCog)
+    admin = FakeMember(1, FakePerms(administrator=True))
+    mod = FakeMember(2, FakePerms(manage_messages=True))
+
+    itx, sent = _check_interaction(admin)
+    assert asyncio.run(cog.interaction_check(itx)) is True
+    itx, sent = _check_interaction(mod)
+    assert asyncio.run(cog.interaction_check(itx)) is False
+    assert sent
+    itx, sent = _check_interaction(admin, guild=None)
+    assert asyncio.run(cog.interaction_check(itx)) is False
+
+
+def test_honeypot_cog_interaction_check_requires_staff():
+    from bot.cogs.honeypot_cog import HoneypotCog
+
+    cog = HoneypotCog.__new__(HoneypotCog)
+    mod = FakeMember(2, FakePerms(manage_messages=True))
+    plain = FakeMember(3, FakePerms(manage_messages=False))
+
+    itx, _ = _check_interaction(mod)
+    assert asyncio.run(cog.interaction_check(itx)) is True
+    itx, sent = _check_interaction(plain)
+    assert asyncio.run(cog.interaction_check(itx)) is False
+    assert sent

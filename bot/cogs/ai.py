@@ -1,4 +1,5 @@
-# bot/cogs/ai.py
+"""AI cog: /ai commands, context menus, mention replies, GIF/web intents and AI admin tools."""
+
 import contextlib
 import logging
 import random
@@ -139,8 +140,8 @@ _SERIOUS_KEYWORDS = (
 # chat with no extra AI call. Matched as substrings on the lowercased text.
 # Words worth spending one cheap AI call on intent recognition. The gate is
 # deliberately **wider than a list of exact phrases**: letting an extra message
-# through costs a fraction of a cent (classification runs on llama-3.1-8b; all
-# 17 calls in August cost $0.0003), while not letting it through means the
+# through costs a fraction of a cent (classification runs on the cheapest
+# helper model), while not letting it through means the
 # person simply gets no GIF and thinks it does not work.
 #
 # Widened 2026-08-03: the original list required the literal word "gif", so
@@ -314,6 +315,8 @@ class WhisperView(discord.ui.View):
 
 
 class AICog(commands.Cog):
+    """AI features exposed to members and staff."""
+
     # Class-level slash command group. Registered automatically; central
     # guild-only sync in main._sync_app_commands (copy_global_to) scopes it
     # to the guild. AI is user-facing → no default_permissions here.
@@ -621,7 +624,7 @@ class AICog(commands.Cog):
 
     async def _handle_gif_intent(self, message: discord.Message, query: str) -> bool:
         """
-        Search Tenor for `query` and post the first GIF as a reply.
+        Search KLIPY for `query` and post the first GIF as a reply.
         Returns True if handled (GIF sent or graceful 'nothing found' message),
         False if it should fall through to normal chat.
         """
@@ -946,6 +949,13 @@ class AICog(commands.Cog):
             )
 
         await interaction.response.defer(ephemeral=True)  # acknowledge quickly
+
+        # A message with only an attachment or embed has no text to answer; sending
+        # it to the model would be a blank request.
+        if not (message.content or "").strip():
+            return await interaction.followup.send(
+                "Tahle zpráva neobsahuje žádný text.", ephemeral=True
+            )
 
         # --- USAGE LIMIT GUARD ---
         ai_service = get_ai_service()
@@ -1662,6 +1672,13 @@ class AICog(commands.Cog):
         """Generate a short reply to the selected message."""
         await interaction.response.defer(ephemeral=True)
 
+        # A message with only an attachment or embed has no text to answer; sending
+        # it to the model would be a blank request.
+        if not (message.content or "").strip():
+            return await interaction.followup.send(
+                "Tahle zpráva neobsahuje žádný text.", ephemeral=True
+            )
+
         # --- USAGE LIMIT GUARD ---
         ai_service = get_ai_service()
         if ai_service is None:
@@ -1768,6 +1785,13 @@ class AICog(commands.Cog):
     async def _ctx_ai_summarize(self, interaction: Interaction, message: discord.Message):
         """Summarize the selected message briefly."""
         await interaction.response.defer(ephemeral=True)
+
+        # A message with only an attachment or embed has no text to answer; sending
+        # it to the model would be a blank request.
+        if not (message.content or "").strip():
+            return await interaction.followup.send(
+                "Tahle zpráva neobsahuje žádný text.", ephemeral=True
+            )
 
         # --- USAGE LIMIT GUARD ---
         ai_service = get_ai_service()
@@ -1884,9 +1908,6 @@ class AICog(commands.Cog):
             reply_to_keywords = getattr(price_cog, "reply_to_keywords", None)
             if callable(reply_to_keywords) and await reply_to_keywords(message):
                 return
-
-            # Optional: give moderation a breath (uncomment if needed)
-            # await asyncio.sleep(0.15)
 
             ai_service = get_ai_service()
             if not ai_service:

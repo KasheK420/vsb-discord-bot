@@ -1,8 +1,8 @@
 # Operations
 
-How the bot is built, deployed, stopped, backed up and kept up to date in
-production. The examples use a single Docker host with a shared PostgreSQL
-container; adapt names to your setup.
+How the bot is built, deployed, stopped, backed up and kept up to date. The
+examples use a single Docker host running the compose stack; adapt names to
+your setup.
 
 ## Runtime at a glance
 
@@ -12,7 +12,7 @@ container; adapt names to your setup.
 | Process | `python -m bot.main` (Discord gateway + aiohttp web server on port 80) |
 | Health | `GET /health` → `{"status": "ok"}`; also the image `HEALTHCHECK` |
 | Database | PostgreSQL 15, one database; each module creates its own tables |
-| Public URL | Only the web server is exposed (CAS callback), behind a reverse proxy |
+| Public URL | Only the web server is exposed (CAS callback), ideally behind a reverse proxy |
 | Writable paths | `/app` (log file, health message id) and `/app/logs` (volume) |
 
 ## Configuration
@@ -33,28 +33,25 @@ a default in [`bot/utils/config.py`](../bot/utils/config.py).
 
 ## Deploying
 
-CI builds `kashek420/vsb_bot:<sha7>` (and `:PROD`) for every push to `main`.
-Pull requests only build the image (amd64, no push), so a broken Dockerfile or
-lockfile fails before merge.
-
-Production pins an exact tag in a compose override and has no auto-updater:
+The repository has no CI and publishes no prebuilt image: build it on the host
+you deploy to (or in your own pipeline and registry).
 
 ```sh
-cd /opt/vsb-bot
-mkdir -p deployments/$(date -u +%Y%m%d)-<sha7>
-cp docker-compose.override.yml deployments/$(date -u +%Y%m%d)-<sha7>/
-sed -i 's#vsb_bot:<old>#vsb_bot:<sha7>#' docker-compose.override.yml
-docker compose pull bot && docker compose up -d --force-recreate bot
-CONTAINER=<container> URL=https://<public host> sh scripts/smoke.sh
+git pull
+docker compose up -d --build            # rebuilds the image, recreates changed services
+sh scripts/smoke.sh                     # or: CONTAINER=<name> URL=https://<public host> sh scripts/smoke.sh
 ```
+
+Pin the image to an immutable tag in a compose override if you deploy from a
+registry, and keep the previous tag so a rollback is
+`docker compose up -d --force-recreate bot` with the old tag.
 
 [`scripts/smoke.sh`](../scripts/smoke.sh) checks that the container is running
 and healthy, the bot logged in and synced its slash commands, there is no
-traceback in the log, and `/health` answers. Roll back by restoring the saved
-override and running `up -d --force-recreate bot` again.
+traceback in the log, and `/health` answers.
 
-The bind-mounted log directory must belong to uid 10001
-(`chown -R 10001:10001 <host log dir>`).
+If you bind-mount the log directory instead of using the compose volume, it
+must belong to uid 10001 (`chown -R 10001:10001 <host log dir>`).
 
 ## Shutdown
 
@@ -81,14 +78,15 @@ runs at startup; `CoreSchemaQueries` creates the verification tables. An
 integration test boots every `ensure_schema()` twice on an empty database and
 runs the whole verification write path, so a fresh install works.
 
-The web admin panel shares the database; the contract is in
-[2026-07-28-db-kontrakt-web.md](2026-07-28-db-kontrakt-web.md) and the control
-queues in [2026-07-28-kontrakt-ovladani.md](2026-07-28-kontrakt-ovladani.md).
+Tables shared with external admin tooling are described in
+[database-contract.md](database-contract.md); the control queue in
+[bot-actions-contract.md](bot-actions-contract.md).
 
 ## Backups
 
 The database contains personal data of students (names and university logins),
-so back it up and test restores. Production runs a daily systemd timer that:
+so back it up and test restores. A sensible schedule is a daily job (cron or a
+systemd timer) that:
 
 - dumps every database with `pg_dump -Fc` plus `pg_dumpall --globals-only`,
 - verifies each dump with `pg_restore --list`,
@@ -100,7 +98,7 @@ Restore drill (into a throwaway database):
 docker exec -u postgres <pg container> createdb restore_test
 docker exec -i -u postgres <pg container> pg_restore --no-owner --no-privileges \
   -d restore_test < <backup dir>/db.dump
-# compare table and row counts with production, then:
+# compare table and row counts with the live database, then:
 docker exec -u postgres <pg container> dropdb restore_test
 ```
 
@@ -110,10 +108,10 @@ Keep a copy off the host as well.
 
 - `requirements.txt`: hand-maintained lower bounds.
 - `requirements.lock`: exact versions with hashes, resolved for CPython 3.11 on
-  every platform. The image and CI install from it with `--require-hashes`.
+  every platform. The image installs from it with `--require-hashes`.
 - After editing `requirements.txt`, or to upgrade, run `make lock`
-  (`sh scripts/lock-deps.sh [--upgrade]`, needs Docker). CI fails when the lock
-  no longer matches `requirements.txt`.
+  (`sh scripts/lock-deps.sh [--upgrade]`, needs Docker). Re-run it whenever
+  `requirements.txt` changes so the lock does not drift.
 - Dev tools are pinned in `requirements-dev.txt`; pre-commit hooks use the
   same versions.
 

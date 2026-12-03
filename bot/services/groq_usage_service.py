@@ -1,19 +1,17 @@
-"""
-bot/services/groq_usage_service.py
+"""Legacy Groq cost tracking (``ai_usage`` table) for the Discord bot.
 
-Groq cost governance for the VSB Discord bot.
-
-Tracks token usage of every Groq call, estimates USD cost from a conservative
+Tracks token usage of Groq calls, estimates USD cost from a conservative
 per-model price table, persists rows into an on-demand `ai_usage` table and
-enforces a hard monthly budget cut-off so the owner can never blow past the
-~$10-15/month target.
+enforces a monthly budget cut-off. Live provider accounting now goes through
+``ai_budget_service``; this service remains the guard for Groq-only setups and
+the source of the one-off ledger import of old ``ai_usage`` rows.
 
 Design notes:
 - Pure cost math (`estimate_cost`, `cost_from_usage`) is side-effect free so it
   can be unit-tested without a DB or network.
 - All DB access is graceful when `database_service.pool is None` (table is
   created on demand exactly like economy_queries.ensure_schema).
-- Budget is read from `GROQ_MONTHLY_BUDGET_USD` (os.getenv, default 12.0).
+- Budget is read from `GROQ_MONTHLY_BUDGET_USD` (os.getenv, default 10.0).
 """
 
 from __future__ import annotations

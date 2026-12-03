@@ -1,5 +1,5 @@
 # Development tools, installed on top of requirements.lock (`make install`).
-# Pinned so local runs, pre-commit and CI format/lint identically.
+# Pinned so local runs and pre-commit format/lint identically.
 pytest==9.0.3
 pytest-asyncio==1.4.0
 pytest-cov==7.1.0

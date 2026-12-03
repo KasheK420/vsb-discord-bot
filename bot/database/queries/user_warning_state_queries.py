@@ -2,7 +2,7 @@
 #
 # Persistence for `user_warning_state` — the escalation counters that used to
 # live only in SmartModerationService.user_warnings and therefore reset on every
-# restart (docs/2026-07-28-db-kontrakt-web.md, section 4).
+# restart (docs/database-contract.md, section 4).
 #
 # The decay/expiry rules stay exactly where they were (the moderation service's
 # hourly cleanup); this table only makes the counter survive a restart. The web

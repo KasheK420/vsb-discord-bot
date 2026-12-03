@@ -1,36 +1,36 @@
-# bot/utils/schedule_logic.py
-#
-# Message scheduling: cron parser and next-run computation
-# (contract docs/2026-07-28-db-kontrakt-web.md §7, table `scheduled_messages`).
-#
-# WHY A CUSTOM PARSER AND NO LIBRARY
-# ----------------------------------
-# `croniter` and `APScheduler` both do far more than this bot needs, and either
-# would be added to `requirements.txt` for a single function that fits on two
-# screens. The bot runs in production on a 3000-member server; every extra
-# dependency is one more thing that can break during the image build. The cron
-# subset below is deliberately small and fully tested.
-#
-# WHAT THE PARSER SUPPORTS (and what not)
-# ---------------------------------------
-# Five space-separated fields: ``minute hour day month day_of_week``.
-#   * ``*``          — anything
-#   * ``5``          — a specific value
-#   * ``1,5,9``      — a list
-#   * ``1-5``        — a range (needed for steps, see below)
-#   * ``*/15``       — a step over the whole range
-#   * ``0-30/10``    — a step within a range
-# Not supported: month and day names (``MON``, ``JAN``), ``@daily``, ``L``, ``W``,
-# ``#``, seconds or years. An invalid expression = :class:`CronError` with a Czech
-# sentence that the web shows next to the field — never a crash of the loop.
-#
-# TIME ZONE
-# ---------
-# Cron is evaluated in LOCAL time (Europe/Prague), because "every day at 9:00"
-# means nine in the morning in Ostrava, not UTC. The result is always a tz-aware
-# datetime; it goes to the database as `timestamptz`, so the correct instant is
-# stored. The zone handles DST transitions itself: an hour that does not exist on
-# a given night is shifted, an hour that occurs twice is used once (fold=0).
+"""Message scheduling: cron parser and next-run computation
+(contract docs/database-contract.md §7, table `scheduled_messages`).
+
+WHY A CUSTOM PARSER AND NO LIBRARY
+----------------------------------
+`croniter` and `APScheduler` both do far more than this bot needs, and either
+would be added to `requirements.txt` for a single function that fits on two
+screens. The bot runs in production on a 3000-member server; every extra
+dependency is one more thing that can break during the image build. The cron
+subset below is deliberately small and fully tested.
+
+WHAT THE PARSER SUPPORTS (and what not)
+---------------------------------------
+Five space-separated fields: ``minute hour day month day_of_week``.
+  * ``*``          — anything
+  * ``5``          — a specific value
+  * ``1,5,9``      — a list
+  * ``1-5``        — a range (needed for steps, see below)
+  * ``*/15``       — a step over the whole range
+  * ``0-30/10``    — a step within a range
+Not supported: month and day names (``MON``, ``JAN``), ``@daily``, ``L``, ``W``,
+``#``, seconds or years. An invalid expression = :class:`CronError` with a Czech
+sentence that the web shows next to the field — never a crash of the loop.
+
+TIME ZONE
+---------
+Cron is evaluated in LOCAL time (Europe/Prague), because "every day at 9:00"
+means nine in the morning in Ostrava, not UTC. The result is always a tz-aware
+datetime; it goes to the database as `timestamptz`, so the correct instant is
+stored. The zone handles DST transitions itself: an hour that does not exist on
+a given night is shifted, an hour that occurs twice is used once (fold=0).
+"""
+
 from __future__ import annotations
 
 import re

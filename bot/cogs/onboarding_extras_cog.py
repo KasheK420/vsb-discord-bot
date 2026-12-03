@@ -1,26 +1,29 @@
-# bot/cogs/onboarding_extras_cog.py
-#
-# MEE6-style onboarding extras, kept as a SEPARATE cog so the existing poem-based
-# WelcomeCog stays untouched. Three independent features:
-#
-#   1. Autorole   — /autorole add|remove|list. Since the 2026-07-28 unification
-#                   this cog only EDITS the list; granting the roles on join is
-#                   done by MessagesCog from the single ``messages.autorole``
-#                   section (docs/2026-07-28-db-kontrakt-web.md §3.2).
-#                   Before that, this cog kept its own table AND the web kept
-#                   its own list, both fired on join and the newcomer got the
-#                   SUM — so editing one of them silently did half of what the
-#                   admin expected. The command now writes where the bot reads.
-#   2. Welcomecard— on join, render a PIL welcome image (avatar, "Vítej {jméno}",
-#                   member ordinal number) and post it to the welcome/general
-#                   channel. Toggleable per-guild via /welcomecard toggle. Fully
-#                   graceful when Pillow, the channel, or the avatar is missing.
-#   3. Temprole   — /temprole assign|list|cancel. Grants a role temporarily; a
-#                   60s background loop reaps expired grants. Persistent across
-#                   restarts via the temp_roles table.
-#
-# Slash commands are registered guild-scoped in cog_load WITHOUT calling
-# tree.sync — central sync lives in main._sync_app_commands.
+"""
+bot/cogs/onboarding_extras_cog.py
+
+MEE6-style onboarding extras, kept as a SEPARATE cog so the existing poem-based
+WelcomeCog stays untouched. Three independent features:
+
+  1. Autorole   — /autorole add|remove|list. Since the 2026-07-28 unification
+                  this cog only EDITS the list; granting the roles on join is
+                  done by MessagesCog from the single ``messages.autorole``
+                  section (docs/database-contract.md §3.2).
+                  Before that, this cog kept its own table AND the web kept
+                  its own list, both fired on join and the newcomer got the
+                  SUM — so editing one of them silently did half of what the
+                  admin expected. The command now writes where the bot reads.
+  2. Welcomecard— on join, render a PIL welcome image (avatar, "Vítej {jméno}",
+                  member ordinal number) and post it to the welcome/general
+                  channel. Toggleable per-guild via /welcomecard toggle. Fully
+                  graceful when Pillow, the channel, or the avatar is missing.
+  3. Temprole   — /temprole assign|list|cancel. Grants a role temporarily; a
+                  60s background loop reaps expired grants. Persistent across
+                  restarts via the temp_roles table.
+
+Slash commands are registered guild-scoped in cog_load WITHOUT calling
+tree.sync — central sync lives in main._sync_app_commands.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -32,6 +35,7 @@ import discord
 from discord import Interaction, app_commands
 from discord.ext import commands, tasks
 
+from bot.cogs.self_roles_cog import actor_may_grant, role_has_admin
 from bot.database.database_service import database_service
 from bot.database.queries.onboarding_extras_queries import OnboardingExtrasQueries
 from bot.utils.channel_guard import refuse_and_log
@@ -188,6 +192,17 @@ class OnboardingExtrasCog(commands.Cog):
         admin_ids.discard(0)
         return any(r.id in admin_ids for r in getattr(member, "roles", []))
 
+    def _may_grant(self, actor: discord.Member, role: discord.Role) -> bool:
+        """Hierarchy guard: staff may only hand out roles below their own top role
+        (the server owner may hand out any), and never an Administrator role."""
+        if role_has_admin(role):
+            return False
+        return actor_may_grant(
+            role_position=role.position,
+            actor_top_position=actor.top_role.position,
+            actor_is_owner=actor.guild.owner_id == actor.id,
+        )
+
     # ================================================================== #
     # 1) AUTOROLE — thin facade over `messages.autorole`
     # ================================================================== #
@@ -254,6 +269,12 @@ class OnboardingExtrasCog(commands.Cog):
             return await itx.response.send_message(
                 f"Role **{role.name}** je spravovaná integrací (bot/booster) "
                 "a nelze ji přidělovat ručně.",
+                ephemeral=True,
+            )
+        if not self._may_grant(itx.user, role):
+            return await itx.response.send_message(
+                f"⛔ Roli **{role.name}** nemůžeš přidat: je výš než tvoje nejvyšší role "
+                "(nebo má právo Administrátor).",
                 ephemeral=True,
             )
         me = itx.guild.me
@@ -565,10 +586,21 @@ class OnboardingExtrasCog(commands.Cog):
                 f"Role **{role.name}** je spravovaná integrací a nelze ji přidělit ručně.",
                 ephemeral=True,
             )
+        if not self._may_grant(itx.user, role):
+            return await itx.response.send_message(
+                "⛔ Tuhle roli nemůžeš přidělit: je výš než tvoje nejvyšší role "
+                "(nebo má právo Administrátor).",
+                ephemeral=True,
+            )
         me = itx.guild.me
         if me is not None and role >= me.top_role:
             return await itx.response.send_message(
                 "Tuto roli nemůžu spravovat (je výš než moje role).", ephemeral=True
+            )
+        if database_service.pool is None:
+            # Without the row the reaper could never take the role back again.
+            return await itx.response.send_message(
+                "⚠️ Databáze je nedostupná, dočasnou roli teď nejde přidělit.", ephemeral=True
             )
 
         try:
@@ -626,6 +658,11 @@ class OnboardingExtrasCog(commands.Cog):
             return await itx.response.send_message("⛔ Jen pro adminy.", ephemeral=True)
         if itx.guild is None:
             return await itx.response.send_message("Jen na serveru.", ephemeral=True)
+        if not self._may_grant(itx.user, role):
+            return await itx.response.send_message(
+                "⛔ Tuhle roli nemůžeš spravovat: je výš než tvoje nejvyšší role.",
+                ephemeral=True,
+            )
         removed = await OnboardingExtrasQueries.cancel_temp_role(
             database_service.pool,
             guild_id=itx.guild.id,

@@ -1,33 +1,33 @@
-# bot/cogs/messages_cog.py
-#
-# Messages the server configures from the web (contract
-# docs/2026-07-28-db-kontrakt-web.md §3.2 and §7):
-#
-#   * welcome and goodbye message      — section ``messages.welcome`` / ``goodbye``
-#   * automatic roles on join          — section ``messages.autorole``, and that
-#     AS THE ONLY SOURCE: `onboarding_extras_cog` had its own table, both paths
-#     ran side by side and a newcomer got the union. Since 2026-07-28 only this
-#     cog hands out roles and the `/autorole` command writes here (see
-#     `migrate_legacy_autoroles`).
-#   * keyword reactions                — section ``messages.keywords``
-#   * scheduled and recurring messages — table ``scheduled_messages``
-#
-# WHY EVERYTHING IS IN ONE COG
-# ----------------------------
-# These are four features but one idea: "the web wrote a message, the bot sends it".
-# They share payload validation (§5.1), variable substitution, one channel
-# resolution path and one failure policy. Split into four cogs, those four copies
-# would drift apart.
-#
-# FAILURE POLICY (applies to the whole file)
-# ------------------------------------------
-#   * EVERYTHING IS OFF until the web turns it on. The cog always loads, but
-#     with the default configuration it sends nothing and assigns nothing.
-#   * Bad configuration is DATA, not an exception: an invalid regex, a deleted
-#     channel or a role above the bot mean a skipped rule and a log line.
-#   * A scheduled message never retries forever. An unusable payload or an
-#     impossible time disables the schedule and writes why into `last_error`, so
-#     the web can show it next to the row.
+"""Messages the server configures from the web (contract
+docs/database-contract.md §3.2 and §7):
+
+  * welcome and goodbye message      — section ``messages.welcome`` / ``goodbye``
+  * automatic roles on join          — section ``messages.autorole``, and that
+    AS THE ONLY SOURCE: `onboarding_extras_cog` had its own table, both paths
+    ran side by side and a newcomer got the union. Since 2026-07-28 only this
+    cog hands out roles and the `/autorole` command writes here (see
+    `migrate_legacy_autoroles`).
+  * keyword reactions                — section ``messages.keywords``
+  * scheduled and recurring messages — table ``scheduled_messages``
+
+WHY EVERYTHING IS IN ONE COG
+----------------------------
+These are four features but one idea: "the web wrote a message, the bot sends it".
+They share payload validation (§5.1), variable substitution, one channel
+resolution path and one failure policy. Split into four cogs, those four copies
+would drift apart.
+
+FAILURE POLICY (applies to the whole file)
+------------------------------------------
+  * EVERYTHING IS OFF until the web turns it on. The cog always loads, but
+    with the default configuration it sends nothing and assigns nothing.
+  * Bad configuration is DATA, not an exception: an invalid regex, a deleted
+    channel or a role above the bot mean a skipped rule and a log line.
+  * A scheduled message never retries forever. An unusable payload or an
+    impossible time disables the schedule and writes why into `last_error`, so
+    the web can show it next to the row.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -286,7 +286,8 @@ class MessagesCog(commands.Cog):
             if refuse_and_log(
                 getattr(channel, "id", None), getattr(self.bot, "config", None), kdo="Zprávy z webu"
             ):
-                return
+                # Callers unpack a 3-tuple; a configured honeypot never fixes itself.
+                return None, "kanál je chráněný, bot do něj nepíše", True
             message = await channel.send(allowed_mentions=_MENTIONS, **kwargs)
         except discord.Forbidden:
             return None, f"chybí oprávnění psát do kanálu {getattr(channel, 'id', '?')}", False
@@ -716,7 +717,9 @@ class MessagesCog(commands.Cog):
             run_at=row.get("run_at"),
             cron_expr=row.get("cron_expr"),
             interval_min=row.get("interval_min"),
-            last_run_at=now,
+            # Anchor on the slot that was due, not on the (up to 30 s later) poll
+            # time, so a recurring message does not drift by a poll per send.
+            last_run_at=due_at,
         )
         await ScheduledMessagesQueries.mark_sent(
             pool,

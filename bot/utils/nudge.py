@@ -1,21 +1,21 @@
-# bot/utils/nudge.py
-#
-# Wake-up signals for the bot's polling loops (docs/2026-07-28-kontrakt-ovladani.md,
-# section "Šťouch").
-#
-# The web talks to the bot through database queues, which is what makes the
-# control path survive a bot restart. The cost is latency: a moderator would
-# otherwise wait for the next poll. A nudge removes that wait WITHOUT becoming a
-# second source of truth — it carries no data, only "look at your queue now".
-#
-# Consequences of that design, all deliberate:
-#   * a lost nudge is harmless. The loop still fires on its own interval, so the
-#     web may fire and forget with a 1 s timeout and ignore any failure;
-#   * a duplicated nudge is harmless. The event is level-triggered and cleared
-#     by the waiter, so ten nudges collapse into one extra pass;
-#   * a nudge for an unknown target is refused here rather than silently
-#     dropped, so a typo in the web shows up as a 400 instead of "nothing
-#     happens, sometimes".
+"""Wake-up signals for the bot's polling loops (docs/bot-actions-contract.md,
+section "Šťouch").
+
+The web talks to the bot through database queues, which is what makes the
+control path survive a bot restart. The cost is latency: a moderator would
+otherwise wait for the next poll. A nudge removes that wait WITHOUT becoming a
+second source of truth — it carries no data, only "look at your queue now".
+
+Consequences of that design, all deliberate:
+  * a lost nudge is harmless. The loop still fires on its own interval, so the
+    web may fire and forget with a 1 s timeout and ignore any failure;
+  * a duplicated nudge is harmless. The event is level-triggered and cleared
+    by the waiter, so ten nudges collapse into one extra pass;
+  * a nudge for an unknown target is refused here rather than silently
+    dropped, so a typo in the web shows up as a 400 instead of "nothing
+    happens, sometimes".
+"""
+
 from __future__ import annotations
 
 import asyncio

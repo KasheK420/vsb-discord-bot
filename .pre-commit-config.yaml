@@ -1,5 +1,5 @@
 # Local hooks: `pip install pre-commit && pre-commit install`.
-# Versions match requirements-dev.txt, so hooks and CI format/lint identically.
+# Versions match requirements-dev.txt, so hooks and local runs format/lint identically.
 repos:
   - repo: https://github.com/psf/black-pre-commit-mirror
     rev: 26.5.1

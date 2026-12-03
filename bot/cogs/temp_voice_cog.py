@@ -1,20 +1,20 @@
-# bot/cogs/temp_voice_cog.py
-#
-# Temporary "join-to-create" voice channels (Discord-style temp VC).
-#
-# Flow:
-#   1. An admin sets a "hub" voice channel with /voicehub set <channel>.
-#   2. When any member joins that hub, the cog creates a personal temp voice
-#      channel ("🔊 {name}") in the hub's category, moves the member into it,
-#      and records it in `temp_voice_channels`.
-#   3. The temp channel's owner can manage it via the /voice command group
-#      (rename, limit, lock/unlock, kick).
-#   4. As soon as a temp channel becomes empty it is deleted and its row removed.
-#   5. On startup (cog_load) orphaned temp channels (empty or already deleted
-#      out-of-band) are cleaned up.
-#
-# Pure decision logic lives in bot/utils/temp_voice_logic.py (unit-tested).
-# All DB access tolerates a missing pool gracefully.
+"""Temporary "join-to-create" voice channels (Discord-style temp VC).
+
+Flow:
+  1. An admin sets a "hub" voice channel with /voicehub set <channel>.
+  2. When any member joins that hub, the cog creates a personal temp voice
+     channel ("🔊 {name}") in the hub's category, moves the member into it,
+     and records it in `temp_voice_channels`.
+  3. The temp channel's owner can manage it via the /voice command group
+     (rename, limit, lock/unlock, kick).
+  4. As soon as a temp channel becomes empty it is deleted and its row removed.
+  5. On startup (cog_load) orphaned temp channels (empty or already deleted
+     out-of-band) are cleaned up.
+
+Pure decision logic lives in bot/utils/temp_voice_logic.py (unit-tested).
+All DB access tolerates a missing pool gracefully.
+"""
+
 from __future__ import annotations
 
 import logging

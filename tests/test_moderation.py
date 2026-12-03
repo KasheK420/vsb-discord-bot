@@ -687,12 +687,9 @@ def _fresh_service():
 # Real enforcement: the action string actually reaching (or not reaching)
 # Discord. These use the REAL _execute_action.
 #
-# Not covered here, and worth knowing: SmartModerationService._ban_user and
-# ._kick_user have NO callers anywhere in bot/ — _execute_action routes "ban"
-# and "kick" to _request_human_action, and the actual ban/kick then happens in
+# Ban and kick are never executed autonomously: _execute_action routes them to
+# _request_human_action, and the actual ban/kick happens in
 # _StaffActionView.confirm (a button callback needing a real Interaction).
-# So there is nothing to assert about those two methods beyond the fact that
-# the automatic path never reaches them, which is what the tests below check.
 # --------------------------------------------------------------------------- #
 
 

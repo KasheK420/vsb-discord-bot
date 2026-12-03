@@ -23,6 +23,8 @@ def _row(row: Any) -> Row | None:
 
 
 class PriceWatchQueries:
+    """Static SQL helpers for products, subscriptions, snapshots and delivery claims."""
+
     @staticmethod
     async def ensure_schema(pool: asyncpg.Pool | None) -> None:
         if pool is None:

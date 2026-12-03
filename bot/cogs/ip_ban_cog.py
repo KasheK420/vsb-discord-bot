@@ -37,6 +37,16 @@ class IPBanCog(commands.Cog):
     async def cog_unload(self):
         await self.service.stop()
 
+    async def interaction_check(self, interaction: Interaction) -> bool:
+        """Server-side admin gate: ``default_permissions`` alone can be re-assigned in Discord."""
+        perms = getattr(interaction.user, "guild_permissions", None)
+        if interaction.guild is not None and perms is not None and perms.administrator:
+            return True
+        await interaction.response.send_message(
+            "⛔ Tento příkaz je jen pro administrátory.", ephemeral=True
+        )
+        return False
+
     ipban = app_commands.Group(
         name="ipban",
         description="IP address banlist for the web server",

@@ -1,17 +1,17 @@
-# bot/database/queries/gifpool_queries.py
-#
-# Persistence for the admin-curated "funny GIF pool". Staff add GIF URLs via the
-# /gifpool command group; the AI mention handler occasionally (see
-# config.ai_random_gif_chance) replies with a random GIF from this pool instead
-# of spending an AI call — a cheap, funny easter egg that saves tokens.
-#
-# A row is a single GIF URL scoped to a guild. There is no de-duplication beyond
-# the BIGSERIAL primary key, so an admin may add the same URL twice on purpose
-# (e.g. to weight it more heavily in the random draw).
-#
-# All methods tolerate ``pool is None`` gracefully so the bot keeps running when
-# the DB is unavailable (random() simply returns None → caller falls back to a
-# normal AI reply).
+"""Persistence for the admin-curated "funny GIF pool". Staff add GIF URLs via the
+/gifpool command group; the AI mention handler occasionally (see
+config.ai_random_gif_chance) replies with a random GIF from this pool instead
+of spending an AI call — a cheap, funny easter egg that saves tokens.
+
+A row is a single GIF URL scoped to a guild. There is no de-duplication beyond
+the BIGSERIAL primary key, so an admin may add the same URL twice on purpose
+(e.g. to weight it more heavily in the random draw).
+
+All methods tolerate ``pool is None`` gracefully so the bot keeps running when
+the DB is unavailable (random() simply returns None → caller falls back to a
+normal AI reply).
+"""
+
 from __future__ import annotations
 
 from typing import Any
@@ -78,15 +78,21 @@ class GifPoolQueries:
         """Delete pool rows by id or by url. Returns the number of rows removed
         (0 when the pool is unavailable or nothing matched).
 
-        When deleting by ``url`` you may pass ``guild_id`` to scope the deletion
-        to a single guild; otherwise all matching rows are removed.
+        Pass ``guild_id`` to scope the deletion to a single guild (by id or by
+        url); otherwise all matching rows are removed.
         """
         if pool is None:
             return 0
         if gif_id is None and url is None:
             return 0
         async with pool.acquire() as conn:
-            if gif_id is not None:
+            if gif_id is not None and guild_id is not None:
+                res = await conn.execute(
+                    "DELETE FROM gif_pool WHERE id = $1 AND guild_id = $2",
+                    int(gif_id),
+                    int(guild_id),
+                )
+            elif gif_id is not None:
                 res = await conn.execute("DELETE FROM gif_pool WHERE id = $1", int(gif_id))
             elif guild_id is not None:
                 res = await conn.execute(

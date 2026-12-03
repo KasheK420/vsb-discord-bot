@@ -1,13 +1,13 @@
-# bot/cogs/utility_cog.py
-#
-# MEE6-style utility commands as a new cog:
-#   * Polls     — /poll create|end, live vote counting via buttons (one vote/user,
-#                 toggle), persistent across restarts.
-#   * Reminders — /remind me|list|cancel; a tasks loop delivers
-#                 due reminders (DM with channel ping fallback).
-#   * Tags      — /tag get|raw|list, /tag-admin set|delete (mod) (custom commands).
-#
-# Giveaways live in a sibling cog (giveaway_cog.py) for clarity.
+"""MEE6-style utility commands as a new cog:
+  * Polls     — /poll create|end, live vote counting via buttons (one vote/user,
+                toggle), persistent across restarts.
+  * Reminders — /remind me|list|cancel; a tasks loop delivers
+                due reminders (DM with channel ping fallback).
+  * Tags      — /tag get|raw|list, /tag-admin set|delete (mod) (custom commands).
+
+Giveaways live in a sibling cog (giveaway_cog.py) for clarity.
+"""
+
 from __future__ import annotations
 
 import contextlib
@@ -391,8 +391,12 @@ class UtilityCog(commands.Cog):
             except Exception as e:
                 logger.warning(f"[Utility] reminder deliver failed id={r.get('id')}: {e}")
             finally:
-                # Always mark delivered to avoid an infinite redelivery loop.
-                await ReminderQueries.mark_delivered(database_service.pool, int(r["id"]))
+                # Always mark delivered to avoid an infinite redelivery loop. A DB
+                # error here must not escape: it would stop the whole task loop.
+                try:
+                    await ReminderQueries.mark_delivered(database_service.pool, int(r["id"]))
+                except Exception as e:
+                    logger.warning(f"[Utility] mark_delivered failed id={r.get('id')}: {e}")
 
     async def _deliver_reminder(self, r: dict) -> bool:
         """Deliver one reminder. Returns True if it reached the user somehow."""

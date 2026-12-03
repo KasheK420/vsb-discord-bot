@@ -1,19 +1,22 @@
-# bot/database/queries/self_roles_queries.py
-#
-# Persistence for SELECT-MENU (dropdown) self-role panels. This is a *separate*
-# feature from the button-based reaction-role panels (reaction_role_panels table)
-# and intentionally uses its own table so the two never collide.
-#
-# A "menu" is a single bot message carrying one persistent ``discord.ui.Select``.
-# The select offers a list of roles; picking/unpicking options toggles those
-# roles on the member, respecting the configured min/max selection bounds.
-#
-# We store the candidate role ids as a JSONB array. The select's custom_id only
-# needs the message_id (``srm:<message_id>``) — the role list is rebuilt from the
-# DB on restart, which is why we persist role_ids + their labels.
-#
-# All methods tolerate ``pool is None`` gracefully so the bot keeps running when
-# the DB is unavailable.
+"""
+bot/database/queries/self_roles_queries.py
+
+Persistence for SELECT-MENU (dropdown) self-role panels. This is a *separate*
+feature from the button-based reaction-role panels (reaction_role_panels table)
+and intentionally uses its own table so the two never collide.
+
+A "menu" is a single bot message carrying one persistent ``discord.ui.Select``.
+The select offers a list of roles; picking/unpicking options toggles those
+roles on the member, respecting the configured min/max selection bounds.
+
+We store the candidate role ids as a JSONB array. The select's custom_id only
+needs the message_id (``srm:<message_id>``) — the role list is rebuilt from the
+DB on restart, which is why we persist role_ids + their labels.
+
+All methods tolerate ``pool is None`` gracefully so the bot keeps running when
+the DB is unavailable.
+"""
+
 from __future__ import annotations
 
 import json

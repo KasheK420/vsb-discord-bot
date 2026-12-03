@@ -1,26 +1,21 @@
-# bot/database/queries/ai_prefs_queries.py
-#
-# Persistence for per-user AI preferences (currently the explicit reply
-# language set via /ai lang). AIService keeps an in-memory mirror
-# (user_language_pref) and uses this module as a lazy-loaded, write-through
-# store so the preference survives redeploys (Watchtower restarts the
-# container often, which previously wiped all language preferences).
-#
-# Schema (one row per user):
-#
-#   ai_user_prefs(
-#     user_id   TEXT PRIMARY KEY,  -- discord user id (string)
-#     language  TEXT NOT NULL      -- 'cs' | 'sk' | 'pl' | 'en'
-#   )
-#
-# All methods tolerate ``pool is None`` gracefully so the bot keeps working
-# (memory-only preferences) even when the database is unavailable.
+"""Persistence for per-user AI preferences: reply language, long-term memory and direct mode.
+
+AIService keeps an in-memory mirror (user_language_pref) and uses this module as a
+lazy-loaded, write-through store so preferences survive redeploys.
+
+One ``ai_user_prefs`` row per user (``user_id`` is the Discord id as text); see
+``ensure_schema`` for the columns. All methods tolerate ``pool is None`` so the bot
+keeps working (memory-only preferences) even when the database is unavailable.
+"""
+
 from __future__ import annotations
 
 import asyncpg
 
 
 class AIPrefsQueries:
+    """Static query helpers for the ``ai_user_prefs`` table."""
+
     @staticmethod
     async def ensure_schema(pool: asyncpg.Pool | None) -> None:
         """Create/upgrade the ai_user_prefs table. No-op without a pool.

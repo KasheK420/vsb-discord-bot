@@ -995,6 +995,16 @@ class HoneypotCog(commands.Cog):
 
     # ---------------- admin commands ----------------
 
+    async def interaction_check(self, interaction: Interaction) -> bool:
+        """Server-side staff gate: ``default_permissions`` alone can be re-assigned in Discord."""
+        perms = getattr(interaction.user, "guild_permissions", None)
+        if interaction.guild is not None and has_staff_permissions(perms):
+            return True
+        await interaction.response.send_message(
+            "⛔ Tento příkaz je jen pro moderátory.", ephemeral=True
+        )
+        return False
+
     honeypot = app_commands.Group(
         name="honeypot",
         description="Manage the anti-spam honeypot channel",

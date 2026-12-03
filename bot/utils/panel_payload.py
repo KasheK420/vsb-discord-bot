@@ -1,20 +1,23 @@
-# bot/utils/panel_payload.py
-#
-# Validation + normalization of the panel payloads the web writes into
-# ``panel_publish_queue`` (contract docs/2026-07-28-db-kontrakt-web.md §5).
-#
-# WHY IT IS A SEPARATE, DISCORD-FREE MODULE
-# -----------------------------------------
-# The web's MEE6-style editor can produce anything: a 9000-character embed, six
-# component rows, a select with 40 options, a ``javascript:`` link. Discord
-# answers those with a 400 and a JSON blob nobody can read. So every structural
-# limit is checked HERE, before a single API call, and a rejected payload
-# becomes ``status='failed'`` with a Czech sentence the editor can show next to
-# the offending field — never an exception and never a crashed loop.
-#
-# The output ("spec") is already shaped the way discord.py wants it: the embed
-# part is a dict for ``discord.Embed.from_dict`` and the component part is a
-# flat list of rows the cog turns into a persistent View.
+"""
+bot/utils/panel_payload.py
+
+Validation + normalization of the panel payloads the web writes into
+``panel_publish_queue`` (contract docs/database-contract.md §5).
+
+WHY IT IS A SEPARATE, DISCORD-FREE MODULE
+-----------------------------------------
+The web's MEE6-style editor can produce anything: a 9000-character embed, six
+component rows, a select with 40 options, a ``javascript:`` link. Discord
+answers those with a 400 and a JSON blob nobody can read. So every structural
+limit is checked HERE, before a single API call, and a rejected payload
+becomes ``status='failed'`` with a Czech sentence the editor can show next to
+the offending field — never an exception and never a crashed loop.
+
+The output ("spec") is already shaped the way discord.py wants it: the embed
+part is a dict for ``discord.Embed.from_dict`` and the component part is a
+flat list of rows the cog turns into a persistent View.
+"""
+
 from __future__ import annotations
 
 import re

@@ -301,3 +301,58 @@ def test_hol_cashout_after_guess_works(economy, monkeypatch):
     asyncio.run(view.cashout(FakeInteraction(42)))
     assert economy.awarded == int(1000 * expected_step)
     assert view.ended is True
+
+
+# --------------------------------------------------------------------------- #
+# 3) RPS / lottery robustness
+# --------------------------------------------------------------------------- #
+
+
+def test_rps_failure_after_payout_cannot_be_retried_for_a_second_payout(economy, monkeypatch):
+    """If something raises after the payout, a second click must not pay again."""
+    view = cc.RPSView(CasinoCog.__new__(CasinoCog), user_id=42, bet=10)
+    monkeypatch.setattr(cc.secrets, "choice", lambda _c: "scissors")  # rock beats scissors
+
+    async def _no_sleep(_d):
+        return None
+
+    monkeypatch.setattr(cc.asyncio, "sleep", _no_sleep)
+
+    calls = {"n": 0}
+    original = economy.award_points
+
+    async def _award_then_boom(pool, user_id, amount, meta=""):
+        await original(pool, user_id, amount, meta)
+        calls["n"] += 1
+        raise RuntimeError("db hiccup after payout")
+
+    monkeypatch.setattr(economy, "award_points", _award_then_boom)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(view._resolve(FakeInteraction(42), "rock"))
+    asyncio.run(view._resolve(FakeInteraction(42), "rock"))  # the retry click
+
+    assert calls["n"] == 1
+
+
+def test_lottery_draw_survives_a_failed_payout_and_keeps_the_round(economy, monkeypatch):
+    cog = CasinoCog.__new__(CasinoCog)
+    cog.lottery_pool = 100
+    cog.lottery_tickets = {1: 3, 2: 1}
+    cog.lottery_interval_minutes = 1
+    cog.lottery_announce_channel_id = 0
+    cog.channel_id = 0
+
+    attempts = {"n": 0}
+
+    async def _boom(*a, **k):
+        attempts["n"] += 1
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(economy, "award_points", _boom)
+
+    asyncio.run(CasinoCog.draw_lottery.coro(cog))
+
+    assert attempts["n"] == 1  # the draw really ran and the payout was attempted
+    assert cog.lottery_pool == 100
+    assert cog.lottery_tickets == {1: 3, 2: 1}

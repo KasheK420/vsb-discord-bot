@@ -38,6 +38,7 @@ class PriceSourceError(RuntimeError):
 
 
 def validate_product_url(url: str) -> str:
+    """Return the canonical Kupi product URL or raise ValueError (SSRF guard: https, host and path pinned)."""
     if not isinstance(url, str) or len(url) > 250:
         raise ValueError("Použijte adresu produktu https://www.kupi.cz/sleva/produkt")
     parsed = urlsplit(url)
@@ -243,6 +244,8 @@ def _restore_offer(data: dict) -> Offer:
 
 
 class KupiPriceSource:
+    """Downloads a Kupi product page and parses it in a killable child process."""
+
     def __init__(self, *, total_timeout: float = 25, max_bytes: int = MAX_BYTES):
         self.total_timeout, self.max_bytes = total_timeout, max_bytes
 

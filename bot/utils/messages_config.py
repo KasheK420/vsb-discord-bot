@@ -1,25 +1,25 @@
-# bot/utils/messages_config.py
-#
-# The ``messages`` section in `bot_config` (contract docs/2026-07-28-db-kontrakt-web.md
-# §3.2): welcome and goodbye messages, automatic roles on join and keyword
-# reactions.
-#
-# SAME PATTERN AS `economy`
-# -------------------------
-# The cog registers the section via ``BotConfigService.register_defaults``, which
-# puts the key on the overlay whitelist and also into the `effective.*` mirror, so
-# the web sees what the bot actually uses. This module is the pure part: it takes
-# whatever the web wrote and returns a complete, safe configuration. It never
-# raises and never returns a half-filled dict, so callers can index it without
-# `.get()`.
-#
-# DEFAULTS = EVERYTHING OFF
-# -------------------------
-# The bot runs in production and this section can post messages to public
-# channels and hand out roles. If anything were "sensibly" enabled right after
-# deployment, the server's behaviour would change without anyone deciding so.
-# Every switch is therefore ``false`` and every list empty; only the web turns
-# them on.
+"""The ``messages`` section in `bot_config` (contract docs/database-contract.md
+§3.2): welcome and goodbye messages, automatic roles on join and keyword
+reactions.
+
+SAME PATTERN AS `economy`
+-------------------------
+The cog registers the section via ``BotConfigService.register_defaults``, which
+puts the key on the overlay whitelist and also into the `effective.*` mirror, so
+the web sees what the bot actually uses. This module is the pure part: it takes
+whatever the web wrote and returns a complete, safe configuration. It never
+raises and never returns a half-filled dict, so callers can index it without
+`.get()`.
+
+DEFAULTS = EVERYTHING OFF
+-------------------------
+The bot runs in production and this section can post messages to public
+channels and hand out roles. If anything were "sensibly" enabled right after
+deployment, the server's behaviour would change without anyone deciding so.
+Every switch is therefore ``false`` and every list empty; only the web turns
+them on.
+"""
+
 from __future__ import annotations
 
 import re

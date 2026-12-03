@@ -48,6 +48,8 @@ def _active(offers: list[Offer], today: date) -> list[Offer]:
 
 
 class PriceLookupService:
+    """Cached, rate-limited read access to the built-in Monster/Kofola offers."""
+
     def __init__(self, price_service: PriceWatchService) -> None:
         self.price_service = price_service
         self._locks = {key: asyncio.Lock() for key in BUILTIN_URLS}

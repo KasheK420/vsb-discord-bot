@@ -1,19 +1,19 @@
-# bot/cogs/events_cog.py
-#
-# Events / deadlines for the VŠB community (exams, dates, happenings).
-#
-# The team creates an event with ``/event-admin create`` using an absolute date in the
-# format ``YYYY-MM-DD HH:MM`` (interpreted as Europe/Prague local time). The bot posts
-# an embed with RSVP buttons (Půjdu / Nepůjdu / Možná) and shows live attendee counts.
-#
-# Automatic reminders (by default 24h and 1h before) are handled by a background
-# tasks loop that checks for "due" reminders every 60 s and pings attendees in the
-# event's channel. Once the event has taken place it is marked as past and the
-# embed turns grey.
-#
-# Persistence: tables events + event_rsvps (see events_queries). The RSVP buttons
-# have a static custom_id ("event_rsvp:<status>"), so a single persistent view
-# re-attaches to all active event messages after a restart.
+"""Events / deadlines for the VŠB community (exams, dates, happenings).
+
+The team creates an event with ``/event-admin create`` using an absolute date in the
+format ``YYYY-MM-DD HH:MM`` (interpreted as Europe/Prague local time). The bot posts
+an embed with RSVP buttons (Půjdu / Nepůjdu / Možná) and shows live attendee counts.
+
+Automatic reminders (by default 24h and 1h before) are handled by a background
+tasks loop that checks for "due" reminders every 60 s and pings attendees in the
+event's channel. Once the event has taken place it is marked as past and the
+embed turns grey.
+
+Persistence: tables events + event_rsvps (see events_queries). The RSVP buttons
+have a static custom_id ("event_rsvp:<status>"), so a single persistent view
+re-attaches to all active event messages after a restart.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -37,6 +37,7 @@ from bot.utils.events_logic import (
     count_rsvps,
     is_event_past,
     is_reminder_due,
+    is_reminder_stale,
     parse_event_datetime,
     parse_reminder_offsets,
     prague_tz,
@@ -449,7 +450,10 @@ class EventsCog(commands.Cog):
                         if off in fired:
                             continue
                         if is_reminder_due(fire_at, now):
-                            await self._send_reminder(event, off)
+                            # Overdue (bot was down, or the event was created after
+                            # this offset): record it as fired without a wrong message.
+                            if not is_reminder_stale(fire_at, now):
+                                await self._send_reminder(event, off)
                             await EventQueries.mark_fired(pool, int(event["id"]), off)
                 else:
                     # The event is over → mark it as past and grey out the embed.

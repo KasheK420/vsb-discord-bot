@@ -10,7 +10,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, tzinfo
+from datetime import UTC, datetime, tzinfo
 from pathlib import PurePosixPath
 from random import Random
 from typing import Any
@@ -361,7 +361,6 @@ class Daily18Cog(commands.Cog):
         self._rating_pending_edits: dict[int, asyncio.Task[None]] = {}
         self._rating_clock = time.monotonic
         self._rating_now = lambda: datetime.now(UTC)
-        self._last_retention_cleanup: date | None = None
         self._learning_failure_logged: set[tuple[int, str]] = set()
 
     async def cog_load(self) -> None:

@@ -110,6 +110,8 @@ def period_bounds(now: datetime | None = None, cycle_day: int = 1) -> tuple[date
 
 
 class AIBudgetService:
+    """Facade over the durable ledger: reserve before a call, settle after, fail closed."""
+
     def __init__(self, *, pool_getter: Callable[[], Any] | None = None, config: Any = None) -> None:
         self._pool_getter = pool_getter
         self.config = config

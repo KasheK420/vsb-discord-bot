@@ -11,7 +11,7 @@ import logging
 import os
 import time
 import traceback
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
@@ -19,6 +19,11 @@ import discord
 from discord import Color, Embed
 
 logger = logging.getLogger(__name__)
+
+
+def _utcnow() -> datetime:
+    """Naive UTC "now" — matches ``bot.startup_time`` and the in-memory stats it is compared to."""
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _env_flag(name: str, default: bool = True) -> bool:
@@ -305,7 +310,7 @@ class EmbedLogger:
             "logs_failed": 0,
             "logs_by_level": {level.name: 0 for level in LogLevel},
             "logs_by_service": {},
-            "start_time": datetime.utcnow(),
+            "start_time": _utcnow(),
         }
 
         # Rate limiting to prevent spam
@@ -348,8 +353,6 @@ class EmbedLogger:
         self._flush_jobs: list[tuple[LogCategory, str, str]] = []
         # How much we let through to Discord - see discord_log_policy.
         self.log_profile: str = os.getenv("DISCORD_LOG_PROFILE", "essential")
-        # Run panel state - filled during startup as services come up.
-        self._beh_stav: dict[str, Any] = {}
         # The overview panel can be turned off if it gets in the way. On by
         # default - it replaces 1,670 messages a day, it does not add to them.
         self._panel_prehled: bool = _env_flag("LOG_PANEL_PREHLED", default=True)
@@ -537,7 +540,7 @@ class EmbedLogger:
 
     def _should_rate_limit(self, content_hash: str) -> bool:
         """Check if message should be rate limited"""
-        now = datetime.utcnow()
+        now = _utcnow()
 
         # Clean old messages (older than 1 minute)
         self.rate_limit["messages"] = [
@@ -974,20 +977,6 @@ class EmbedLogger:
                 self._threads[category] = th
             return th
 
-    def _target_for(self, category: LogCategory):
-        """
-        Synchronous send-target lookup: the cached thread if one has already been
-        resolved/created, otherwise the main admin channel (graceful fallback).
-
-        NOTE: lazy creation happens in the async send path via
-        :meth:`_target_for_async` before this is used. This sync variant is kept
-        for backwards compatibility and never triggers thread creation.
-        """
-        th = self._threads.get(category)
-        if th is not None:
-            return th
-        return self.admin_channel
-
     async def _target_for_async(self, category: LogCategory):
         """
         Async send-target lookup that triggers lazy thread creation on first use.
@@ -1307,7 +1296,7 @@ class EmbedLogger:
             title=f"{emoji} {title}",
             description=description[:2000] if description else None,  # Discord limit
             color=color,
-            timestamp=datetime.utcnow(),
+            timestamp=datetime.now(UTC),
         )
 
         # Track statistics
@@ -1414,7 +1403,7 @@ class EmbedLogger:
                 "User ID": f"`{user_id}`",
                 "Status": "⏳ Processing...",
                 "Provider": "VSB SSO",
-                "Time": datetime.utcnow().strftime("%H:%M:%S UTC"),
+                "Time": _utcnow().strftime("%H:%M:%S UTC"),
             },
         )
 
@@ -1493,9 +1482,7 @@ class EmbedLogger:
         if affiliations:
             embed.add_field(name="Affiliations", value=", ".join(affiliations), inline=False)
 
-        embed.set_footer(
-            text=f"VSB SSO • Completed at {datetime.utcnow().strftime('%H:%M:%S UTC')}"
-        )
+        embed.set_footer(text=f"VSB SSO • Completed at {_utcnow().strftime('%H:%M:%S UTC')}")
         embed.set_thumbnail(url="https://cdn.discordapp.com/attachments/1/1/success.png")
 
         await self._finalize_pending_auth_embed(user_id, embed)
@@ -1515,7 +1502,7 @@ class EmbedLogger:
                 "User ID": f"`{user_id}`",
                 "Status": "❌ Failed",
                 "Failure Reason": f"```{reason}```",
-                "Time": datetime.utcnow().strftime("%H:%M:%S UTC"),
+                "Time": _utcnow().strftime("%H:%M:%S UTC"),
             },
         )
 
@@ -1534,7 +1521,7 @@ class EmbedLogger:
             inline=False,
         )
 
-        embed.set_footer(text=f"VSB SSO • Failed at {datetime.utcnow().strftime('%H:%M:%S UTC')}")
+        embed.set_footer(text=f"VSB SSO • Failed at {_utcnow().strftime('%H:%M:%S UTC')}")
 
         await self._finalize_pending_auth_embed(user_id, embed)
 
@@ -1556,37 +1543,6 @@ class EmbedLogger:
             fields=fields,
         )
 
-    async def log_service_event(
-        self,
-        service_name: str,
-        event_type: str,
-        description: str,
-        level: LogLevel = LogLevel.INFO,
-        details: dict[str, Any] | None = None,
-    ):
-        """Log service-specific events"""
-        embed = self._create_base_embed(
-            title=f"[{service_name}] {event_type}", description=description, level=level
-        )
-
-        if details:
-            self._add_fields_to_embed(embed, details)
-
-        embed.set_footer(text=f"{service_name} Service Monitor")
-
-        # Track service-specific statistics
-        if service_name not in self.stats["logs_by_service"]:
-            self.stats["logs_by_service"][service_name] = 0
-        self.stats["logs_by_service"][service_name] += 1
-
-        await self._route(
-            infer_category(service_name),
-            embed,
-            dedup_title=f"[{service_name}] {event_type}",
-            dedup_key=f"service_{service_name}_{event_type}".lower().replace(" ", "_"),
-            level=level,
-        )
-
     async def log_database_operation(
         self, operation: str, table: str, affected_rows: int = 0, details: str | None = None
     ):
@@ -1603,7 +1559,7 @@ class EmbedLogger:
                 "Operation": operation,
                 "Table": f"`{table}`",
                 "Affected Rows": str(affected_rows),
-                "Timestamp": datetime.utcnow().strftime("%H:%M:%S UTC"),
+                "Timestamp": _utcnow().strftime("%H:%M:%S UTC"),
             },
         )
 
@@ -1654,7 +1610,7 @@ class EmbedLogger:
             {
                 "Service": service,
                 "Error Type": f"`{error_type}`",
-                "Timestamp": datetime.utcnow().strftime("%H:%M:%S UTC"),
+                "Timestamp": _utcnow().strftime("%H:%M:%S UTC"),
                 "Error ID": f"`{fp}`",
             },
         )
@@ -1728,7 +1684,7 @@ class EmbedLogger:
                 "Moderator": f"<@{moderator_id}>",
                 "Target": f"<@{target_id}>",
                 "Action": action,
-                "Timestamp": datetime.utcnow().strftime("%H:%M:%S UTC"),
+                "Timestamp": _utcnow().strftime("%H:%M:%S UTC"),
             },
         )
 
@@ -1772,7 +1728,7 @@ class EmbedLogger:
         base_fields = {
             "Event Type": event_type,
             "Severity": severity.title(),
-            "Timestamp": datetime.utcnow().strftime("%H:%M:%S UTC"),
+            "Timestamp": _utcnow().strftime("%H:%M:%S UTC"),
         }
 
         if user_id:
@@ -1793,46 +1749,6 @@ class EmbedLogger:
         )
 
     # --------------- Performance & Monitoring ---------------
-
-    async def log_performance_metric(
-        self,
-        operation: str,
-        duration: float,
-        success: bool = True,
-        additional_metrics: dict[str, Any] | None = None,
-    ):
-        """Log performance metrics for monitoring"""
-        level = LogLevel.SUCCESS if success else LogLevel.WARNING
-
-        embed = self._create_base_embed(
-            title="⚡ Performance Metric",
-            description=f"Operation performance recorded: **{operation}**",
-            level=level,
-        )
-
-        status = "✅ Success" if success else "⚠️ Issues detected"
-
-        self._add_fields_to_embed(
-            embed,
-            {
-                "Operation": operation,
-                "Duration": f"{duration:.3f}s",
-                "Status": status,
-                "Timestamp": datetime.utcnow().strftime("%H:%M:%S UTC"),
-            },
-        )
-
-        if additional_metrics:
-            self._add_fields_to_embed(embed, additional_metrics)
-
-        embed.set_footer(text="Performance Monitor • Real-time metrics")
-        await self._route(
-            LogCategory.SYSTEM,
-            embed,
-            dedup_title="Performance Metric",
-            dedup_key=f"perf_{operation}".lower().replace(" ", "_"),
-            level=level,
-        )
 
     # --------------- Custom & Generic Logging ---------------
 
@@ -1922,7 +1838,7 @@ class EmbedLogger:
             "Command": f"/{command}",
             "User": f"<@{actor_id}>",
             "Result": "✅ Success" if succeeded else "❌ Failed",
-            "Timestamp": datetime.utcnow().strftime("%H:%M:%S UTC"),
+            "Timestamp": _utcnow().strftime("%H:%M:%S UTC"),
         }
 
         if scope:
@@ -1964,26 +1880,11 @@ class EmbedLogger:
             fields=fields,
         )
 
-    async def log_info(
-        self,
-        title: str,
-        description: str,
-        fields: list[tuple] | dict[str, Any] | None = None,
-    ):
-        """Log informational events"""
-        await self.log_custom(
-            service="System",
-            title=title,
-            description=description,
-            level=LogLevel.INFO,
-            fields=fields,
-        )
-
     # --------------- Statistics & Health ---------------
 
     async def get_logging_stats(self) -> dict[str, Any]:
         """Get comprehensive logging statistics"""
-        uptime = (datetime.utcnow() - self.stats["start_time"]).total_seconds()
+        uptime = (_utcnow() - self.stats["start_time"]).total_seconds()
 
         return {
             "uptime_seconds": uptime,
@@ -2012,29 +1913,6 @@ class EmbedLogger:
                 "channel_resolved": self.admin_channel is not None,
             },
         }
-
-    async def log_stats_summary(self):
-        """Log current logging system statistics"""
-        stats = await self.get_logging_stats()
-
-        await self.log_custom(
-            service="Logging System",
-            title="Statistics Summary",
-            description="Current logging system performance and usage statistics",
-            level=LogLevel.INFO,
-            fields={
-                "Uptime": stats["uptime_formatted"],
-                "Logs Sent": f"{stats['total_logs_sent']} (Success: {stats['success_rate']}%)",
-                "Failed Logs": str(stats["total_logs_failed"]),
-                "Most Active Level": max(stats["logs_by_level"], key=stats["logs_by_level"].get),
-                "Services Tracked": str(len(stats["logs_by_service"])),
-                "Channel Status": (
-                    "✅ Connected"
-                    if stats["channel_status"]["channel_resolved"]
-                    else "❌ Disconnected"
-                ),
-            },
-        )
 
     async def health_check(self) -> bool:
         """Check logging system health"""
@@ -2147,7 +2025,7 @@ class EmbedLogger:
         start = getattr(self.bot, "startup_time", None)
         if start is not None:
             with contextlib.suppress(Exception):
-                data["uptime_s"] = (datetime.utcnow() - start).total_seconds()
+                data["uptime_s"] = (_utcnow() - start).total_seconds()
 
         with contextlib.suppress(Exception):
             guild = next(iter(getattr(self.bot, "guilds", []) or []), None)
@@ -2213,7 +2091,7 @@ class EmbedLogger:
         start = getattr(self.bot, "startup_time", None)
         if start is not None:
             with contextlib.suppress(Exception):
-                data["uptime_s"] = (datetime.utcnow() - start).total_seconds()
+                data["uptime_s"] = (_utcnow() - start).total_seconds()
 
         with contextlib.suppress(Exception):
             data.update(await LogPanelQueries.verejna_cisla(self._db_pool()))

@@ -168,8 +168,8 @@ class HallOfFameCog(commands.Cog):
             )
             if cid
         }
-        # Owner-excluded channels (e.g. 690424189173235763); threads inherit
-        # this through is_public_source's parent check.
+        # Owner-excluded channels; threads inherit this through is_public_source's
+        # parent check.
         self.excluded.update(
             int(cid) for cid in (getattr(cfg, "hall_of_fame_excluded_channel_ids", None) or [])
         )
@@ -454,6 +454,12 @@ class HallOfFameCog(commands.Cog):
         if not self.enabled:
             await interaction.followup.send(
                 "Síň slávy je vypnutá (HALL_OF_FAME_ENABLED).", ephemeral=True
+            )
+            return
+        # The source channel may have turned private/NSFW since the proposal was made.
+        if not is_public_source(channel, self.excluded):
+            await interaction.followup.send(
+                "Zpráva už není z veřejného kanálu, do Síně slávy nepůjde.", ephemeral=True
             )
             return
         posted = await self._post_to_hof(message, int(proposal["reactors"]), source="approved")

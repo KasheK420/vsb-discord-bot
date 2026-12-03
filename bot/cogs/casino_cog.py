@@ -1,4 +1,5 @@
-# bot/cogs/casino_cog.py
+"""Casino games (blackjack, roulette, mines, crash, ...) and the lottery, played with economy points."""
+
 from __future__ import annotations
 
 import asyncio
@@ -211,17 +212,32 @@ class CasinoCog(commands.Cog):
         self.lottery_tickets = {}
         self.lottery_pool = 0
 
-        # weighted pick (secrets-backed, money outcome)
-        population = [uid for (uid, cnt) in tickets for _ in range(cnt)]
-        winner = secrets.choice(population)
+        # weighted pick (secrets-backed, money outcome); walk the cumulative
+        # counts instead of materialising one list entry per ticket
+        total_tickets = sum(cnt for _, cnt in tickets)
+        roll = secrets.randbelow(total_tickets)
+        winner = tickets[-1][0]
+        for uid, cnt in tickets:
+            if roll < cnt:
+                winner = uid
+                break
+            roll -= cnt
         prize = int(pool_snapshot * 0.9)  # 90% to winner, 10% carries over
         carry = pool_snapshot - prize
 
         # pay
         if prize > 0:
-            await EconomyQueries.award_points(
-                database_service.pool, winner, prize, meta="lottery:win"
-            )
+            try:
+                await EconomyQueries.award_points(
+                    database_service.pool, winner, prize, meta="lottery:win"
+                )
+            except Exception:
+                # Payout failed (DB hiccup): restore the round so tickets and pool
+                # are not lost, and keep the loop alive for the next tick.
+                for uid, cnt in tickets:
+                    self.lottery_tickets[uid] = self.lottery_tickets.get(uid, 0) + cnt
+                self.lottery_pool += pool_snapshot
+                return
 
         # announce
         chan_id = self.lottery_announce_channel_id or self.channel_id
@@ -571,14 +587,6 @@ class CasinoCog(commands.Cog):
         await itx.response.send_message(embed=emb, ephemeral=True)
 
 
-def _coming(name: str) -> discord.Embed:
-    return discord.Embed(
-        title=f"{name}",
-        description="🎯 Připravujeme plnou verzi s tlačítkovým ovládáním a animacemi.",
-        color=discord.Color.blurple(),
-    )
-
-
 # ================= BLACKJACK VIEW =================
 class BlackjackView(_SafeView):
     def __init__(self, cog: CasinoCog, user_id: int, initial_bet: int):
@@ -856,9 +864,11 @@ class RPSView(_SafeView):
         if self._processing or self._done:
             return
         self._processing = True
+        # Mark done up front: if anything after the payout raises (e.g. a DB read
+        # for the balance), a retry click must not pay the same round again.
+        self._done = True
         try:
             await self._resolve_inner(itx, player)
-            self._done = True
         finally:
             self._processing = False
 
@@ -935,9 +945,10 @@ class CoinflipView(_SafeView):
         if self._processing or self._done:
             return
         self._processing = True
+        # Mark done up front so a failure after the payout cannot be retried.
+        self._done = True
         try:
             await self._flip_inner(itx, pick)
-            self._done = True
         finally:
             self._processing = False
 
@@ -1165,7 +1176,6 @@ class MinesView(_SafeView):
 class RouletteView(_SafeView):
     REDS: ClassVar[set[int]] = {1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36}
     BLACKS = set(range(1, 37)) - REDS
-    GREEN: ClassVar[set[int]] = {0}
 
     def __init__(self, cog: CasinoCog, user_id: int, balance: int, unit_bet: int = 10):
         super().__init__(timeout=300)
@@ -1680,6 +1690,9 @@ class CrashView(_SafeView):
         # increment ~ every 0.6s
         while self.running and not self.stopped:
             await asyncio.sleep(0.6)
+            if self.stopped:
+                # Cashed out while sleeping: don't overwrite the cashout message.
+                return
             self.current *= 1.07  # growth step
             if self.current >= self.crash_at:
                 # crash

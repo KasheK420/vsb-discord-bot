@@ -1,16 +1,16 @@
-# bot/database/queries/daily18_queries.py
-#
-# State of the daily posts to the 18+ channels: what has been sent and when last.
-#
-# Both must survive a restart. If they lived in memory, every deployment (and
-# Watchtower may deploy several times a day) would forget that something was
-# already posted today, and the channel would get several posts in a row. That is
-# exactly the kind of bug nobody recognises as a bug: it just looks like "the bot
-# is somehow spamming today".
-#
-# Read-only and cleanup helpers tolerate ``pool is None``. The actual post and the
-# vote write require the database and fail explicitly without it; the right
-# direction is to send/store nothing rather than produce non-authoritative state.
+"""State of the daily posts to the 18+ channels: what has been sent and when last.
+
+Both must survive a restart. If they lived in memory, every deployment (and
+Watchtower may deploy several times a day) would forget that something was
+already posted today, and the channel would get several posts in a row. That is
+exactly the kind of bug nobody recognises as a bug: it just looks like "the bot
+is somehow spamming today".
+
+Read-only and cleanup helpers tolerate ``pool is None``. The actual post and the
+vote write require the database and fail explicitly without it; the right
+direction is to send/store nothing rather than produce non-authoritative state.
+"""
+
 from __future__ import annotations
 
 import hashlib

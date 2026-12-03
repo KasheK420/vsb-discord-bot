@@ -37,11 +37,11 @@ from bot.utils.temp_voice_logic import (
 
 
 def test_temp_channel_name_basic():
-    assert temp_channel_name("Lukas") == "🔊 Lukas"
+    assert temp_channel_name("Jan") == "🔊 Jan"
 
 
 def test_temp_channel_name_collapses_and_trims_whitespace():
-    assert temp_channel_name("  Lukas   Majoros  ") == "🔊 Lukas Majoros"
+    assert temp_channel_name("  Jan   Novák  ") == "🔊 Jan Novák"
 
 
 @pytest.mark.parametrize("bad", ["", "   ", None])

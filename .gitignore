@@ -173,7 +173,7 @@ cython_debug/
 .idea/
 discord.log
 
-# Local secret/notes scratch files (NEVER commit) — see overhaul design 2026-05-31
+# Local secret/notes scratch files (NEVER commit)
 /s
 *.secret
 secrets*
@@ -186,3 +186,17 @@ _fonttest.png
 
 # Local isolated feature worktrees
 .worktrees/
+
+# Environment files: everything except the template
+.env*
+!.env.example
+
+# Runtime data, logs and backups (never commit)
+logs/
+bot.log
+data/
+backups/
+
+# Tool caches
+.ruff_cache/
+.claude/

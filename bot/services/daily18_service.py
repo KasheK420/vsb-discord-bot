@@ -1,34 +1,34 @@
-# bot/services/daily18_service.py
-#
-# Content sources for the daily posts in the 18+ rooms.
-#
-# This file only fetches data. **Deciding what may go out does not happen
-# here**: it lives in `bot/utils/daily18_logic.py`, because that is the only part
-# that can be tested without the network, and also the only one where a bug
-# would have real consequences. The service calls the filter, but does not know
-# its rules and cannot bypass them.
-#
-# What was measured on 2026-08-03 on the production server
-# --------------------------------------------------------
-# Most guides to "free NSFW APIs" point to services that no longer work.
-# Verified with curl from the production host:
-#
-#   danbooru.donmai.us   200, no key, returns complete tags     ← main source
-#   konachan.com         200, no key                            ← fallback
-#   yande.re             200, no key                            ← fallback
-#   rule34.xxx           "Missing authentication": key required
-#   gelbooru.com         401: key required
-#   waifu.pics           domain does not resolve
-#   waifu.im             Cloudflare 403 (JS challenge)
-#   nekos.life           500
-#
-# Hence three booru sources and rotation between them: when one goes down or
-# tightens its terms (which evidently happens), two remain.
-#
-# Danbooru has one more property that matters for its place in the order: for
-# anonymous users it hides `file_url` on about 4 % of posts (measured on a
-# sample of 300). That is not a bug, it just means another post sometimes has to
-# be tried; see `POKUSU`.
+"""Content sources for the daily posts in the 18+ rooms.
+
+This file only fetches data. **Deciding what may go out does not happen
+here**: it lives in `bot/utils/daily18_logic.py`, because that is the only part
+that can be tested without the network, and also the only one where a bug
+would have real consequences. The service calls the filter, but does not know
+its rules and cannot bypass them.
+
+What was measured on 2026-08-03 on the production server
+--------------------------------------------------------
+Most guides to "free NSFW APIs" point to services that no longer work.
+Verified with curl from the production host:
+
+  danbooru.donmai.us   200, no key, returns complete tags     ← main source
+  konachan.com         200, no key                            ← fallback
+  yande.re             200, no key                            ← fallback
+  rule34.xxx           "Missing authentication": key required
+  gelbooru.com         401: key required
+  waifu.pics           domain does not resolve
+  waifu.im             Cloudflare 403 (JS challenge)
+  nekos.life           500
+
+Hence three booru sources and rotation between them: when one goes down or
+tightens its terms (which evidently happens), two remain.
+
+Danbooru has one more property that matters for its place in the order: for
+anonymous users it hides `file_url` on about 4 % of posts (measured on a
+sample of 300). That is not a bug, it just means another post sometimes has to
+be tried.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -119,13 +119,6 @@ class _PinnedResolver(aiohttp.abc.AbstractResolver):
     async def close(self) -> None:
         return None
 
-
-#: How many times to try another post before giving up for this round.
-#:
-#: There are several reasons to discard one (missing file, forbidden tag, already
-#: sent) and each is rare on its own, but not combined. Ten attempts stay below
-#: what the rate limit notices and are enough even for a streak of bad luck.
-POKUSU = 10
 
 #: Maximum number of accepted candidates to collect for selection by learned
 #: affinities. Each page has 40 items; at most ``ANIME_KONTROLA`` are evaluated.
@@ -899,35 +892,6 @@ class Daily18Service:
             return None
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError) as error:
             logger.warning("[Daily18] stažení RedGIFs média selhalo: %s", error)
-            return None
-
-    async def stahni(self, url: str, limit_mb: float = 40.0) -> bytes | None:
-        """Download a file into memory. ``None`` if it fails or is too large.
-
-        It is read in chunks, not via ``content.read(n)``: that method returns
-        **up to** n bytes, not exactly n, and on the first attempt a 19 MB video
-        came back as 20 kB that way. Nothing crashed, the result just would not
-        play.
-        """
-        limit_b = int(limit_mb * 1024 * 1024)
-        try:
-            sess = await self._sess()
-            async with sess.head(url) as r:
-                velikost = int(r.headers.get("Content-Length") or 0)
-            if velikost and velikost > limit_b:
-                logger.info("[Daily18] %.1f MB je nad limit %.0f MB", velikost / 1048576, limit_mb)
-                return None
-            async with sess.get(url) as r:
-                if r.status != 200:
-                    return None
-                kusy = bytearray()
-                async for kus in r.content.iter_chunked(64 * 1024):
-                    kusy.extend(kus)
-                    if len(kusy) > limit_b:
-                        return None
-            return bytes(kusy)
-        except (TimeoutError, aiohttp.ClientError, ValueError) as e:
-            logger.warning("[Daily18] stažení selhalo: %s", e)
             return None
 
     def _preved(

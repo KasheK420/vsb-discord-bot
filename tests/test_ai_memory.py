@@ -94,7 +94,7 @@ def test_memory_cues_match_instructions_not_smalltalk():
     cues = AIService._MEMORY_CUES
     assert cues.search("Odteď mi tykej prosím")
     assert cues.search("pamatuj si, že studuju FEI")
-    assert cues.search("oslovuj mě Majore")
+    assert cues.search("oslovuj mě Honzo")
     assert not cues.search("kdy je zkouška z MA1?")
     assert not cues.search("díky, to pomohlo")
 

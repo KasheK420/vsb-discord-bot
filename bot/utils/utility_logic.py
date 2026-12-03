@@ -1,7 +1,7 @@
-# bot/utils/utility_logic.py
-#
-# Pure, Discord/DB-free helpers for the utility cogs. Kept separate so they are
-# trivially unit-testable (see tests/test_utility.py).
+"""Pure, Discord/DB-free helpers for the utility cogs. Kept separate so they are
+trivially unit-testable (see tests/test_utility.py).
+"""
+
 from __future__ import annotations
 
 import re

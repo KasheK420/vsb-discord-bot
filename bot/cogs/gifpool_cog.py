@@ -1,18 +1,18 @@
-# bot/cogs/gifpool_cog.py
-#
-# STAFF-only management of the "funny GIF pool" (table ``gif_pool``). Admins
-# curate a list of GIF URLs; the AI mention handler (bot/cogs/ai.py) occasionally
-# replies with a random GIF from this pool instead of calling the model — a cheap
-# easter egg that also saves AI tokens. See config.ai_random_gif_chance.
-#
-# Commands (class-level group ``/gifpool``, guild_only + Manage Server):
-#   * /gifpool add <url>     — add a GIF URL to the pool (validated as a GIF/CDN link)
-#   * /gifpool list          — paginated list of pool entries (id + url preview)
-#   * /gifpool remove <id>   — remove an entry by id
-#   * /gifpool count         — how many GIFs are in the pool
-#
-# Registration/sync is NOT handled here: the central guild-only sync lives in
-# main, and the cog is added in service_loader (see module-level TODO there).
+"""STAFF-only management of the "funny GIF pool" (table ``gif_pool``). Admins
+curate a list of GIF URLs; the AI mention handler (bot/cogs/ai.py) occasionally
+replies with a random GIF from this pool instead of calling the model — a cheap
+easter egg that also saves AI tokens. See config.ai_random_gif_chance.
+
+Commands (class-level group ``/gifpool``, guild_only + Manage Server):
+  * /gifpool add <url>     — add a GIF URL to the pool (validated as a GIF/CDN link)
+  * /gifpool list          — paginated list of pool entries (id + url preview)
+  * /gifpool remove <id>   — remove an entry by id
+  * /gifpool count         — how many GIFs are in the pool
+
+Registration/sync is NOT handled here: the central guild-only sync lives in
+main, and the cog is added in service_loader (see module-level TODO there).
+"""
+
 from __future__ import annotations
 
 import logging
@@ -194,7 +194,9 @@ class GifPoolCog(commands.Cog):
                 "⚠️ Databáze není dostupná.", ephemeral=True
             )
         try:
-            removed = await GifPoolQueries.remove(database_service.pool, gif_id=gif_id)
+            removed = await GifPoolQueries.remove(
+                database_service.pool, gif_id=gif_id, guild_id=interaction.guild_id
+            )
         except Exception as e:
             logger.exception("gifpool_remove failed")
             return await interaction.response.send_message(

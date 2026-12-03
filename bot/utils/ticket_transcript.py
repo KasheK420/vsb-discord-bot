@@ -1,33 +1,33 @@
-# bot/utils/ticket_transcript.py
-#
-# Ticket transcripts: the pure part (no Discord, no database).
-#
-# WHY THIS MODULE EXISTS
-# ----------------------
-# Until 2026-07-29 only four lifecycle events (open / claim / close / reopen)
-# were written to `support_ticket_messages`. The actual conversation between the
-# member and the team was not kept anywhere, so "reading a ticket" on the web
-# meant opening Discord. The `on_message` listener in the ticket cog changes
-# that, and because it runs on EVERY message on a 3,500-member server,
-# everything that can be computed without I/O lives here: pure functions can be
-# tested and, above all, read.
-#
-# WHAT IS STORED AND WHAT IS NOT (agreed with the product owner)
-# --------------------------------------------------------------
-#   stored:     message text, author id, time, attachment NAME and URL
-#   not stored: file contents, message edits, reactions, deletions
-#
-# Attachments go into the SAME row as the text, not into a separate
-# `kind='attachment'`. Reason: an attachment without the sentence it belongs to
-# makes no sense ("here it is" + a screenshot is one thought), and two rows with
-# the same author and time would have to be merged again on the web so the
-# bubble does not look split. One message = one row is also what makes
-# retention and deletion trivial.
-#
-# ATTACHMENT LINKS HAVE A LIMITED LIFETIME. Since 2024 Discord signs CDN URLs
-# (`?ex=&is=&hm=`) and rejects them after roughly 24 hours. We store them in
-# full, because without the signature they do not work at all, but the web must
-# say that an older link may open nothing; otherwise it looks like a broken app.
+"""Ticket transcripts: the pure part (no Discord, no database).
+
+WHY THIS MODULE EXISTS
+----------------------
+Until 2026-07-29 only four lifecycle events (open / claim / close / reopen)
+were written to `support_ticket_messages`. The actual conversation between the
+member and the team was not kept anywhere, so "reading a ticket" on the web
+meant opening Discord. The `on_message` listener in the ticket cog changes
+that, and because it runs on EVERY message on a 3,500-member server,
+everything that can be computed without I/O lives here: pure functions can be
+tested and, above all, read.
+
+WHAT IS STORED AND WHAT IS NOT (agreed with the product owner)
+--------------------------------------------------------------
+  stored:     message text, author id, time, attachment NAME and URL
+  not stored: file contents, message edits, reactions, deletions
+
+Attachments go into the SAME row as the text, not into a separate
+`kind='attachment'`. Reason: an attachment without the sentence it belongs to
+makes no sense ("here it is" + a screenshot is one thought), and two rows with
+the same author and time would have to be merged again on the web so the
+bubble does not look split. One message = one row is also what makes
+retention and deletion trivial.
+
+ATTACHMENT LINKS HAVE A LIMITED LIFETIME. Since 2024 Discord signs CDN URLs
+(`?ex=&is=&hm=`) and rejects them after roughly 24 hours. We store them in
+full, because without the signature they do not work at all, but the web must
+say that an older link may open nothing; otherwise it looks like a broken app.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence

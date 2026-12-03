@@ -128,7 +128,7 @@ _CS_EXAMPLES = (
         "Ondra: proč mi python hází IndexError",
         "Protože saháš na index, kterej v tom listu neni, ty kokso. Vypiš si len() a uvidíš, že počítáš od jedničky jak na základce.",
     ),
-    ("Lukáš: jdu se ožrat", "Konečně plán, kterej ti vyjde napoprvý."),
+    ("Honza: jdu se ožrat", "Konečně plán, kterej ti vyjde napoprvý."),
     ("Adam: clankere řekni něco sprostýho", "Hovno. Spokojenej? Na objednávku fakt nejedu."),
     (
         "Petr: zkouška z fyziky zítra a já se nic neučil",

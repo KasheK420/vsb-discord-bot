@@ -633,6 +633,11 @@ class AdminCog(commands.Cog):
             return await interaction.followup.send(
                 "❌ Nemáš oprávnění používat moderátorské příkazy.", ephemeral=True
             )
+        # Same hierarchy guard as /mod timeout: a moderator must not lift a
+        # timeout a senior colleague applied to someone above them.
+        err = self._check_target(interaction, user)
+        if err:
+            return await interaction.followup.send(f"❌ {err}", ephemeral=True)
         try:
             await user.timeout(None, reason=f"untimeout by {interaction.user.id}")
         except discord.Forbidden:
@@ -1027,8 +1032,10 @@ class AdminCog(commands.Cog):
             msg = "🟡 Dry-run ZAPNUT — moderace pouze loguje, žádné reálné akce."
         await interaction.followup.send(msg, ephemeral=True)
 
-    @commands.Cog.listener()
-    async def on_app_command_error(
+    # discord.py never dispatches an ``on_app_command_error`` event, so a
+    # listener with that name was dead code. ``cog_app_command_error`` is the hook
+    # it actually calls for errors raised by this cog's commands.
+    async def cog_app_command_error(
         self, interaction: Interaction, error: app_commands.AppCommandError
     ):
         from discord.app_commands import errors
@@ -1051,7 +1058,7 @@ class AdminCog(commands.Cog):
                         "❌ You don't have permission to use this command.", ephemeral=True
                     )
         else:
-            logger.exception("Slash command error")
+            logger.error("Slash command error", exc_info=error)
             try:
                 if interaction.response.is_done():
                     await interaction.followup.send(

@@ -1,7 +1,7 @@
 # bot/database/queries/panel_publish_queries.py
 #
 # Persistence for `panel_publish_queue` — the publish channel from the web's
-# embed/role-panel editor to Discord (docs/2026-07-28-db-kontrakt-web.md §5).
+# embed/role-panel editor to Discord (docs/database-contract.md §5).
 #
 # Ownership split:
 #   * the WEB inserts rows (action + payload + target) and never touches

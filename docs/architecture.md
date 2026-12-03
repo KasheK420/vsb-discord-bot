@@ -47,15 +47,17 @@ unit-tested without Discord.
 Error pages tell the user whether the problem is on their side, the
 university's, or ours, with matching HTTP status codes (400 / 502 / 500).
 
-## Web admin panel integration
+## Admin tooling integration
 
-A separate web application shares the PostgreSQL database. It never calls the
+The bot was built to be operated by a separate web admin panel (no longer
+maintained) that shared the PostgreSQL database; the integration points remain
+and work with any tool that follows the contracts. Such a tool never calls the
 bot directly for data; it writes rows into queues (`moderation_queue`,
 `bot_actions`, `panel_publish_queue`, `bot_config`) that the bot polls. The
 optional `POST /internal/nudge` only shortens the poll wait; it carries no
 data, is reachable only from the private Docker network, and requires
-`BOT_INTERNAL_TOKEN`. See [2026-07-28-db-kontrakt-web.md](2026-07-28-db-kontrakt-web.md)
-and [2026-07-28-kontrakt-ovladani.md](2026-07-28-kontrakt-ovladani.md).
+`BOT_INTERNAL_TOKEN`. See [database-contract.md](database-contract.md)
+and [bot-actions-contract.md](bot-actions-contract.md).
 
 ## Safety rails
 
@@ -76,8 +78,8 @@ and [2026-07-28-kontrakt-ovladani.md](2026-07-28-kontrakt-ovladani.md).
 ## Logging
 
 One `logging` call can reach four sinks: stdout, `bot.log`, Discord log
-threads (embeds via `EmbedLogger`) and the `bot_logs` table read by the web
-panel. Routine traffic (health probes, scanner 4xx) is counted, not posted.
+threads (embeds via `EmbedLogger`) and the `bot_logs` table (for admin tooling)
+. Routine traffic (health probes, scanner 4xx) is counted, not posted.
 
 ## Background tasks and shutdown
 

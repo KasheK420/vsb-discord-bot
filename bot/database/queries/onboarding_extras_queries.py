@@ -1,15 +1,18 @@
-# bot/database/queries/onboarding_extras_queries.py
-#
-# Persistence for the MEE6-style onboarding extras cog:
-#
-#   * autorole_config  — per-guild list of role ids automatically granted to a
-#                        new member on join (stored as JSONB array).
-#   * welcome_config   — per-guild on/off switch for the generated welcome card.
-#   * temp_roles       — temporary role grants with an expiry timestamp so they
-#                        survive a restart and get reaped by a background loop.
-#
-# Every method tolerates ``pool is None`` gracefully so the bot keeps running
-# when the DB is unavailable.
+"""
+bot/database/queries/onboarding_extras_queries.py
+
+Persistence for the MEE6-style onboarding extras cog:
+
+  * autorole_config  — per-guild list of role ids automatically granted to a
+                       new member on join (stored as JSONB array).
+  * welcome_config   — per-guild on/off switch for the generated welcome card.
+  * temp_roles       — temporary role grants with an expiry timestamp so they
+                       survive a restart and get reaped by a background loop.
+
+Every method tolerates ``pool is None`` gracefully so the bot keeps running
+when the DB is unavailable.
+"""
+
 from __future__ import annotations
 
 import json

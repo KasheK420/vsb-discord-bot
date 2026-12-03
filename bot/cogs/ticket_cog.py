@@ -1,26 +1,26 @@
-# bot/cogs/ticket_cog.py
-#
-# SUPPORT TICKET system for the VŠB Discord (Czech community).
-#
-#   * /ticket-admin panel  (staff) — posts an embed with an "Otevřít ticket" button into
-#     the current channel. The button is a PERSISTENT view (custom_id "ticket:open")
-#     so it survives bot restarts.
-#   * Clicking the button opens a PRIVATE thread visible only to the opener + staff,
-#     stores the ticket in the DB (state=open), and posts an in-ticket control panel
-#     with staff buttons "Převzít" (claim) and "Zavřít" (close).
-#   * "Zavřít" / `/ticket close` archives the thread, sets state=closed and (if a log
-#     channel is configured) writes a short transcript/audit line there.
-#   * /ticket-admin list (staff) — lists currently open/claimed tickets.
-#
-# Limit: a user may hold only ONE open ticket at a time (enforced both by a DB
-# partial-unique index and by an explicit count check for a friendly message).
-#
-# Persistence model: the panel button and the in-ticket control buttons use stable
-# custom_ids, so on cog_load we re-register a single persistent OpenTicketView and a
-# TicketControlView via bot.add_view — old messages keep working after a reboot.
-#
-# This cog only adds NEW files. Central app-command sync stays in main.py; here we
-# only tree.add_command(group, guild=...).
+"""SUPPORT TICKET system for the VŠB Discord (Czech community).
+
+  * /ticket-admin panel  (staff) — posts an embed with an "Otevřít ticket" button into
+    the current channel. The button is a PERSISTENT view (custom_id "ticket:open")
+    so it survives bot restarts.
+  * Clicking the button opens a PRIVATE thread visible only to the opener + staff,
+    stores the ticket in the DB (state=open), and posts an in-ticket control panel
+    with staff buttons "Převzít" (claim) and "Zavřít" (close).
+  * "Zavřít" / `/ticket close` archives the thread, sets state=closed and (if a log
+    channel is configured) writes a short transcript/audit line there.
+  * /ticket-admin list (staff) — lists currently open/claimed tickets.
+
+Limit: a user may hold only ONE open ticket at a time (enforced both by a DB
+partial-unique index and by an explicit count check for a friendly message).
+
+Persistence model: the panel button and the in-ticket control buttons use stable
+custom_ids, so on cog_load we re-register a single persistent OpenTicketView and a
+TicketControlView via bot.add_view — old messages keep working after a reboot.
+
+This cog only adds NEW files. Central app-command sync stays in main.py; here we
+only tree.add_command(group, guild=...).
+"""
+
 from __future__ import annotations
 
 import asyncio

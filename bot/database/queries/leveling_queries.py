@@ -1,12 +1,12 @@
-# bot/database/queries/leveling_queries.py
-#
-# READ-ONLY helpers for the leveling cog. The leveling cog never *writes* XP —
-# that is the exclusive job of economy_cog. These queries only read the existing
-# ``xp_stats`` table (created by EconomyQueries.ensure_schema) to render rank
-# cards and leaderboards.
-#
-# The actual leveling curve lives in economy_queries (``xp_to_level`` /
-# ``level_to_xp``) and MUST be reused for consistency — do not duplicate it here.
+"""READ-ONLY helpers for the leveling cog. The leveling cog never *writes* XP —
+that is the exclusive job of economy_cog. These queries only read the existing
+``xp_stats`` table (created by EconomyQueries.ensure_schema) to render rank
+cards and leaderboards.
+
+The actual leveling curve lives in economy_queries (``xp_to_level`` /
+``level_to_xp``) and MUST be reused for consistency — do not duplicate it here.
+"""
+
 from __future__ import annotations
 
 from typing import Any

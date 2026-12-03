@@ -1,21 +1,21 @@
-# bot/database/queries/ticket_queries.py
-#
-# Persistence for the SUPPORT TICKET system.
-#
-# The repo's pre-existing schema (schema.sql / 00-init-db.sql / sqlalchemy_models)
-# has NO usable `tickets` / `ticket_threads` table — the only occurrences of the
-# word "ticket" in the codebase are incidental (comments / unrelated audit text).
-# Rather than retro-fit an ambiguous/nonexistent schema, this module owns its own
-# clean tables created lazily via CREATE TABLE IF NOT EXISTS:
-#
-#   * support_tickets          — one row per ticket (opener, thread/channel, state)
-#   * support_ticket_messages  — optional transcript / audit log of staff actions
-#
-# All methods tolerate ``pool is None`` gracefully (DB unavailable -> no-op / empty)
-# so the bot keeps running, mirroring the other query modules in this package.
-#
-# Pure helpers (state machine, staff/permission checks, open-ticket limit) live at
-# module level so they can be unit-tested without a database or Discord connection.
+"""Persistence for the SUPPORT TICKET system.
+
+The repo's pre-existing schema (schema.sql / 00-init-db.sql / sqlalchemy_models)
+has NO usable `tickets` / `ticket_threads` table — the only occurrences of the
+word "ticket" in the codebase are incidental (comments / unrelated audit text).
+Rather than retro-fit an ambiguous/nonexistent schema, this module owns its own
+clean tables created lazily via CREATE TABLE IF NOT EXISTS:
+
+  * support_tickets          — one row per ticket (opener, thread/channel, state)
+  * support_ticket_messages  — optional transcript / audit log of staff actions
+
+All methods tolerate ``pool is None`` gracefully (DB unavailable -> no-op / empty)
+so the bot keeps running, mirroring the other query modules in this package.
+
+Pure helpers (state machine, staff/permission checks, open-ticket limit) live at
+module level so they can be unit-tested without a database or Discord connection.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -62,7 +62,7 @@ def is_valid_state(state: Any) -> bool:
 def can_transition(current: str, target: str) -> bool:
     """Pure: may a ticket move from ``current`` -> ``target``?
 
-    Unknown states never transition. Closing is terminal (no reopen). A no-op
+    Unknown states never transition. A closed ticket may only be reopened. A no-op
     transition to the same state is not allowed (callers treat it as a no-change).
     """
     if not is_valid_state(current) or not is_valid_state(target):

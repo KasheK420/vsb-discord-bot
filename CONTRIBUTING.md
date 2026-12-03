@@ -8,7 +8,7 @@ reviewed with production in mind: small, tested, and reversible.
 ```sh
 python -m venv .venv && . .venv/bin/activate   # Windows: .venv\Scripts\activate
 make install                                    # locked runtime deps + dev tools
-pre-commit install                              # optional, same tools as CI
+pre-commit install                              # optional: black, isort, ruff on commit
 make test
 ```
 
@@ -28,8 +28,10 @@ The test fixtures refuse to run against databases named like production ones.
 
 ## Before opening a pull request
 
-`make check` runs what CI runs (ruff, black, isort, mypy, unit tests). CI also
-runs the integration suite, verifies `requirements.lock` and builds the image.
+There is no hosted CI, so run the checks locally: `make check` (ruff, black,
+isort, mypy, unit tests) and, if you touched SQL or schemas,
+`make test-integration`. If you changed `requirements.txt`, run `make lock`;
+if you changed the Dockerfile, run `docker compose build`.
 
 ## Conventions
 

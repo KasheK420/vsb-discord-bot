@@ -1,7 +1,4 @@
-"""
-bot/utils/__init__.py
-Utilities package for VSB Discord Bot
-"""
+"""Shared helpers: configuration, logging setup, pure logic modules, web server."""
 
 from .config import Config
 from .logging_config import setup_logging

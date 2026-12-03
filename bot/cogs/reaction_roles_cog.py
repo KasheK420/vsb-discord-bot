@@ -1,18 +1,21 @@
-# bot/cogs/reaction_roles_cog.py
-#
-# Self-assign reaction-role panels via persistent button Views.
-#
-#   * /reactionrole_create  (admin) — opens a builder: pick up to 5 roles and a
-#     title, the bot posts a message with one toggle button per role.
-#   * Clicking a button toggles that role on the clicking member (add/remove).
-#
-# Persistence: each button's custom_id is ``rr:<message_id>:<role_id>`` so the
-# View survives restarts. On cog_load we read every stored panel from the DB and
-# re-register a persistent View via ``bot.add_view`` so old messages keep working
-# after a reboot.
-#
-# Admin gate: creating panels requires the Manage Roles permission OR the
-# configured admin/moderator role.
+"""
+bot/cogs/reaction_roles_cog.py
+
+Self-assign reaction-role panels via persistent button Views.
+
+  * /reactionrole_create  (admin) — opens a builder: pick up to 5 roles and a
+    title, the bot posts a message with one toggle button per role.
+  * Clicking a button toggles that role on the clicking member (add/remove).
+
+Persistence: each button's custom_id is ``rr:<message_id>:<role_id>`` so the
+View survives restarts. On cog_load we read every stored panel from the DB and
+re-register a persistent View via ``bot.add_view`` so old messages keep working
+after a reboot.
+
+Admin gate: creating panels requires the Manage Roles permission OR the
+configured admin/moderator role.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -21,6 +24,7 @@ import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
 
+from bot.cogs.self_roles_cog import author_may_offer, role_has_admin
 from bot.database.database_service import database_service
 from bot.database.queries.reaction_roles_queries import ReactionRolesQueries
 from bot.utils.channel_guard import refuse_and_log
@@ -51,16 +55,21 @@ def parse_custom_id(custom_id: str) -> tuple[int, int] | None:
 
 
 def is_role_assignable(
-    *, role_managed: bool, role_is_default: bool, role_position: int, bot_top_position: int
+    *,
+    role_managed: bool,
+    role_is_default: bool,
+    role_position: int,
+    bot_top_position: int,
+    role_is_admin: bool = False,
 ) -> bool:
     """Pure: decide whether the bot may hand out this role.
 
     A role is assignable only if it is not Discord-managed (integration/booster),
-    not the ``@everyone`` default role, and strictly below the bot's highest
-    role in the hierarchy. Mirrors Discord's own permission check so the builder
+    not the ``@everyone`` default role, not an Administrator role, and strictly
+    below the bot's highest role in the hierarchy. Mirrors Discord's own permission check so the builder
     can warn admins *before* a member ever hits a Forbidden at click time.
     """
-    if role_managed or role_is_default:
+    if role_managed or role_is_default or role_is_admin:
         return False
     return role_position < bot_top_position
 
@@ -100,6 +109,7 @@ class _RoleToggleButton(discord.ui.Button):
             role_is_default=role.is_default(),
             role_position=role.position,
             bot_top_position=me.top_role.position if me else 0,
+            role_is_admin=role_has_admin(role),
         ):
             return await interaction.response.send_message(
                 f"Roli **{role.name}** ti nemůžu přidělit – je výš než moje role "
@@ -177,11 +187,16 @@ class _PanelBuilderView(discord.ui.View):
         usable: dict[str, str] = {}
         skipped: list[str] = []
         for r in self.role_select.values:
-            if me is not None and is_role_assignable(
-                role_managed=r.managed,
-                role_is_default=r.is_default(),
-                role_position=r.position,
-                bot_top_position=me.top_role.position,
+            if (
+                me is not None
+                and author_may_offer(interaction, r)
+                and is_role_assignable(
+                    role_managed=r.managed,
+                    role_is_default=r.is_default(),
+                    role_position=r.position,
+                    bot_top_position=me.top_role.position,
+                    role_is_admin=role_has_admin(r),
+                )
             ):
                 usable[str(r.id)] = r.name
             else:
@@ -190,15 +205,16 @@ class _PanelBuilderView(discord.ui.View):
 
         if not usable:
             return await interaction.response.send_message(
-                "Žádná z vybraných rolí není přidělitelná (jsou výš než bot nebo je "
-                "spravuje integrace). Přesuň roli bota výš nebo vyber jiné role.",
+                "Žádná z vybraných rolí není přidělitelná (jsou výš než bot nebo tvoje "
+                "nejvyšší role, spravuje je integrace, nebo mají právo Administrátor). "
+                "Vyber jiné role.",
                 ephemeral=True,
             )
         msg = f"Vybrané role: **{', '.join(usable.values())}**. Pokračuj tlačítkem **Publikovat**."
         if skipped:
             msg += (
                 f"\n⚠️ Přeskočeno (nepřidělitelné): {', '.join(skipped)} — "
-                "jsou výš než bot nebo je spravuje integrace."
+                "jsou výš než bot nebo tvoje role, spravuje je integrace nebo mají právo Administrátor."
             )
         await interaction.response.send_message(msg, ephemeral=True)
 

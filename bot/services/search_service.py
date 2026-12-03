@@ -1,4 +1,3 @@
-# bot/services/search_service.py
 """
 Keyless, graceful web/info search for the AI mention handler.
 
@@ -78,7 +77,9 @@ async def _fetch_json(
 ) -> dict[str, Any] | None:
     """GET a URL and parse JSON. Returns None on any non-200 / error."""
     try:
-        async with session.get(url, params=params, timeout=_TIMEOUT) as resp:
+        async with session.get(
+            url, params=params, timeout=aiohttp.ClientTimeout(total=_TIMEOUT)
+        ) as resp:
             if resp.status != 200:
                 return None
             # Wikipedia/DDG sometimes set a non-JSON content type; force parse.

@@ -1,19 +1,19 @@
-# bot/database/queries/events_queries.py
-#
-# Persistence layer for the events / deadlines cog (events_cog.py).
-#
-# Two tables:
-#   * events       — one row per scheduled event/deadline, keyed by a serial id.
-#                    Holds the announcement message coordinates so the cog can
-#                    edit the live RSVP embed, the tz-aware start time, the JSON
-#                    list of reminder offsets (hours) and which of them already
-#                    fired, plus author/cancel/past bookkeeping.
-#   * event_rsvps  — one row per (event_id, user_id) = a single RSVP each.
-#
-# All methods tolerate ``pool is None`` gracefully so the bot keeps running when
-# the DB is unavailable (mirrors GiveawayQueries / LotteryQueries). Pure,
-# testable helpers (date parsing, reminder maths, RSVP counting) live in
-# ``bot/utils/events_logic.py`` — this module is DB-only.
+"""Persistence layer for the events / deadlines cog (events_cog.py).
+
+Two tables:
+  * events       — one row per scheduled event/deadline, keyed by a serial id.
+                   Holds the announcement message coordinates so the cog can
+                   edit the live RSVP embed, the tz-aware start time, the JSON
+                   list of reminder offsets (hours) and which of them already
+                   fired, plus author/cancel/past bookkeeping.
+  * event_rsvps  — one row per (event_id, user_id) = a single RSVP each.
+
+All methods tolerate ``pool is None`` gracefully so the bot keeps running when
+the DB is unavailable (mirrors GiveawayQueries / LotteryQueries). Pure,
+testable helpers (date parsing, reminder maths, RSVP counting) live in
+``bot/utils/events_logic.py`` — this module is DB-only.
+"""
+
 from __future__ import annotations
 
 import json

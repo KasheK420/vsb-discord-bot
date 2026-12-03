@@ -193,15 +193,3 @@ class IncidentQueries:
                 )
         except Exception as e:
             logger.warning("Incident %s se nepodařilo zapsat: %s", fp, e)
-
-    @staticmethod
-    async def open_incidents(pool: asyncpg.Pool | None, limit: int = 20) -> list[dict]:
-        if pool is None:
-            return []
-        async with pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT * FROM bot_incidents WHERE status = 'open' "
-                "ORDER BY last_seen DESC LIMIT $1",
-                int(limit),
-            )
-        return [dict(r) for r in rows]

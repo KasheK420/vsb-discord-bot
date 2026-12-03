@@ -1,4 +1,11 @@
-# Bot ↔ web contract: shared tables (2026-07-28)
+# Database contract: tables shared with admin tooling
+
+> **Summary:** the tables the bot creates and owns in PostgreSQL (`bot_logs`,
+> `moderation_queue`, `bot_config`, `panel_publish_queue`, ...) and exactly who
+> may read or write what. The companion web admin panel this contract was
+> written for (referred to as "the web" below) is no longer maintained; the
+> bot still implements the contract, so any admin tool can use it. Written
+> 2026-07-28.
 
 The bot owns the `public` schema and every table below — **they are created by
 its migration step at startup** (just like the other tables). The web may write
@@ -798,7 +805,7 @@ anyone with permission to manage threads may rename one.
 
 A yearly campaign that removes verification and asks people to verify again.
 Until August 2026 its entire state lived in JSON files inside a container that
-did not have `/app/data` mounted — the first Watchtower update would have
+did not have `/app/data` mounted — the first image update would have
 silently discarded the role backups of 2,939 people. That is why the state is in
 the database, and why the web can see it too.
 

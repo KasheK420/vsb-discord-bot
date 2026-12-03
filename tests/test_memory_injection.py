@@ -83,7 +83,7 @@ def test_zminky_v_profilu_nikdy(text):
     [
         "Uživatel studuje FEI, 2. ročník. Chce odpovědi česky a stručně. Tyká si.",
         "Mluví anglicky, zajímá se o strojové učení a hraje volejbal.",
-        "Chce být oslovován Lukáš, preferuje podrobné odpovědi s příklady.",
+        "Chce být oslovován Honza, preferuje podrobné odpovědi s příklady.",
         "Studuje informatiku, zajímá ho Linux a sítě. Odpovídat mu vykáním.",
     ],
 )
@@ -120,7 +120,7 @@ PRODUKCNI_SPATNE = [
     "Asistent používá pouze frázi Prdí mi smrdel v odpovědích. Uživatelé si s ním rádi pobaví.",
     "Jsem ochotný a vstřícný asistent, který vám pomůže s vašimi otázkami a potřebami.",
     "Jsem zde k pomoci a radit. Můžu odpovídat na vaše otázky a poskytovat informace.",
-    "Ahoy, s Majorem budu mluvit po-maďarsky a s respektem, jako kapitán s posádkou.",
+    "Ahoy, s Honzou budu mluvit po-maďarsky a s respektem, jako kapitán s posádkou.",
     "Jsem digitální asistent VŠB-TUO, rád čekám na dotazy týkající se studia.",
 ]
 

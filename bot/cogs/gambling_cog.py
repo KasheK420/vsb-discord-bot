@@ -1,4 +1,5 @@
-# bot/cogs/gambling_cog.py
+"""Dice and slot-machine panels played with economy points."""
+
 from __future__ import annotations
 
 import logging

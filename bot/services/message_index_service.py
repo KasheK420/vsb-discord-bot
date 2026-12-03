@@ -1,24 +1,24 @@
-# bot/services/message_index_service.py
-#
-# A short-lived, in-memory index of "which message ids did each user post
-# recently", used by the honeypot to purge a compromised account's output.
-#
-# Why this exists
-# ---------------
-# Discord's API has no "give me messages by user X since T" endpoint — only
-# per-channel history. Purging a spammer by scanning every channel means dozens
-# of paginated requests at exactly the moment the account is still spamming, so
-# instead the bot remembers message ids as it already sees them in on_message.
-#
-# The trade-off is deliberate: messages sent before the last bot restart are
-# invisible to the index. That gap is acceptable because the bot has to be
-# running to detect the honeypot hit in the first place.
-#
-# Everything here takes an explicit ``now`` so the TTL logic is testable without
-# sleeping — see tests/test_message_index.py.
+"""Short-lived, in-memory index of which message ids each user posted recently.
+
+The honeypot uses it to purge a compromised account's output.
+
+Why this exists: Discord's API has no "messages by user X since T" endpoint, only
+per-channel history. Purging a spammer by scanning every channel means dozens of
+paginated requests at exactly the moment the account is still spamming, so the
+bot remembers message ids as it already sees them in on_message.
+
+The trade-off is deliberate: messages sent before the last bot restart are
+invisible to the index. That is acceptable because the bot has to be running to
+detect the honeypot hit in the first place.
+
+Everything here takes an explicit ``now`` so the TTL logic is testable without
+sleeping (see tests/test_message_index.py).
+"""
+
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from itertools import islice
 
 # 30 minutes: the honeypot's purge window.
 DEFAULT_TTL_SECONDS = 30 * 60
@@ -63,7 +63,7 @@ class RecentMessageIndex:
         # during a purge — but scanning the whole bucket on every message would
         # make a spam wave quadratic, which is exactly when we can least afford it.
         if bucket:
-            tail = list(bucket)[-_DEDUPE_LOOKBACK:]
+            tail = islice(reversed(bucket), _DEDUPE_LOOKBACK)
             if any(m == message_id for _, _, m in tail):
                 return
         bucket.append((now, channel_id, message_id))

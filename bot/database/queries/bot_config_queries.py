@@ -1,7 +1,7 @@
 # bot/database/queries/bot_config_queries.py
 #
 # Persistence for `bot_config` — the configuration surface shared with the web
-# (docs/2026-07-28-db-kontrakt-web.md, section 3).
+# (docs/database-contract.md, section 3).
 #
 # Two kinds of rows live in this one table:
 #   * overlay rows (key WITHOUT the ``effective.`` prefix) — written by the web,

@@ -227,8 +227,8 @@ def reaction_pill(draw_img, x, y, emoji, count, tf, ef, *, h=40, highlight=False
 # Mock data
 # --------------------------------------------------------------------------- #
 DATA = {
-    "author": "KasheK",
-    "initial": "K",
+    "author": "Jan Novák",
+    "initial": "J",
     "av_c1": (88, 101, 242),  # blurple
     "av_c2": (235, 69, 158),  # pink
     "content": "ngl tohle je úplně nejlepší hláška co tu kdy padla 😂 přihlašte mě do síně slávy hned teď ⭐🔥",

@@ -1,12 +1,12 @@
-# bot/cogs/giveaway_cog.py
-#
-# MEE6-style giveaways. Admin starts a giveaway with a duration and prize; users
-# join by clicking the 🎉 button. A background tasks loop ends due giveaways and
-# draws winners using a CSPRNG (secrets) for fairness.
-#
-# Persistence: giveaways + giveaway_entries tables (see utility_queries). The
-# join button uses a static custom_id ("giveaway:join") so a single persistent
-# view re-attaches to all active giveaway messages after a restart.
+"""MEE6-style giveaways. Admin starts a giveaway with a duration and prize; users
+join by clicking the 🎉 button. A background tasks loop ends due giveaways and
+draws winners using a CSPRNG (secrets) for fairness.
+
+Persistence: giveaways + giveaway_entries tables (see utility_queries). The
+join button uses a static custom_id ("giveaway:join") so a single persistent
+view re-attaches to all active giveaway messages after a restart.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -65,7 +65,8 @@ class GiveawayJoinView(discord.ui.View):
             return await itx.response.send_message("Nelze určit giveaway.", ephemeral=True)
 
         gw = await GiveawayQueries.get(pool, message_id)
-        if not gw or gw.get("ended"):
+        end_at = gw.get("end_at") if gw else None
+        if not gw or gw.get("ended") or (end_at is not None and end_at <= _utcnow()):
             return await itx.response.send_message("Tento giveaway už skončil.", ephemeral=True)
 
         joined = await GiveawayQueries.toggle_entry(pool, message_id, itx.user.id)
@@ -272,7 +273,8 @@ class GiveawayCog(commands.Cog):
         """End a single giveaway: draw winners, announce, mark ended."""
         pool = database_service.pool
         message_id = int(gw["message_id"])
-        await GiveawayQueries.mark_ended(pool, message_id)
+        if await GiveawayQueries.mark_ended(pool, message_id) is False:
+            return  # another finalizer already claimed this giveaway
 
         entrants = await GiveawayQueries.entrants(pool, message_id)
         winners = draw_winners(entrants, int(gw["winners"]))

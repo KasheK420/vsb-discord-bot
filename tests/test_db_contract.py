@@ -1,6 +1,6 @@
 """
 Unit tests for the bot <-> web database contract
-(docs/2026-07-28-db-kontrakt-web.md).
+(docs/database-contract.md).
 
 Everything here is Discord-free and DB-free: only the pure decision logic that
 guards the four shared tables is covered —

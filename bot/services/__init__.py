@@ -1,7 +1,4 @@
-"""
-bot/services/__init__.py
-Services package for VSB Discord Bot
-"""
+"""Long-lived services (auth, logging, AI, moderation, onboarding, ...)."""
 
 from .auth_service import AuthService
 from .logging_service import EmbedLogger, LogCategory, LogLevel

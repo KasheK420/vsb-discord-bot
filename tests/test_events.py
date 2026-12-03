@@ -361,3 +361,12 @@ async def test_event_create_rejects_non_admin_in_handler():
 
     assert sent.get("ephemeral") is True
     assert "admin" in sent["content"].lower()
+
+
+def test_stale_reminder_is_skipped_but_fresh_one_is_sent():
+    from bot.utils.events_logic import is_reminder_stale
+
+    fire_at = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    assert not is_reminder_stale(fire_at, fire_at + timedelta(minutes=1))
+    # event created 3 h before start: the 24 h reminder is long overdue
+    assert is_reminder_stale(fire_at, fire_at + timedelta(hours=21))

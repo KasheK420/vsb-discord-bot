@@ -38,6 +38,8 @@ def user_message(error: app_commands.AppCommandError) -> tuple[str, bool]:
 
 
 class VSBCommandTree(app_commands.CommandTree):
+    """Command tree whose ``on_error`` answers the user and logs unexpected failures."""
+
     async def on_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:

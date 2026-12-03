@@ -1,15 +1,15 @@
 # bot/utils/variables.py
 #
-# Variable substitution in texts that the web writes and the bot sends to Discord
-# (contract docs/2026-07-28-db-kontrakt-web.md §6).
+# Variable substitution in texts that admins write (panels, welcome messages,
+# scheduled messages, keyword replies) and the bot sends to Discord
+# (contract docs/database-contract.md §6).
 #
 # WHY THIS IS A SEPARATE, DISCORD-FREE MODULE
 # -------------------------------------------
-# The web editor offers `{user}`, `{server}`, `{počet_členů}` and `{role}` and its
-# preview fills them with sample values. Until now the bot did NOT substitute them:
-# the literal text "{user}" went out to Discord. This module closes that gap and
-# does it in one place, so the welcome message, scheduled message, keyword reply
-# and published panel all behave the same.
+# Editors offer `{user}`, `{server}`, `{počet_členů}` and `{role}` and preview
+# them with sample values. The substitution happens in this one module, so the
+# welcome message, scheduled message, keyword reply and published panel all
+# behave the same.
 #
 # THREE RULES THAT MUST NOT GET LOST
 # ----------------------------------
@@ -54,17 +54,14 @@ from .panel_payload import (
 # --------------------------------------------------------------------------- #
 
 #: (canonical token, what it is for, sample value for the web preview).
-#: The web has the same list in `src/app/administrace/panely/_payload.ts`; when
-#: this one changes, that one must change too, which is why it is in the contract.
+#: Any editor that previews these variables must use the same list; it is part
+#: of the contract (docs/database-contract.md §6).
 VARIABLES: tuple[tuple[str, str, str], ...] = (
     ("user", "zmínka na člověka, kterého se zpráva týká", "@student.novak"),
     ("server", "název serveru", "VŠB-TUO Discord"),
     ("počet_členů", "kolik lidí je na serveru", "2 480"),
     ("role", "role, o kterou v daném místě jde", "Ověřený student"),
 )
-
-#: Names only, for quick checks in validation and tests.
-VARIABLE_NAMES: tuple[str, ...] = tuple(name for name, _, _ in VARIABLES)
 
 #: Sample values, used by the preview and by `/zpravy test` in the bot.
 SAMPLE_VALUES: dict[str, str] = {name: sample for name, _, sample in VARIABLES}

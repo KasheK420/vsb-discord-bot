@@ -1437,3 +1437,34 @@ def test_cooldown_does_not_swallow_right_after_host_boot():
     assert cog._cooldown_ok("cmd:wifi", channel.id, 60, 4.0) is False
     # once it expires, it passes again
     assert cog._cooldown_ok("cmd:wifi", channel.id, 60, 70.0) is True
+
+
+def test_an_interval_row_is_replanned_from_its_due_slot_without_drift(monkeypatch):
+    rec = Recorder()
+    rec.install(monkeypatch)
+    channel = FakeChannel(guild=FakeGuild())
+    cog = make_cog(channel)
+    due = prague(2026, 7, 28, 9, 0)
+    now = due + timedelta(seconds=25)  # the poll ran 25 s after the slot
+    row = sched_row(
+        schedule_kind="interval",
+        cron_expr=None,
+        interval_min=30,
+        last_run_at=prague(2026, 7, 28, 8, 30),
+        next_run_at=due,
+    )
+
+    assert asyncio.run(cog.handle_scheduled(row, now)) is True
+    assert rec.sent[0][2] == prague(2026, 7, 28, 9, 30)
+
+
+def test_send_payload_returns_a_triple_when_the_channel_is_a_honeypot(monkeypatch):
+    import bot.cogs.messages_cog as mc
+
+    monkeypatch.setattr(mc, "refuse_and_log", lambda *a, **k: True)
+    channel = FakeChannel(guild=FakeGuild())
+    cog = make_cog(channel)
+
+    message, error, fatal = asyncio.run(cog.send_payload(channel, {"content": "x"}, where="x"))
+    assert message is None and error and fatal is True
+    assert channel.sent == []

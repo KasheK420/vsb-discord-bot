@@ -29,7 +29,7 @@ class _Avatar:
 
 
 class _Author:
-    display_name = "KasheK"
+    display_name = "Jan Novák"
     display_avatar = _Avatar()
 
 

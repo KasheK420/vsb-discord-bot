@@ -1,4 +1,5 @@
-# bot/cogs/shop_cog.py
+"""Item shop: listing, atomic purchases and admin item management."""
+
 from __future__ import annotations
 
 import logging

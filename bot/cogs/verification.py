@@ -1,4 +1,9 @@
-# bot/cogs/verification.py
+"""
+bot/cogs/verification.py
+User-facing /verify commands: check verification status and claim the Host or
+Absolvent role.
+"""
+
 import contextlib
 import logging
 
@@ -330,12 +335,12 @@ class VerificationCog(commands.Cog):
                 },
             )
 
-    @commands.Cog.listener()
-    async def on_app_command_error(
+    # discord.py never dispatches an ``on_app_command_error`` event, so a listener
+    # with that name would be dead code. ``cog_app_command_error`` is the hook it
+    # actually calls for errors raised by this cog's commands.
+    async def cog_app_command_error(
         self, interaction: Interaction, error: app_commands.AppCommandError
     ):
-        from discord.app_commands import errors
-
         if self.embed_logger:
             await self.embed_logger.log_error(
                 service="Verification Commands",
@@ -343,25 +348,13 @@ class VerificationCog(commands.Cog):
                 context=f"Verification command error - User: {interaction.user.id}, Command: {getattr(interaction.command, 'name', 'unknown')}",
             )
 
-        if isinstance(error, errors.MissingPermissions):
-            try:
-                await interaction.response.send_message(
-                    "❌ You don't have permission to use this command.", ephemeral=True
-                )
-            except Exception:
-                with contextlib.suppress(Exception):
-                    await interaction.followup.send(
-                        "❌ You don't have permission to use this command.", ephemeral=True
-                    )
+        if isinstance(error, app_commands.MissingPermissions):
+            text = "❌ You don't have permission to use this command."
         else:
-            try:
-                if interaction.response.is_done():
-                    await interaction.followup.send(
-                        "❌ Command failed unexpectedly.", ephemeral=True
-                    )
-                else:
-                    await interaction.response.send_message(
-                        "❌ Command failed unexpectedly.", ephemeral=True
-                    )
-            except Exception:
-                pass
+            logger.error("Verification command error", exc_info=error)
+            text = "❌ Command failed unexpectedly."
+        with contextlib.suppress(Exception):
+            if interaction.response.is_done():
+                await interaction.followup.send(text, ephemeral=True)
+            else:
+                await interaction.response.send_message(text, ephemeral=True)

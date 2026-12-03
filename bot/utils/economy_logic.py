@@ -1,24 +1,24 @@
-# bot/utils/economy_logic.py
-#
-# Pure (Discord-free, DB-free) mechanics of the XP / points economy.
-#
-# WHY THIS EXISTS
-# ---------------
-# The owner asked for "better XP collection", but every number in an economy
-# that already has ~4 years of history is a *policy* decision, not a technical
-# one. So this module ships the mechanics and leaves the numbers alone:
-#
-#   * every knob lives in the ``economy`` section of ``bot_config`` (contract
-#     docs/2026-07-28-db-kontrakt-web.md §3), deep-merged over these defaults;
-#   * the defaults below reproduce TODAY'S behaviour bit for bit — 5 XP + 1
-#     point per message on a 15 s cooldown, 2 XP + 1 point per received
-#     reaction on a 60 s per-(reactor, author) cooldown, 500 XP daily cap;
-#   * every new mechanic (diminishing returns, length bonus, reaction weight,
-#     account-age gate) is DISABLED or neutral by default, so nothing changes
-#     until somebody flips it from the web.
-#
-# Everything here is a pure function or a bounded in-memory helper, so it is
-# unit-testable without a bot, a gateway or a database.
+"""Pure (Discord-free, DB-free) mechanics of the XP / points economy.
+
+WHY THIS EXISTS
+---------------
+The owner asked for "better XP collection", but every number in an economy
+that already has ~4 years of history is a *policy* decision, not a technical
+one. So this module ships the mechanics and leaves the numbers alone:
+
+  * every knob lives in the ``economy`` section of ``bot_config`` (contract
+    docs/database-contract.md §3), deep-merged over these defaults;
+  * the defaults below reproduce TODAY'S behaviour bit for bit — 5 XP + 1
+    point per message on a 15 s cooldown, 2 XP + 1 point per received
+    reaction on a 60 s per-(reactor, author) cooldown, 500 XP daily cap;
+  * every new mechanic (diminishing returns, length bonus, reaction weight,
+    account-age gate) is DISABLED or neutral by default, so nothing changes
+    until somebody flips it from the web.
+
+Everything here is a pure function or a bounded in-memory helper, so it is
+unit-testable without a bot, a gateway or a database.
+"""
+
 from __future__ import annotations
 
 import math

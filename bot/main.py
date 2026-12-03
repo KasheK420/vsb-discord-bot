@@ -1,22 +1,22 @@
-"""
-bot/main.py
-Slim bootstrap: init services, load cogs, sync slash commands (guild-first)
-Enhanced with comprehensive logging
+"""Entry point: builds the bot, initialises services, loads cogs, syncs slash commands.
+
+Run with ``python -m bot.main``. Slash commands are synced to the single
+configured guild first; shutdown is graceful (see ``VSBBot.close``).
 """
 
 import asyncio
+import contextlib
 import logging
 import signal
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import discord
 from discord.ext import commands
 
-# Add parent directory to path
+# Makes ``python bot/main.py`` work as well as ``python -m bot.main``.
 sys.path.append(str(Path(__file__).parent.parent))
-
-import contextlib
 
 from bot.cogs.ai import AICog
 from bot.database.database_service import database_service
@@ -29,12 +29,19 @@ from bot.utils.logging_config import setup_logging
 from bot.utils.mention_guard import SAFE_MENTIONS
 from bot.utils.webserver import OAuthWebServer
 
-# Cog imports kept at bottom to avoid circular imports
 setup_logging()
 logger = logging.getLogger(__name__)
 
 
+def _utcnow_naive() -> datetime:
+    """Naive UTC "now". ``startup_time`` is read by other modules that subtract
+    a naive ``datetime.utcnow()`` from it, so it must stay naive."""
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
 class VSBBot(commands.Bot):
+    """The Discord client: owns the services and the ordered startup/shutdown."""
+
     def __init__(self, config: Config):
         intents = discord.Intents.default()
         intents.message_content = True
@@ -108,10 +115,7 @@ class VSBBot(commands.Bot):
         """Called when the bot is starting up"""
         logger.info("Bot setup hook called - initializing services...")
 
-        # Record startup time
-        from datetime import datetime
-
-        self.startup_time = datetime.utcnow()
+        self.startup_time = _utcnow_naive()
 
         # Honeypot channel: the guard over Messageable.send is installed as the
         # very first thing after startup, before cogs load and any loop starts.
@@ -141,6 +145,7 @@ class VSBBot(commands.Bot):
     async def _post_login_init(self):
         """Post-login initialization after bot is connected"""
         await self.wait_until_ready()
+        from bot.services.service_loader import get_onboarding
 
         # --- Ensure the embed logger is actually set up (idempotent) ---
         if self.embed_logger:
@@ -172,7 +177,6 @@ class VSBBot(commands.Bot):
         try:
             from bot.cogs.admin import AdminCog
             from bot.cogs.verification import VerificationCog
-            from bot.services.service_loader import get_onboarding
 
             # If logger was not created earlier, try once more here
             if (
@@ -443,9 +447,7 @@ class VSBBot(commands.Bot):
         """Called when bot is ready"""
         startup_duration = None
         if self.startup_time:
-            from datetime import datetime
-
-            startup_duration = (datetime.utcnow() - self.startup_time).total_seconds()
+            startup_duration = (_utcnow_naive() - self.startup_time).total_seconds()
 
         logger.info(f"Logged in as {self.user} ({self.user.id})")
 
@@ -559,9 +561,7 @@ class VSBBot(commands.Bot):
         if self.embed_logger:
             uptime = None
             if self.startup_time:
-                from datetime import datetime
-
-                uptime = (datetime.utcnow() - self.startup_time).total_seconds()
+                uptime = (_utcnow_naive() - self.startup_time).total_seconds()
 
             await self.embed_logger.log_custom(
                 service="Bot Status",
@@ -674,7 +674,7 @@ class VSBBot(commands.Bot):
 
 
 async def main():
-    """Main entry point"""
+    """Validate configuration, start the bot and shut it down cleanly."""
     config = Config()
 
     # Validate critical configuration
@@ -702,9 +702,8 @@ async def main():
     # `docker stop`: the default SIGTERM behaviour is immediate termination of the
     # process by the kernel, so `VSBBot.close()` (shutdown embed, final flush of
     # `BotLogSink`, stopping services, closing the DB pool) is skipped entirely.
-    # On this server that is not an edge case — Watchtower restarts the container
-    # on every new version, so the last batch of logs (up to 50 lines or 2 s) was
-    # silently lost every time and the shutdown notice never arrived.
+    # Every container restart (e.g. an image update) would then lose the last
+    # batch of logs (up to 50 lines or 2 s) and the shutdown notice.
     #
     # `add_signal_handler` does not exist for SIGTERM on Windows — hence the
     # try/except, so local development does not crash. The container runs Linux,

@@ -1,18 +1,18 @@
-# bot/database/queries/scheduled_messages_queries.py
-#
-# Persistence for `scheduled_messages`: scheduled and recurring messages
-# (contract docs/2026-07-28-db-kontrakt-web.md §7).
-#
-# Ownership split (same pattern as `panel_publish_queue`):
-#   * the WEB writes the SPEC: name, channel_id, payload, schedule_kind, run_at,
-#     cron_expr, interval_min, enabled, created_by, and on every schedule change
-#     it nulls `next_run_at`, which means "recompute";
-#   * the BOT writes the RESULT: next_run_at, last_run_at, run_count, last_error
-#     and (only for one-off and unschedulable plans) `enabled = false`.
-#
-# Rows are never deleted automatically; only a person on the web may delete a
-# scheduled message. Every method tolerates ``pool is None``, so a database
-# outage means "nothing is sent", not a bot crash.
+"""Persistence for `scheduled_messages`: scheduled and recurring messages
+(contract docs/database-contract.md §7).
+
+Ownership split (same pattern as `panel_publish_queue`):
+  * the WEB writes the SPEC: name, channel_id, payload, schedule_kind, run_at,
+    cron_expr, interval_min, enabled, created_by, and on every schedule change
+    it nulls `next_run_at`, which means "recompute";
+  * the BOT writes the RESULT: next_run_at, last_run_at, run_count, last_error
+    and (only for one-off and unschedulable plans) `enabled = false`.
+
+Rows are never deleted automatically; only a person on the web may delete a
+scheduled message. Every method tolerates ``pool is None``, so a database
+outage means "nothing is sent", not a bot crash.
+"""
+
 from __future__ import annotations
 
 import json

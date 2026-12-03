@@ -1,18 +1,18 @@
-# bot/cogs/economy_cog.py
-#
-# XP vs POINTS (single source of truth, see also economy_queries.py):
-#   * xp     — PASSIVE activity metric. Auto-earned from messages & received
-#              reactions. Drives `level` and the activity leaderboard. Never spent.
-#   * points — the GAME CURRENCY for casino / gambling / shop. Activity grants a
-#              small, consistent amount of points too, but games never touch xp.
-# This cog only *grants* xp (+ a little points) for activity. Spending/winning of
-# points happens exclusively in the casino/gambling/shop cogs.
-#
-# TUNING lives in bot_config, not here: every number below comes from the
-# ``economy`` section of the web-editable overlay (see bot/utils/economy_logic.py
-# and docs/2026-07-28-db-kontrakt-web.md §3). The defaults reproduce the exact
-# behaviour this cog had before the section existed, so nothing changes until
-# somebody edits it from the web.
+"""XP vs POINTS (single source of truth, see also economy_queries.py):
+  * xp     — PASSIVE activity metric. Auto-earned from messages & received
+             reactions. Drives `level` and the activity leaderboard. Never spent.
+  * points — the GAME CURRENCY for casino / gambling / shop. Activity grants a
+             small, consistent amount of points too, but games never touch xp.
+This cog only *grants* xp (+ a little points) for activity. Spending/winning of
+points happens exclusively in the casino/gambling/shop cogs.
+
+TUNING lives in bot_config, not here: every number below comes from the
+``economy`` section of the web-editable overlay (see bot/utils/economy_logic.py
+and docs/database-contract.md §3). The defaults reproduce the exact
+behaviour this cog had before the section existed, so nothing changes until
+somebody edits it from the web.
+"""
+
 from __future__ import annotations
 
 import logging

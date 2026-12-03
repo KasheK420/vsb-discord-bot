@@ -1,13 +1,13 @@
-# bot/database/queries/shop_queries.py
-#
-# A purchase is ONE transaction: lock the item -> lock the wallet -> deduct points
-# -> decrease stock -> write the order. Points used to be deducted separately in
-# the cog (EconomyQueries.spend_points) and the order was created by a second,
-# independent statement; when that second step failed (DB outage, bot restart),
-# the user lost the points and got nothing — and the compensating "refund" in the
-# cog failed for the same reason as the step it was meant to fix. That is why the
-# point deduction lives here, inside the transaction that already holds the lock
-# on the item.
+"""A purchase is ONE transaction: lock the item -> lock the wallet -> deduct points
+-> decrease stock -> write the order. Points used to be deducted separately in
+the cog (EconomyQueries.spend_points) and the order was created by a second,
+independent statement; when that second step failed (DB outage, bot restart),
+the user lost the points and got nothing — and the compensating "refund" in the
+cog failed for the same reason as the step it was meant to fix. That is why the
+point deduction lives here, inside the transaction that already holds the lock
+on the item.
+"""
+
 from __future__ import annotations
 
 from typing import Any

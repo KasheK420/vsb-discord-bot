@@ -1,7 +1,4 @@
-"""
-bot/utils/ai_helper.py
-AI utility functions for easy access across services with comprehensive logging
-"""
+"""Module-level AI helpers (ask, moderate, translate, explain, improve, reply) over the shared AIService."""
 
 import logging
 from typing import Any
@@ -63,12 +60,8 @@ def set_ai_default_model(model_key: str) -> str:
     svc = get_ai_service()
     if not svc:
         return model_key
-    # If it's a known registry key, store that; otherwise store raw (advanced usage).
-    if model_key in svc.get_model_registry():
-        svc.default_model = model_key
-    else:
-        # allow raw api name as an escape hatch
-        svc.default_model = model_key
+    # A registry key is stored as-is; any other value is kept raw as an escape hatch.
+    svc.default_model = model_key
     svc._model_override = None if model_key == "auto" else model_key
     return svc.default_model
 
@@ -334,53 +327,6 @@ async def explain_concept(
         raise
 
 
-async def get_suggestions(topic: str, context: str = "") -> str:
-    """
-    Get AI suggestions for a topic
-
-    Args:
-        topic: Topic to get suggestions for
-        context: Additional context
-
-    Returns:
-        AI suggestions
-    """
-    service = get_ai_service()
-    if not service:
-        logger.error("AI service not available for suggestions")
-        return "AI suggestion service unavailable"
-
-    try:
-        result = await service.generate_suggestion(topic, context)
-
-        # Log suggestion request
-        if service.embed_logger:
-            await service.embed_logger.log_custom(
-                service="AI Helper",
-                title="Suggestions Generated",
-                description="AI helper provided suggestions",
-                level=LogLevel.SUCCESS,
-                fields={
-                    "Function": "get_suggestions",
-                    "Topic": topic[:50] + ("..." if len(topic) > 50 else ""),
-                    "Context": context[:50] + ("..." if len(context) > 50 else ""),
-                    "Suggestions Length": f"{len(result)} chars",
-                    "Status": "✅ Success",
-                },
-            )
-
-        return result
-    except Exception as e:
-        logger.error(f"get_suggestions failed: {e}")
-        if service.embed_logger:
-            await service.embed_logger.log_error(
-                service="AI Helper",
-                error=e,
-                context=f"get_suggestions failed - topic: {topic[:50]}...",
-            )
-        return f"Suggestions failed: {e}"
-
-
 async def smart_reply(
     user_message: str,
     conversation_context: list[str] | None = None,
@@ -444,132 +390,6 @@ async def smart_reply(
         return "Teď se mi nedaří vygenerovat odpověď, zkus to prosím za chvíli!"
 
 
-async def analyze_sentiment(text: str) -> dict[str, Any]:
-    """
-    Analyze emotional sentiment of text
-
-    Args:
-        text: Text to analyze
-
-    Returns:
-        Sentiment analysis results
-    """
-    service = get_ai_service()
-    if not service:
-        logger.error("AI service not available for sentiment analysis")
-        return {"sentiment": "neutral", "confidence": 0, "reason": "Service unavailable"}
-
-    system_prompt = """Analyze the emotional sentiment of the given text.
-    Respond with JSON format:
-    {
-        "sentiment": "positive/negative/neutral",
-        "confidence": 0.0-1.0,
-        "emotions": ["happy", "sad", "angry", etc],
-        "reason": "brief explanation"
-    }"""
-
-    try:
-        response = await service.quick_prompt(
-            prompt=f"Analyze sentiment: {text}",
-            system_prompt=system_prompt,
-            max_tokens=150,
-            temperature=0.3,
-            purpose="sentiment",
-        )
-
-        import json
-
-        result = json.loads(response)
-
-        # Log sentiment analysis
-        if service.embed_logger:
-            await service.embed_logger.log_custom(
-                service="AI Helper",
-                title="Sentiment Analysis Completed",
-                description="AI helper analyzed text sentiment",
-                level=LogLevel.SUCCESS,
-                fields={
-                    "Function": "analyze_sentiment",
-                    "Text Length": f"{len(text)} chars",
-                    "Sentiment": result.get("sentiment", "unknown"),
-                    "Confidence": str(result.get("confidence", 0)),
-                    "Emotions": ", ".join(result.get("emotions", [])),
-                    "Status": "✅ Success",
-                },
-            )
-
-        return result
-    except Exception as e:
-        logger.error(f"Sentiment analysis failed: {e}")
-        if service.embed_logger:
-            await service.embed_logger.log_error(
-                service="AI Helper",
-                error=e,
-                context=f"analyze_sentiment failed - text length: {len(text)}",
-            )
-        return {"sentiment": "neutral", "confidence": 0, "reason": "Analysis failed"}
-
-
-async def generate_welcome_message(
-    username: str, server_context: str = "VSB Discord server"
-) -> str:
-    """
-    Generate personalized welcome message
-
-    Args:
-        username: New user's name
-        server_context: Information about the server
-
-    Returns:
-        Personalized welcome message
-    """
-    service = get_ai_service()
-    if not service:
-        logger.error("AI service not available for welcome message")
-        return f"Welcome to the server, {username}!"
-
-    system_prompt = f"""Generate a friendly welcome message for a new Discord server member.
-    Server context: {server_context}
-    Keep it warm, welcoming, and informative about what they can do on the server.
-    Maximum 2-3 sentences."""
-
-    try:
-        result = await service.quick_prompt(
-            prompt=f"Welcome message for new user: {username}",
-            system_prompt=system_prompt,
-            max_tokens=100,
-            temperature=0.8,
-            purpose="welcome",
-        )
-
-        # Log welcome message generation
-        if service.embed_logger:
-            await service.embed_logger.log_custom(
-                service="AI Helper",
-                title="Welcome Message Generated",
-                description="AI helper created personalized welcome message",
-                level=LogLevel.SUCCESS,
-                fields={
-                    "Function": "generate_welcome_message",
-                    "Username": username,
-                    "Server Context": server_context,
-                    "Message Length": f"{len(result)} chars",
-                    "Status": "✅ Success",
-                },
-            )
-
-        return result
-    except Exception as e:
-        logger.error(f"generate_welcome_message failed: {e}")
-        if service.embed_logger:
-            await service.embed_logger.log_error(
-                service="AI Helper",
-                error=e,
-                context=f"generate_welcome_message failed - username: {username}, context: {server_context}",
-            )
-        return f"Welcome to the server, {username}!"
-
-
 async def improve_text(
     text: str,
     instruction: str = "make it clearer and more professional",
@@ -591,6 +411,8 @@ async def improve_text(
         logger.error("AI service not available for text improvement")
         return text
 
+    # Single line and capped: the instruction is spliced into the system prompt.
+    instruction = " ".join(str(instruction or "").split())[:200]
     system_prompt = f"Improve the given text by: {instruction}. Only return the improved version."
 
     try:
@@ -632,36 +454,3 @@ async def improve_text(
                 context=f"improve_text failed - instruction: {instruction}, text length: {len(text)}",
             )
         return text
-
-
-# Decorator for adding AI capabilities to services
-def with_ai_support(func):
-    """Decorator to add AI service to function arguments"""
-
-    async def wrapper(*args, **kwargs):
-        ai_service = get_ai_service()
-        kwargs["ai"] = ai_service
-        return await func(*args, **kwargs)
-
-    return wrapper
-
-
-# Usage examples for other services:
-"""
-# In any service, import and use:
-from bot.utils.ai_helper import ask_ai, moderate_message, smart_reply
-
-# Simple AI question
-answer = await ask_ai("What's the weather like for outdoor events?")
-
-# Content moderation
-moderation = await moderate_message(user_message)
-if not moderation['is_appropriate']:
-    await message.delete()
-
-# Smart reply to user
-reply = await smart_reply(
-    user_message="I'm confused about the rules",
-    bot_personality="helpful moderator bot"
-)
-"""

@@ -360,6 +360,7 @@ def _make_logger(channel, use_threads=True, monkeypatch=None):
     el._setup_done = True
     el._setup_attempted = True
     el._retry_task = None
+    from datetime import UTC as _dt_utc
     from datetime import datetime as _dt
 
     el.stats = {
@@ -367,7 +368,7 @@ def _make_logger(channel, use_threads=True, monkeypatch=None):
         "logs_failed": 0,
         "logs_by_level": {lvl.name: 0 for lvl in LogLevel},
         "logs_by_service": {},
-        "start_time": _dt.utcnow(),
+        "start_time": _dt.now(_dt_utc).replace(tzinfo=None),
     }
     el.rate_limit = {"messages": [], "max_per_minute": 30, "similar_message_cache": {}}
     el.use_threads = use_threads
@@ -821,10 +822,12 @@ def test_fallback_to_root_is_rate_limited_for_identical_embeds():
 
 def test_similar_message_cache_pruned():
     """similar_message_cache must not grow without bound."""
-    from datetime import datetime, timedelta
+    from datetime import UTC, datetime, timedelta
 
     el = _make_logger(FakeTextChannel())
-    el.rate_limit["similar_message_cache"]["stale"] = datetime.utcnow() - timedelta(seconds=120)
+    el.rate_limit["similar_message_cache"]["stale"] = datetime.now(UTC).replace(
+        tzinfo=None
+    ) - timedelta(seconds=120)
     el._should_rate_limit("fresh")
     assert "stale" not in el.rate_limit["similar_message_cache"]
     assert "fresh" in el.rate_limit["similar_message_cache"]
@@ -1102,7 +1105,7 @@ def test_jen_web_ale_do_databaze_ano(caplog):
             el.log_custom(
                 service="Authentication",
                 title="CAS Response Parsed",
-                description="sit0048",
+                description="abc0123",
                 fields={"Typ": "Student"},
                 jen_web=True,
             )
@@ -1110,7 +1113,7 @@ def test_jen_web_ale_do_databaze_ano(caplog):
 
     zpravy = " ".join(r.getMessage() for r in caplog.records)
     assert "CAS Response Parsed" in zpravy
-    assert "sit0048" in zpravy
+    assert "abc0123" in zpravy
 
 
 def test_bez_jen_web_se_chova_jako_driv():

@@ -1,4 +1,8 @@
-# bot/cogs/help_center_cog.py
+"""
+bot/cogs/help_center_cog.py
+Help-center forum auto-answers from the knowledge base, plus /kb and /kb-admin commands.
+"""
+
 import asyncio
 import logging
 
@@ -6,7 +10,7 @@ import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
 
-from bot.database.database_service import get_database_service  # adjust if your path differs
+from bot.database.database_service import get_database_service
 from bot.database.queries.kb_queries import KBQueries
 from bot.services.kb_service import KBService
 from bot.services.logging_service import LogLevel

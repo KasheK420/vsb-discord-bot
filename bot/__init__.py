@@ -1,4 +1,1 @@
-"""
-bot/utils/__init__.py
-Utilities package for VSB Discord Bot
-"""
+"""Clanker: moderation, VŠB SSO verification and AI assistant for a Discord server."""

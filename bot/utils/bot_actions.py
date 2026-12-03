@@ -1,7 +1,7 @@
 # bot/utils/bot_actions.py
 #
 # Pure logic behind `bot_actions` — the one channel through which the web may
-# make the bot DO something (docs/2026-07-28-kontrakt-ovladani.md).
+# make the bot DO something (docs/bot-actions-contract.md).
 #
 # Everything here is side-effect free and unit tested, because this is where the
 # contract's promises actually live:

@@ -1,16 +1,16 @@
-# bot/database/queries/stats_queries.py
-#
-# Lightweight, AGGREGATED activity statistics. Unlike a per-message log, this
-# stores only daily counters so the tables stay tiny even on a busy guild:
-#   * stats_daily         — per (date, guild) message count + active-user count.
-#   * stats_channel_daily — per (date, channel) message count.
-#   * stats_membership    — per (date, guild) joins + leaves (growth/retention).
-#   * stats_voice         — per (date, user) accumulated voice seconds.
-#
-# The cog buffers counts in memory and flushes here periodically (UPSERT with
-# additive ON CONFLICT), so a single busy minute is a handful of UPSERTs rather
-# than thousands of inserts. Every method tolerates ``pool is None`` gracefully
-# (no-op / empty) so the bot keeps running when the DB is unavailable.
+"""Lightweight, AGGREGATED activity statistics. Unlike a per-message log, this
+stores only daily counters so the tables stay tiny even on a busy guild:
+  * stats_daily         — per (date, guild) message count + active-user count.
+  * stats_channel_daily — per (date, channel) message count.
+  * stats_membership    — per (date, guild) joins + leaves (growth/retention).
+  * stats_voice         — per (date, user) accumulated voice seconds.
+
+The cog buffers counts in memory and flushes here periodically (UPSERT with
+additive ON CONFLICT), so a single busy minute is a handful of UPSERTs rather
+than thousands of inserts. Every method tolerates ``pool is None`` gracefully
+(no-op / empty) so the bot keeps running when the DB is unavailable.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Iterable

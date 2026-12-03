@@ -302,10 +302,6 @@ def detect_cross_channel_spam(
     return len(channels) >= channels_threshold
 
 
-def __service__():
-    return SmartModerationService()
-
-
 class SmartModerationService:
     """Enterprise-grade smart moderation with comprehensive filtering"""
 
@@ -327,7 +323,7 @@ class SmartModerationService:
         # True/False forces shadow mode on/off for the running process only.
         self._dry_run_override: bool | None = None
 
-        # --- DB contract with the web (docs/2026-07-28-db-kontrakt-web.md) --- #
+        # --- DB contract with the web (docs/database-contract.md) --- #
         # Background task polling `moderation_queue` for decisions to execute.
         self._queue_task: asyncio.Task | None = None
         # Queue rows currently being executed (Discord button vs. 15 s loop).
@@ -1034,7 +1030,9 @@ class SmartModerationService:
         """Check various rate limits and spam patterns"""
         user_id = str(message.author.id)
         current_time = time.time()
-        content_hash = hashlib.md5(message.content.encode()).hexdigest()
+        content_hash = hashlib.md5(
+            (message.content or "").encode(), usedforsecurity=False
+        ).hexdigest()
         limits = self.config.get("limits", {})
 
         # Message rate limiting (10 second window)
@@ -1880,77 +1878,6 @@ class SmartModerationService:
                 )
             return False
 
-    async def _kick_user(self, message: discord.Message, warning: dict):
-        """Kick user from server"""
-        try:
-            await message.author.kick(reason=f"Auto-moderation: {', '.join(warning['violations'])}")
-            await message.channel.send(
-                f"{message.author.mention} has been removed from the server for repeated rule violations."
-            )
-
-            if self.embed_logger:
-                await self.embed_logger.log_custom(
-                    service="Smart Moderation",
-                    title="User Kicked",
-                    description=f"<@{message.author.id}> has been kicked from the server",
-                    level=LogLevel.ERROR,
-                    fields={
-                        "User": f"{message.author.name}#{message.author.discriminator} ({message.author.id})",
-                        "Reason": ", ".join(warning["violations"]),
-                        "Channel": message.channel.mention,
-                        "Action": "Kicked for repeated violations",
-                    },
-                )
-
-        except discord.Forbidden:
-            logger.warning(f"Cannot kick user {message.author.id} - insufficient permissions")
-            if self.embed_logger:
-                await self.embed_logger.log_error(
-                    service="Smart Moderation",
-                    error=Exception("Insufficient permissions to kick user"),
-                    context=f"Cannot kick user {message.author.id}",
-                )
-
-    async def _ban_user(self, message: discord.Message, warning: dict):
-        """Ban user and report to staff"""
-        try:
-            await message.author.ban(
-                reason=f"Auto-moderation: {', '.join(warning['violations'])}", delete_message_days=1
-            )
-            await message.channel.send(
-                f"{message.author.mention} has been banned for severe rule violations."
-            )
-
-            # Notify staff
-            if self.embed_logger:
-                await self.embed_logger.log_custom(
-                    service="Emergency Moderation",
-                    title="🚨 User Banned - Manual Review Required",
-                    description="User automatically banned for severe violations",
-                    level=LogLevel.CRITICAL,
-                    fields={
-                        "User": f"{message.author.name}#{message.author.discriminator} ({message.author.id})",
-                        "Violations": ", ".join(warning["violations"]),
-                        "Message Content": (
-                            warning["message_content"][:100] + "..."
-                            if len(warning["message_content"]) > 100
-                            else warning["message_content"]
-                        ),
-                        "Channel": message.channel.mention,
-                        "Action Required": "Review ban and consider reporting to Discord Trust & Safety",
-                        "Severity": warning.get("severity", "unknown"),
-                    },
-                )
-
-        except discord.Forbidden:
-            logger.error(f"Cannot ban user {message.author.id} - insufficient permissions")
-            if self.embed_logger:
-                await self.embed_logger.log_error(
-                    service="Smart Moderation",
-                    error=Exception("Insufficient permissions to ban user"),
-                    context=f"Cannot ban user {message.author.id} for severe violations",
-                )
-
     @staticmethod
     def _escape_log_content(text: str, limit: int = 300) -> str:
         """
@@ -2608,7 +2535,7 @@ class SmartModerationService:
             "message_id": message.id,
             "channel_id": message.channel.id,
             "author_id": message.author.id,
-            "content": message.content[:500],
+            "content": (message.content or "")[:500],
             "violations": violations,
             "suspicion_score": score,
             "timestamp": datetime.now(UTC),
@@ -3034,10 +2961,6 @@ class SmartModerationService:
 
         logger.info("Moderation configuration reloaded")
 
-    async def get_user_warnings(self, user_id: str) -> list[dict]:
-        """Get warnings for a specific user"""
-        return self.user_warnings.get(user_id, [])
-
     async def clear_user_warnings(self, user_id: str):
         """Clear warnings for a user (memory + persisted counter)."""
         uid = str(user_id)
@@ -3064,46 +2987,6 @@ class SmartModerationService:
                     "Action": "Manual admin action",
                 },
             )
-
-    def get_review_queue(self) -> list[dict]:
-        """Get pending review items"""
-        return [item for item in self.review_queue if item["status"] == "pending"]
-
-    async def process_review_item(self, item_id: int, action: str, moderator_id: str):
-        """Process a review queue item"""
-        if 0 <= item_id < len(self.review_queue):
-            self.review_queue[item_id]["status"] = action
-            self.review_queue[item_id]["reviewed_by"] = moderator_id
-            self.review_queue[item_id]["reviewed_at"] = datetime.now(UTC)
-
-            # Mirror the decision into the shared queue when the item is backed
-            # by a row (so the web sees the same outcome). Best effort.
-            db_id = self.review_queue[item_id].get("db_id")
-            if db_id and action in ("approved", "rejected"):
-                try:
-                    await self.decide_queue_item(
-                        int(db_id),
-                        status=action,
-                        decided_by=int(moderator_id) if moderator_id else None,
-                        decided_source="discord",
-                    )
-                except Exception as e:
-                    logger.warning("[Moderation] review decision not persisted: %s", e)
-
-            if self.embed_logger:
-                await self.embed_logger.log_custom(
-                    service="Manual Review",
-                    title="Review Item Processed",
-                    description="Review queue item processed by moderator",
-                    level=LogLevel.INFO,
-                    fields={
-                        "Moderator": f"<@{moderator_id}>",
-                        "Action": action,
-                        "Original Score": str(self.review_queue[item_id]["suspicion_score"]),
-                        "Original Author": f"<@{self.review_queue[item_id]['author_id']}>",
-                        "Item ID": str(item_id),
-                    },
-                )
 
 
 class _ReviewDecisionView(discord.ui.View):
@@ -3221,6 +3104,14 @@ class _StaffActionView(discord.ui.View):
                     content=self.warning.get("message_content", "") or "",
                     rule=f"Automatická moderace (potvrzeno): {violations}",
                 )
+            if not done:
+                # A kick needs the member to still be on the server; do not
+                # report success for something that never happened.
+                await interaction.response.edit_message(
+                    content=f"⚠️ {self.kind.upper()} neproveden — <@{self.target.id}> už na serveru není.",
+                    view=None,
+                )
+                return
             await interaction.response.edit_message(
                 content=f"✅ {self.kind.upper()} provedeno na <@{self.target.id}> (potvrdil <@{interaction.user.id}>).",
                 view=None,

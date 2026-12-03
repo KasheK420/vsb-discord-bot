@@ -370,10 +370,6 @@ def _wrap_tokens(tokens, tf, px, max_w, cemoji):
     return lines
 
 
-def _line_width(line, tf, px, cemoji) -> float:
-    return sum(_token_width(t, tf, px, cemoji) for t in line)
-
-
 def _draw_line(img, xy, line, tf, px, fill, cemoji):
     d = ImageDraw.Draw(img)
     x, y = xy

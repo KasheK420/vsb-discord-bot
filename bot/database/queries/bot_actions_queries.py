@@ -1,7 +1,7 @@
 # bot/database/queries/bot_actions_queries.py
 #
 # Persistence for `bot_actions` — the only way the web may make the bot act
-# (docs/2026-07-28-kontrakt-ovladani.md).
+# (docs/bot-actions-contract.md).
 #
 # Ownership split, same shape as panel_publish_queue:
 #   * the WEB inserts (requested_by, kind, target_id, payload, reason);

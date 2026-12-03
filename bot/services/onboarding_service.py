@@ -1,6 +1,11 @@
-# bot/services/onboarding_service.py
+"""
+bot/services/onboarding_service.py
+Posts the verification message (SSO button plus Host/Absolvent buttons) and
+handles the Host/Absolvent role buttons.
+"""
+
 import logging
-from typing import Any, Optional
+from typing import Any
 
 import discord
 
@@ -14,14 +19,12 @@ class OnboardingService:
     Handles onboarding flows:
       - posts SSO verification message
       - posts alternative role selection (Host / Absolvent)
-      - logs joins/leaves/kicks/bans
-      - generates verification statistics
       - assigns roles from component interactions
     """
 
     def __init__(self, config):
         self.config = config
-        self.embed_logger: Optional = None
+        self.embed_logger = None
         self._interaction_hooked: bool = False  # ensure we don't double-register
 
     def set_logger(self, embed_logger):
@@ -236,17 +239,7 @@ class OnboardingService:
                 if not custom_id:
                     return
 
-                # ❌ REMOVE this whole branch:
-                # if custom_id == "auth_sso":
-                #     await self._respond_ephemeral(
-                #         interaction,
-                #         "🔒 Ověření: otevři odkaz, který ti bot poslal do DM. Pokud nic nepřišlo, "
-                #         "zkontroluj soukromí zpráv nebo napiš moderátorům.",
-                #         mention=False,
-                #     )
-                #     return
-
-                # ✅ keep only the role_* button handling:
+                # The auth_sso button is handled by AuthService; only role_* here.
                 role_info = self._parse_role_custom_id(custom_id)
                 if role_info is None:
                     return
@@ -272,31 +265,18 @@ class OnboardingService:
 
     def _parse_role_custom_id(self, custom_id: str) -> tuple[str, int] | None:
         """
-        Accepts:
-          - 'role_host_<id>' / 'role_absolvent_<id>'
-          - 'role_host' / 'role_absolvent'  (falls back to config IDs)
-        Returns tuple (role_type, role_id) or None if not ours.
+        Accepts 'role_host' / 'role_absolvent' with or without the legacy
+        '_<id>' suffix. Returns tuple (role_type, role_id) or None if not ours.
+
+        The role id ALWAYS comes from the config, never from the custom_id: the
+        id in the suffix is client-supplied data, and trusting it would let a
+        forged interaction hand out any role the bot can assign. Buttons posted
+        with an older suffix keep working and grant the currently configured role.
         """
         if custom_id.startswith("role_host"):
-            if custom_id.startswith("role_host_"):
-                try:
-                    rid = int(custom_id.split("role_host_")[1])
-                except Exception:
-                    rid = int(self.config.host_role_id)
-            else:
-                rid = int(self.config.host_role_id)
-            return ("host", rid)
-
+            return ("host", int(self.config.host_role_id))
         if custom_id.startswith("role_absolvent"):
-            if custom_id.startswith("role_absolvent_"):
-                try:
-                    rid = int(custom_id.split("role_absolvent_")[1])
-                except Exception:
-                    rid = int(self.config.absolvent_role_id)
-            else:
-                rid = int(self.config.absolvent_role_id)
-            return ("absolvent", rid)
-
+            return ("absolvent", int(self.config.absolvent_role_id))
         return None
 
     async def _handle_role_assignment_interaction(
@@ -449,180 +429,3 @@ class OnboardingService:
                 await interaction.response.send_message(message, ephemeral=True)
         except Exception as e:
             logger.debug("Failed ephemeral response: %s", e)
-
-    # ---------------------------
-    # Member lifecycle logging
-    # ---------------------------
-
-    async def handle_user_join(self, member: discord.Member):
-        """Handle new user joining the server with risk assessment and logging."""
-        account_age_hours = (discord.utils.utcnow() - member.created_at).total_seconds() / 3600
-        account_age_days = account_age_hours / 24
-
-        if account_age_hours < 1:
-            risk_level = "🔴 Very High"
-        elif account_age_hours < 24:
-            risk_level = "🟠 High"
-        elif account_age_days < 7:
-            risk_level = "🟡 Medium"
-        else:
-            risk_level = "🟢 Low"
-
-        if self.embed_logger:
-            await self.embed_logger.log_custom(
-                service="Onboarding Service",
-                title="New User Joined",
-                description="New member joined the server",
-                level=LogLevel.INFO,
-                fields={
-                    "User": f"{member.mention} ({member.name}#{member.discriminator})",
-                    "User ID": str(member.id),
-                    "Account Created": member.created_at.strftime("%Y-%m-%d %H:%M UTC"),
-                    "Account Age": f"{account_age_days:.1f} days ({account_age_hours:.1f} hours)",
-                    "Risk Level": risk_level,
-                    "Avatar": "Yes" if member.avatar else "No (default)",
-                    "Status": "⏳ Awaiting verification",
-                },
-            )
-
-        logger.info(
-            f"New member joined: {member.name}#{member.discriminator} ({member.id}) - "
-            f"Account age: {account_age_days:.1f} days - Risk: {risk_level}"
-        )
-
-    async def handle_user_leave(self, member: discord.Member, was_verified: bool | None = None):
-        """Handle user leaving the server with logging."""
-        verification_status = (
-            "✅ Verified"
-            if was_verified
-            else "❌ Unverified" if was_verified is False else "❓ Unknown"
-        )
-
-        if self.embed_logger:
-            await self.embed_logger.log_custom(
-                service="Onboarding Service",
-                title="User Left Server",
-                description="Member left the server",
-                level=LogLevel.INFO,
-                fields={
-                    "User": f"{member.name}#{member.discriminator}",
-                    "User ID": str(member.id),
-                    "Joined At": (
-                        member.joined_at.strftime("%Y-%m-%d %H:%M UTC")
-                        if member.joined_at
-                        else "Unknown"
-                    ),
-                    "Time in Server": (
-                        str(discord.utils.utcnow() - member.joined_at).split(".")[0]
-                        if member.joined_at
-                        else "Unknown"
-                    ),
-                    "Verification Status": verification_status,
-                    "Roles": (
-                        ", ".join([role.name for role in member.roles[1:]])
-                        if len(member.roles) > 1
-                        else "None"
-                    ),
-                },
-            )
-
-        logger.info(
-            f"Member left: {member.name}#{member.discriminator} ({member.id}) - Was verified: {was_verified}"
-        )
-
-    async def handle_user_kicked(self, member: discord.Member, reason: str | None = None):
-        """Separate log entry for kicked users."""
-        if self.embed_logger:
-            await self.embed_logger.log_custom(
-                service="Onboarding Service",
-                title="User Kicked",
-                description="Member was kicked from the server",
-                level=LogLevel.WARNING,
-                fields={
-                    "User": f"{member} ({member.id})",
-                    "Reason": reason or "—",
-                },
-            )
-
-    async def handle_user_banned(self, user: discord.User, reason: str | None = None):
-        """Separate log entry for banned users."""
-        if self.embed_logger:
-            await self.embed_logger.log_custom(
-                service="Onboarding Service",
-                title="User Banned",
-                description="User was banned from the server",
-                level=LogLevel.ERROR,
-                fields={
-                    "User": f"{user} ({user.id})",
-                    "Reason": reason or "—",
-                },
-            )
-
-    # ---------------------------
-    # Stats
-    # ---------------------------
-
-    async def get_verification_stats(self, bot: discord.Client) -> dict[str, Any]:
-        """
-        Generate onboarding / verification statistics from the guild.
-
-        Returns dict with:
-          - total_members, human_members, bot_members
-          - verified_members, unverified_members
-          - student_members, teacher_members
-          - verification_rate (%)
-        """
-        guild_id = int(self.config.guild_id)
-        guild = bot.get_guild(guild_id)
-
-        if not guild:
-            return {"error": "Guild not found"}
-
-        total_members = guild.member_count or len(guild.members)
-        bot_members = len([m for m in guild.members if m.bot])
-        human_members = total_members - bot_members
-
-        student_role = None
-        teacher_role = None
-        try:
-            student_role = guild.get_role(int(self.config.student_role_id))
-            teacher_role = guild.get_role(int(self.config.teacher_role_id))
-        except (ValueError, AttributeError):
-            pass
-
-        student_count = len(student_role.members) if student_role else 0
-        teacher_count = len(teacher_role.members) if teacher_role else 0
-        verified_count = student_count + teacher_count
-        unverified_count = max(0, human_members - verified_count)
-
-        stats = {
-            "total_members": total_members,
-            "human_members": human_members,
-            "bot_members": bot_members,
-            "verified_members": verified_count,
-            "unverified_members": unverified_count,
-            "student_members": student_count,
-            "teacher_members": teacher_count,
-            "verification_rate": (
-                round((verified_count / human_members * 100), 1) if human_members > 0 else 0
-            ),
-        }
-
-        if self.embed_logger:
-            await self.embed_logger.log_custom(
-                service="Onboarding Service",
-                title="Verification Stats Requested",
-                description="Onboarding service statistics generated",
-                level=LogLevel.INFO,
-                fields={
-                    "Total Members": str(total_members),
-                    "Human Members": str(human_members),
-                    "Verified Members": str(verified_count),
-                    "Verification Rate": f"{stats['verification_rate']}%",
-                    "Students": str(student_count),
-                    "Teachers": str(teacher_count),
-                    "Status": "✅ Stats generated",
-                },
-            )
-
-        return stats

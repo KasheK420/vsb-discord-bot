@@ -1,12 +1,12 @@
-# bot/utils/events_logic.py
-#
-# Pure, Discord/DB-free helpers for the events / deadlines cog (events_cog.py).
-# Kept separate so they are trivially unit-testable (see tests/test_events.py).
-#
-# Everything here is timezone-aware. User input is given as a local wall-clock
-# time in Europe/Prague ("YYYY-MM-DD HH:MM"); we convert it to an aware datetime
-# in that zone. Reminder maths are done on aware datetimes so DST is handled by
-# the zone, not by us.
+"""Pure, Discord/DB-free helpers for the events / deadlines cog (events_cog.py).
+Kept separate so they are trivially unit-testable (see tests/test_events.py).
+
+Everything here is timezone-aware. User input is given as a local wall-clock
+time in Europe/Prague ("YYYY-MM-DD HH:MM"); we convert it to an aware datetime
+in that zone. Reminder maths are done on aware datetimes so DST is handled by
+the zone, not by us.
+"""
+
 from __future__ import annotations
 
 import re
@@ -152,6 +152,18 @@ def is_reminder_due(fire_at: datetime, now: datetime) -> bool:
     if fire_at.tzinfo is None or now.tzinfo is None:
         raise ValueError("Obě hodnoty musí být timezone-aware.")
     return fire_at <= now
+
+
+# How late a reminder may still be delivered. Beyond this its wording ("in a day")
+# would be wrong, e.g. a 24 h reminder for an event created 3 h before the start.
+REMINDER_GRACE = timedelta(minutes=15)
+
+
+def is_reminder_stale(fire_at: datetime, now: datetime, grace: timedelta = REMINDER_GRACE) -> bool:
+    """True when a due reminder is so overdue it should be skipped, not sent."""
+    if fire_at.tzinfo is None or now.tzinfo is None:
+        raise ValueError("Obě hodnoty musí být timezone-aware.")
+    return now - fire_at > grace
 
 
 def is_event_past(start_at: datetime, now: datetime) -> bool:

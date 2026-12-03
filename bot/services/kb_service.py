@@ -8,7 +8,6 @@ KBService: Manage a lightweight knowledge base and perform fast PostgreSQL FTS r
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -17,16 +16,6 @@ import asyncpg
 from bot.utils.kb_markdown import SOURCE_PREFIX, KBDoc, load_directory, or_tsquery
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class KBArticle:
-    id: int
-    title: str
-    url: str | None
-    category: str | None
-    body: str
-    tags: list[str]
 
 
 KB_DIRECTORY = Path(__file__).resolve().parents[2] / "kb"
@@ -47,6 +36,8 @@ async def sync_kb_directory(pool: asyncpg.Pool, directory: Path = KB_DIRECTORY) 
 
 
 class KBService:
+    """Article storage, hybrid full-text/trigram search and auto-reply bookkeeping."""
+
     def __init__(self, pool: asyncpg.Pool):
         self.pool = pool
 
@@ -89,44 +80,6 @@ class KBService:
                 """
                 row = await conn.fetchrow(q, title, url, category, body, tags)
         return int(row["id"])
-
-    async def get_article(self, article_id: int) -> KBArticle | None:
-        async with self.pool.acquire() as conn:
-            row = await conn.fetchrow("select * from kb_articles where id = $1", article_id)
-        if not row:
-            return None
-        return KBArticle(
-            id=row["id"],
-            title=row["title"],
-            url=row["url"],
-            category=row["category"],
-            body=row["body"],
-            tags=list(row["tags"] or []),
-        )
-
-    async def list_articles(self, limit: int = 50, offset: int = 0) -> list[KBArticle]:
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(
-                "select * from kb_articles order by updated_at desc limit $1 offset $2",
-                limit,
-                offset,
-            )
-        return [
-            KBArticle(
-                id=r["id"],
-                title=r["title"],
-                url=r["url"],
-                category=r["category"],
-                body=r["body"],
-                tags=list(r["tags"] or []),
-            )
-            for r in rows
-        ]
-
-    async def delete_article(self, article_id: int) -> bool:
-        async with self.pool.acquire() as conn:
-            r = await conn.execute("delete from kb_articles where id = $1", article_id)
-        return r and r.upper().startswith("DELETE")
 
     # ---------- SEARCH ----------
 

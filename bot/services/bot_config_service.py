@@ -2,17 +2,17 @@
 bot/services/bot_config_service.py
 
 Runtime configuration overlay (contract section 3,
-docs/2026-07-28-db-kontrakt-web.md).
+docs/database-contract.md).
 
 Model:
 
     moderation.json  ->  DEFAULTS  (the only source of truth for which keys
                                     exist at all — the whitelist)
-    bot_config       ->  OVERLAY   (what the web changed; unknown keys ignored)
+    bot_config       ->  OVERLAY   (what an admin tool changed; unknown keys ignored)
     DEFAULTS + OVERLAY -> EFFECTIVE (what the bot actually runs)
 
 The effective state is mirrored back into ``bot_config`` under ``effective.*``
-plus ``effective._meta``, so the web can always see what the bot is really using
+plus ``effective._meta``, so admin tools can always see what the bot is really using
 even when an overlay key was rejected. Every 60 s the service compares
 ``max(updated_at)`` over the NON-effective rows; a change triggers a reload and
 re-apply without restarting the bot.

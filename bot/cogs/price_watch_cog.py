@@ -101,6 +101,8 @@ def paginate_parts(parts: Iterable[str]) -> list[str]:
 
 
 class PriceWatchCog(commands.Cog):
+    """/prices commands, brand-keyword replies and the periodic price check."""
+
     group = app_commands.Group(
         name="prices", description="Monster, Kofola and custom price watchers", guild_only=True
     )

@@ -1,7 +1,7 @@
 # bot/cogs/bot_actions_cog.py
 #
 # Consumer of `bot_actions` — the web's control channel
-# (docs/2026-07-28-kontrakt-ovladani.md).
+# (docs/bot-actions-contract.md).
 #
 # Why this cog exists at all
 # --------------------------

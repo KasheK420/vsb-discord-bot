@@ -1,7 +1,7 @@
 # bot/database/queries/bot_logs_queries.py
 #
 # Persistence for the `bot_logs` table — the DB half of the bot <-> web logging
-# contract (docs/2026-07-28-db-kontrakt-web.md, section 1).
+# contract (docs/database-contract.md, section 1).
 #
 # The bot writes here through an asynchronous logging.Handler (see
 # bot/services/bot_log_sink.py); the web only ever reads. Everything in this

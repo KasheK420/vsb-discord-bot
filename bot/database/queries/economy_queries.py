@@ -1,21 +1,21 @@
-# bot/database/queries/economy_queries.py
-#
-# Two distinct currencies live in the xp_stats table — keep them conceptually
-# separate:
-#   * xp     — PASSIVE activity metric. Earned automatically from messages and
-#              received reactions. Drives `level` and the activity leaderboard.
-#              It is never spent and is the basis of the leveling curve below.
-#   * points — the GAME CURRENCY. Spent/won in casino, gambling and the shop.
-#              Activity also grants a small, *consistent* amount of points so a
-#              fresh user has something to play with, but games operate purely on
-#              `points` and never touch `xp`.
-#
-# Leveling curve (documented once here so it is the single source of truth):
-#   level = floor(sqrt(xp / 50))  (clamped to a minimum of 1)
-# This is a classic square-root curve: each successive level needs more xp than
-# the last (level N is reached at xp = 50 * N^2), giving a gentle early ramp and
-# a slower late grind. The level is *derived* from accumulated xp, so existing
-# xp is preserved — the column is simply recomputed on every award, no reset.
+"""Two distinct currencies live in the xp_stats table — keep them conceptually
+separate:
+  * xp     — PASSIVE activity metric. Earned automatically from messages and
+             received reactions. Drives `level` and the activity leaderboard.
+             It is never spent and is the basis of the leveling curve below.
+  * points — the GAME CURRENCY. Spent/won in casino, gambling and the shop.
+             Activity also grants a small, *consistent* amount of points so a
+             fresh user has something to play with, but games operate purely on
+             `points` and never touch `xp`.
+
+Leveling curve (documented once here so it is the single source of truth):
+  level = floor(sqrt(xp / 50))  (clamped to a minimum of 1)
+This is a classic square-root curve: each successive level needs more xp than
+the last (level N is reached at xp = 50 * N^2), giving a gentle early ramp and
+a slower late grind. The level is *derived* from accumulated xp, so existing
+xp is preserved — the column is simply recomputed on every award, no reset.
+"""
+
 from __future__ import annotations
 
 import math

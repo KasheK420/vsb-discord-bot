@@ -1,7 +1,7 @@
-# bot/utils/temp_voice_logic.py
-#
-# Pure, Discord/DB-free helpers for the temporary (join-to-create) voice cog.
-# Kept separate so they are trivially unit-testable (see tests/test_temp_voice.py).
+"""Pure, Discord/DB-free helpers for the temporary (join-to-create) voice cog.
+Kept separate so they are trivially unit-testable (see tests/test_temp_voice.py).
+"""
+
 from __future__ import annotations
 
 from collections.abc import Sequence

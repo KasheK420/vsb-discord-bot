@@ -1,30 +1,33 @@
-# bot/cogs/web_panels_cog.py
-#
-# Consumer of `panel_publish_queue` — the web's MEE6-style embed / role-panel
-# editor publishes through this cog (contract docs/2026-07-28-db-kontrakt-web.md
-# §5). The web never talks to Discord; it writes a row and the bot does the rest.
-#
-# Why a separate cog from vsb_panels_cog
-# --------------------------------------
-# vsb_panels_cog owns the SIX standing panels that are declared in code: their
-# definition is a constant, the deploy is the edit, and there is no DB row
-# anywhere. These panels are the opposite — an admin builds them at runtime in a
-# browser. Mixing the two would put the hand-verified faculty panels at the
-# mercy of whatever the editor produced.
-#
-# What IS reused, deliberately:
-#   * the persistent-view pattern — custom_id ``vsb:web:<panel_id>:<key>``
-#     carries no message id, so the view survives a restart, a re-publish and a
-#     message edit. Four segments, so it can never collide with the standing
-#     panels' three-segment ``vsb:<panel>:<row>`` ids;
-#   * ``_apply_role_diff`` — the exact same add/remove path, including the
-#     "role is above the bot" guard and the ephemeral confirmation;
-#   * ``compute_toggle_diff`` semantics via that helper, so a select behaves
-#     identically to the faculty picker.
-#
-# Failure policy: a bad payload is DATA, not an exception. It becomes
-# ``status='failed'`` with a Czech reason the editor can display. The loop never
-# dies and a row is never retried forever.
+"""
+bot/cogs/web_panels_cog.py
+
+Consumer of `panel_publish_queue` — the web's MEE6-style embed / role-panel
+editor publishes through this cog (contract docs/database-contract.md
+§5). The web never talks to Discord; it writes a row and the bot does the rest.
+
+Why a separate cog from vsb_panels_cog
+--------------------------------------
+vsb_panels_cog owns the SIX standing panels that are declared in code: their
+definition is a constant, the deploy is the edit, and there is no DB row
+anywhere. These panels are the opposite — an admin builds them at runtime in a
+browser. Mixing the two would put the hand-verified faculty panels at the
+mercy of whatever the editor produced.
+
+What IS reused, deliberately:
+  * the persistent-view pattern — custom_id ``vsb:web:<panel_id>:<key>``
+    carries no message id, so the view survives a restart, a re-publish and a
+    message edit. Four segments, so it can never collide with the standing
+    panels' three-segment ``vsb:<panel>:<row>`` ids;
+  * ``_apply_role_diff`` — the exact same add/remove path, including the
+    "role is above the bot" guard and the ephemeral confirmation;
+  * ``compute_toggle_diff`` semantics via that helper, so a select behaves
+    identically to the faculty picker.
+
+Failure policy: a bad payload is DATA, not an exception. It becomes
+``status='failed'`` with a Czech reason the editor can display. The loop never
+dies and a row is never retried forever.
+"""
+
 from __future__ import annotations
 
 import asyncio

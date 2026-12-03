@@ -42,15 +42,8 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- #
 # Config / tunables
 #
-# TODO(config): promote these to bot/utils/config.py Config as env-backed
-# fields once config.py is in scope for editing, e.g.:
-#   webserver_abuse_threshold: int = int(os.getenv("WEBSERVER_ABUSE_THRESHOLD", "60"))
-#   webserver_abuse_window_s:  int = int(os.getenv("WEBSERVER_ABUSE_WINDOW_S", "60"))
-#   webserver_alert_cooldown_s:int = int(os.getenv("WEBSERVER_ALERT_COOLDOWN_S", "600"))
-#   webserver_max_body_bytes:  int = int(os.getenv("WEBSERVER_MAX_BODY_BYTES", "16384"))
-#   webserver_daily_summary:   bool = _env_bool("WEBSERVER_DAILY_SUMMARY", True)
-# For now they are read directly from the environment with safe defaults so we
-# do not touch config.py.
+# Read directly from the environment with safe defaults; they are not part of
+# bot/utils/config.py because only this module uses them.
 # --------------------------------------------------------------------------- #
 def _env_int(name: str, default: int) -> int:
     try:
@@ -281,19 +274,36 @@ class WebserverStats:
         self.abuse_threshold = abuse_threshold
         self.abuse_window_s = abuse_window_s
         self.alert_cooldown_s = alert_cooldown_s
-        self.reset_daily()
         # IP -> list[float] recent request timestamps (trimmed to window)
         self._recent: dict[str, list[float]] = defaultdict(list)
         # IP -> float last alert epoch (cooldown bookkeeping)
         self._last_alert: dict[str, float] = {}
+        self.reset_daily()
 
     def reset_daily(self):
+        self._prune_idle_ips()
         self.total_hits = 0
         self.unique_ips: set[str] = set()
         self.count_4xx = 0
         self.callback_success = 0
         self.callback_fail = 0
         self.window_started = time.time()
+
+    def _prune_idle_ips(self, now: float | None = None) -> None:
+        """Forget IPs whose window and alert cooldown have both lapsed.
+
+        Without this the per-IP dicts only ever grow, so a scan from many
+        addresses would leak memory for the lifetime of the process.
+        """
+        now = time.time() if now is None else now
+        window_cutoff = now - self.abuse_window_s
+        for ip in [
+            ip for ip, bucket in self._recent.items() if not bucket or bucket[-1] < window_cutoff
+        ]:
+            del self._recent[ip]
+        cooldown_cutoff = now - self.alert_cooldown_s
+        for ip in [ip for ip, ts in self._last_alert.items() if ts < cooldown_cutoff]:
+            del self._last_alert[ip]
 
     def record(self, ip: str | None, *, status: int, now: float | None = None) -> bool:
         """Record one request. Returns True iff this hit crosses the abuse
@@ -704,7 +714,7 @@ class OAuthWebServer:
             rendered_user = {
                 "display_name": user_info.get("cn") or user_info.get("uid") or "User",
                 "login": user_info.get("uid", "unknown"),
-                "linked_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
+                "linked_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
             }
             self._note_request(request, 200)
             self.stats.record_callback(True)

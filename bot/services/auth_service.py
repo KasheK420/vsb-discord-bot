@@ -1,6 +1,7 @@
 """
 bot/services/auth_service.py
-Fixed CAS Authentication Service - handles duplicate users and state management
+VŠB CAS single sign-on: issues single-use login states, validates CAS tickets,
+stores the verified user and grants the Student/Teacher role.
 """
 
 from __future__ import annotations
@@ -35,8 +36,13 @@ from bot.utils.config import Config
 logger = logging.getLogger(__name__)
 
 
-def _safe_str(val: str | None) -> str:
-    return val if isinstance(val, str) else ""
+def _naive_utcnow() -> datetime:
+    """Current UTC time as a naive datetime.
+
+    ``users.verified_at`` is a plain ``TIMESTAMP`` column holding UTC, so the
+    value is written naive, exactly as ``datetime.utcnow()`` used to produce.
+    """
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _account_age_days(dt: datetime | None) -> float | None:
@@ -65,6 +71,7 @@ def _derive_country_code(cas_attrs: dict[str, Any], discord_locale: str | None) 
 
 
 def _first_ip_from_headers(headers: dict | None) -> str | None:
+    """First forwarded-for hop, if any. Client-controlled, so only a fallback."""
     if not headers:
         return None
     for key in ("X-Forwarded-For", "x-forwarded-for"):
@@ -77,6 +84,17 @@ def _first_ip_from_headers(headers: dict | None) -> str | None:
         if raw:
             return raw.strip()
     return None
+
+
+def resolve_login_ip(client_ip: str | None, headers: dict | None) -> str | None:
+    """IP stored with a verification.
+
+    ``client_ip`` was resolved by the web server, which only trusts proxy
+    headers from a private peer. The raw ``X-Forwarded-For`` first hop is set by
+    whoever opens the link, so it is used only when nothing better is known;
+    preferring it would let a user write an arbitrary IP into the audit trail.
+    """
+    return client_ip or _first_ip_from_headers(headers)
 
 
 class VerificationFailure(Exception):
@@ -266,7 +284,6 @@ class AuthService:
         self.cas_server_url = "https://www.sso.vsb.cz"
         self.cas_login_url = f"{self.cas_server_url}/login"
         self.cas_validate_url = f"{self.cas_server_url}/p3/serviceValidate"
-        self.cas_logout_url = f"{self.cas_server_url}/logout"
         # Service string MUST be byte-identical on /login and /serviceValidate.
         # Registered with VŠB; overridable via env for staging without code change.
         self.service_url = os.getenv("CAS_SERVICE_URL", "https://sso.vsb-discord.cz/callback")
@@ -514,13 +531,10 @@ class AuthService:
         in the CAS service URL handed to the user.
         """
         # Opportunistic housekeeping. `prune_pending_auths` cleans the in-memory
-        # dict, but **nobody cleaned the `cas_auth_state` table in the database**:
-        # `cleanup_expired_auths()` exists but was never called, so expired rows
-        # (with the Discord metadata of whoever logged in) piled up; in production
-        # 514 of 515 rows were expired and had been there since June.
-        #
-        # No new loop hides behind this: cleanup is triggered from here, but at
-        # most once an hour, so that not every login runs a DELETE.
+        # dict, but nothing cleaned the `cas_auth_state` table, so expired rows
+        # (with the Discord metadata of whoever logged in) piled up. The cleanup
+        # is triggered from here, at most once an hour, so that not every login
+        # runs a DELETE.
         prune_pending_auths(self.pending_auths)
         self._maybe_schedule_state_cleanup()
 
@@ -796,8 +810,7 @@ class AuthService:
 
         discord_user_id: str = auth_info["discord_user_id"]
         pending_started = auth_info.get("timestamp") or auth_info.get("created_at")
-        ip_from_headers = _first_ip_from_headers(request_headers)
-        login_ip = ip_from_headers or client_ip
+        login_ip = resolve_login_ip(client_ip, request_headers)
 
         # tz-safe age calculation (timestamps may be aware (new) or naive (legacy)).
         auth_age_s = "unknown"
@@ -938,14 +951,16 @@ class AuthService:
                 level=LogLevel.INFO,
                 fields={
                     "Validate URL": self.cas_validate_url,
-                    "Service (w/ state)": service_url_with_state,
+                    # Only a prefix of the state: it is a live single-use secret and
+                    # these debug traces are readable from the web.
+                    "Service (w/ state)": f"{self.service_url}?state={state[:8]}…",
                 },
                 jen_web=True,
             )
 
         async with (
             aiohttp.ClientSession() as session,
-            session.get(validate_url, timeout=15) as resp,
+            session.get(validate_url, timeout=aiohttp.ClientTimeout(total=15)) as resp,
         ):
             xml_response = await resp.text()
 
@@ -963,7 +978,11 @@ class AuthService:
                 )
                 raise Exception(f"{code}: {msg}")
 
-            username = success.findtext("cas:user", default="", namespaces=ns)
+            username = success.findtext("cas:user", default="", namespaces=ns).strip()
+            if not username:
+                # A success response without a principal must never reach
+                # verify_user: it would upsert a row with an empty login.
+                raise ValueError("INVALID_RESPONSE: CAS success without a user")
             attributes = {}
             cas_attrs = success.find("cas:attributes", ns)
             if cas_attrs is not None:
@@ -978,10 +997,9 @@ class AuthService:
                         title="CAS Response Parsed",
                         description="CAS v3 attributes parsed",
                         level=LogLevel.SUCCESS,
+                        # No login/e-mail here: personal data stays out of debug traces.
                         fields={
-                            "Username": username,
                             "Attributes Found": str(len(attributes)),
-                            "Email": attributes.get("mail", "not provided")[:80],
                             "Affiliations": attributes.get("eduPersonAffiliation", "n/a")[:120],
                         },
                         jen_web=True,
@@ -1083,11 +1101,9 @@ class AuthService:
                     self.generate_verification_code(),
                     f"{first_name} {last_name} ({email})".strip(),
                     json.dumps(merged_attrs),
-                    datetime.utcnow(),
+                    _naive_utcnow(),
                 )
-                logger.info(
-                    f"User {discord_user_id_int} with login {login} saved/updated successfully"
-                )
+                logger.info("User %s saved/updated successfully", discord_user_id_int)
 
             except asyncpg.UniqueViolationError as e:
                 # Same Discord user used with a different login: switch the login to the new one
@@ -1107,11 +1123,11 @@ class AuthService:
                         user_type,
                         f"{first_name} {last_name} ({email})".strip(),
                         json.dumps(merged_attrs),
-                        datetime.utcnow(),
+                        _naive_utcnow(),
                         discord_user_id_int,
                     )
                     logger.info(
-                        f"Updated existing Discord user {discord_user_id_int} with new login {login}"
+                        "Updated existing Discord user %s with a new login", discord_user_id_int
                     )
                 else:
                     logger.error(f"Unexpected constraint violation: {e}")
@@ -1364,39 +1380,3 @@ class AuthService:
             self._state_cleanup_task = asyncio.create_task(self.cleanup_expired_states_db())
         except Exception as e:
             logger.debug("Úklid cas_auth_state se nepodařilo naplánovat: %s", e)
-
-    async def cleanup_expired_auths(self):
-        """Clean up expired authentication attempts (older than 1 hour).
-
-        Tolerant of both tz-aware (new) and naive (legacy) timestamps. Also runs
-        durable-store housekeeping.
-        """
-        cutoff_time = datetime.now(UTC) - timedelta(hours=1)
-
-        def _expired(info: dict[str, Any]) -> bool:
-            ts = info.get("timestamp")
-            if not isinstance(ts, datetime):
-                return True
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=UTC)
-            return ts < cutoff_time
-
-        expired_states = [s for s, info in self.pending_auths.items() if _expired(info)]
-        for s in expired_states:
-            del self.pending_auths[s]
-
-        # Durable-store housekeeping (best-effort, no-op when DB down).
-        await self.cleanup_expired_states_db()
-
-        if expired_states and self.embed_logger:
-            await self.embed_logger.log_custom(
-                service="Authentication",
-                title="Expired Auth Cleanup",
-                description="Cleaned up expired authentication attempts",
-                level=LogLevel.INFO,
-                fields={
-                    "Expired Sessions": str(len(expired_states)),
-                    "Active Sessions": str(len(self.pending_auths)),
-                    "Cutoff Age": "1 hour",
-                },
-            )

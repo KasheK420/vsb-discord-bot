@@ -12,7 +12,7 @@ help:
 	@echo "smoke             start the stack with docker compose and probe it"
 	@echo "lint / format     ruff check / black + isort"
 	@echo "typecheck         mypy"
-	@echo "check             everything CI runs except integration tests"
+	@echo "check             ruff, format check, mypy and unit tests"
 	@echo "lock              regenerate requirements.lock (needs Docker)"
 	@echo "up / down / logs  docker compose stack"
 

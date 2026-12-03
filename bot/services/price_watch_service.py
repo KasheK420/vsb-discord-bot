@@ -215,6 +215,8 @@ def _positive_int(value: Any) -> int:
 
 
 class PriceWatchService:
+    """Creates watches, refreshes offers from the source and claims deliveries."""
+
     def __init__(
         self,
         pool: asyncpg.Pool | None,

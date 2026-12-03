@@ -3,7 +3,7 @@
 #
 # Runs uv inside the same base image as the Dockerfile. The resolution is
 # universal (CPython >= 3.11, every platform, with markers) because the image
-# is built for linux/amd64 and linux/arm64 and CI tests run on Linux too.
+# is built for linux/amd64 and linux/arm64 and the test suite runs on Linux too.
 #   sh scripts/lock-deps.sh            # keep existing pins, add/remove what changed
 #   sh scripts/lock-deps.sh --upgrade  # bump everything to the newest allowed
 set -eu

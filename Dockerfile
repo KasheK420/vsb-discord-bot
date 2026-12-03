@@ -1,4 +1,5 @@
-FROM python:3.11-slim
+# Pinned to a Debian release so rebuilds do not silently jump to a new one.
+FROM python:3.11-slim-bookworm
 
 WORKDIR /app
 

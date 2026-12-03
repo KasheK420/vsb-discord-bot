@@ -9,6 +9,8 @@ import aiohttp
 
 
 class ProviderError(RuntimeError):
+    """Provider failure; ``kind`` drives retry/circuit-breaker policy, ``uncertain`` means possibly billed."""
+
     def __init__(self, kind: str, status: int = 0, *, uncertain: bool = False) -> None:
         # Never retain provider bodies: they can echo user content or credentials.
         self.kind, self.status, self.uncertain = kind, status, uncertain
@@ -16,6 +18,7 @@ class ProviderError(RuntimeError):
 
 
 def classify_error(status: int, payload: dict[str, Any]) -> str:
+    """Map an HTTP error to ``credit``, ``auth``, ``transient`` or ``request``."""
     error = payload.get("error", {})
     if not isinstance(error, dict):
         error = {}
@@ -45,6 +48,8 @@ def classify_error(status: int, payload: dict[str, Any]) -> str:
 
 
 class AnthropicClient:
+    """Minimal async client for the Anthropic Messages and Models endpoints."""
+
     BASE_URL = "https://api.anthropic.com/v1"
 
     def __init__(

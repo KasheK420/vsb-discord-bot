@@ -1,17 +1,17 @@
-# bot/cogs/leveling_cog.py
-#
-# MEE6-style LEVELING cog. This cog is *read-only* with respect to XP: it never
-# grants or mutates XP/points (that is economy_cog's job). It only reads the
-# existing ``xp_stats`` table to render:
-#
-#   * /rank [user]        — a generated PIL rank card (avatar, level, XP bar, rank)
-#   * /leaderboard [by]   — top-10 embed by xp or points
-#   * /levels             — alias of /rank for the invoking user
-#
-# Prefix aliases !rank / !levels / !leaderboard are also provided.
-#
-# The leveling curve (xp <-> level) is reused from economy_queries so the level
-# shown here always matches the one economy_cog persists.
+"""MEE6-style LEVELING cog. This cog is *read-only* with respect to XP: it never
+grants or mutates XP/points (that is economy_cog's job). It only reads the
+existing ``xp_stats`` table to render:
+
+  * /rank [user]        — a generated PIL rank card (avatar, level, XP bar, rank)
+  * /leaderboard [by]   — top-10 embed by xp or points
+  * /levels             — alias of /rank for the invoking user
+
+Prefix aliases !rank / !levels / !leaderboard are also provided.
+
+The leveling curve (xp <-> level) is reused from economy_queries so the level
+shown here always matches the one economy_cog persists.
+"""
+
 from __future__ import annotations
 
 import asyncio

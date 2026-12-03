@@ -1,26 +1,29 @@
-# bot/cogs/self_roles_cog.py
-#
-# SELECT-MENU (dropdown) self-role panels — a complement to the button-based
-# reaction_roles_cog. This cog never touches that cog's table, commands or
-# custom_ids: it owns the ``self_role_menus`` table, the ``/selfrole_menu``
-# command group and the ``srm:`` custom_id namespace.
-#
-# How it works
-# ------------
-#   * /selfrole_menu create <title>  (admin) opens an ephemeral builder where the
-#     admin picks roles (RoleSelect, multi) and sets min/max selectable. On
-#     publish, the bot posts a message carrying a persistent ``discord.ui.Select``
-#     dropdown listing those roles.
-#   * A member opens the dropdown and selects the roles they want. We diff their
-#     selection against the menu's candidate roles and add the newly-picked,
-#     remove the de-selected ones (multi-select toggle), respecting min/max.
-#   * /selfrole_menu list / delete <message_id> manage existing menus.
-#   * /selfrole_classes builds a menu from config.classes_role_ids automatically,
-#     naming each option after the live guild role name.
-#
-# Persistence: the select's custom_id is ``srm:<message_id>``; the candidate role
-# list is rebuilt from the DB so the view survives restarts (re-registered in
-# cog_load via bot.add_view).
+"""
+bot/cogs/self_roles_cog.py
+
+SELECT-MENU (dropdown) self-role panels — a complement to the button-based
+reaction_roles_cog. This cog never touches that cog's table, commands or
+custom_ids: it owns the ``self_role_menus`` table, the ``/selfrole_menu``
+command group and the ``srm:`` custom_id namespace.
+
+How it works
+------------
+  * /selfrole_menu create <title>  (admin) opens an ephemeral builder where the
+    admin picks roles (RoleSelect, multi) and sets min/max selectable. On
+    publish, the bot posts a message carrying a persistent ``discord.ui.Select``
+    dropdown listing those roles.
+  * A member opens the dropdown and selects the roles they want. We diff their
+    selection against the menu's candidate roles and add the newly-picked,
+    remove the de-selected ones (multi-select toggle), respecting min/max.
+  * /selfrole_menu list / delete <message_id> manage existing menus.
+  * /selfrole_classes builds a menu from config.classes_role_ids automatically,
+    naming each option after the live guild role name.
+
+Persistence: the select's custom_id is ``srm:<message_id>``; the candidate role
+list is rebuilt from the DB so the view survives restarts (re-registered in
+cog_load via bot.add_view).
+"""
+
 from __future__ import annotations
 
 import logging
@@ -82,15 +85,38 @@ def validate_selection(selected_count: int, min_values: int, max_values: int) ->
 
 
 def is_role_assignable(
-    *, role_managed: bool, role_is_default: bool, role_position: int, bot_top_position: int
+    *,
+    role_managed: bool,
+    role_is_default: bool,
+    role_position: int,
+    bot_top_position: int,
+    role_is_admin: bool = False,
 ) -> bool:
     """Pure: True iff the bot may add/remove this role — i.e. it is not
-    Discord-managed (integration/booster), not ``@everyone``, and sits strictly
-    below the bot's highest role. Lets us skip impossible roles gracefully
-    instead of failing the whole multi-role edit with a Forbidden."""
-    if role_managed or role_is_default:
+    Discord-managed (integration/booster), not ``@everyone``, does not carry the
+    Administrator permission, and sits strictly below the bot's highest role.
+    Lets us skip impossible roles gracefully instead of failing the whole
+    multi-role edit with a Forbidden.
+
+    ``role_is_admin`` is a last line of defence: a self-service panel must never
+    hand out an Administrator role, whatever the panel's author picked."""
+    if role_managed or role_is_default or role_is_admin:
         return False
     return role_position < bot_top_position
+
+
+def role_has_admin(role: discord.Role) -> bool:
+    """True iff the role grants Administrator (identity check, so mocks are False)."""
+    return getattr(getattr(role, "permissions", None), "administrator", False) is True
+
+
+def actor_may_grant(*, role_position: int, actor_top_position: int, actor_is_owner: bool) -> bool:
+    """Pure: may a staff member put this role into a self-service panel or
+    automatic list? Mirrors Discord's own hierarchy rule: only roles strictly
+    below the actor's highest role, unless the actor owns the server. Without
+    it, anyone with Manage Roles could publish a menu that lets them (or
+    everybody) pick up a role above their own."""
+    return actor_is_owner or role_position < actor_top_position
 
 
 def compute_toggle_diff(
@@ -205,6 +231,7 @@ class _SelfRoleSelect(discord.ui.Select):
                 role_is_default=role.is_default(),
                 role_position=role.position,
                 bot_top_position=bot_top,
+                role_is_admin=role_has_admin(role),
             ):
                 return None
             return role
@@ -272,6 +299,21 @@ class SelfRoleMenuView(discord.ui.View):
 # --------------------------------------------------------------------------- #
 # Builder view (admin-only, ephemeral) used by /selfrole_menu create
 # --------------------------------------------------------------------------- #
+
+
+def author_may_offer(interaction: Interaction, role: discord.Role) -> bool:
+    """Is this role one the staff member may put into a self-service panel?"""
+    if role_has_admin(role):
+        return False
+    user = interaction.user
+    guild = interaction.guild
+    if guild is None or not isinstance(user, discord.Member):
+        return False
+    return actor_may_grant(
+        role_position=role.position,
+        actor_top_position=user.top_role.position,
+        actor_is_owner=guild.owner_id == user.id,
+    )
 
 
 class _MenuBuilderView(discord.ui.View):
@@ -342,15 +384,21 @@ class _MenuBuilderView(discord.ui.View):
         return 0, 1  # MODE_SINGLE
 
     async def _on_select(self, interaction: Interaction):
-        self.order = [r.id for r in self.role_select.values]
-        self.selected = {str(r.id): r.name for r in self.role_select.values}
-        names = ", ".join(self.selected.values())
+        allowed = [r for r in self.role_select.values if author_may_offer(interaction, r)]
+        refused = [r.name for r in self.role_select.values if r not in allowed]
+        self.order = [r.id for r in allowed]
+        self.selected = {str(r.id): r.name for r in allowed}
         lo, hi = self._bounds()
-        await interaction.response.send_message(
-            f"Vybrané role: **{names}**. Režim výběru {lo}–{hi}. "
-            "Uprav režim nebo stiskni **Publikovat**.",
-            ephemeral=True,
+        msg = (
+            f"Vybrané role: **{', '.join(self.selected.values()) or '—'}**. "
+            f"Režim výběru {lo}–{hi}. Uprav režim nebo stiskni **Publikovat**."
         )
+        if refused:
+            msg += (
+                "\n⚠️ Vynecháno (je výš než tvoje nejvyšší role, nebo má právo "
+                f"Administrátor): {', '.join(refused)}"
+            )
+        await interaction.response.send_message(msg, ephemeral=True)
 
     async def _on_mode(self, interaction: Interaction):
         self.mode = self.mode_select.values[0]
@@ -469,7 +517,9 @@ class SelfRolesCog(commands.Cog):
         if refuse_and_log(
             getattr(channel, "id", None), getattr(self.bot, "config", None), kdo="Self roles"
         ):
-            return
+            return await interaction.followup.send(
+                "Do tohohle kanálu bot nesmí psát, menu tu nejde vytvořit.", ephemeral=True
+            )
         msg = await channel.send(embed=embed)
 
         view = SelfRoleMenuView(

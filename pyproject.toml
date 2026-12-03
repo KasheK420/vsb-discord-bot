@@ -73,7 +73,7 @@ disallow_untyped_defs = true
 # Remove a module from the list once `mypy bot` passes with it; never add one.
 [[tool.mypy.overrides]]
 module = [
-"bot.cogs.admin",
+    "bot.cogs.admin",
     "bot.cogs.ai",
     "bot.cogs.auth_management_cog",
     "bot.cogs.bot_actions_cog",

@@ -1,16 +1,16 @@
-# bot/cogs/stats_cog.py
-#
-# AGGREGATED activity statistics collector + reporting commands.
-#
-# Design goals (see also stats_queries.py):
-#   * Never log one row per message. Instead increment small in-memory counters
-#     on every on_message / on_member_join / on_member_remove, and flush them to
-#     the DB on a periodic tasks loop (~60s). One busy minute => a few UPSERTs.
-#   * Voice time: accumulate seconds per user from on_voice_state_update.
-#   * Stay alive when the DB is down (graceful ``pool is None`` everywhere).
-#
-# Tables: stats_daily, stats_channel_daily, stats_membership, stats_voice.
-# All Czech-facing strings, discord.py 2.x.
+"""AGGREGATED activity statistics collector + reporting commands.
+
+Design goals (see also stats_queries.py):
+  * Never log one row per message. Instead increment small in-memory counters
+    on every on_message / on_member_join / on_member_remove, and flush them to
+    the DB on a periodic tasks loop (~60s). One busy minute => a few UPSERTs.
+  * Voice time: accumulate seconds per user from on_voice_state_update.
+  * Stay alive when the DB is down (graceful ``pool is None`` everywhere).
+
+Tables: stats_daily, stats_channel_daily, stats_membership, stats_voice.
+All Czech-facing strings, discord.py 2.x.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -202,25 +202,40 @@ class StatsCog(commands.Cog):
         ]
         voice_rows = [(date.fromisoformat(d), uid, secs) for (d, uid), secs in voice_buf.items()]
 
+        pool = database_service.pool
+        failure: Exception | None = None
+
+        # Each table is flushed (and, on failure, restored) independently, so a
+        # retry never re-adds counts that an earlier step already persisted.
         try:
-            await StatsQueries.flush_daily(database_service.pool, guild_rows, chan_rows)
-            await StatsQueries.flush_membership(database_service.pool, member_rows)
-            await StatsQueries.flush_voice(database_service.pool, voice_rows)
-        except Exception:
-            # On failure, merge the snapshots back so nothing is lost.
+            await StatsQueries.flush_daily(pool, guild_rows, chan_rows)
+        except Exception as e:
+            failure = e
             for k, v in guild_buf.items():
                 self._guild_msg_buf[k] = self._guild_msg_buf.get(k, 0) + v
             for k, v in chan_buf.items():
                 self._chan_msg_buf[k] = self._chan_msg_buf.get(k, 0) + v
             for k, s in active_buf.items():
                 self._active_buf.setdefault(k, set()).update(s)
+
+        try:
+            await StatsQueries.flush_membership(pool, member_rows)
+        except Exception as e:
+            failure = e
             for k, jl in member_buf.items():
                 cur = self._member_buf.setdefault(k, [0, 0])
                 cur[0] += jl[0]
                 cur[1] += jl[1]
+
+        try:
+            await StatsQueries.flush_voice(pool, voice_rows)
+        except Exception as e:
+            failure = e
             for k, v in voice_buf.items():
                 self._voice_buf[k] = self._voice_buf.get(k, 0) + v
-            raise
+
+        if failure is not None:
+            raise failure
 
     # ----------------------------- commands ------------------------------- #
 

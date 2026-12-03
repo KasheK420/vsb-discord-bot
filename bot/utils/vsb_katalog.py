@@ -1,25 +1,28 @@
-# bot/utils/vsb_katalog.py
-#
-# Grounding the AI chat with data from the VŠB catalog (schema ``web``, filled by
-# the separate crawler py_vsb_crawler: ~2,700 subjects with syllabi, 1,500 teachers).
-#
-# SCHEMA BOUNDARY: the ``web`` schema belongs to the web and the crawler; by
-# agreement the bot does NOT WRITE to it. This module does SELECT only - it mirrors
-# the same exception the web has for reading bot tables (xp_stats, bot_logs...).
-# If a write ever needs to come from here, it belongs in the contract, not here.
-#
-# WHY THIS WAY AND NOT "TRAINING"
-# -------------------------------
-# Fine-tuning a model on the catalog is not cheap and would go stale with every
-# crawler run. Instead, candidates are extracted from the message text (subject
-# code ``470-2110``, abbreviation ``MA1``), looked up in the DB, and a few facts
-# are inserted into the system prompt next to the KB ("RELEVANTNÍ INFO ZE
-# SERVERU"). The model then answers over fresh data and has no reason to make
-# things up.
-#
-# TOKEN DISCIPLINE: at most 2 subjects per message, annotation trimmed to ~600
-# characters, completion requirements to ~350. The whole block stays under ~300
-# tokens.
+"""
+bot/utils/vsb_katalog.py
+
+Grounding the AI chat with data from the VŠB catalog (schema ``web``, filled by
+the separate crawler py_vsb_crawler: ~2,700 subjects with syllabi, 1,500 teachers).
+
+SCHEMA BOUNDARY: the ``web`` schema belongs to the web and the crawler; by
+agreement the bot does NOT WRITE to it. This module does SELECT only - it mirrors
+the same exception the web has for reading bot tables (xp_stats, bot_logs...).
+If a write ever needs to come from here, it belongs in the contract, not here.
+
+WHY THIS WAY AND NOT "TRAINING"
+-------------------------------
+Fine-tuning a model on the catalog is not cheap and would go stale with every
+crawler run. Instead, candidates are extracted from the message text (subject
+code ``470-2110``, abbreviation ``MA1``), looked up in the DB, and a few facts
+are inserted into the system prompt next to the KB ("RELEVANTNÍ INFO ZE
+SERVERU"). The model then answers over fresh data and has no reason to make
+things up.
+
+TOKEN DISCIPLINE: at most 2 subjects per message, annotation trimmed to ~600
+characters, completion requirements to ~350. The whole block stays under ~300
+tokens.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -118,7 +121,7 @@ def extract_person_query(text: str) -> str | None:
     if not isinstance(text, str) or not _RE_PERSON_INTENT.search(text):
         return None
     # capitalized words outside the start of a sentence, or the word right after
-    # the intent phrase (students also write "mail na krátkého" in lowercase)
+    # the intent phrase (students also write "mail na nováka" in lowercase)
     m = _RE_PERSON_INTENT.search(text)
     za = text[m.end() :].strip()
     kandidat = re.split(r"[\s,.?!]+", za, maxsplit=1)[0] if za else ""
@@ -130,10 +133,10 @@ def extract_person_query(text: str) -> str | None:
 
 async def people_grounding(pool, text: str) -> str | None:
     """
-    Staff contact ("kde sedí Gajdoš?", "mail na Krátkého?").
+    Staff contact ("kde sedí Novák?", "mail na Nováka?").
 
-    Fuzzy via trigram - students write "kratky" without diacritics and in the
-    genitive case ("na Krátkého"), hence similarity, not equality. Without an
+    Fuzzy via trigram - students write "novak" without diacritics and in the
+    genitive case ("na Nováka"), hence similarity, not equality. Without an
     office number the answer is the contact, not silence (only ~600 of 2,500
     people have one).
     """

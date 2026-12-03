@@ -1,7 +1,7 @@
 # bot/database/queries/moderation_queue_queries.py
 #
 # Persistence for `moderation_queue` — the review queue shared with the web
-# (docs/2026-07-28-db-kontrakt-web.md, section 2).
+# (docs/database-contract.md, section 2).
 #
 # Ownership split:
 #   * the bot INSERTs pending rows, expires stale ones on startup, and is the

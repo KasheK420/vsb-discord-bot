@@ -1,40 +1,43 @@
-# bot/cogs/vsb_panels_cog.py
-#
-# The VSB server's standing panels: role pickers, the info board and the rules.
-# Replaces the old "Vratny" bot, which went down on 2026-07-19 and left behind
-# eight role panels whose buttons still render but no longer do anything.
-#
-# Why this does not reuse self_roles_cog
-# --------------------------------------
-# That cog is a generic builder: an admin assembles a menu at runtime and it is
-# stored in the DB keyed by message_id. These panels are the opposite — the
-# seven faculties are a constant, not a runtime decision. Declaring them in code
-# means a custom_id can be ``vsb:<panel>:<row>`` with NO message id in it, so:
-#
-#   * the view is persistent without a single DB row,
-#   * a panel can be deleted and reposted without breaking its buttons,
-#   * several select menus can share one message, because we build the View.
-#
-# Extending self_roles_cog instead would have needed a schema migration and put
-# already-published menus at risk, for no gain.
-#
-# Role and emoji ids below were recovered from the old bot's own custom_ids
-# (format ``[set.role]<channel>_<message>_<idx>{"<role_id>"}``) and verified
-# against the live guild on 2026-07-26: every emoji exists, no role is managed,
-# and all sit below the bot's top role.
+"""
+bot/cogs/vsb_panels_cog.py
+
+The VSB server's standing panels: role pickers, the info board and the rules.
+Replaces the old "Vratny" bot, which went down on 2026-07-19 and left behind
+eight role panels whose buttons still render but no longer do anything.
+
+Why this does not reuse self_roles_cog
+--------------------------------------
+That cog is a generic builder: an admin assembles a menu at runtime and it is
+stored in the DB keyed by message_id. These panels are the opposite — the
+seven faculties are a constant, not a runtime decision. Declaring them in code
+means a custom_id can be ``vsb:<panel>:<row>`` with NO message id in it, so:
+
+  * the view is persistent without a single DB row,
+  * a panel can be deleted and reposted without breaking its buttons,
+  * several select menus can share one message, because we build the View.
+
+Extending self_roles_cog instead would have needed a schema migration and put
+already-published menus at risk, for no gain.
+
+Role and emoji ids below were recovered from the old bot's own custom_ids
+(format ``[set.role]<channel>_<message>_<idx>{"<role_id>"}``) and verified
+against the live guild on 2026-07-26: every emoji exists, no role is managed,
+and all sit below the bot's top role.
+"""
+
 from __future__ import annotations
 
 import json
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
 
 # Reuse the pure role-diff helpers rather than reimplementing them.
-from bot.cogs.self_roles_cog import compute_toggle_diff, is_role_assignable
+from bot.cogs.self_roles_cog import compute_toggle_diff, is_role_assignable, role_has_admin
 
 logger = logging.getLogger(__name__)
 
@@ -578,6 +581,7 @@ async def _apply_role_diff(
             role_is_default=role.is_default(),
             role_position=role.position,
             bot_top_position=bot_top,
+            role_is_admin=role_has_admin(role),
         ):
             return None
         return role
@@ -699,10 +703,17 @@ class PublishResult:
     action: str
     detail: str = ""
     message_id: int = 0
-    deleted_old: list[int] = field(default_factory=list)
 
 
 class VSBPanelsCog(commands.Cog):
+    """Publishes the standing panels and serves the /vsb-panels staff commands."""
+
+    async def interaction_check(self, interaction: Interaction) -> bool:
+        """Staff only. default_permissions can be overridden per server, and
+        ``cleanup`` deletes messages, so the permission is enforced here too."""
+        perms = getattr(interaction.user, "guild_permissions", None)
+        return bool(interaction.guild is not None and perms and perms.manage_guild)
+
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         # on_ready fires again after every gateway RESUME; publish once.

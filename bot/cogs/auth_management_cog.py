@@ -25,7 +25,7 @@ out to be wrong, and all three are fixed here:
 import asyncio
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import discord
@@ -1091,14 +1091,13 @@ class AuthManagementCog(commands.Cog):
         if not guild:
             return
 
-        cutoff = datetime.now(UTC) - timedelta(days=335)  # ~11 months
-
         try:
+            # ~11 months. The cutoff is computed in SQL because `verified_at` is a
+            # naive UTC `TIMESTAMP`: binding an aware Python datetime to it fails.
             async with self.db_pool.acquire() as conn:
                 rows = await conn.fetch(
                     "SELECT id FROM users WHERE activity = 1 "
-                    "AND (verified_at IS NULL OR verified_at < $1)",
-                    cutoff,
+                    "AND (verified_at IS NULL OR verified_at < now() - INTERVAL '335 days')"
                 )
         except Exception as e:
             logger.error(f"send_reverification_warnings: dotaz selhal: {e}")
@@ -1340,6 +1339,12 @@ class AuthManagementCog(commands.Cog):
             )
             return
 
+        if self.db_pool is None:
+            await interaction.response.send_message(
+                "⚠️ Databáze je nedostupná. / Database is unavailable.", ephemeral=True
+            )
+            return
+
         await interaction.response.defer(ephemeral=True)
         await self.ensure_ready()
 
@@ -1358,7 +1363,15 @@ class AuthManagementCog(commands.Cog):
         # **the next campaign never queues them** (`WHERE activity = 1`), so they
         # keep the role forever, outside any control.
         managed = sso_managed_role_ids(self.config)
-        vratil_sso_roli = any(r.id in managed for r in user.roles)
+        # `user.roles` is a cache that only updates when the gateway event for the
+        # role change arrives, which is usually AFTER `add_roles` returns; so the
+        # roles that were just restored are also matched by name.
+        managed_names = {
+            role.name for rid in managed if (role := user.guild.get_role(rid)) is not None
+        }
+        vratil_sso_roli = any(name in managed_names for name in restored) or any(
+            r.id in managed for r in user.roles
+        )
         if vratil_sso_roli and self.db_pool is not None:
             try:
                 async with self.db_pool.acquire() as conn:
@@ -1390,6 +1403,12 @@ class AuthManagementCog(commands.Cog):
 
     @auth.command(name="purge_status", description="Status of the re-verification campaign")
     async def purge_status(self, interaction: discord.Interaction):
+        if not self.is_admin(interaction.user):
+            await interaction.response.send_message(
+                "❌ Nemáš oprávnění k tomuto příkazu.", ephemeral=True
+            )
+            return
+
         await interaction.response.defer(ephemeral=True)
         await self.ensure_ready()
 
@@ -1581,6 +1600,15 @@ class AuthManagementCog(commands.Cog):
     async def setup_verification(self, interaction: discord.Interaction):
         """Post the SSO verification message (staff)."""
         from bot.services.service_loader import get_onboarding
+
+        # The command group's default_permissions can be overridden per server in
+        # the Discord UI, so the check is repeated here like in every other
+        # /auth command.
+        if not self.is_admin(interaction.user):
+            await interaction.response.send_message(
+                "❌ Nemáš oprávnění k tomuto příkazu.", ephemeral=True
+            )
+            return
 
         onboarding = get_onboarding()
         if not onboarding:

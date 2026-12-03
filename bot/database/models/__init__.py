@@ -9,8 +9,6 @@ from .discord_profile import DiscordProfile
 from .discord_user_stats import DiscordUserStats
 from .economy import XPEvent, XPStats
 from .hof import FamePost
-from .kb import KBArticle, KBAutoReply, KBFeedback
-from .poll import Poll
 from .shame import ShameStats
 from .user import User
 from .verification_audit import VerificationAudit
@@ -20,10 +18,6 @@ __all__ = [
     "DiscordProfile",
     "DiscordUserStats",
     "FamePost",
-    "KBArticle",
-    "KBAutoReply",
-    "KBFeedback",
-    "Poll",
     "ShameStats",
     "User",
     "VerificationAudit",
